@@ -395,6 +395,14 @@ int main(int argc, char *argv[])
             */
             { ChessBoard::AGENT_PPOMCTS_CONV, "PPO+MCTS (卷积残差)", true },
             /*
+               [2026-10 第五轮] PPO+MCTS 的**第四个骨干** (AGENT_PPOMCTS_SEQMLP:
+               seq 提特征 + 全局摘要适配 -> 稀疏 MoE(MLP 专家))。加它的理由与上面 conv
+               那一支逐字相同: 新增的界面 agent 类型必须覆盖"选得到 + 显示名对得上 +
+               对弈时真的上报训练损失" —— 漏掉这一行这一节会**静默跳过它**。
+            */
+            { ChessBoard::AGENT_PPOMCTS_SEQMLP,
+              "PPO+MCTS (seq提特征+摘要适配+MLP专家)", true },
+            /*
                [2026-09 dev-dqnmcts-moetb] DQN+MCTS 的 **MoE+TB 专家骨干**那一支
                (独立类 DQNMCTSMOETbAgent)。它与上面 DQN+MCTS 那一支**不是同一个类**,
                而这里钉的是接口层面两件事: 下拉框里选得到它 (名字就是 agentDisplayName
@@ -1922,7 +1930,9 @@ int main(int argc, char *argv[])
                只列文件名) ⇒ 加它不会为这一节引入建网开销; 有实例时报告必须满足下面
                那三条通判据 (非空 / 可重复 / 写明"不是棋力")。
             */
-            ChessBoard::AGENT_PPOMCTS_CONV
+            ChessBoard::AGENT_PPOMCTS_CONV,
+            /* [2026-10 第五轮] 新骨干 (seq 提特征 + 摘要适配 + MLP 专家): 走同一套轻量接口 */
+            ChessBoard::AGENT_PPOMCTS_SEQMLP
         };
         int reported = 0;
         for (ChessBoard::AgentType t : all) {
@@ -2113,6 +2123,15 @@ int main(int argc, char *argv[])
                才学"的门控, 而镜像是 2 倍增广 ⇒ 40 手的轮次给 80 条样本, 刚好过门槛。
             */
             { ChessBoard::AGENT_PPOMCTS_MLP, "PPO+MCTS-MLP" },
+            /*
+               [2026-10 第五轮] 新骨干 (seq 提特征 + 摘要适配 + MLP 专家) **不在这张表里**。
+               理由与 conv 那一支相同 (它也不在): 这一节的判据是"等一条损失, 窗口只有
+               240 s"; 本支每模拟 ≈ seq (3.7-4.0 ms), clone 用 BG_TRAIN_SIMS=400、一轮
+               40 手 ⇒ 约 16000 次模拟 ≈ 60 s 起步, 机器一有负载就顶到窗口。它的证据在别处:
+               [2.11] 已钉住"对弈时真的上报训练损失"; `repro_concurrency 1 4 20` 跑完整一轮
+               后台训练并把权重同步回主 agent (那才是种子->clone->训练->写回->同步的真凭据)。
+            */
+            /* 这条贵骨干**不**加进 240 s 的接线表 —— 见上一段注释 */
             /*
                [2026-09 dev-dqnmcts-moetb] DQN+MCTS (稀疏MoE+TB专家)。
                这一支**必须**在这张表里: 它是新类型, 而"一条没人走过的分支等于没有接线"
@@ -2714,9 +2733,14 @@ int main(int argc, char *argv[])
                                              CB::AGENT_MCTS };
         const CB::AgentType realSample[] = { CB::AGENT_SACAZ, CB::AGENT_SACAZ_MOE,
                                              CB::AGENT_SACAZ_MOE_MLP,
-                                             CB::AGENT_DQNMCTS_MOE };
-        const CB::AgentType rollout[] = { CB::AGENT_PPOMCTS, CB::AGENT_PPOMCTS_MLP,
-                                          CB::AGENT_DQN, CB::AGENT_DQNMCTS,
+                                             CB::AGENT_DQNMCTS_MOE,
+                                             /* [2026-10 第三轮] PPO 三支也存"真实决策样本"
+                                                (learnFromSearchStep), 终局回填挂到它上面 */
+                                             CB::AGENT_PPOMCTS, CB::AGENT_PPOMCTS_MLP,
+                                             CB::AGENT_PPOMCTS_CONV,
+                                             /* [2026-10 第五轮] 新骨干同样存"真实决策样本" */
+                                             CB::AGENT_PPOMCTS_SEQMLP };
+        const CB::AgentType rollout[] = { CB::AGENT_DQN, CB::AGENT_DQNMCTS,
                                           CB::AGENT_DQNAB, CB::AGENT_EVAB,
                                           CB::AGENT_SACAZ_OLD, CB::AGENT_SACAZ_OLD_MOE };
         bool catPure = true, catReal = true, catRoll = true;
@@ -2734,9 +2758,10 @@ int main(int argc, char *argv[])
                     (int)(sizeof(realSample) / sizeof(realSample[0])), (int)catReal,
                     (int)(sizeof(rollout) / sizeof(rollout[0])), (int)catRoll);
         CHECK(catPure, "纯搜索几支 (AB 各档 / MCTS) 归 HUMAN_END_PURE_SEARCH");
-        CHECK(catReal, "SAC 三支 + DQN+MCTS-MoE 归 HUMAN_END_REAL_SAMPLE (唯一接得住的一类)");
+        CHECK(catReal, "SAC 三支 + DQN+MCTS-MoE + **PPO 三支** 归 HUMAN_END_REAL_SAMPLE "
+                       "(有真实决策样本可挂)");
         /* 这一条就是那次日志里的错: PPO**不是**纯搜索 */
-        CHECK(catRoll, "PPO 两支 / DQN+AB / EVAB 等归 HUMAN_END_ROLLOUT (在学, 但无可挂样本)");
+        CHECK(catRoll, "DQN+AB / EVAB / 还原版两支 等归 HUMAN_END_ROLLOUT (在学, 但无可挂样本)");
         CHECK(CB::humanEndChannel(CB::AGENT_PPOMCTS) != CB::HUMAN_END_PURE_SEARCH,
               "PPO+MCTS 不是纯搜索 (它每一手都在学)");
     }
@@ -2792,12 +2817,39 @@ int main(int argc, char *argv[])
               "两种模式都没有偷偷多交一次 (\"权重不变\"不是靠\"少学一点\"做的)");
 
         /* (4) 别的 agent: 没有这条通道 -> 不交 */
+        /*
+           [2026-10 第三轮] 这里原来用 PPO+MCTS 当反例, 而 PPO 现在**有**通道了
+           (learnFromSearchStep 会存真实决策样本) —— 反例改用 DQN (它没有
+           notifyGameResult, 也没有实例, 落到"还没有实例"那一档)。
+        */
         board.setMatchMode(ChessBoard::MATCH_TRAIN);
-        board.setAgentType(ChessBoard::AGENT_PPOMCTS);
+        board.setAgentType(ChessBoard::AGENT_DQN);
         CHECK(!board.notifyHumanGameEnd(Chess::RESULT_RED_WIN),
-              "rollout 系 agent 没有「真实决策样本」这条通道 -> 一律不接 (默认实现)");
+              "没有「真实决策样本」通道的 agent (DQN) -> 不接 (默认实现)");
         CHECK(board.humanEndMissedCount() == missed0 + 3,
               "它也如实记成\"没交出\" (不是静默地什么都不做)");
+
+        /*
+           (5) [2026-10 第三轮] **PPO 三支也接这条通道**: 人机路径走一手 -> 池里出现
+           一条真实决策样本 -> 终局回填接得住。
+           决策样本的开启条件是"勾选框关 + 探索步数>0" (见 finishDecisionSearchPPO),
+           所以这里显式把步数设成 32 (勾选框仍关着: 不跑 rollout, 只走决策样本).
+           用 conv 骨干那一支: 同样 1600 次模拟预算下, 它比 seq 便宜得多。
+        */
+        board.setPreTrainEnabled(false);
+        board.setPreTrainSteps(32);
+        board.setAgentType(ChessBoard::AGENT_PPOMCTS_CONV);
+        const Step ppoStep = board.humanTurnAiMoveForTest(Stone::COLOR_BLACK);
+        CHECK(ppoStep.valid, "PPO (conv) 人机路径的这一步返回了合法走法");
+        const long long fedBeforePpo = board.humanEndFedCount();
+        const bool pfed = board.notifyHumanGameEnd(Chess::RESULT_RED_WIN);
+        std::printf("    PPO 终局 : 终局反馈 %s (交出 %lld -> %lld)\n",
+                    pfed ? "已交给学习器" : "**没交**",
+                    fedBeforePpo, board.humanEndFedCount());
+        CHECK(pfed,
+              "PPO 的「人把 AI 将死」终局反馈也交到了 agent 手里 "
+              "(learnFromSearchStep 存的决策样本由 notifyGameResult 回填)");
+        CHECK(board.humanEndFedCount() == fedBeforePpo + 1, "这条通道的\"交出\"计数 +1");
 
         /* 复原 (后面的小节接着用同一个 board) */
         board.setAgentType(ChessBoard::AGENT_ALPHABETA);

@@ -308,7 +308,48 @@ public:
                只报池子的构成与逐对手局数)。
            ================================================================
         */
-        AGENT_MIXED_POOL
+        AGENT_MIXED_POOL,
+        /*
+           ================================================================
+           [2026-10 第五轮 用户口径] **PPO+MCTS (+AlphaZero) 的第六种骨干**:
+           序列 Transformer **提特征** -> 全局摘要适配 -> 稀疏 MoE(MLP 专家)。
+           ================================================================
+           用户: "整理以上方法实现新的 agent, 实现全新的 Transformer 适配方案, MLP 专家也
+           同样适配优化"。它复用 `PPOMCTSAgent` 一份代码 (与 AGENT_PPOMCTS /
+           AGENT_PPOMCTS_MLP 同一种做法), 差别只在构造时传的
+           `Backbone::SeqThenMlpExperts`:
+             * seq trunk (`PPOSeqExpert`, 90 token x 19 维) 只做**特征提取**;
+             * `SeqSummaryAdapter` (本轮的"新适配方案"): 逐平面均值/最大值 (38 维) 经
+               小投影变成逐平面偏置, 广播回每个格子 —— token 特征里因此混入了
+               **少量全局摘要**, router 与 MLP 专家都吃得到 (见 rl/seq_adapter.hpp);
+             * 稀疏 MoE `SparseMoE<MlpExpert, 8, 2>`: **MLP 专家也做了适配** —— 它们
+               吃到的是"带摘要的 token 特征", 隐层宽度由 expertHidden 独立控制,
+               trunk 的 token 宽度由 seqTokDim 独立控制 (不再共用一个数)。
+           代价 (估算, 依据同机实测的 seq 骨干): 每模拟 ~3.7-4.0 ms (MLP 骨干 ~0.22 ms),
+           所以模拟预算与另外两支 PPO 对齐 (`PPO_SIMS = 1600`), 一手约 6 s。
+           权重前缀独立 (`weights/ppomcts_seqmlp_agent.dat`): 层类型指纹与参数量都与
+           其它骨干不同, 交叉载入会被 `Net::load` 明确拒绝。
+           **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_SEQMLP,
+        /*
+           ================================================================
+           [2026-10 第五轮 用户口径] **PPO+MCTS 的第七种骨干 / token 级 MoE**:
+           序列 Transformer 的每个 block 里, 共享 FFN 换成"每格各自 top-k 路由"的
+           E 个小 FFN (`docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
+           ================================================================
+           用户: "按设计实现新的 agent"。与 AGENT_PPOMCTS_SEQMLP 的差别**只有路由粒度**:
+             * seq-mlp : 整局面 1710 维向量在 MoE 里选**一次** top-k 专家;
+             * tok-moe : **每个 token (每格)** 在 block 的 FFN 里各自选 top-k 小专家。
+           于是 router 天然吃到"token 隐表示 + 少量全局摘要" —— trunk 内部的注意力已经把
+           全局信息混进每个 token, **不再需要额外摘要层** (这也是与上一支的关键区别)。
+           默认形态 E=4 / K=1 / 只换最后一层 block 的 FFN / loss-free 偏置均衡开 /
+           辅助损失 0: 算力 ≈ 共享 FFN, 参数 ×E (最后一层 ~3 倍参数, 见设计文档 §5)。
+           权重前缀独立 (`weights/ppomcts_tokmoe_agent.dat`): 层类型指纹、参数量与
+           写序全都不同, 交叉载入会被 `Net::load` 明确拒绝。
+           **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_TOKMOE
     };
 
 public:
@@ -1147,6 +1188,16 @@ private:
     static PPOMCTSAgent *m_sfPPOMCTS;
     /* PPO+MCTS 的 MLP 专家骨干那一个变体 (AGENT_PPOMCTS_MLP): 同一个类, 不同 Backbone */
     static PPOMCTSAgent *m_sfPPOMCTSMLP;
+    /*
+       [2026-10 第五轮] PPO+MCTS 的**第六种骨干** (AGENT_PPOMCTS_SEQMLP):
+       序列Transformer提特征 -> 全局摘要适配 -> 稀疏MoE(MLP专家)。同一个类, 不同骨干。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSSeqMlp;
+    /*
+       [2026-10 第五轮] PPO+MCTS 的**第七种骨干** (AGENT_PPOMCTS_TOKMOE):
+       序列 Transformer 的 FFN 换成 token 级 MoE。同一个类, 不同骨干。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSTokMoe;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
     static DQNMCTSAgent *m_sfDQNMCTS;
@@ -1340,6 +1391,41 @@ private:
         */
         const bool before = agent->learnFromSearch;
         agent->learnFromSearch = before && searchLearningEnabled();
+        Step s = decide();
+        agent->learnFromSearch = before;
+        reportLearnedLoss(agent, stepsBefore);
+        return s;
+    }
+    /*
+       ================================================================
+       [2026-10] finishDecisionSearchPPO —— PPO 三支 (seq / MLP / conv) 的决策收尾
+       ================================================================
+       与 finishDecisionSearch 同一套收尾 (模式掩码 + 损失上报), 但"何时从搜索学一次"
+       多两条 PPO 专属判据 —— 用户实测口径: "PPO agent 不勾选走子预训练, 似乎无法使得
+       MOE 负载均衡, 也没有 LOSS 曲线":
+
+         * **只在"本手没有 rollout"时追加** (m_preTrainEnabled == false):
+           勾选框开着时由 rollout 那条路径学 (learnSelfPlay), 这里再追加就是每手
+           两次更新, 会把既有的 rollout 读数带偏 (test_match [2.7c] 实验1 的口径);
+         * **探索步数 > 0**: steps==0 是与改动前逐字相同的"不做在线学习"对照
+           (docs/agents_design.md §10.3; test_match [2.7c] 实验2a 用 0 步断言
+           "PPO 一次更新都不做"), 所以它也必须挡住决策样本。
+         * 模式/角色/问对手仍走 searchLearningEnabled() (与 SAC 同一条判据)。
+
+       打开后: 勾选框关着的对弈/人机里, PPO 每手都有一条 π_MCTS 软目标样本,
+       MoE 均衡 ("finalizeMoeBatch") 与损失曲线因此不再依赖那个勾选框。
+       ⚠ agent 侧的 `learnFromSearch` **默认是 false** (直接调 selectMove 的工具/
+       测试行为与改动前逐位相同), 所以这里的赋值**只看判据**、不看 before;
+       决策完无条件恢复 before (把界面这一手的"授权"收回去)。
+    */
+    template <class AgentT>
+    Step finishDecisionSearchPPO(AgentT *agent, const std::function<Step()> &decide)
+    {
+        const int stepsBefore = agent->getLearnSteps();
+        const bool before = agent->learnFromSearch;
+        agent->learnFromSearch = searchLearningEnabled()
+                                 && !m_preTrainEnabled.load()
+                                 && m_preTrainSteps.load() > 0;
         Step s = decide();
         agent->learnFromSearch = before;
         reportLearnedLoss(agent, stepsBefore);
@@ -1584,7 +1670,11 @@ public:
     static bool valueProbeOfSupported(AgentType type)
     {
         return type == AGENT_PPOMCTS || type == AGENT_PPOMCTS_MLP
-               || type == AGENT_PPOMCTS_CONV;
+               || type == AGENT_PPOMCTS_CONV
+               /* [2026-10 第五轮] 新骨干的 critic 同样是标量 V(s) (同一个类) */
+               || type == AGENT_PPOMCTS_SEQMLP
+               /* [2026-10 第五轮] token 级 MoE 的 critic 同样是标量 V(s) (同一个类) */
+               || type == AGENT_PPOMCTS_TOKMOE;
     }
     /*
      * 这一对选手**能不能**开"对局中克隆": 只要**至少一侧**是能做 BC 的学生就行 ——

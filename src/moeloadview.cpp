@@ -97,8 +97,13 @@ MoeLoadView::MoeLoadView(QWidget *parent)
         "没有这个功能时完全一样，连探针都不读）。\n"
         "柱子的**高度与底色仍然只表示累计份额**（蓝色=正常、橙红=超额），呼吸高亮是叠在"
         "上面的一层，两个口径不混。\n"
+        "**训练侧还没有训练批时（例如没勾“走子前先探索+预训练”、或该 agent 没接“从自己的"
+        "搜索学一次”），上图会自动改为画推理侧**（MCTS 搜索一直在走的那些前向），"
+        "标题写“上图=推理侧”、读数行也会注明 —— 均衡机制只作用在训练批上，所以"
+        "训练侧没数本身就是一条读数，不是故障。\n"
         "这一部分是**无锁**实时读数，所以 AI 思考中也在动 —— 而累计份额只在选中 agent / "
-        "每手棋的探索+预训练之后刷新一次（没走预训练时累计会停在旧读数，此时高亮仍在）。\n\n"
+        "每手棋的探索+预训练之后刷新一次（没走预训练时，现在每手决策也会由棋盘侧触发一次"
+        "刷新，所以累计会跟着搜索走）。\n\n"
         "要看到读数需要三个前提（缺一个都会显示成说明文字）：\n"
         "  1. 选一个**带稀疏 MoE** 的 agent（选单里带“稀疏MoE”字样的那几个）；\n"
         "  2. 等它把常驻网络建出来（SAC+AZ-MoE 是第一次决策时才建网的）；\n"
@@ -285,6 +290,8 @@ MoeLoadDialog::MoeLoadDialog(QWidget *parent)
         "柱高 = 该专家分到的流量份额；虚线 = 完美均衡 1/E；MaxVio = max_share/(1/E) − 1。\n"
         "训练侧与推理侧分开看：偏置/辅助损失只作用在**训练批**上，"
         "而 MCTS 的叶子估值前向在数量上通常压倒训练前向。\n"
+        "训练侧还没有训练批时（没勾“走子前先探索+预训练” / 未接“从搜索学”），"
+        "上图会自动改为画推理侧，标题与读数行会注明“上图=推理侧”。\n"
         "**呼吸高亮的整根条柱 = 此刻正在干活的专家**（整列都亮，柱身再亮一层；"
         "最近约 1 秒的前向强度，越忙越亮）；柱顶的亮块 = 最近**一次**前向选中的那 top-k 个；"
         "标题里的 #N 是前向序号。\n"
@@ -377,6 +384,19 @@ void MoeLoadView::updateAccessibility()
             append("total", m_snap.total);
         }
         /*
+           [2026-10] 直方图实际画的是哪一侧也要进摘要 (title/shown): 训练侧还没有批时
+           主图退到推理侧 (见 primarySeries), 脚本/人会据此读口径 —— 不写的话,
+           "train=noforward 而图上却有柱子"看起来自相矛盾。
+        */
+        {
+            bool fromInfer = false;
+            (void)primarySeries(fromInfer);
+            d += QStringLiteral(" shown=%1")
+                     .arg(!m_snap.splitReady ? QStringLiteral("total")
+                                             : (fromInfer ? QStringLiteral("infer")
+                                                          : QStringLiteral("train")));
+        }
+        /*
            [2026-10] 实时路由 (呼吸高亮) 也写进摘要。为什么值得写: 这条读数**只在
            "AI 正在思考"时才有意义", 而验证脚本没法靠等去撞那个瞬间 —— 有了
            live_serial 至少能断言"探针在走"、"活跃时 live=on"。
@@ -431,6 +451,43 @@ QString MoeLoadView::topHeatText(int n) const
                      .arg(order[k].first * 100.0, 0, 'f', 0);
     }
     return parts.isEmpty() ? QStringLiteral("none") : parts.join(QStringLiteral(","));
+}
+
+/*
+ * primarySeries —— 主图 / 读数行的数据源 (2026-10)
+ *
+ * 用户报: "MOE 负载直方图显示也不正常"(伴随"不勾选 rollout 不能显示损失曲线")。
+ * 根因: splitReady 时主图**固定画训练侧**, 而训练侧只在训练批里累计 —— 没勾
+ * "走子前先探索+预训练"、或该 agent 的 learnFromSearch 关着时, 训练批一个都没有,
+ * 于是直方图空白并显示"尚无前向", 可推理侧 (MCTS 搜索一直在走的前向) 明明已经
+ * 有几千次。用户读到的就是"直方图不动/空白/不正常"。
+ *
+ * 现在: 训练侧有数 → 画训练侧 (判均衡机制看这一列, 口径不变);
+ *       训练侧没数、推理侧有数 → 画推理侧, 并由 `fromInfer` 让读数行/标题/摘要
+ *       注明"上图=推理侧"; 两侧都没有 → 才画空的训练侧 ("尚无前向")。
+ * 口径不混: 哪一份被画出来, 标题与读数行就写哪一份。
+ */
+std::vector<long long> MoeLoadView::primarySeries(bool &fromInfer) const
+{
+    fromInfer = false;
+    if (!m_snap.splitReady) {
+        return m_snap.total;
+    }
+    long long trainTotal = 0, inferTotal = 0;
+    for (long long v : m_snap.train) {
+        trainTotal += v;
+    }
+    for (long long v : m_snap.infer) {
+        inferTotal += v;
+    }
+    if (trainTotal > 0) {
+        return m_snap.train;
+    }
+    if (inferTotal > 0) {
+        fromInfer = true;
+        return m_snap.infer;
+    }
+    return m_snap.train;      /* 两侧都没有前向: 空训练侧 (界面显示"尚无前向") */
 }
 
 void MoeLoadView::paintEvent(QPaintEvent *event)
@@ -530,6 +587,16 @@ void MoeLoadView::paintEvent(QPaintEvent *event)
         return;
     }
 
+    /*
+       主图数据源 (2026-10): 训练侧优先; 训练侧还没有批时退到推理侧 (MCTS 搜索一直在走的
+       那些前向) —— 见 primarySeries 的说明。`barsFromInfer` 决定标题/读数行是否注明口径。
+       必须在标题之前算: 标题里要写"上图=推理侧"。
+    */
+    bool barsFromInfer = false;
+    const std::vector<long long> primary = primarySeries(barsFromInfer);
+    const int E = (int)primary.size();
+    const LoadStat ps = loadOf(primary);
+
     p.setPen(cText);
     {
         /*
@@ -542,6 +609,13 @@ void MoeLoadView::paintEvent(QPaintEvent *event)
                            .arg(m_snap.topK)
                            .arg(m_snap.splitReady ? QString()
                                                   : QStringLiteral(" · 合计（未拆分）"));
+        /*
+           [2026-10] 训练侧还没有批时画的是推理侧 (见 primarySeries 的说明) ——
+           这一句必须在标题里说出来, 否则"统计的是哪一侧"就靠人猜了。
+        */
+        if (barsFromInfer) {
+            head += QStringLiteral(" · 上图=推理侧");
+        }
         if (m_live.available) {
             head += m_live.active
                         ? QStringLiteral(" · 实时 #%1").arg(m_live.serial)
@@ -550,14 +624,6 @@ void MoeLoadView::paintEvent(QPaintEvent *event)
         p.drawText(QRect(pad, y, w - 2 * pad, lineH), Qt::AlignLeft | Qt::AlignVCenter, head);
     }
     y += lineH;
-
-    /*
-       主图用**训练侧** (splitReady 时): 均衡机制 (辅助损失 / 偏置) 作用在训练批上,
-       所以"它有没有生效"只能看这一侧; 搜索侧顺手报在读数行里。
-    */
-    const std::vector<long long> primary = m_snap.splitReady ? m_snap.train : m_snap.total;
-    const int E = (int)primary.size();
-    const LoadStat ps = loadOf(primary);
 
     const int bottomTextH = 2 * lineH;
     int chartTop = y;
@@ -753,16 +819,30 @@ void MoeLoadView::paintEvent(QPaintEvent *event)
         l1 = QStringLiteral("累计尚无前向（快照走锁，本场未触发刷新）· 下面是实时路由");
     } else if (m_snap.splitReady) {
         const LoadStat is = loadOf(m_snap.infer);
-        l1 = QStringLiteral("训练侧 MaxVio %1 · 有效 %2/%3 · 最小 %4%")
-                 .arg(ps.maxVio, 0, 'f', 3)
-                 .arg(ps.effective)
-                 .arg(E)
-                 .arg(ps.minShare * 100.0, 0, 'f', 1);
-        if (is.total > 0) {
-            l1 += QStringLiteral("   |   推理侧 %1 · 有效 %2/%3")
-                      .arg(is.maxVio, 0, 'f', 3)
-                      .arg(is.effective)
-                      .arg(E);
+        if (barsFromInfer) {
+            /*
+               [2026-10 用户报] 训练侧还没有批 (没勾"走子前先探索+预训练" / 该 agent 没接
+               "从自己的搜索学一次") —— 上面画的是推理侧。这里必须把这句写出来:
+               均衡机制只作用在训练批上, 所以"训练侧还没数"本身就是一条读数, 而不是故障。
+            */
+            l1 = QStringLiteral("训练侧还没有训练批（没勾\"走子前先探索+预训练\"或未接'从搜索学'）"
+                                " → 上图=推理侧: MaxVio %1 · 有效 %2/%3 · 最小 %4%")
+                     .arg(ps.maxVio, 0, 'f', 3)
+                     .arg(ps.effective)
+                     .arg(E)
+                     .arg(ps.minShare * 100.0, 0, 'f', 1);
+        } else {
+            l1 = QStringLiteral("训练侧 MaxVio %1 · 有效 %2/%3 · 最小 %4%")
+                     .arg(ps.maxVio, 0, 'f', 3)
+                     .arg(ps.effective)
+                     .arg(E)
+                     .arg(ps.minShare * 100.0, 0, 'f', 1);
+            if (is.total > 0) {
+                l1 += QStringLiteral("   |   推理侧 %1 · 有效 %2/%3")
+                          .arg(is.maxVio, 0, 'f', 3)
+                          .arg(is.effective)
+                          .arg(E);
+            }
         }
     } else {
         l1 = QStringLiteral("合计 MaxVio %1 · 有效 %2/%3 · 最小 %4%（该支未接线训练/推理拆分）")

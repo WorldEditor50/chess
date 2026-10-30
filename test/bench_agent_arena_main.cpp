@@ -159,6 +159,24 @@ struct Cfg {
     float dropoutPpoA = -1.0f, dropoutPpoB = -1.0f;
     int expertPpoA = 0, expertPpoB = 0;
     /*
+       [2026-10 第五轮] 每侧的 `--seq-adapt-ppo-a/b` (默认 1): 只对
+       `--backbone-ppo-*=seq-mlp` 有意义的"全局摘要适配层"开关 ——
+       这是"seq trunk + MoE"与"seq trunk + 适配 + MoE"的单变量对照。
+    */
+    bool seqAdaptPpoA = true, seqAdaptPpoB = true;
+    /*
+       [2026-10 第五轮] 每侧的 **token 级 MoE** 旋钮 (只对 `--backbone-ppo-*=tok-moe`
+       有意义): `--token-e-ppo-a/b`、`--token-k-ppo-a/b`、`--token-blocks-ppo-a/b=last|all`。
+       每侧一份的理由与上面完全相同: "token 级路由到底值不值"要拿 `tok-moe` 与 `seq`
+       (同一 trunk、只差 FFN 路由) 在**同预算**下对弈才答得出来。
+       默认 E=4 / K=1 / 只换最后一层 = 与界面 AGENT_PPOMCTS_TOKMOE 同一形态;
+       非 tok-moe 骨干上显式设置会**响亮失败** (不静默忽略)。
+    */
+    int tokenEPpoA = 4, tokenEPpoB = 4;
+    int tokenKPpoA = 1, tokenKPpoB = 1;
+    bool tokenLastPpoA = true, tokenLastPpoB = true;
+    bool tokenGivenA = false, tokenGivenB = false;
+    /*
        [2026-10 超参搜索] **每侧**的头部瓶颈宽度 (= `PPOMCTSAgent` 构造的第 1 个参数,
        也就是成员 `hiddenDim`: 专家之后、输出头之前那一层的宽度)。
        为什么需要它: `--expert-ppo-a/b` 管的是**专家内部**的 token 宽度, 而"骨干之后的
@@ -679,9 +697,18 @@ static void probeAgent(Agent &ag, int samples, int sims, ProbeStat &out)
 /* ============================================================
  *  Agent 构造
  * ============================================================ */
+/* [2026-10 第五轮] token 级 MoE 的每侧配置 (见 Cfg 里 tokenEPpoA/B 的说明) */
+struct TokenMoeOpts {
+    int e = 4;
+    int k = 1;
+    bool lastOnly = true;   /* true = 只换最后一层 block 的 FFN */
+    bool given = false;     /* 命令行里是否显式设置过 (非 tok-moe 骨干上要响亮失败) */
+};
+
 static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbonePpo,
                        const std::string &posKey, float dropoutP, int expertHidden,
-                       int headHidden)
+                       int headHidden, bool seqAdapt = true,
+                       const TokenMoeOpts &tokenMoe = TokenMoeOpts())
 {
     ag.kind = kind;
     switch (kind) {
@@ -728,7 +755,8 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         */
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         if (!RL::PPO::parseBackbone(backbonePpo.c_str(), bb)) {
-            std::printf("[错误] 未知 PPO 骨干: %s (可选 tb / mlp / layer / seq)\n",
+            std::printf("[错误] 未知 PPO 骨干: %s (可选 tb / mlp / layer / seq / conv / "
+                        "conv-dense / conv-seq / seq-mlp / tok-moe)\n",
                         backbonePpo.c_str());
             std::exit(1);
         }
@@ -739,7 +767,15 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
            所以 `--load-*` 必须与训练时的宽度一致, 否则被 `Net::load` 的参数量守卫拒绝。
         */
         const int headDim = (headHidden > 0) ? headHidden : 64;
-        ag.ppo.reset(new PPOMCTSAgent(c, headDim, 0.99f, 0.001f, 1.414f, tokDim, 0.1f, true, bb));
+        /* [2026-10 第五轮] token 级 MoE 的旋钮只对 tok-moe 骨干生效 (显式设置则响亮失败) */
+        if (bb != RL::PPO::Backbone::SeqTokenMoe && tokenMoe.given) {
+            std::printf("[错误] --token-e/-k/-blocks 只对 --backbone-ppo-*=tok-moe 生效 "
+                        "(当前 %s)\n", RL::PPO::backboneName(bb));
+            std::exit(1);
+        }
+        ag.ppo.reset(new PPOMCTSAgent(c, headDim, 0.99f, 0.001f, 1.414f, tokDim, 0.1f, true, bb,
+                                      0, true, 0, seqAdapt,
+                                      tokenMoe.e, tokenMoe.k, tokenMoe.lastOnly, 0.0f));
         ag.headDimUsed = headDim;
         /*
            [2026-10] 序列专家的两个旋钮。**构造之后、载入权重之前**调用 —— 位置编码模式是
@@ -750,7 +786,7 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         if (!posKey.empty()) {
             if (!ag.ppo->setExpertPosMode(posKey)) {
                 std::printf("[错误] --pos-ppo=%s: 骨干 %s 不支持位置编码模式 "
-                            "(只有 seq 骨干支持)\n",
+                            "(只有 seq / conv-seq / seq-mlp / tok-moe 骨干支持)\n",
                             posKey.c_str(), RL::PPO::backboneName(bb));
                 std::exit(1);
             }
@@ -758,7 +794,7 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         if (dropoutP >= 0.0f) {
             if (!ag.ppo->setExpertDropout(dropoutP)) {
                 std::printf("[错误] --dropout-ppo=%.3f: 骨干 %s 不支持专家 dropout "
-                            "(只有 seq 骨干支持)\n",
+                            "(只有 seq / conv-seq / seq-mlp / tok-moe 骨干支持)\n",
                             (double)dropoutP, RL::PPO::backboneName(bb));
                 std::exit(1);
             }
@@ -769,6 +805,28 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
             /* 标签里写**实际生效**的模式 (从网里读回来), 不是命令行的请求值 ——
                "设了却没生效"这类事故在本工程里出现过, 读回来才看得见。 */
             ag.label += "/pos=" + ag.ppo->posModeInUse();
+            ag.posKeyUsed = ag.ppo->posModeInUse();
+            ag.expertDropoutUsed = ag.ppo->expertDropoutInUse();
+            ag.tokenDimUsed = tokDim;
+        }
+        if (bb == RL::PPO::Backbone::SeqThenMlpExperts) {
+            /*
+               [2026-10 第五轮] 新骨干的标签必须把"哪几段在变"写全, 否则 A/B 汇总里
+               "seq-mlp" 与 "seq-mlp + 摘要适配" 会混成同一条线 —— 那正是要对照的两个臂。
+            */
+            ag.label += "/pos=" + ag.ppo->posModeInUse();
+            ag.label += std::string("/adapt=") + (seqAdapt ? "1" : "0");
+            ag.posKeyUsed = ag.ppo->posModeInUse();
+            ag.expertDropoutUsed = ag.ppo->expertDropoutInUse();
+            ag.tokenDimUsed = tokDim;
+        }
+        if (bb == RL::PPO::Backbone::SeqTokenMoe) {
+            /* [2026-10 第五轮] token 级 MoE 的标签同样写全: E / K / 换了哪几层 block。
+               "tok-moe E=4 K=2" 与 "tok-moe E=4 K=1" 是两臂, 混成一条线就没法归因。 */
+            ag.label += "/pos=" + ag.ppo->posModeInUse();
+            ag.label += "/tok=E" + std::to_string(tokenMoe.e)
+                        + "K" + std::to_string(tokenMoe.k)
+                        + (tokenMoe.lastOnly ? "L" : "A");
             ag.posKeyUsed = ag.ppo->posModeInUse();
             ag.expertDropoutUsed = ag.ppo->expertDropoutInUse();
             ag.tokenDimUsed = tokDim;
@@ -827,6 +885,28 @@ static void parseArgs(int argc, char **argv)
         else if (const char *v = val("--backbone-sac")) { g_cfg.backboneSac = v; }
         else if (const char *v = val("--backbone-ppo-a")) { g_cfg.backbonePpoA = v; }
         else if (const char *v = val("--backbone-ppo-b")) { g_cfg.backbonePpoB = v; }
+        /*
+           [2026-10 第五轮] 每侧的 seq-mlp "摘要适配层"开关 (默认 1 = 设计形态;
+           0 = 纯 seq -> MoE 对照臂)。
+        */
+        else if (const char *v = val("--seq-adapt-ppo-a")) { g_cfg.seqAdaptPpoA = (std::atoi(v) != 0); }
+        else if (const char *v = val("--seq-adapt-ppo-b")) { g_cfg.seqAdaptPpoB = (std::atoi(v) != 0); }
+        /*
+           [2026-10 第五轮] token 级 MoE 的每侧旋钮 (见 Cfg 里 tokenEPpoA/B 的说明)。
+           `--token-blocks-ppo-a/b` 取 "last" (默认, 只换最后一层) 或 "all" (每层都换)。
+        */
+        else if (const char *v = val("--token-e-ppo-a")) { g_cfg.tokenEPpoA = std::atoi(v); g_cfg.tokenGivenA = true; }
+        else if (const char *v = val("--token-e-ppo-b")) { g_cfg.tokenEPpoB = std::atoi(v); g_cfg.tokenGivenB = true; }
+        else if (const char *v = val("--token-k-ppo-a")) { g_cfg.tokenKPpoA = std::atoi(v); g_cfg.tokenGivenA = true; }
+        else if (const char *v = val("--token-k-ppo-b")) { g_cfg.tokenKPpoB = std::atoi(v); g_cfg.tokenGivenB = true; }
+        else if (const char *v = val("--token-blocks-ppo-a")) {
+            g_cfg.tokenLastPpoA = (std::string(v) != "all");
+            g_cfg.tokenGivenA = true;
+        }
+        else if (const char *v = val("--token-blocks-ppo-b")) {
+            g_cfg.tokenLastPpoB = (std::string(v) != "all");
+            g_cfg.tokenGivenB = true;
+        }
         /*
            [2026-10] 每侧的序列专家旋钮 (见 Cfg 里的说明)。`--expert-ppo-*` 与
            `train_bc --expert=` / `PPOMCTSAgent::expertHidden` 同一个口径 (token 宽度)。
@@ -921,10 +1001,17 @@ int main(int argc, char **argv)
 
     const double tBuild0 = nowMs();
     Agent A, B;
+    TokenMoeOpts tokA, tokB;
+    tokA.e = g_cfg.tokenEPpoA; tokA.k = g_cfg.tokenKPpoA;
+    tokA.lastOnly = g_cfg.tokenLastPpoA; tokA.given = g_cfg.tokenGivenA;
+    tokB.e = g_cfg.tokenEPpoB; tokB.k = g_cfg.tokenKPpoB;
+    tokB.lastOnly = g_cfg.tokenLastPpoB; tokB.given = g_cfg.tokenGivenB;
     buildAgent(A, ka, board, g_cfg.backbonePpoA,
-               g_cfg.posPpoA, g_cfg.dropoutPpoA, g_cfg.expertPpoA, g_cfg.hiddenPpoA);
+               g_cfg.posPpoA, g_cfg.dropoutPpoA, g_cfg.expertPpoA, g_cfg.hiddenPpoA,
+               g_cfg.seqAdaptPpoA, tokA);
     buildAgent(B, kb, board, g_cfg.backbonePpoB,
-               g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB);
+               g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB,
+               g_cfg.seqAdaptPpoB, tokB);
     const double tBuild1 = nowMs();
 
     /*

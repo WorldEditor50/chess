@@ -71,7 +71,13 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
                            bool withGrad_,
                            RL::PPO::Backbone backbone_,
                            int convBlocks_,
-                           bool convCoordPlanes_)
+                           bool convCoordPlanes_,
+                           int seqTokDim_,
+                           bool seqAdaptive_,
+                           int tokenMoeE_,
+                           int tokenMoeK_,
+                           bool tokenMoeLastOnly_,
+                           float tokenMoeAuxCoef_)
     : AgentBase(),
       chess(chess_),
       ppo(STATE_DIM, hiddenDim, ACTION_DIM,
@@ -80,11 +86,21 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
           withGrad_,
           backbone_,
           convBlocks_,
-          convCoordPlanes_),
+          convCoordPlanes_,
+          seqTokDim_,
+          seqAdaptive_,
+          tokenMoeE_,
+          tokenMoeK_,
+          tokenMoeLastOnly_,
+          tokenMoeAuxCoef_),
       gamma(gamma_),
       learningRate(lr),
       c_puct(cpuct),
       expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
+      seqTokDim(seqTokDim_ > 0 ? seqTokDim_ : (expertHidden_ > 0 ? expertHidden_ : 64)),
+      seqAdaptive(seqAdaptive_),
+      tokenMoeE(tokenMoeE_), tokenMoeK(tokenMoeK_),
+      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
       moeAuxCoef(moeAuxCoef_),
       backbone(backbone_),
       totalEpisodes(0)
@@ -117,6 +133,13 @@ void PPOMCTSAgent::setLossFreeBias(bool on, float rate)
     lossFreeBiasRate = (rate > 0.0f) ? rate : 0.0f;
     ppo.moeLossFreeBias = lossFreeBias;
     ppo.moeLossFreeBiasRate = lossFreeBiasRate;
+    /*
+       [2026-10 第五轮] token 级 MoE 的均衡是**另一套开关**, 但用户口径里的"开均衡"
+       应当是同一句话 —— 所以这里一并转发。两边默认都是开/0.01 (见 rl/token_moe.hpp
+       与 rl/ppo.h), 所以既有骨干的数值不受影响; tok-moe 骨干上"关掉均衡"也只需要
+       这一处调用。
+    */
+    ppo.setTokenMoeLossFreeBias(lossFreeBias, lossFreeBiasRate);
 }
 
 /*
@@ -182,6 +205,12 @@ std::string PPOMCTSAgent::getName() const
     }
     if (backbone == Backbone::SeqExperts) {
         return "PPO+MCTS (AlphaZero, 序列Transformer专家)";
+    }
+    if (backbone == Backbone::SeqThenMlpExperts) {
+        return "PPO+MCTS (AlphaZero, 序列Transformer提特征+MoE MLP专家)";
+    }
+    if (backbone == Backbone::SeqTokenMoe) {
+        return "PPO+MCTS (AlphaZero, 序列Transformer+token级MoE)";
     }
     return "PPO+MCTS (AlphaZero)";
 }
@@ -971,8 +1000,20 @@ std::string PPOMCTSAgent::selfCheckReport() const
        参数量、每模拟耗时、每步模拟预算都不同。面板不写清骨干就会张冠李戴 ——
        "同一个名字读数却不一样"会被记到错的账上 (与 SACAZAgent 的自检同一个理由)。
     */
-    std::snprintf(buf, sizeof(buf), "骨干: %s | 专家 %d 个, topK=%d | 隐层 %d\n",
-                  backboneName(backbone), moeExpertCount(), moeTopK(), expertHidden);
+    /*
+       ⚠ [2026-10 第五轮] token 级 MoE 骨干**没有**棋盘级 SparseMoE 层, 所以
+       `moeExpertCount()/moeTopK()` 恒为 0 —— 直接打出来会变成"专家 0 个", 让面板
+       看起来像"这支没有 MoE"。那一行改成报 **token 级的 E/K** (真正的路由粒度),
+       下面还有专门的一节报"换了哪几层 block"。
+    */
+    if (backbone == Backbone::SeqTokenMoe) {
+        std::snprintf(buf, sizeof(buf),
+                      "骨干: %s | token 级专家 E=%d top-%d (每格各自路由) | 隐层 %d\n",
+                      backboneName(backbone), tokenMoeE, tokenMoeK, expertHidden);
+    } else {
+        std::snprintf(buf, sizeof(buf), "骨干: %s | 专家 %d 个, topK=%d | 隐层 %d\n",
+                      backboneName(backbone), moeExpertCount(), moeTopK(), expertHidden);
+    }
     out += buf;
     /*
        ⚠ 这里原来是 `if (MlpExperts) ... else ...` 两分支 —— 加第三/第四种骨干之后它会把
@@ -1037,6 +1078,74 @@ std::string PPOMCTSAgent::selfCheckReport() const
                "实测 0.123 ns/MAC)\n";
         out += "    ⚠ 权重**与 tb/mlp/seq 三种骨干都不通用** (参数量与写序都不同): "
                "交叉载入会被结构指纹拒绝, 前缀也另起一个\n";
+        break;
+    case Backbone::SeqThenMlpExperts:
+        /*
+           [2026-10 第五轮] 序列 Transformer 提特征 -> 全局摘要适配 -> 稀疏 MoE(MLP 专家)。
+           这一支是"新 agent + 新适配方案 + MLP 专家适配"的落点, 面板必须把**哪几段在变**
+           写全 (token 宽度 / 块数 / 头数 / 适配层是否在 / 专家 E/topK/隐层) ——
+           "同一张面板、读数却对不上"是本工程记过很多次的账。
+           ⚠ trunk 在 MoE **外面**: `tbHeadsRequested()` 走的是 MoE 的第 0 个专家
+           (MlpExpert → -1), 所以序列读数只能在这里直接报。
+        */
+        {
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            std::snprintf(buf, sizeof(buf),
+                          "  新骨干 (界面 AGENT_PPOMCTS_SEQMLP): 序列Transformer提特征 "
+                          "(token 宽 %d, %d 头, %d 层) -> 全局摘要适配 (%s) -> "
+                          "稀疏MoE(MLP专家, E=%d top-%d, 隐层 %d)\n",
+                          tok, RL::PPO::SEQ_HEADS, RL::PPO::SEQ_BLOCKS,
+                          seqAdaptive ? "逐平面均值/最大值 -> 逐平面偏置"
+                                      : "关 (对照臂: 纯 seq -> MoE)",
+                          moeExpertCount(), moeTopK(), expertHidden);
+            out += buf;
+            std::snprintf(buf, sizeof(buf),
+                          "    位置编码: %s (trunk 在 MoE 外面, 由 PPO::setExpertPosMode "
+                          "逐层设置) | 适配层参数: 19*(2*19)+19 = 741/网\n",
+                          posModeInUse().c_str());
+            out += buf;
+            out += "    ⚠ 权重与 tb/mlp/seq/conv 全都不通用 (层类型指纹 + 参数量都不同): "
+                   "前缀另起 weights/ppomcts_seqmlp_agent.dat\n";
+        }
+        break;
+    case Backbone::SeqTokenMoe:
+        /*
+           [2026-10 第五轮] token 级 MoE (`docs/token_moe_design.md`)。
+           面板要把"变的是什么"写全: 路由粒度 (每 token 各自 top-k)、E/K、换了哪几层
+           block 的 FFN、均衡机制 (loss-free 偏置 / 辅助损失)。否则只看到"又一个骨干",
+           而实际上**每一个 token 都在独立选专家** —— 这是与棋盘级 MoE 唯一的差别。
+        */
+        {
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            std::snprintf(buf, sizeof(buf),
+                          "  新骨干 (界面 AGENT_PPOMCTS_TOKMOE): 序列Transformer "
+                          "(token 宽 %d, %d 头, %d 层) 的 FFN 换成 token 级 MoE "
+                          "(E=%d top-%d, %s), 每 token 各自路由\n",
+                          tok, RL::PPO::SEQ_HEADS, RL::PPO::SEQ_BLOCKS,
+                          tokenMoeE, tokenMoeK,
+                          tokenMoeLastOnly ? "只在最后一层 block" : "每一层 block 都换");
+            out += buf;
+            std::snprintf(buf, sizeof(buf),
+                          "    均衡: loss-free 偏置 (默认开)%s | 每局面前向路由 %d 次 "
+                          "(= token 数 x 帧数)\n",
+                          tokenMoeAuxCoef > 0.0f ? " + Switch 辅助损失" : "",
+                          RL::PPO::SEQ_LEN);
+            out += buf;
+            {
+                std::vector<long long> u;
+                ppo.tokenMoeUsage(u);
+                if (!u.empty()) {
+                    std::string line = "    每专家累计 token 计数: ";
+                    for (std::size_t i = 0; i < u.size(); i++) {
+                        std::snprintf(buf, sizeof(buf), "%s%lld", (i == 0 ? "" : " / "), u[i]);
+                        line += buf;
+                    }
+                    out += line + "\n";
+                }
+            }
+            out += "    ⚠ 权重与 tb/mlp/seq/conv/seqmlp 全都不通用 (层类型指纹 + 参数量): "
+                   "前缀另起 weights/ppomcts_tokmoe_agent.dat\n";
+        }
         break;
     }
     /*
@@ -1791,7 +1900,9 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
         const int steps = (learnStepsPerEpisode > 0) ? learnStepsPerEpisode : 1;
         for (int i = 0; i < steps; i++) {
-            ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate);
+            if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
+                learnSteps++;    /* 决策收尾的上报判据 (见头文件 learnSteps) */
+            }
         }
     }
 }
@@ -2029,6 +2140,180 @@ void PPOMCTSAgent::applyRootNoise(int rootID, int color, int ply)
 }
 
 /* ------------------------------------------------------------------
+ *  learnFromSearchStep —— 一次真实决策 -> 一条 AlphaZero 软目标样本 (+ 一次批更新)
+ *
+ *  与 SACAZAgent::learnFromSearchStep 同一形态, 但**损失与信任域是 PPO 的**:
+ *  样本直接进 RL::PPO 的回放池 (软目标 π_MCTS + 完整合法集 + 采集时策略概率),
+ *  池子够一个批 (replayBatchSize) 时调一次 learnFromReplay —— 与后台训练的
+ *  commitEpisode → learnFromReplay 是同一条学习口径, 不引入 SAC 那种 off-policy
+ *  最大熵 actor (详见头文件 learnFromSearch 的说明)。
+ *
+ *  价值目标与 rollout 口径**逐字一致** (单步):
+ *      target = r' + γ·finalOutcome
+ *      r'      = shapedStepReward(r, Φ(s)α, Φ(s')α, γ)   ← 与 applyPotentialShaping 同一式
+ *      finalOutcome = done ? (outcomeForMover − Φ(s')α) : clamp(−V(s'), −1, 1)
+ *  代入 done 那一支化简得 `target = r + Φ(s)α + γ·outcomeForMover` —— 这正是
+ *  终局回填 (notifyGameResult) 重写同一个样本时要用的式子, 所以样本里存下了
+ *  rawReward 与 phiBeforeScaled (见 rl/ppo.h 的 ReplaySample)。
+ *
+ *  三条必须保证的细节 (与 SAC 那边是同一组):
+ *   1. **对棋盘零副作用**: 即时奖励在 moveForward **之前**算 (被吃子此刻还活着),
+ *      试走完 moveBack, 并恢复 sideToMove;
+ *   2. **动作下标与合法集同源**: 合法集由 getLegalActions 给, π 的下标来自
+ *      visitDistribution, 两者都是 stepToActionIdx 的同一套编码;
+ *   3. **采集时策略概率**: 用**当前** actor 在该局面的合法集概率算 oldProb 入库 ——
+ *      训练时 actor 已经变过, 现场重算出来的是 p_new, 拿它当 ratio 分母等于没有
+ *      信任域 (见 rl/ppo.h 的 oldProb 说明)。
+ * ------------------------------------------------------------------ */
+bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &step,
+                                       const RL::Tensor &piVisit)
+{
+    (void)actionIdx;          /* 同一套编码下的选中动作; 软目标样本不需要单独存它 */
+    ppoTrainTrace("[lfs] step enter valid=%d color=%d\n", (int)step.valid, color);
+    if (!step.valid) {
+        return false;
+    }
+    /*
+       1) s 的状态编码: 显式用 color —— selectMove 返回前已把 sideToMove 还原成
+       调用方的值, 它不一定等于 color (测试里就是这么压的), 不能靠 encodeState。
+    */
+    RL::Tensor state(STATE_DIM, 1);
+    encodeStateFor(color, state);
+
+    /* 2) 合法集 (π 的下标空间) */
+    std::vector<Step *> legalSteps;
+    std::vector<int> legalIdx;
+    RL::Tensor mask(ACTION_DIM, 1);
+    getLegalActions(color, legalSteps, legalIdx, mask);
+    Steps::instance().put(legalSteps);
+    if (legalIdx.empty()) {
+        return false;
+    }
+
+    /* 3) 即时奖励: 必须在落子之前 (落子会把被吃子置 alive=false) */
+    const float rawReward = computeReward(step, color);
+
+    /* 4) 势能 Φ(s) / Φ(s'): 试走一手, 拿 s' / done / V(s') */
+    const float alpha = (potentialShaping && shapingAlpha != 0.0f) ? shapingAlpha : 0.0f;
+    const float phiBeforeScaled = alpha * potentialOf(color);
+    const int savedSideToMove = chess.sideToMove;
+    chess.sideToMove = color;
+    RL::Tensor nextState(STATE_DIM, 1);
+    Step applied = step;
+    double dummy = 0.0;
+    chess.moveForward(&applied, dummy);
+    const float phiAfterScaled = alpha * potentialOf(chess.sideToMove);
+    const int gameResult = chess.getResult(chess.sideToMove);
+    const bool done = (gameResult != Chess::RESULT_ONGOING);
+    encodeState(nextState);   /* sideToMove 此刻 = 对手, 与 rollout 的 nextState 同口径 */
+    float finalOutcome;
+    if (done) {
+        /* 终局: 真实胜负 − Φ(s') —— 与 exploreAndTrain 的 finalOutcome 同一式 */
+        finalOutcome = outcomeForMover(gameResult, color) - phiAfterScaled;
+    } else {
+        finalOutcome = -(float)ppo.value(nextState);
+        finalOutcome = std::max(-1.0f, std::min(1.0f, finalOutcome));
+    }
+    chess.moveBack(&applied, dummy);
+    chess.sideToMove = savedSideToMove;
+
+    /* 5) 价值目标: 单步折现回报 (与 commitEpisode 的 returns[last] 同口径) */
+    const float shapedReward = shapedStepReward(rawReward, phiBeforeScaled,
+                                                phiAfterScaled, gamma);
+    const float valueTarget = shapedReward + gamma * finalOutcome;
+
+    /* 6) π_MCTS 稀疏化 + 采集时策略概率 (ratio 裁剪的分母) */
+    RL::Tensor pi = piVisit;          /* 拷贝一份: Tensor 的 const 取值接口口径不一 */
+    std::vector<int> piIdx;
+    std::vector<float> piProb;
+    for (std::size_t k = 0; k < legalIdx.size(); k++) {
+        const int a = legalIdx[k];
+        if (a >= 0 && a < ACTION_DIM && pi[(std::size_t)a] > 0.0f) {
+            piIdx.push_back(a);
+            piProb.push_back(pi[(std::size_t)a]);
+        }
+    }
+    if (piIdx.empty()) {
+        return false;                 /* 一次都没展开: 没有策略目标可学 */
+    }
+    std::vector<float> oldProb;
+    if (!ppo.actionMasked(state, legalIdx, oldProb)) {
+        oldProb.clear();              /* 取不到就退化 (与 commitEpisode 同一做法) */
+    }
+
+    /* 7) 入池 + 池子够一个批时学一次 (与 commitEpisode 的同一条约定) */
+    ppo.addReplay(state, piIdx, piProb, valueTarget, legalIdx, oldProb);
+    {
+        RL::PPO::ReplaySample &slot = ppo.replay.back();
+        slot.isDecision = true;
+        slot.done = done;
+        slot.rawReward = rawReward;
+        slot.phiBeforeScaled = phiBeforeScaled;
+    }
+    if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
+        ppoTrainTrace("[lfs] step batch 达到 (pool=%zu >= %d), 调 learnFromReplay\n",
+                      ppo.replaySize(), replayBatchSize);
+        if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
+            learnSteps++;
+            ppoTrainTrace("[lfs] step 更新完成 learnSteps=%d loss=%g\n",
+                          learnSteps, (double)getLastTrainLoss());
+            return true;              /* 真的更新了一次 (界面据此上报损失) */
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------
+ *  notifyGameResult —— 终局回填 (与 SAC 的 notifyGameResult 同一条通道)
+ *
+ *  细节 (与 SAC 逐条对应):
+ *   1. **幂等**: 先找"最后一条真实决策样本"; 它已经带终局就直接返回 true ——
+ *      "AI 自己把对方将死"那一手在 learnFromSearchStep 里已经写过终局, 而棋盘的
+ *      终局通知在三个点上都会发, 同一条样本被通知两次是常态, 不是异常。
+ *   2. **目标按"最后一步 = 终局"换算**: target = r + Φ(s)α + γ·terminal ——
+ *      与 learnFromSearchStep 的 done 分支化简后同一个式子。
+ *   3. 改写完立刻学一次 (与 SAC 同一做法); 池子不够一个批时那条样本先躺在池里,
+ *      等后面的批次抽到它 (既有行为, 不另造旁路)。
+ * ------------------------------------------------------------------ */
+bool PPOMCTSAgent::notifyGameResult(int chessResult, int perspective)
+{
+    if (chessResult == Chess::RESULT_ONGOING) {
+        return false;      /* 还有棋可走: 不是终局, 什么都不该发生 */
+    }
+    for (auto it = ppo.replay.rbegin(); it != ppo.replay.rend(); ++it) {
+        if (!it->isDecision) {
+            continue;      /* rollout / 自对弈样本: 不是"这一局的真实决策", 跳过 */
+        }
+        if (it->done) {
+            return true;   /* 已经带终局 (自己将死对方那一手): 幂等, 不重复写 */
+        }
+        it->done = true;
+        const float terminal = outcomeForMover(chessResult, perspective);
+        it->valueTarget = it->rawReward + it->phiBeforeScaled + gamma * terminal;
+        if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
+            if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
+                learnSteps++;
+            }
+        }
+        return true;
+    }
+    return false;          /* 池里没有真实决策样本 (learnFromSearch 关着 / 一步没走) */
+}
+
+bool PPOMCTSAgent::lastDecisionSample(float &reward, bool &done) const
+{
+    for (auto it = ppo.replay.rbegin(); it != ppo.replay.rend(); ++it) {
+        if (!it->isDecision) {
+            continue;
+        }
+        reward = it->rawReward;
+        done = it->done;
+        return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------
  *  selectMove:  PPO+MCTS for a single move decision
  *
  *  1. Encode the current board state
@@ -2256,7 +2541,29 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
 
     const int chosenID = pickRootChildByVisits(rootID, temp);
     if (chosenID >= 0) {
-        return nodes[chosenID].step;
+        /*
+           [2026-10] 从**自己的搜索**学一次 (见头文件 learnFromSearch 的说明)。
+           位置刻意放在这里: 棋盘已恢复成根局面 (上面的试走都退回了), π 与搜索树
+           都还在 —— 于是这一步不需要重新搜索, 代价只有"试走一手再退回 + 一次重放批"。
+           对局 / 评测 / 自对弈 (temp>0) 都走这里, 所以三种场景的口径一致。
+        */
+        if (learnFromSearch && nodes[(std::size_t)chosenID].parentAction >= 0) {
+            ppoTrainTrace("[lfs] hook enter chosen=%d parentAction=%d\n",
+                          chosenID, nodes[(std::size_t)chosenID].parentAction);
+            RL::Tensor piVisit(ACTION_DIM, 1);
+            if (visitDistribution(rootID, piVisit)) {
+                const bool upd = learnFromSearchStep(color, nodes[(std::size_t)chosenID].parentAction,
+                                                     nodes[(std::size_t)chosenID].step, piVisit);
+                ppoTrainTrace("[lfs] hook done upd=%d learnSteps=%d pool=%zu\n",
+                              (int)upd, learnSteps, ppo.replaySize());
+            } else {
+                ppoTrainTrace("[lfs] hook visitDistribution 返回 false (根没有访问分布)\n");
+            }
+        } else {
+            ppoTrainTrace("[lfs] hook skip learn=%d chosen=%d\n",
+                          (int)learnFromSearch, chosenID);
+        }
+        return nodes[(std::size_t)chosenID].step;
     }
 
     /*
@@ -3510,6 +3817,7 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
         /* 势能塑形 (Phase 2): 原地写进 reward, 再交给 RL 内核算折现回报 */
         applyPotentialShaping(traj);
         ppo.learnSelfPlay(traj, finalOutcome, learningRate);
+        learnSteps++;          /* 一次优化器更新 (决策收尾的上报判据, 见头文件 learnSteps) */
         trained = true;
     }
     m_exploreInfo = "rollout " + std::to_string(collected) + " 步, PPO 更新 1 次"

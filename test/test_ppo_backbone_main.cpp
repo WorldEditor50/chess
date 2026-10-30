@@ -81,12 +81,19 @@ int main()
         CHECK(RL::PPO::parseBackbone("tb", b) && b == RL::PPO::Backbone::TbExperts, "解析 tb");
         CHECK(RL::PPO::parseBackbone("MLP", b) && b == RL::PPO::Backbone::MlpExperts, "解析 MLP (大小写不敏感)");
         CHECK(RL::PPO::parseBackbone("layer", b) && b == RL::PPO::Backbone::LayerExperts, "解析 layer");
+        /* [2026-10 第五轮] 新骨干的稳定短名 (工具/权重文件名用) */
+        CHECK(RL::PPO::parseBackbone("seq-mlp", b) && b == RL::PPO::Backbone::SeqThenMlpExperts,
+              "解析 seq-mlp");
+        CHECK(RL::PPO::parseBackbone("seqmlp", b) && b == RL::PPO::Backbone::SeqThenMlpExperts,
+              "解析 seqmlp (别名)");
         /* 负对照: 失败必须**不改** out, 而且返回 false (调用方据此报错退出) */
         b = RL::PPO::Backbone::TbExperts;
         CHECK(!RL::PPO::parseBackbone("nonsense", b) && b == RL::PPO::Backbone::TbExperts,
               "非法输入返回 false 且不改 out");
         CHECK(std::strcmp(RL::PPO::backboneKey(RL::PPO::Backbone::TbExperts), "tb") == 0, "backboneKey tb");
         CHECK(std::strcmp(RL::PPO::backboneKey(RL::PPO::Backbone::LayerExperts), "layer") == 0, "backboneKey layer");
+        CHECK(std::strcmp(RL::PPO::backboneKey(RL::PPO::Backbone::SeqThenMlpExperts), "seq-mlp") == 0,
+              "backboneKey seq-mlp");
     }
 
     /* ================= [2] TB 头数口径 ================= */

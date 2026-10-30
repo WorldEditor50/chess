@@ -117,6 +117,23 @@ public:
                                        Backbone::MlpExperts 用它;
                                        TransformerBlock 专家的 FFN 宽度由
                                        PPO_MOE_TB_DFF 决定, 见 rl/ppo.h) */
+    /*
+       [2026-10 第五轮] 只对 `Backbone::SeqThenMlpExperts` 读的两个构造期量 (与
+       `RL::PPO` 同名参数一一对应, 语义见 ppo.h 构造函数那段):
+         seqTokDim   : seq trunk 的 token 宽度 (0 = 用 expertHidden);
+         seqAdaptive : 是否插入全局摘要适配层 (false = 纯 seq -> MoE 对照臂)。
+       其它骨干不读它们。
+    */
+    int seqTokDim = 0;
+    bool seqAdaptive = true;
+    /*
+       [2026-10 第五轮] 只对 `Backbone::SeqTokenMoe` 读的四个构造期量 (与 `RL::PPO`
+       同名参数一一对应, 语义见 ppo.h 构造函数那段)。
+    */
+    int tokenMoeE = 4;
+    int tokenMoeK = 1;
+    bool tokenMoeLastOnly = true;
+    float tokenMoeAuxCoef = 0.0f;
     float moeAuxCoef;               /* 稀疏 MoE 负载均衡辅助损失系数 */
     /*
        ----------------------------------------------------------------
@@ -183,6 +200,16 @@ public:
     /* Training statistics */
     int totalEpisodes;
     int totalWins[2];               /* [0]=red, [1]=black */
+    /*
+       [2026-10] **优化器更新次数** —— 决策收尾上报损失时的判据:
+       `reportLearnedLoss` 只在它前进了才上报 (与 SAC 的 getLearnSteps 同名同口径,
+       见 chessboard.h 的 reportLearnedLoss 模板)。它在三处 +1:
+         * exploreAndTrain 的 learnSelfPlay (rollout 那条路径);
+         * commitEpisode 的 learnFromReplay (自对弈/回放那条路径);
+         * learnFromSearchStep / notifyGameResult 里的 learnFromReplay (决策样本这条路径)。
+       全部发生在**持有 m_agentMutex 的决策/训练路径**里, 所以用普通 int 即可。
+    */
+    int learnSteps = 0;
 
     /* Online training trajectory */
     std::vector<RL::Step> m_onlineTrajectory;
@@ -932,8 +959,18 @@ public:
     */
     void resetMoeBatchStats() { ppo.resetMoeBatchStats(); }
     void resetMoeUsage() { ppo.resetMoeUsage(); }
-    /* [2026-10] 实时路由探针 (界面呼吸灯; 见 rl/sparse_moe.hpp 的 MoERouteProbe) */
-    const RL::MoERouteProbe *moeRouteProbe() const { return ppo.moeRouteProbe(); }
+    /*
+       [2026-10] 实时路由探针 (界面呼吸灯; 见 rl/moe_route_probe.hpp 的 MoERouteProbe)。
+       [2026-10 第五轮] **两条并列的路**: 棋盘级 MoE 用 `ppo.moeRouteProbe()`, token 级
+       MoE 用 `ppo.tokenMoeRouteProbe()`。这支 agent 只注册一个指针给界面, 所以这里按
+       骨干分派 —— 少了这个分支, tok-moe 骨干上的灯就永远不亮 (用户报的就是这个)。
+    */
+    const RL::MoERouteProbe *moeRouteProbe() const
+    {
+        const RL::MoERouteProbe *p = ppo.moeRouteProbe();
+        if (p != nullptr) { return p; }
+        return ppo.tokenMoeRouteProbe();
+    }
 
     /*
        ----------------------------------------------------------------
@@ -971,7 +1008,10 @@ public:
        与 `setGradClip` 同一种接线方式: 建网之后、训练之前调一次。
          * `posKey`: "1d"(默认) / "2d"(10 行 + 9 列可学) / "rope"(无参数, 相对位置);
          * `dropoutP`: 0 表示关闭 (默认)。
-       两者都返回 bool: **false = 这个骨干不支持** (只有 SeqExperts 支持),
+       [2026-10 第五轮] 遍历范围扩到**整条链的每一层**: 除了 MoE 层转发给专家之外,
+       `SeqThenMlpExperts` 的 seq trunk (在 MoE 外面) 与 `ConvThenSeq` 的第二层也
+       实现了这两个虚函数, 于是它们的位置编码/dropout 现在**真的设得上**。
+       两者都返回 bool: **false = 这个骨干没有任何一层支持**,
        所以调用方 (train_bc / train_ppo / 界面) 必须检查返回值并响亮报错,
        而不是"设了却没生效" (本工程被静默不生效咬过多次)。
     */
@@ -1041,7 +1081,24 @@ public:
                     两者都带默认值, 所以既有调用方 (测试/bench/train_ppo) 行为逐位不变。
                  */
                  int convBlocks_ = 0,
-                 bool convCoordPlanes_ = true);
+                 bool convCoordPlanes_ = true,
+                 /*
+                    [2026-10 第五轮] 只对 Backbone::SeqThenMlpExperts 生效的两个旋钮
+                    (见 rl/ppo.h 构造函数那段): seqTokDim_ = trunk token 宽度 (0 =
+                    expertHidden_), seqAdaptive_ = 是否插入全局摘要适配层。带默认值 ⇒
+                    既有调用方 (测试/bench/train/界面) 行为逐位不变。
+                 */
+                 int seqTokDim_ = 0,
+                 bool seqAdaptive_ = true,
+                 /*
+                    [2026-10 第五轮] 只对 Backbone::SeqTokenMoe 生效的四个旋钮
+                    (见 rl/ppo.h 构造函数那段): tokenMoeE_/K_/LastOnly_/AuxCoef_。
+                    带默认值 ⇒ 既有调用方 (测试/bench/train/界面) 行为逐位不变。
+                 */
+                 int tokenMoeE_ = 4,
+                 int tokenMoeK_ = 1,
+                 bool tokenMoeLastOnly_ = true,
+                 float tokenMoeAuxCoef_ = 0.0f);
 
     ~PPOMCTSAgent() = default;
 
@@ -1163,6 +1220,52 @@ public:
         int idx = (color == Stone::COLOR_BLACK) ? 1 : 0;
         return totalEpisodes > 0 ? (float)totalWins[idx] / totalEpisodes : 0.0f;
     }
+
+    /*
+       ================================================================
+       [2026-10] 从**自己的搜索**学一次 —— AlphaZero 的核心信号 (与 SAC 同形态)
+       ================================================================
+       用户实测报的现象: "PPO agent 不勾选走子预训练, 似乎无法使得 MOE 负载均衡,
+       也没有 LOSS 曲线"。代码上确实如此, 而且根因与当年 SAC 被投诉的是**同一个洞**:
+         * 界面的 per-move 学习**只**由 preTrainThenDecide 的 rollout 驱动, 而它被
+           "走子前先探索+预训练"勾选框短路;
+         * PPO 的 rollout 样本策略目标是**采样动作 one-hot**(见 exploreAndTrain 的
+           onTrans), 搜索算出来的 π_MCTS 在真实决策里一次都没用上;
+         * 没有训练批 ⇒ MoE 的均衡机制(辅助损失/无损失偏置)没有批可更新 ⇒ 面板上
+           "负载均衡"根本不会发生; 损失曲线也没有点。
+       本方法把"已经花掉的几千次模拟算出来的那棵树"接进学习回路: 每次**真实决策**
+       之后, 把 (s, π_MCTS, 合法集, 采集时策略概率, 自举价值目标) 作为一条**软目标**
+       样本入回放池 (RL::PPO::ReplaySample), 再走一次 `learnFromReplay(batch, epochs)`。
+       损失**仍是 PPO 的**: 软目标交叉熵 + 价值 MSE + 用采集时概率 `oldProb` 做 ratio
+       裁剪 (信任域)。这不是 SAC 那种 off-policy 最大熵 actor, 也不引入新算法 ——
+       本工程后台训练的 `commitEpisode → learnFromReplay` 一直就是这么学的。
+       价值目标的口径与 rollout 完全一致 (含势能塑形与截断自举), 见 .cpp 的实现。
+
+       ⚠ **默认关**: 直接 `selectMove()` 的工具/测试 (test_ppomcts 等) 行为与改动前
+       逐位相同。界面在"决策收尾"里按条件打开 (见 chessboard.h 的
+       finishDecisionSearchPPO): 只在"本手没有 rollout"(勾选框关 + 探索步数>0)、
+       且对弈模式/角色允许学习、且不在问对手时打开 —— 勾选框开着时由 rollout 那条
+       路径学, 不重复一次更新。
+       ⚠ 回放池不足一个批 (replayBatchSize, 默认 64) 时只入池不更新 —— 与
+       commitEpisode 的同一条约定 (不做"1 条样本学一次"的旁路)。
+    */
+    bool learnFromSearch = false;
+    /* 一个真实决策 -> 一条软目标样本 (+ 池子够大时一次批更新)。
+       返回 true = 这次真的发生了一次优化器更新 (界面据此上报损失)。 */
+    bool learnFromSearchStep(int color, int actionIdx, const Step &step,
+                             const RL::Tensor &piVisit);
+    /*
+       终局回填 (与 SAC 的 notifyGameResult 同一条通道): 把"这一局的结果"挂到
+       **最后一条真实决策样本**上 (改它的价值目标, 并触发一次回放批更新)。
+       返回 true = 接住了 (真的改写了样本); 幂等: 那条样本已经带终局就直接返回 true。
+       ⚠ 前提: 调用时棋盘停在终局那一手**之后** (ChessBoard::notifyHumanGameEnd 的
+       三个调用点全部满足 —— 终局值走 outcomeForMover, 不需要棋盘本身)。
+    */
+    bool notifyGameResult(int chessResult, int perspective) override;
+    /* 优化器更新次数 (reportLearnedLoss 模板按名字取; 与 SAC 同名) */
+    int getLearnSteps() const { return learnSteps; }
+    /* 测试/诊断: 最后一条"真实决策样本"的 (reward, done)。只读, 不改任何状态。 */
+    bool lastDecisionSample(float &reward, bool &done) const;
 };
 
 #endif // PPOMCTS_AGENT_H

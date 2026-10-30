@@ -49,6 +49,19 @@ std::vector<RL::ISparseMoE*> sparseMoeLayers(RL::Net &net)
     return out;
 }
 
+/* [2026-10 第五轮] 网络里所有"带 token 级 MoE"的层 (目前只有 SeqTokenMoe 骨干的 seq trunk) */
+std::vector<RL::iLayer*> tokenMoeLayers(RL::Net &net)
+{
+    std::vector<RL::iLayer*> out;
+    for (std::size_t i = 0; i < net.size(); i++) {
+        RL::iLayer *l = net[i];
+        if (l != nullptr && l->hasTokenMoE()) {
+            out.push_back(l);
+        }
+    }
+    return out;
+}
+
 /*
    按骨干造那一层稀疏 MoE (actor 与 critic 各一份)。
 
@@ -133,6 +146,10 @@ const char *RL::PPO::backboneName(Backbone b)
     case Backbone::ConvExperts:  return "稀疏MoE(conv2d+ResNet专家)";
     case Backbone::ConvDense:    return "conv2d+ResNet 主干 (无 MoE, 深)";
     case Backbone::ConvThenSeq:  return "conv2d+ResNet 提特征 -> 序列Transformer";
+    case Backbone::SeqThenMlpExperts:
+        return "序列Transformer提特征+全局摘要适配 -> 稀疏MoE(MLP专家)";
+    case Backbone::SeqTokenMoe:
+        return "序列Transformer(token级MoE: 每格各自路由专家)";
     }
     return "?";
 }
@@ -148,6 +165,8 @@ const char *RL::PPO::backboneKey(Backbone b)
     case Backbone::ConvExperts:  return "conv";
     case Backbone::ConvDense:    return "conv-dense";
     case Backbone::ConvThenSeq:  return "conv-seq";
+    case Backbone::SeqThenMlpExperts: return "seq-mlp";
+    case Backbone::SeqTokenMoe:       return "tok-moe";
     }
     return "?";
 }
@@ -178,16 +197,30 @@ bool RL::PPO::parseBackbone(const char *s, Backbone &out)
     if (v == "conv-seq" || v == "convseq" || v == "conv-then-seq") {
         out = Backbone::ConvThenSeq; return true;
     }
+    /* [2026-10 第五轮] 序列 Transformer 提特征 + 全局摘要适配 -> 稀疏 MoE (MLP 专家) */
+    if (v == "seq-mlp" || v == "seqmlp" || v == "seq-then-mlp" || v == "seqadap") {
+        out = Backbone::SeqThenMlpExperts; return true;
+    }
+    /* [2026-10 第五轮] token 级 MoE (每格各自选专家, FFN 被替换; 见 token_moe.hpp) */
+    if (v == "tok-moe" || v == "tokmoe" || v == "token-moe" || v == "tokenmoe") {
+        out = Backbone::SeqTokenMoe; return true;
+    }
     return false;
 }
 
 RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              int expertHidden_, float moeAuxCoef_, bool withGrad,
-             Backbone backbone_, int convBlocks_, bool convCoordPlanes_)
+             Backbone backbone_, int convBlocks_, bool convCoordPlanes_,
+             int seqTokDim_, bool seqAdaptive_,
+             int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
+             float tokenMoeAuxCoef_)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
      convBlocks(convBlocks_), convCoordPlanes(convCoordPlanes_),
+     seqTokDim(seqTokDim_), seqAdaptive(seqAdaptive_),
+     tokenMoeE(tokenMoeE_), tokenMoeK(tokenMoeK_),
+     tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -232,6 +265,50 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
             L.push_back(std::make_shared<RL::PPOSeqExpert>(stateDim, expertHidden, withGrad));
             return;
         }
+        if (backbone == Backbone::SeqThenMlpExperts) {
+            /*
+               [2026-10 第五轮] "序列 Transformer 提特征 -> 全局摘要适配 -> 稀疏 MoE
+               (MLP 专家)"。与 ConvThenSeq 同一种做法: **不写复合层**, 只往链里按顺序
+               放三个已验证的层 ——
+                 ① seq trunk (token 宽度 = seqTokDim, 默认回落 expertHidden);
+                 ② SeqSummaryAdapter (可关: seqAdaptive=false 就是纯 seq -> MoE 对照臂);
+                 ③ SparseMoE<MlpExpert, E=8, top-2> (专家宽度 = expertHidden)。
+               actor/critic 两条链由 pushBackbone 统一建, 所以形状**不可能**分叉
+               (worker / 权重往返 / paramCount 都依赖它)。
+            */
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            L.push_back(std::make_shared<RL::PPOSeqExpert>(stateDim, tok, withGrad));
+            if (seqAdaptive) {
+                L.push_back(std::make_shared<RL::SeqSummaryAdapter>(stateDim, withGrad));
+            }
+            L.push_back(std::make_shared<RL::SparseMoE<RL::MlpExpert,
+                                                      RL::PPO_MOE_MLP_EXPERTS,
+                                                      RL::PPO_MOE_MLP_TOPK> >(
+                stateDim, withGrad, expertHidden));
+            return;
+        }
+        if (backbone == Backbone::SeqTokenMoe) {
+            /*
+               [2026-10 第五轮] token 级 MoE 骨干 (`docs/token_moe_design.md`)。
+               链里只有**一层**: seq trunk —— 但它的 FFN 已经被换成了"每个 token 各自
+               top-k 路由的 E 个小 FFN"(token_moe.hpp)。开关在**构造之后**调用
+               `enableTokenMoE(E, K, lastOnly)`, 因为 E/K 是运行时量 (不是模板参数)。
+               actor/critic 两条链由 pushBackbone 统一建 ⇒ 形状/路由开关不可能分叉。
+            */
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            std::shared_ptr<RL::PPOSeqExpert> seq =
+                std::make_shared<RL::PPOSeqExpert>(stateDim, tok, withGrad);
+            if (!seq->enableTokenMoE(tokenMoeE, tokenMoeK, tokenMoeLastOnly)) {
+                std::fprintf(stderr,
+                             "[PPO] 非法 token-MoE 配置 E=%d K=%d (要求 E>0, 1<=K<=E)\n",
+                             tokenMoeE, tokenMoeK);
+                std::fflush(stderr);
+                std::abort();
+            }
+            seq->tokenMoeSetAuxCoef(tokenMoeAuxCoef);
+            L.push_back(seq);
+            return;
+        }
         L.push_back(makeMoeLayer(stateDim, withGrad, expertHidden, backbone,
                                  convBlocks, convCoordPlanes));
     };
@@ -251,6 +328,12 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
 
     scaleLayerInit(actorP);
     scaleLayerInit(critic);
+
+    /*
+       [2026-10 第五轮] token 级 MoE 的均衡开关在这里落地一次 —— 网已经建好, 所以
+       "构造参数 -> 实际生效的层"只有这一条路。之后调用方随时可以再改 (幂等)。
+    */
+    setTokenMoeLossFreeBias(tokenMoeLossFreeBias, tokenMoeLossFreeBiasRate);
 }
 
 RL::Tensor &RL::PPO::action(const Tensor &state)
@@ -351,6 +434,19 @@ float RL::PPO::value(const Tensor &state)
 
 void RL::PPO::resetMoeBatchStats()
 {
+    /*
+       [2026-10 第五轮] token 级 MoE 的批统计**无条件**复位: 它的偏置回路与辅助损失
+       都依赖"本批统计从零开始", 与棋盘级 MoE 的 moeAuxCoef 是两套独立开关。
+       没有 token MoE 的骨干上这两行是空循环 ⇒ 默认路径逐位不变。
+    */
+    std::vector<iLayer*> tokenActor = tokenMoeLayers(actorP);
+    for (std::size_t i = 0; i < tokenActor.size(); i++) {
+        tokenActor[i]->tokenMoeResetBatchStats();
+    }
+    std::vector<iLayer*> tokenCritic = tokenMoeLayers(critic);
+    for (std::size_t i = 0; i < tokenCritic.size(); i++) {
+        tokenCritic[i]->tokenMoeResetBatchStats();
+    }
     if (moeAuxCoef <= 0.0f) {
         return;
     }
@@ -430,6 +526,19 @@ void RL::PPO::finalizeMoeBatch()
        (它末尾会清批统计) 与 RMSProp 之前。默认关时整段是空操作。
     */
     applyMoeBiasUpdate();
+    /*
+       [2026-10 第五轮] token 级 MoE 的批边界: 先偏置回路 (loss-free), 再(可选)辅助梯度,
+       最后复位统计 —— 顺序与 `TokenMoEFFN::finalizeBatch` 内部一致。没有 token MoE 时
+       这两行是空循环 ⇒ 默认路径逐位不变。
+    */
+    std::vector<iLayer*> tokenActor = tokenMoeLayers(actorP);
+    for (std::size_t i = 0; i < tokenActor.size(); i++) {
+        tokenActor[i]->tokenMoeFinalizeBatch();
+    }
+    std::vector<iLayer*> tokenCritic = tokenMoeLayers(critic);
+    for (std::size_t i = 0; i < tokenCritic.size(); i++) {
+        tokenCritic[i]->tokenMoeFinalizeBatch();
+    }
 }
 
 void RL::PPO::accumulateGrad(const Tensor &state,
@@ -1242,6 +1351,13 @@ std::vector<RL::ISparseMoE*> moeLayersOf(const RL::Net &net)
     return sparseMoeLayers(self);
 }
 
+/* [2026-10 第五轮] 同一套 const_cast 手法: token 级 MoE 的只读诊断 */
+std::vector<RL::iLayer*> tokenMoeLayersOf(const RL::Net &net)
+{
+    RL::Net &self = const_cast<RL::Net&>(net);
+    return tokenMoeLayers(self);
+}
+
 } // namespace
 
 int RL::PPO::moeLayerCount() const
@@ -1251,28 +1367,39 @@ int RL::PPO::moeLayerCount() const
 
 /*
    [2026-10] 两个"专家级旋钮"的入口 (位置编码模式 / dropout)。
-   走到 MoE 层上, 用 iLayer 的虚函数让它**转发给每个专家** (只有 SeqExperts 骨干会
-   响应, 其它骨干的默认实现返回 false) ⇒ 返回 false 表示"这个骨干不支持".
-   为什么放在 PPO 这一层: `train_bc --pos=2d` / `train_ppo --backbone=seq --pos=rope`
-   与界面上的开关都要用同一入口, 而两边都拿不到 `SparseMoE` 的具体模板类型。
+
+   [2026-10 第五轮] 遍历范围从"只遍历 MoE 层"扩成**遍历整条链的每一层** —— 因为
+   `SeqThenMlpExperts` 的 seq trunk 在 MoE **外面** (链是 seq -> adapter -> moe -> 头),
+   只走 MoE 层够不到它。分层看:
+     * SparseMoE 的覆写把调用转发给每个专家 (只有 SeqExperts 那一支响应);
+     * 直接放在链里的 SeqTransformerExpert (SeqThenMlpExperts 的 trunk / ConvThenSeq
+       的第二层) 自己也实现了 setPosModeByKey / setExpertDropout;
+     * 其余层 (MlpExpert / 头 / adapter / conv) 默认返回 false。
+   于是返回 false 的含义仍然是"这个骨干没有任何一层支持它", 与改动前一致;
+   而 ConvThenSeq / SeqThenMlpExperts 从"够不到"变成"够得到"——这正是扩展遍历的目的。
+   默认路径 (只建 MoE 的骨干) 的行为一个字节都不变。
 */
 bool RL::PPO::setExpertPosMode(const std::string &key)
 {
     bool ok = false;
-    std::vector<ISparseMoE*> ms = moeLayersOf(actorP);
-    for (std::size_t i = 0; i < ms.size(); i++) { ok = ms[i]->setPosModeByKey(key) || ok; }
-    ms = moeLayersOf(critic);
-    for (std::size_t i = 0; i < ms.size(); i++) { ok = ms[i]->setPosModeByKey(key) || ok; }
+    for (int pass = 0; pass < 2; pass++) {
+        RL::Net &net = (pass == 0) ? actorP : critic;
+        for (std::size_t i = 0; i < net.size(); i++) {
+            ok = net[i]->setPosModeByKey(key) || ok;
+        }
+    }
     return ok;
 }
 
 bool RL::PPO::setExpertDropout(float p)
 {
     bool ok = false;
-    std::vector<ISparseMoE*> ms = moeLayersOf(actorP);
-    for (std::size_t i = 0; i < ms.size(); i++) { ok = ms[i]->setExpertDropout(p) || ok; }
-    ms = moeLayersOf(critic);
-    for (std::size_t i = 0; i < ms.size(); i++) { ok = ms[i]->setExpertDropout(p) || ok; }
+    for (int pass = 0; pass < 2; pass++) {
+        RL::Net &net = (pass == 0) ? actorP : critic;
+        for (std::size_t i = 0; i < net.size(); i++) {
+            ok = net[i]->setExpertDropout(p) || ok;
+        }
+    }
     return ok;
 }
 
@@ -1299,6 +1426,24 @@ const RL::MoERouteProbe *RL::PPO::moeRouteProbe() const
 {
     std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
     return layers.empty() ? nullptr : layers[0]->routeProbe();
+}
+
+/*
+ * [2026-10 第五轮] token 级 MoE 的探针 (呼吸灯)。骨架上只有一层 seq trunk, 层内由
+ * `SeqTransformerExpert::tokenMoeRouteProbe()` 自己挑"最后一个开着 token MoE 的 block"。
+ * 与上面同一个口径: **只读 actor (策略网)** —— 灯要回答"这一步在怎么分工", 而 critic
+ * 每次都前向估值, 混进来就不是同一个问题了。
+ *
+ * ⚠ 这个函数存在的理由就是"用户看到这个模型的 MoE 负载没有呼吸显示": 之前只接了
+ * `moeRouteProbe()`, 而 tok-moe 骨干没有棋盘级 `SparseMoE` 层 ⇒ 那一支永远返回 nullptr,
+ * 界面于是**一帧都不画**。接线是三处: 这里 → `PPOMCTSAgent::moeRouteProbe()` →
+ * `ChessBoard::moeDiagnostics(AGENT_PPOMCTS_TOKMOE)` 里 `m_liveMoeProbe.store(...)`。
+ */
+const RL::MoERouteProbe *RL::PPO::tokenMoeRouteProbe() const
+{
+    std::vector<iLayer*> layers = tokenMoeLayersOf(actorP);
+    if (layers.empty()) { return nullptr; }
+    return layers[0]->tokenMoeRouteProbe();
 }
 
 /*
@@ -1424,5 +1569,39 @@ void RL::PPO::resetMoeUsage()
     layers.insert(layers.end(), criticLayers.begin(), criticLayers.end());
     for (std::size_t i = 0; i < layers.size(); i++) {
         layers[i]->resetUsage();
+    }
+}
+
+bool RL::PPO::hasTokenMoe() const
+{
+    return !tokenMoeLayersOf(actorP).empty() || !tokenMoeLayersOf(critic).empty();
+}
+
+void RL::PPO::setTokenMoeLossFreeBias(bool on, float rate)
+{
+    tokenMoeLossFreeBias = on;
+    tokenMoeLossFreeBiasRate = (rate > 0.0f) ? rate : 0.0f;
+    std::vector<iLayer*> layers = tokenMoeLayers(actorP);
+    for (std::size_t i = 0; i < layers.size(); i++) {
+        layers[i]->tokenMoeSetLossFreeBias(tokenMoeLossFreeBias, tokenMoeLossFreeBiasRate);
+    }
+    std::vector<iLayer*> criticLayers = tokenMoeLayers(critic);
+    for (std::size_t i = 0; i < criticLayers.size(); i++) {
+        criticLayers[i]->tokenMoeSetLossFreeBias(tokenMoeLossFreeBias,
+                                                 tokenMoeLossFreeBiasRate);
+    }
+}
+
+void RL::PPO::tokenMoeUsage(std::vector<long long> &out) const
+{
+    out.clear();
+    std::vector<iLayer*> layers = tokenMoeLayersOf(actorP);
+    std::vector<iLayer*> criticLayers = tokenMoeLayersOf(critic);
+    layers.insert(layers.end(), criticLayers.begin(), criticLayers.end());
+    for (std::size_t i = 0; i < layers.size(); i++) {
+        std::vector<long long> u;
+        layers[i]->tokenMoeUsage(u);
+        if (out.size() < u.size()) { out.resize(u.size(), 0); }
+        for (std::size_t k = 0; k < u.size(); k++) { out[k] += u[k]; }
     }
 }

@@ -140,6 +140,24 @@ struct Cfg {
     std::string posKey;
     float dropoutP = -1.0f;
     /*
+       [2026-10 第五轮] 只对 `--backbone=seq-mlp` 生效 (见 rl/ppo.h):
+         --seq-tok=N      seq trunk 的 token 宽度 (0 = 用 --expert);
+         --seq-adapt=0|1  是否插入全局摘要适配层 (默认 1; 0 = 纯 seq->MoE 对照臂)。
+       其它骨干会**响亮失败**, 与 --pos / --dropout 同一条纪律。
+    */
+    int seqTok = 0;
+    bool seqAdapt = true;
+    /*
+       [2026-10 第五轮] 只对 `--backbone=tok-moe` 生效 (见 rl/ppo.h):
+         --token-e=N / --token-k=N / --token-blocks=last|all / --token-aux=X。
+       其它骨干会**响亮失败**, 与 --seq-tok 同一条纪律。
+    */
+    int tokenE = 4;
+    int tokenK = 1;
+    bool tokenLastOnly = true;
+    float tokenAux = 0.0f;
+    bool tokenGiven = false;
+    /*
        ---- [2026-10 第四轮] 混合对手训练 (用户口径) ----
        "实现 mcts, abagent-1,2,3,4 混合对局, mcts 对局数量占 50%, 其余 abagent 平分,
         按照均匀分布采样选择 agent 对弈训练"。
@@ -208,6 +226,15 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--backbone") { g_cfg.backbone = v; }
         else if (k == "--pos") { g_cfg.posKey = v; }
         else if (k == "--dropout") { g_cfg.dropoutP = (float)std::atof(v.c_str()); }
+        else if (k == "--seq-tok") { g_cfg.seqTok = std::atoi(v.c_str()); }
+        else if (k == "--seq-adapt") { g_cfg.seqAdapt = (std::atoi(v.c_str()) != 0); }
+    else if (k == "--token-e")     { g_cfg.tokenE = std::atoi(v.c_str()); g_cfg.tokenGiven = true; }
+    else if (k == "--token-k")     { g_cfg.tokenK = std::atoi(v.c_str()); g_cfg.tokenGiven = true; }
+    else if (k == "--token-blocks") {
+        g_cfg.tokenLastOnly = (v != "all");
+        g_cfg.tokenGiven = true;
+    }
+    else if (k == "--token-aux")   { g_cfg.tokenAux = (float)atof(v.c_str()); g_cfg.tokenGiven = true; }
         /*
            [2026-10 第四轮] 混合对手池 (见 Cfg 那一节)。`--opponents=mixed` 打开,
            其余三个参数只在打开时生效 (不开时它们不影响任何行为)。
@@ -233,11 +260,22 @@ bool parseArgs(int argc, char **argv)
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
                 "                 [--lossfree-bias=0|1]   无辅助损失偏置均衡 (默认 0 = 关)\n"
                 "                 [--lossfree-bias-rate=F] 它的步长 (默认 0.01; 见 Cfg 的刻度坑)\n"
-                "                 [--backbone=tb|mlp|layer|seq] 专家骨干 (默认 tb = 界面现役;\n"
-                "                                          seq = 真正的序列 Transformer, 见 rl/seq_transformer.hpp)\n"
+                "                 [--backbone=tb|mlp|layer|seq|conv|conv-dense|conv-seq|seq-mlp|tok-moe]\n"
+                "                                          专家骨干 (默认 tb = 界面现役;\n"
+                "                                          seq = 真正的序列 Transformer, 见 rl/seq_transformer.hpp;\n"
+                "                                          seq-mlp = seq提特征 + 全局摘要适配 -> MoE(MLP专家);\n"
+                "                                          tok-moe = seq + **token 级 MoE** (每格各自路由的 FFN))\n"
                 "                 [--pos=1d|2d|rope]      序列专家的位置编码 (默认 1d = 老行为;\n"
-                "                                          只对 --backbone=seq 有效, 其它骨干响亮失败)\n"
+                "                                          只对 seq / seq-mlp 有效, 其它骨干响亮失败)\n"
                 "                 [--dropout=F]           序列专家的 dropout (默认不调用 = 关闭)\n"
+                "                 [--seq-tok=N]           seq-mlp 的 trunk token 宽度 (默认 0 = --expert)\n"
+                "                 [--seq-adapt=0|1]       seq-mlp 是否插入全局摘要适配层 (默认 1;\n"
+                "                                          0 = 纯 seq->MoE 对照臂)\n"
+                "                 [--token-e=N]           tok-moe 的每层专家数 (默认 4)\n"
+                "                 [--token-k=N]           tok-moe 每 token 选几个 (默认 1, 1<=K<=E)\n"
+                "                 [--token-blocks=last|all] tok-moe 只换最后一层 block (默认) / 每层都换\n"
+                "                 [--token-aux=F]         tok-moe 的 Switch 辅助损失系数 (默认 0 = 只用\n"
+                "                                          loss-free 偏置均衡)\n"
                 "                 [--opponents=mixed]     [2026-10] **混合对手训练**: 每局抽一个对手\n"
                 "                                         (MCTS 占 --mcts-share, 其余平分给 AB-L1..--ab-max-depth)\n"
                 "                 [--mcts-share=F]        MCTS 的对局占比 (默认 0.5)\n"
@@ -294,18 +332,35 @@ int main(int argc, char **argv)
     */
     RL::PPO::Backbone bb = RL::PPO::Backbone::TbExperts;
     if (!RL::PPO::parseBackbone(g_cfg.backbone.c_str(), bb)) {
-        std::printf("[错误] 未知 --backbone: %s (可选 tb / mlp / layer / seq)\n",
+        std::printf("[错误] 未知 --backbone: %s (可选 tb / mlp / layer / seq / conv / "
+                    "seq-mlp / tok-moe)\n",
                     g_cfg.backbone.c_str());
         return 2;
     }
-    PPOMCTSAgent ag(board, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f, true, bb);
+    if (bb != RL::PPO::Backbone::SeqThenMlpExperts
+        && (g_cfg.seqTok != 0 || !g_cfg.seqAdapt)) {
+        std::printf("[错误] --seq-tok/--seq-adapt 只对 --backbone=seq-mlp 生效 (当前 %s)\n",
+                    RL::PPO::backboneName(bb));
+        return 2;
+    }
+    /* [2026-10 第五轮] token-MoE 的旋钮只对 --backbone=tok-moe 生效 */
+    if (bb != RL::PPO::Backbone::SeqTokenMoe && g_cfg.tokenGiven) {
+        std::printf("[错误] --token-e/--token-k/--token-blocks/--token-aux "
+                    "只对 --backbone=tok-moe 生效 (当前 %s)\n",
+                    RL::PPO::backboneName(bb));
+        return 2;
+    }
+    PPOMCTSAgent ag(board, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f, true, bb,
+                    0, true, g_cfg.seqTok, g_cfg.seqAdapt,
+                    g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly, g_cfg.tokenAux);
     /*
        [2026-10] 序列专家的两个旋钮: **构造之后、载入权重之前** (与 bench_agent_arena
        同一个顺序纪律 —— 位置编码模式是权重文件自描述的一部分, 换模式必须重训/换权重)。
     */
     if (!g_cfg.posKey.empty()) {
         if (!ag.setExpertPosMode(g_cfg.posKey)) {
-            std::printf("[错误] --pos=%s: 骨干 %s 不支持位置编码模式 (只有 seq 骨干支持)\n",
+            std::printf("[错误] --pos=%s: 骨干 %s 不支持位置编码模式 "
+                        "(只有 seq / conv-seq / seq-mlp / tok-moe 骨干支持)\n",
                         g_cfg.posKey.c_str(), RL::PPO::backboneName(bb));
             return 2;
         }
@@ -314,7 +369,8 @@ int main(int argc, char **argv)
     }
     if (g_cfg.dropoutP >= 0.0f) {
         if (!ag.setExpertDropout(g_cfg.dropoutP)) {
-            std::printf("[错误] --dropout=%.3f: 骨干 %s 不支持专家 dropout (只有 seq 骨干支持)\n",
+            std::printf("[错误] --dropout=%.3f: 骨干 %s 不支持专家 dropout "
+                        "(只有 seq / conv-seq / seq-mlp / tok-moe 骨干支持)\n",
                         (double)g_cfg.dropoutP, RL::PPO::backboneName(bb));
             return 2;
         }

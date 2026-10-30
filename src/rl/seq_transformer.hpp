@@ -66,7 +66,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <istream>
+#include <iostream>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -75,6 +77,7 @@
 #include "optimize.h"
 #include "util.hpp"
 #include "expert.hpp"   /* ExpertFactory / scaleFcInit (本类在文件末尾注册进去) */
+#include "token_moe.hpp" /* [2026-10 第五轮] token 级 MoE FFN (默认关闭, enableTokenMoE 打开) */
 
 namespace RL {
 
@@ -688,6 +691,17 @@ public:
     */
     std::vector<SeqLayerNorm> ln1, ln2;
     /*
+       [2026-10 第五轮] token 级 MoE（docs/token_moe_design.md）。
+       `moeFFN` 非空 = 本支启用；“空 = 关闭”是默认，所以既有骨干的参数量/权重/数值
+       一个字节都不变。启用时**只**替换 block 的共享 FFN（ffnUp/ffnDown 保留分配但不用），
+       注意力/LN/残差/位置编码全都不动。
+       lastBlockOnly=true 时只有最后一个 block 有 MoE（其余 block 仍走共享 FFN）。
+    */
+    std::vector<std::unique_ptr<TokenMoEFFN> > moeFFN;
+    bool tokenMoeEnabledFlag = false;
+    int tokenMoeE = 0;
+    int tokenMoeK = 0;
+    /*
        位置编码 (2026-10 由"一个 Param + 五个自由函数"抽成 `SeqPosEnc`):
        三种模式 (1D 可学 / 2D 行列 / RoPE), 默认 1D = 与改动前逐位相同。
        见文件顶部的 `SeqPosEnc` 说明与 §9.3 的"未做结构项"。
@@ -714,6 +728,7 @@ public:
     std::vector<float> YS;      /* (T × featDim) 输出序列 */
     std::vector<float> dCUR, dYS, dTMP, dTMP2;
     std::vector<float> dQv, dKv, dVv, dXs;
+    std::vector<float> dH2;     /* (T × D) token 级 MoE 的 dH2 (= dLN2 输入) */
 
     /*
        [2026-10 P5/C5] 原来这里是逐 token 桥接用的九个 1 列临时张量
@@ -733,8 +748,13 @@ public:
         for (int b = 0; b < blocks; b++) {
             t += wq[(std::size_t)b].paramCount() + wk[(std::size_t)b].paramCount()
                + wv[(std::size_t)b].paramCount() + wo[(std::size_t)b].paramCount()
-               + ffnUp[(std::size_t)b].paramCount() + ffnDown[(std::size_t)b].paramCount()
                + ln1[(std::size_t)b].paramCount() + ln2[(std::size_t)b].paramCount();
+            /* token 级 MoE 层不持有共享 ffnUp/ffnDown (它们退化成 0 行), 走 MoE 自己的计数 */
+            if (b < (int)moeFFN.size() && moeFFN[(std::size_t)b]) {
+                t += moeFFN[(std::size_t)b]->paramCount();
+            } else {
+                t += ffnUp[(std::size_t)b].paramCount() + ffnDown[(std::size_t)b].paramCount();
+            }
         }
         return t;
     }
@@ -746,7 +766,9 @@ public:
         for (int b = 0; b < blocks; b++) {
             attn += wq[(std::size_t)b].paramCount() + wk[(std::size_t)b].paramCount()
                   + wv[(std::size_t)b].paramCount() + wo[(std::size_t)b].paramCount();
-            ffn  += ffnUp[(std::size_t)b].paramCount() + ffnDown[(std::size_t)b].paramCount();
+            ffn  += (b < (int)moeFFN.size() && moeFFN[(std::size_t)b])
+                    ? moeFFN[(std::size_t)b]->paramCount()
+                    : (ffnUp[(std::size_t)b].paramCount() + ffnDown[(std::size_t)b].paramCount());
             norm += ln1[(std::size_t)b].paramCount() + ln2[(std::size_t)b].paramCount();
         }
         ffn += embed.paramCount() + outProj.paramCount() + pos.paramCount();
@@ -914,6 +936,125 @@ public:
     }
 
     /* ============================================================
+     *  token 级 MoE 的开关 (构造之后、载入权重之前调用一次)
+     * ============================================================ */
+    bool enableTokenMoE(int E, int K, bool lastBlockOnly)
+    {
+        if (tokenMoeEnabledFlag) {
+            return false;
+        }
+        if (E < 1 || K < 1 || K > E) {
+            return false;
+        }
+        tokenMoeEnabledFlag = true;
+        tokenMoeE = E;
+        tokenMoeK = K;
+        /* ⚠ 用 clear+resize 而**不是** assign(n, nullptr): unique_ptr 不可拷贝 */
+        moeFFN.clear();
+        moeFFN.resize((std::size_t)blocks);
+        for (int b = 0; b < blocks; b++) {
+            if (lastBlockOnly && b != blocks - 1) {
+                continue;
+            }
+            moeFFN[(std::size_t)b].reset(
+                new TokenMoEFFN(tokDim, dff, SeqLen, E, K, withGradFlag));
+        }
+        return true;
+    }
+    bool tokenMoeEnabled() const { return tokenMoeEnabledFlag; }
+    int tokenMoeExpertCount() const { return tokenMoeE; }
+    int tokenMoeTopK() const { return tokenMoeK; }
+    /* 诊断/测试入口: 第 b 个 block 的 token MoE (没有则 nullptr) */
+    TokenMoEFFN *tokenMoeLayer(int b)
+    {
+        if (b < 0 || (std::size_t)b >= moeFFN.size()) { return nullptr; }
+        return moeFFN[(std::size_t)b].get();
+    }
+    const TokenMoEFFN *tokenMoeLayer(int b) const
+    {
+        if (b < 0 || (std::size_t)b >= moeFFN.size()) { return nullptr; }
+        return moeFFN[(std::size_t)b].get();
+    }
+
+    /* iLayer 的四个转发口 (见 ilayer.h; 默认空操作 ⇒ 其它骨干逐位不变) */
+    bool hasTokenMoE() const override { return tokenMoeEnabledFlag; }
+    void tokenMoeSetAuxCoef(float c) override
+    {
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (moeFFN[b]) { moeFFN[b]->setAuxCoef(c); }
+        }
+    }
+    void tokenMoeSetLossFreeBias(bool on, float rate) override
+    {
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (moeFFN[b]) { moeFFN[b]->setLossFreeBias(on, rate); }
+        }
+    }
+    void tokenMoeFinalizeBatch() override
+    {
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (moeFFN[b]) { moeFFN[b]->finalizeBatch(); }
+        }
+    }
+    void tokenMoeResetBatchStats() override
+    {
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (moeFFN[b]) { moeFFN[b]->resetBatchStats(); }
+        }
+    }
+    void tokenMoeUsage(std::vector<long long> &out) const override
+    {
+        out.assign((std::size_t)tokenMoeE, 0);
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (!moeFFN[b]) { continue; }
+            std::vector<long long> u;
+            moeFFN[b]->usageSnapshot(u);
+            for (int i = 0; i < tokenMoeE && i < (int)u.size(); i++) {
+                out[(std::size_t)i] += u[(std::size_t)i];
+            }
+        }
+    }
+    /* 每个有人 MoE 的 block 占 1 位 (给权重标记/诊断用) */
+    int tokenMoeBlockMask() const
+    {
+        int m = 0;
+        for (int b = 0; b < blocks; b++) {
+            if (b < (int)moeFFN.size() && moeFFN[(std::size_t)b]) { m |= (1 << b); }
+        }
+        return m;
+    }
+    std::string tokenMoeBlockMaskStr() const
+    {
+        std::ostringstream os;
+        os << tokenMoeBlockMask();
+        return os.str();
+    }
+    /* 第 b 个 block 的 token MoE 指针 (没有则 nullptr) —— 优化器/读写统一走这里 */
+    TokenMoEFFN *tokenMoeAt(int b)
+    {
+        if (b < 0 || (std::size_t)b >= moeFFN.size()) { return nullptr; }
+        return moeFFN[(std::size_t)b].get();
+    }
+    const TokenMoEFFN *tokenMoeAt(int b) const
+    {
+        if (b < 0 || (std::size_t)b >= moeFFN.size()) { return nullptr; }
+        return moeFFN[(std::size_t)b].get();
+    }
+    /*
+       [2026-10 第五轮] **界面呼吸灯的探针** (只读、无锁)。
+       取"最后一个开了 token MoE 的 block" —— 它离输出头最近、最能代表本帧的路由
+       (默认配置只有它开了)。没有 token MoE 时返回 nullptr (界面据此不画灯)。
+    */
+    const MoERouteProbe *tokenMoeRouteProbe() const override
+    {
+        for (int b = blocks - 1; b >= 0; b--) {
+            const TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { return &m->probe; }
+        }
+        return nullptr;
+    }
+
+    /* ============================================================
      *  前向
      * ============================================================ */
     Tensor& forward(const Tensor& x, bool inference=false) override
@@ -953,8 +1094,13 @@ public:
             if (dropP > 0.0f && !inference) { dropoutMaskInto(c.maskM, c.m.size()); scaleVecByMask(c.m, c.maskM); }
             for (int i = 0; i < SeqLen * tokDim; i++) { c.x1[(std::size_t)i] = cur[(std::size_t)i] + c.m[(std::size_t)i]; }
             ln2[(std::size_t)b].forward(c.x1, c.h2);
-            fcFwd(ffnUp[(std::size_t)b], c.h2, tokDim, dff, c.fh, inference);
-            fcFwd(ffnDown[(std::size_t)b], c.fh, dff, tokDim, c.f, inference);
+            /* [2026-10 第五轮] token 级 MoE: 替换共享 FFN（每个 token 各自 top-k 路由） */
+            if (b < (int)moeFFN.size() && moeFFN[(std::size_t)b]) {
+                moeFFN[(std::size_t)b]->forward(c.h2, c.f, inference);
+            } else {
+                fcFwd(ffnUp[(std::size_t)b], c.h2, tokDim, dff, c.fh, inference);
+                fcFwd(ffnDown[(std::size_t)b], c.fh, dff, tokDim, c.f, inference);
+            }
             /* dropout ③: 残差支路 2 的输出 F */
             if (dropP > 0.0f && !inference) { dropoutMaskInto(c.maskF, c.f.size()); scaleVecByMask(c.f, c.maskF); }
             for (int i = 0; i < SeqLen * tokDim; i++) { cur[(std::size_t)i] = c.x1[(std::size_t)i] + c.f[(std::size_t)i]; }
@@ -982,21 +1128,34 @@ public:
 
         for (int b = blocks - 1; b >= 0; b--) {
             BlockCache &c = blk[(std::size_t)b];
-            /* ---- FFN 支路 ----
+            /* ---- FFN 支路 (共享 FFN 或 token 级 MoE) ----
                ⚠ dropout ③ 的反向**不能**就地乘 dCUR: 那个缓冲同时承载残差(恒等)那条
                路的梯度, 乘上去会把没被丢弃的那条路也一起缩放。正确做法是把
                "dF = dCUR ⊙ maskF" 算进一个临时缓冲, 只喂给 FFN 这一支。 */
-            if (dropP > 0.0f) {
-                for (std::size_t i = 0; i < (std::size_t)(SeqLen * tokDim); i++) {
-                    dTMP2[i] = dCUR[i] * c.maskF[i];
+            if (b < (int)moeFFN.size() && moeFFN[(std::size_t)b]) {
+                const std::vector<float> *dF = &dCUR;
+                if (dropP > 0.0f) {
+                    for (std::size_t i = 0; i < (std::size_t)(SeqLen * tokDim); i++) {
+                        dTMP2[i] = dCUR[i] * c.maskF[i];
+                    }
+                    dF = &dTMP2;
                 }
-                fcBwd(ffnDown[(std::size_t)b], c.fh, dff, tokDim, dTMP2, dTMP);  /* dFh */
+                std::fill(dH2.begin(), dH2.end(), 0.0f);
+                moeFFN[(std::size_t)b]->backward(c.h2, *dF, dH2);
+                ln2[(std::size_t)b].backward(c.x1, dH2, dCUR);
             } else {
-                fcBwd(ffnDown[(std::size_t)b], c.fh, dff, tokDim, dCUR, dTMP);   /* dFh */
+                if (dropP > 0.0f) {
+                    for (std::size_t i = 0; i < (std::size_t)(SeqLen * tokDim); i++) {
+                        dTMP2[i] = dCUR[i] * c.maskF[i];
+                    }
+                    fcBwd(ffnDown[(std::size_t)b], c.fh, dff, tokDim, dTMP2, dTMP);  /* dFh */
+                } else {
+                    fcBwd(ffnDown[(std::size_t)b], c.fh, dff, tokDim, dCUR, dTMP);   /* dFh */
+                }
+                fcBwd(ffnUp[(std::size_t)b], c.h2, tokDim, dff, dTMP, dTMP2);       /* dH2 */
+                /* LN2 反向 (累加进 dCUR = dX1, 因为 x1 既走残差又走 LN2) */
+                ln2[(std::size_t)b].backward(c.x1, dTMP2, dCUR);
             }
-            fcBwd(ffnUp[(std::size_t)b], c.h2, tokDim, dff, dTMP, dTMP2);       /* dH2 */
-            /* LN2 反向 (累加进 dCUR = dX1, 因为 x1 既走残差又走 LN2) */
-            ln2[(std::size_t)b].backward(c.x1, dTMP2, dCUR);
             /* ---- 注意力支路 ----
                dropout ② 的反向同样只作用于进 Wo 的那条路 (残差那条仍然拿 dCUR) */
             if (dropP > 0.0f) {
@@ -1042,6 +1201,19 @@ public:
                 ei[(std::size_t)(f * SeqLen + t)] += dXs[(std::size_t)(t * featDim + f)];
             }
         }
+        /*
+           [2026-10 第五轮] 反向结束时清掉自己的 o/e —— 与仓库其它层同一条约定
+           (`iFcLayer::backward` / `MlpExpert::backward` / `ConvResNetExpert` 都这么做)。
+           为什么以前可以不清: 这一层一直只当 **MoE 专家** 用, 而 `SparseMoE::backward`
+           每次都用 `experts[i].e[j] = gi * e[j]` **赋值**刷新它的 e, 于是"上一轮的 e"
+           不会被读到。但 `Backbone::SeqThenMlpExperts` 把它直接放进 `Net` 的链里
+           (seq -> adapter -> moe -> 头), 下一个层的反向是 `kikj` **累加**到它的 e 上的 ——
+           不清就会把上一轮的输出梯度一起加进来 (这次更新的方向看起来仍然"正常",
+           因为 RMSProp 的逐坐标归一会吃掉整体倍率, 所以它属于最难查的静默错)。
+           清 o 同理: 与 iFcLayer 一样, 反向之后输出缓存不再有效。
+        */
+        o.zero();
+        e.zero();
     }
 
     /* ============================================================
@@ -1053,7 +1225,9 @@ public:
         for (int b = 0; b < blocks; b++) {
             wq[(std::size_t)b].SGD(lr); wk[(std::size_t)b].SGD(lr);
             wv[(std::size_t)b].SGD(lr); wo[(std::size_t)b].SGD(lr);
-            ffnUp[(std::size_t)b].SGD(lr); ffnDown[(std::size_t)b].SGD(lr);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { m->SGD(lr); }
+            else { ffnUp[(std::size_t)b].SGD(lr); ffnDown[(std::size_t)b].SGD(lr); }
             ln1[(std::size_t)b].SGD(lr); ln2[(std::size_t)b].SGD(lr);
         }
         pos.SGD(lr);
@@ -1067,8 +1241,12 @@ public:
             wk[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
             wv[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
             wo[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
-            ffnUp[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
-            ffnDown[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { m->RMSProp(lr, rho, decay, clipGrad); }
+            else {
+                ffnUp[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
+                ffnDown[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
+            }
             ln1[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
             ln2[(std::size_t)b].RMSProp(lr, rho, decay, clipGrad);
         }
@@ -1084,8 +1262,12 @@ public:
             wk[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
             wv[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
             wo[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
-            ffnUp[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
-            ffnDown[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { m->Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad); }
+            else {
+                ffnUp[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
+                ffnDown[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
+            }
             ln1[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
             ln2[(std::size_t)b].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
         }
@@ -1097,7 +1279,14 @@ public:
         for (int b = 0; b < blocks; b++) {
             wq[(std::size_t)b].clamp(c0, cn); wk[(std::size_t)b].clamp(c0, cn);
             wv[(std::size_t)b].clamp(c0, cn); wo[(std::size_t)b].clamp(c0, cn);
-            ffnUp[(std::size_t)b].clamp(c0, cn); ffnDown[(std::size_t)b].clamp(c0, cn);
+            /* ⚠ 顺序: MoE 层替换了 ffnUp/ffnDown 的位置, clamp 从 RNG 重采样,
+               所以"哪个参数拿到哪个随机数"在 MoE 模式下天然不同 (只影响初始化期) */
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { m->clamp(c0, cn); }
+            else {
+                ffnUp[(std::size_t)b].clamp(c0, cn);
+                ffnDown[(std::size_t)b].clamp(c0, cn);
+            }
         }
         pos.clamp(c0, cn);
         /*
@@ -1121,8 +1310,10 @@ public:
         for (int b = 0; b < blocks; b++) {
             s += gradNorm2Of(wq[(std::size_t)b].g.w) + gradNorm2Of(wk[(std::size_t)b].g.w)
                + gradNorm2Of(wv[(std::size_t)b].g.w) + gradNorm2Of(wo[(std::size_t)b].g.w)
-               + gradNorm2Of(ffnUp[(std::size_t)b].g.w) + gradNorm2Of(ffnDown[(std::size_t)b].g.w)
                + ln1[(std::size_t)b].gradNorm2() + ln2[(std::size_t)b].gradNorm2();
+            const TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { s += m->gradNorm2(); }
+            else { s += gradNorm2Of(ffnUp[(std::size_t)b].g.w) + gradNorm2Of(ffnDown[(std::size_t)b].g.w); }
         }
         return s;
     }
@@ -1136,8 +1327,12 @@ public:
             scaleTensorGrad(wk[(std::size_t)b].g.w, s);
             scaleTensorGrad(wv[(std::size_t)b].g.w, s);
             scaleTensorGrad(wo[(std::size_t)b].g.w, s);
-            scaleTensorGrad(ffnUp[(std::size_t)b].g.w, s);
-            scaleTensorGrad(ffnDown[(std::size_t)b].g.w, s);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) { m->scaleGrad(s); }
+            else {
+                scaleTensorGrad(ffnUp[(std::size_t)b].g.w, s);
+                scaleTensorGrad(ffnDown[(std::size_t)b].g.w, s);
+            }
             ln1[(std::size_t)b].scaleGrad(s);
             ln2[(std::size_t)b].scaleGrad(s);
         }
@@ -1157,8 +1352,16 @@ public:
             wv[(std::size_t)b].write(file);
             wo[(std::size_t)b].write(file);
             ln2[(std::size_t)b].write(file);
-            ffnUp[(std::size_t)b].write(file);
-            ffnDown[(std::size_t)b].write(file);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) {
+                /* 自描述标记: 形状 (E/K/D/dff) + 哪些 block 有 MoE (位掩码), 读侧据此拒绝错配 */
+                file << "#TOKMOE:" << m->E << ":" << m->K << ":" << m->D << ":"
+                     << m->dff << ":" << tokenMoeBlockMask() << std::endl;
+                m->write(file);
+            } else {
+                ffnUp[(std::size_t)b].write(file);
+                ffnDown[(std::size_t)b].write(file);
+            }
         }
         outProj.write(file);
     }
@@ -1173,8 +1376,40 @@ public:
             wv[(std::size_t)b].read(file);
             wo[(std::size_t)b].read(file);
             ln2[(std::size_t)b].read(file);
-            ffnUp[(std::size_t)b].read(file);
-            ffnDown[(std::size_t)b].read(file);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            /* 读之前先"预读一行"判断是不是标记: 用 peek 会与 Tensor 行格式混淆,
+               所以这里按"配置决定读法"更简单 —— MoE 层必须紧跟一行 #TOKMOE 标记 */
+            if (m != nullptr) {
+                std::string tag;
+                std::getline(file, tag);
+                const std::string head = "#TOKMOE:";
+                if (tag.rfind(head, 0) != 0) {
+                    std::cerr << "[SeqTransformerExpert] 拒绝: 期望 token-MoE 标记 " << head
+                              << " (block " << b << "), 实际是 \"" << tag.substr(0, 32)
+                              << "\" —— 权重文件不是 token-MoE 格式\n";
+                    return;
+                }
+                int fE = 0, fK = 0, fD = 0, fdff = 0, fMask = -1;
+                if (std::sscanf(tag.c_str(), "#TOKMOE:%d:%d:%d:%d:%d",
+                                &fE, &fK, &fD, &fdff, &fMask) != 5) {
+                    std::cerr << "[SeqTransformerExpert] 拒绝: 无法解析 token-MoE 标记 \""
+                              << tag << "\" (block " << b << ")\n";
+                    return;
+                }
+                if (fE != m->E || fK != m->K || fD != m->D || fdff != m->dff
+                    || fMask != tokenMoeBlockMask()) {
+                    std::cerr << "[SeqTransformerExpert] 拒绝: token-MoE 形状不匹配 (文件 E="
+                              << fE << " K=" << fK << " D=" << fD << " dff=" << fdff
+                              << " mask=" << fMask << ", 期望 E=" << m->E << " K=" << m->K
+                              << " D=" << m->D << " dff=" << m->dff
+                              << " mask=" << tokenMoeBlockMask() << ")\n";
+                    return;
+                }
+                m->read(file);
+            } else {
+                ffnUp[(std::size_t)b].read(file);
+                ffnDown[(std::size_t)b].read(file);
+            }
         }
         outProj.read(file);
     }
@@ -1182,6 +1417,22 @@ public:
     {
         SeqTransformerExpert *p = dynamic_cast<SeqTransformerExpert*>(layer);
         if (p == nullptr) { return; }
+        /*
+           ⚠ 结构不同时**响亮警告**: `TokenMoEFFN::copyTo` 在 E/D/dff 不符时会直接返回
+           (它的契约如此), 于是"复制过去了但 MoE 那部分没动"会静默发生 —— 而 copyTo 是
+           目标网同步 (softUpdate 的对照组) 与多线程分身的通路, 静默半复制最难查。
+           权重往返那条路有 `Net::load` 的结构指纹兜底, 这条路没有, 所以在这里补一句。
+        */
+        if (hasTokenMoE() != p->hasTokenMoE()
+            || tokenMoeE != p->tokenMoeE || tokenMoeK != p->tokenMoeK
+            || tokenMoeBlockMask() != p->tokenMoeBlockMask()) {
+            std::cerr << "[SeqTransformerExpert] copyTo: token-MoE 布局不一致 (源 "
+                      << (hasTokenMoE() ? "有" : "无") << " E=" << tokenMoeE
+                      << " K=" << tokenMoeK << " mask=" << tokenMoeBlockMask() << ", 目标 "
+                      << (p->hasTokenMoE() ? "有" : "无") << " E=" << p->tokenMoeE
+                      << " K=" << p->tokenMoeK << " mask=" << p->tokenMoeBlockMask()
+                      << ") —— MoE 参数不会被复制\n";
+        }
         embed.copyTo(&p->embed);
         pos.copyTo(&p->pos);
         for (int b = 0; b < blocks; b++) {
@@ -1191,8 +1442,15 @@ public:
             wk[(std::size_t)b].copyTo(&p->wk[(std::size_t)b]);
             wv[(std::size_t)b].copyTo(&p->wv[(std::size_t)b]);
             wo[(std::size_t)b].copyTo(&p->wo[(std::size_t)b]);
-            ffnUp[(std::size_t)b].copyTo(&p->ffnUp[(std::size_t)b]);
-            ffnDown[(std::size_t)b].copyTo(&p->ffnDown[(std::size_t)b]);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) {
+                if (b < (int)p->moeFFN.size() && p->moeFFN[(std::size_t)b]) {
+                    m->copyTo(p->moeFFN[(std::size_t)b].get());
+                }
+            } else {
+                ffnUp[(std::size_t)b].copyTo(&p->ffnUp[(std::size_t)b]);
+                ffnDown[(std::size_t)b].copyTo(&p->ffnDown[(std::size_t)b]);
+            }
         }
         outProj.copyTo(&p->outProj);
     }
@@ -1209,8 +1467,15 @@ public:
             wk[(std::size_t)b].softUpdateTo(&p->wk[(std::size_t)b], alpha);
             wv[(std::size_t)b].softUpdateTo(&p->wv[(std::size_t)b], alpha);
             wo[(std::size_t)b].softUpdateTo(&p->wo[(std::size_t)b], alpha);
-            ffnUp[(std::size_t)b].softUpdateTo(&p->ffnUp[(std::size_t)b], alpha);
-            ffnDown[(std::size_t)b].softUpdateTo(&p->ffnDown[(std::size_t)b], alpha);
+            TokenMoEFFN *m = tokenMoeAt(b);
+            if (m != nullptr) {
+                if (b < (int)p->moeFFN.size() && p->moeFFN[(std::size_t)b]) {
+                    m->softUpdateTo(p->moeFFN[(std::size_t)b].get(), alpha);
+                }
+            } else {
+                ffnUp[(std::size_t)b].softUpdateTo(&p->ffnUp[(std::size_t)b], alpha);
+                ffnDown[(std::size_t)b].softUpdateTo(&p->ffnDown[(std::size_t)b], alpha);
+            }
         }
         outProj.softUpdateTo(&p->outProj, alpha);
     }
@@ -1288,6 +1553,7 @@ private:
         dYS.assign((std::size_t)(SeqLen * featDim), 0.0f);
         dTMP.assign((std::size_t)(SeqLen * (dff > tokDim ? dff : tokDim)), 0.0f);
         dTMP2.assign(dTMP.size(), 0.0f);
+        dH2.assign(nT, 0.0f);
         dQv.assign(nT, 0.0f);
         dKv.assign(nT, 0.0f);
         dVv.assign(nT, 0.0f);

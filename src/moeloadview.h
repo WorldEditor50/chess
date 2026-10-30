@@ -137,6 +137,14 @@ private:
     bool pickedNow(int i) const;
     /* "此刻是谁在干活"的文字版 (按热度取前 n 个, "3:41%,7:28%") */
     QString topHeatText(int n) const;
+    /*
+       主图 / 读数行用的数据源 (2026-10, 用户报"不勾选 rollout 时直方图显示不正常")。
+       训练侧优先; 训练侧没有批 (没勾"走子前先探索+预训练"、或该 agent 没接
+       "从自己的搜索学一次") 时退到推理侧 —— 那正是 MCTS 搜索一直在走的那些前向。
+       只有两侧都为空才返回空数据的训练侧 (界面据此说"尚无前向")。
+       `fromInfer` 回填"这一份是不是推理侧", 读数行与无障碍摘要据此注明口径。
+    */
+    std::vector<long long> primarySeries(bool &fromInfer) const;
 
     ChessBoard::MoeLoadSnapshot m_snap;
     ChessBoard::MoeLiveRoute m_live;

@@ -73,7 +73,7 @@
        <item>
         <widget class="QCheckBox" name="preTrainCheck">
          <property name="toolTip">
-          <string>走子前先从当前局面出发探索若干步、用新鲜经验在线训练一次, 然后再决策 (仿 snakeAI 的决策流程)。探索步数由下面的"预训"调节, 设成 0 等价于关闭。</string>
+          <string>走子前先从当前局面出发探索若干步、用新鲜经验在线训练一次, 然后再决策 (仿 snakeAI 的决策流程)。探索步数由下面的"预训"调节, 设成 0 等价于关闭。⚠ [2026-10] 关掉它时, 支持"从自己的搜索学一次"的 agent (SAC 三支 / PPO 三支 / DQN+AB / DQN+MCTS-MoE) 仍然每手学一次 (PPO 要回放池攒够一个批, 默认 64 条, 才开始更新); 学不学的权威开关是对弈模式 (训练对局 / 评估对局 / 只对弈不学习)。</string>
          </property>
          <property name="text">
           <string>走子前先探索+预训练</string>

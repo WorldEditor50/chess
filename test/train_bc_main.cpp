@@ -9,7 +9,7 @@
  *   4. 报告 训练/留出 两套读数 (prior top-1 / P(老师着法) / CE / 策略熵);
  *   5. 可选的 `--load` / `--save` (权重与界面的 agent 同一份格式, 结构指纹照旧)。
  *
- * 支持五种 PPO 骨干 + 三种 SAC 口径 (都走同一套 BC 口径, 见 src/bcagent.hpp):
+ * 支持七种 PPO 骨干 + 三种 SAC 口径 (都走同一套 BC 口径, 见 src/bcagent.hpp):
  *   --agent=ppo           PPO+MCTS (TB 专家骨干, 界面现役; 建网/内存都很贵)
  *   --agent=ppo-mlp       PPO+MCTS (MLP 专家骨干; 便宜 ~25x, 冒烟与小实验用它)
  *   --agent=ppo-layer     PPO+MCTS (廉价专家骨干: Layer<Gelu>, **无 MHA**; 2026-10)
@@ -17,6 +17,12 @@
  *                         逐行 softmax 注意力 + 位置嵌入 + Pre-LN 残差; 2026-10)
  *   --agent=ppo-conv      PPO+MCTS (**conv2d + ResNet** 专家: 状态当 19x10x9 的图像,
  *                         3x3 卷积 + 4 个残差块 + 逐点输出投影; 2026-10 第三轮)
+ *   --agent=ppo-seqmlp    PPO+MCTS (序列 Transformer **提特征** + 全局摘要适配 ->
+ *                         稀疏 MoE(MLP 专家); 2026-10 第五轮) —— 支持 --seq-tok /
+ *                         --seq-adapt / --pos / --dropout
+ *   --agent=ppo-tokmoe    PPO+MCTS (序列 Transformer + **token 级 MoE**: 每格各自路由
+ *                         的 E 个小 FFN; 2026-10 第五轮) —— 支持 --token-e / --token-k /
+ *                         --token-blocks=last|all / --token-aux / --pos / --dropout
  *   --agent=sac           SAC+AZ (纯 MLP, 界面 AGENT_SACAZ)
  *   --agent=sac-moe-mlp   SAC+AZ-MoE-MLP
  *   --agent=sac-moe       SAC+AZ-MoE (TB 专家; 建网数秒)
@@ -142,6 +148,27 @@ struct Cfg {
     */
     std::string posKey = "1d";
     float dropoutP = 0.0f;
+    /*
+       [2026-10 第五轮] 只对 `--agent=ppo-seqmlp` 生效的两个旋钮 (见 rl/ppo.h):
+         --seq-tok=N    seq trunk 的 token 宽度 (默认 0 = 用 --expert, 与改动前一致);
+         --seq-adapt=0|1 是否插入全局摘要适配层 (默认 1 = 设计形态; 0 = 纯 seq->MoE 对照臂)。
+       其它 agent 会**响亮失败** (与 --pos / --dropout 同一条纪律)。
+    */
+    int seqTok = 0;
+    bool seqAdapt = true;
+    /*
+       [2026-10 第五轮] 只对 `--agent=ppo-tokmoe` 生效的四个旋钮 (见 rl/ppo.h):
+         --token-e=N     每层专家数 (默认 4);
+         --token-k=N     每 token 选几个 (默认 1, 必须 1<=K<=E);
+         --token-blocks=last|all  只换最后一层 block 的 FFN (默认) / 每层都换;
+         --token-aux=X   Switch 辅助损失系数 (默认 0 = 只走 loss-free 偏置)。
+       其它 agent 会**响亮失败** (与 --seq-tok / --pos 同一条纪律)。
+    */
+    int tokenE = 4;
+    int tokenK = 1;
+    bool tokenLastOnly = true;
+    float tokenAux = 0.0f;
+    bool tokenGiven = false;   /* 命令行里是否显式给过 --token-* */
     std::string loadPrefix;
     std::string savePrefix;
 };
@@ -218,6 +245,15 @@ bool parseArgs(int argc, char **argv)
         */
         else if (k == "--pos")     { g_cfg.posKey = v; }
         else if (k == "--dropout") { g_cfg.dropoutP = (float)atof(v.c_str()); }
+        else if (k == "--seq-tok")   { g_cfg.seqTok = std::atoi(v.c_str()); }
+        else if (k == "--seq-adapt") { g_cfg.seqAdapt = (std::atoi(v.c_str()) != 0); }
+        else if (k == "--token-e")     { g_cfg.tokenE = std::atoi(v.c_str()); g_cfg.tokenGiven = true; }
+        else if (k == "--token-k")     { g_cfg.tokenK = std::atoi(v.c_str()); g_cfg.tokenGiven = true; }
+        else if (k == "--token-blocks") {
+            g_cfg.tokenLastOnly = (v != "all");
+            g_cfg.tokenGiven = true;
+        }
+        else if (k == "--token-aux")   { g_cfg.tokenAux = (float)atof(v.c_str()); g_cfg.tokenGiven = true; }
         else if (k == "--load")    { g_cfg.loadPrefix = v; }
         else if (k == "--save")    { g_cfg.savePrefix = v; }
         else if (k == "--max-positions") { g_cfg.bc.maxPositions = std::atoi(v.c_str()); }
@@ -313,7 +349,8 @@ int main(int argc, char *argv[])
     /* ---- 造 agent (与界面 / 既有 bench 同一套形状参数) ---- */
     if (g_cfg.agent == "ppo" || g_cfg.agent == "ppo-mlp" || g_cfg.agent == "ppo-layer"
         || g_cfg.agent == "ppo-seq" || g_cfg.agent == "ppo-conv"
-        || g_cfg.agent == "ppo-convd" || g_cfg.agent == "ppo-convseq") {
+        || g_cfg.agent == "ppo-convd" || g_cfg.agent == "ppo-convseq"
+        || g_cfg.agent == "ppo-seqmlp" || g_cfg.agent == "ppo-tokmoe") {
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         const char *label = "PPO+MCTS (MLP 专家)";
         if (g_cfg.agent == "ppo") {
@@ -350,10 +387,32 @@ int main(int argc, char *argv[])
             */
             bb = RL::PPO::Backbone::ConvThenSeq;
             label = "PPO+MCTS (conv提特征+序列Transformer)";
+        } else if (g_cfg.agent == "ppo-seqmlp") {
+            /*
+               [2026-10 第五轮 用户口径] "整理以上方法实现新的 agent, 实现全新的
+               Transformer 适配方案, MLP 专家也同样适配优化" —— 这一支就是它:
+                 seq trunk -> SeqSummaryAdapter (token 特征 + 全局摘要) -> SparseMoE<MLP, 8, 2>。
+               `--seq-tok` 控制 trunk token 宽度 (默认 = --expert), `--seq-adapt=0` 是
+               "纯 seq -> MoE" 对照臂 —— 那一条就是 A/B 里"适配层到底值不值"的单变量。
+            */
+            bb = RL::PPO::Backbone::SeqThenMlpExperts;
+            label = "PPO+MCTS (seq提特征+摘要适配+MLP专家)";
+        } else if (g_cfg.agent == "ppo-tokmoe") {
+            /*
+               [2026-10 第五轮 用户口径] "按设计实现新的 agent" —— token 级 MoE
+               (`docs/token_moe_design.md`): seq trunk 每个 block 的共享 FFN 换成
+               **每 token 各自 top-k 路由**的 E 个小 FFN。`--token-e/--token-k/
+               --token-blocks` 是它的三个旋钮 (见下面的参数检查)。
+            */
+            bb = RL::PPO::Backbone::SeqTokenMoe;
+            label = "PPO+MCTS (seq+token级MoE)";
         }
         PPOMCTSAgent agent(env, g_cfg.hidden, 0.99f, 0.001f, 1.414f,
                            g_cfg.expert, 0.1f, true, bb,
-                           g_cfg.convBlocks, g_cfg.convCoordPlanes);
+                           g_cfg.convBlocks, g_cfg.convCoordPlanes,
+                           g_cfg.seqTok, g_cfg.seqAdapt,
+                           g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly,
+                           g_cfg.tokenAux);
         agent.ppo.maskedTrainHead = g_cfg.masked;
         /* 梯度裁剪口径 (默认 legacy = 老行为; 解析失败直接退出, 不静默降级) */
         {
@@ -374,7 +433,22 @@ int main(int argc, char *argv[])
         /*
            [2026-10] 位置编码模式 / dropout: 只对 seq 骨干有效 (转发接口返回 false)。
            响亮的失败方式: 非 seq 骨干 + 显式要求了非默认值时直接退出, 而不是"设了没生效"。
+           [2026-10 第五轮] 适用范围扩到 `--agent=ppo-seqmlp` 的 seq trunk (它在 MoE 外面,
+           现在由 PPO::setExpertPosMode 逐层遍历, 见 rl/ppo.cpp 的说明)。
         */
+        if (g_cfg.agent != "ppo-seqmlp" && (g_cfg.seqTok != 0 || !g_cfg.seqAdapt)) {
+            std::fprintf(stderr,
+                         "[--seq-tok/--seq-adapt] 只对 --agent=ppo-seqmlp 生效 "
+                         "(当前 --agent=%s)\n", g_cfg.agent.c_str());
+            return 2;
+        }
+        /* [2026-10 第五轮] 同一纪律: token-MoE 的旋钮只对 --agent=ppo-tokmoe 生效 */
+        if (g_cfg.agent != "ppo-tokmoe" && g_cfg.tokenGiven) {
+            std::fprintf(stderr,
+                         "[--token-e/--token-k/--token-blocks/--token-aux] 只对 "
+                         "--agent=ppo-tokmoe 生效 (当前 --agent=%s)\n", g_cfg.agent.c_str());
+            return 2;
+        }
         {
             const bool wantPos = (g_cfg.posKey != "1d");
             const bool wantDrop = (g_cfg.dropoutP > 0.0f);
@@ -382,7 +456,8 @@ int main(int argc, char *argv[])
                 if (wantPos) {
                     if (!agent.setExpertPosMode(g_cfg.posKey)) {
                         std::fprintf(stderr,
-                                     "[--pos=%s] 骨干 %s 不支持位置编码模式 (只有 --agent=ppo-seq 支持)\n",
+                                     "[--pos=%s] 骨干 %s 不支持位置编码模式 "
+                                     "(只有 --agent=ppo-seq / ppo-seqmlp / ppo-tokmoe 支持)\n",
                                      g_cfg.posKey.c_str(), RL::PPO::backboneName(bb));
                         return 2;
                     }
@@ -390,7 +465,8 @@ int main(int argc, char *argv[])
                 if (wantDrop) {
                     if (!agent.setExpertDropout(g_cfg.dropoutP)) {
                         std::fprintf(stderr,
-                                     "[--dropout=%.3f] 骨干 %s 不支持专家 dropout (只有 --agent=ppo-seq 支持)\n",
+                                     "[--dropout=%.3f] 骨干 %s 不支持专家 dropout "
+                                     "(只有 --agent=ppo-seq / ppo-seqmlp / ppo-tokmoe 支持)\n",
                                      (double)g_cfg.dropoutP, RL::PPO::backboneName(bb));
                         return 2;
                     }

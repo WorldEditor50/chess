@@ -2072,6 +2072,55 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_conv_resnet COMMAND test_conv_resnet)
     set_tests_properties(test_conv_resnet PROPERTIES TIMEOUT 300)
 
+    # ------------------- seq 提特征 + 全局摘要适配 -> 稀疏 MoE(MLP专家) (2026-10 第五轮)
+    # 为什么单独一个目标: 它是"新 agent + 全新 Transformer 适配方案 + MLP 专家适配"的
+    # 落点, 而新增代码只有 rl/seq_adapter.hpp 与本轮加的链式装配。盯六类事:
+    #   [1] 适配层结构/摘要统计 (均值/最大值/argmax);
+    #   [2] 解析梯度 == 中心差分 (proj.w/proj.b/输入梯度; 三条路都要对);
+    #   [3] copyTo / softUpdateTo / write-read (copyTo 漏实现是 MlpExpert 记过的静默 bug);
+    #   [4] 参数量指纹 (带/不带适配层 x 1d/2d 位置编码四种组合);
+    #   [5] Net 级往返逐位一致 + 跨骨干拒绝 (含"带/不带适配层"之间);
+    #   [6] 梯度真的到了 trunk 与适配层 (一次合法列 BC 后两层 gradNorm>0, 一步后都变)。
+    add_executable(test_seqmlp
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_seqmlp_main.cpp)
+    target_include_directories(test_seqmlp PRIVATE ${SRC_DIR})
+    target_link_libraries(test_seqmlp PRIVATE
+        RL_CORE)
+    target_compile_options(test_seqmlp PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_seqmlp PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_seqmlp)
+    add_test(NAME test_seqmlp COMMAND test_seqmlp)
+    set_tests_properties(test_seqmlp PROPERTIES TIMEOUT 300)
+
+    # ------------------- token 级 MoE (2026-10 第五轮)
+    # 为什么单独一个目标: 新代码只有 rl/token_moe.hpp 与 seq_transformer.hpp 里
+    # "block 的 FFN 换不换" 那处分叉 (+ 参数量/读写/优化器接线), 这两处必须被单独钉住。
+    # 盯七类事:
+    #   [1] 结构/top-k 不变量 (每 token 恰好 K 个不同专家; K=E 时输出 == 加权和);
+    #   [2] 解析梯度 == 中心差分 (门控 Wg/bg + 专家 W1/b1/W2/b2 + 对输入的梯度);
+    #   [3] 均衡两条路 (loss-free 偏置 / Switch 辅助损失, 后者必须零和);
+    #   [4] withGrad=false (worker 形态: 前向同一, 反向空操作);
+    #   [5] copyTo / softUpdateTo / write-read 往返;
+    #   [6] enableTokenMoE 的作用面 + #TOKMOE 标记的结构守卫 (三种错配都要被拒);
+    #   [7] PPO 骨干级: 参数量不同 / 路由真的执行 / 往返逐字节一致 / 跨骨干载入被拒 /
+    #       一次 BC 步后策略确实变了 (梯度穿过了 token MoE)。
+    add_executable(test_token_moe
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_token_moe_main.cpp)
+    target_include_directories(test_token_moe PRIVATE ${SRC_DIR})
+    target_link_libraries(test_token_moe PRIVATE
+        RL_CORE)
+    target_compile_options(test_token_moe PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_token_moe PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_token_moe)
+    add_test(NAME test_token_moe COMMAND test_token_moe)
+    set_tests_properties(test_token_moe PROPERTIES TIMEOUT 300)
+
     # ------------------- 混合对手训练池 (2026-10 第四轮, 秒级进 ctest)
     # 用户口径: "实现 mcts, abagent-1,2,3,4 混合对局, mcts 对局数量占 50%,
     #           其余 abagent 平分, 按照均匀分布采样选择 agent 对弈训练"。

@@ -130,6 +130,25 @@ const AgentChoice kAgents[] = {
          `docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
     */
     { "PPO+MCTS (深卷积残差,无MoE)",  ChessBoard::AGENT_PPOMCTS_CONV },
+    /*
+       [2026-10 第五轮 用户口径] PPO+MCTS 的**第四个骨干** —— 用户:
+       "整理以上方法实现新的 agent, 实现全新的 Transformer 适配方案, MLP 专家也同样适配优化"。
+       它 = 序列 Transformer **提特征** -> 全局摘要适配 (逐平面均值/最大值 -> 逐平面偏置)
+       -> 稀疏 MoE(MLP 专家, E=8 top-2)。与前三支 PPO **算法/搜索/训练是同一份代码**,
+       差别只有骨干; 权重前缀独立: weights/ppomcts_seqmlp_agent.dat_actor / _critic。
+       代价: 每模拟与 seq 那一支同档 (~3.7-4.0 ms), 所以模拟预算同为 PPO_SIMS = 1600。
+    */
+    { "PPO+MCTS (seq提特征+摘要适配+MLP专家)", ChessBoard::AGENT_PPOMCTS_SEQMLP },
+    /*
+       [2026-10 第五轮 用户口径] PPO+MCTS 的**第五个骨干 / token 级 MoE** —— 用户:
+       "按设计实现新的 agent" (设计文档 docs/token_moe_design.md)。
+       它 = 序列 Transformer, 但每个 block 里的共享 FFN 被换成**每格各自 top-k 路由**的
+       E 个小 FFN (默认 E=4 / K=1 / 只换最后一层)。与上面那一支的差别**只有路由粒度**:
+       上一支是"整局面选一次专家", 这一支是"每个 token 各自选"。
+       算法/搜索/训练与其余几支 PPO 是同一份代码; 权重前缀独立:
+       weights/ppomcts_tokmoe_agent.dat_actor / _critic (权重里带 #TOKMOE 标记)。
+    */
+    { "PPO+MCTS (seq+token级MoE)",   ChessBoard::AGENT_PPOMCTS_TOKMOE },
     { "DQN+MCTS (AlphaZero)",        ChessBoard::AGENT_DQNMCTS },
     /*
        [2026-09 dev-dqnmcts-moetb] **同一个算法, 另一个骨干** —— 与上面那一项成对排列
@@ -256,6 +275,10 @@ bool agentIsTrainable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_MLP:
     /* [2026-10-17] conv 骨干那一支 (独立类、无 MoE) 同样有参数可存 (actor + critic 两个文件) */
     case ChessBoard::AGENT_PPOMCTS_CONV:
+    /* [2026-10 第五轮] 新骨干 (seq 提特征 + 摘要适配 + MLP 专家): 两个文件 (actor + critic) */
+    case ChessBoard::AGENT_PPOMCTS_SEQMLP:
+    /* [2026-10 第五轮] token 级 MoE: 两个文件 (actor + critic) */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE:
         return true;
     default:
         return false;
@@ -518,6 +541,17 @@ MainWindow::MainWindow(QWidget *parent)
     /* 探索步数实时同步给棋盘 (0 = 不探索) */
     connect(ui->preTrainStepsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
             ui->gameWidget, &ChessBoard::setPreTrainSteps);
+
+    /*
+       [2026-10 用户报] "不勾选 rollout 不能显示损失曲线": 损失那一行要能把
+       "为什么还没有训练事件"写出来, 而这句话取决于上面这三个旋钮 —— 它们一变,
+       读数行必须当场重画 (否则要等下一个损失点才更新, 而关掉训练时那个点永远不会来)。
+    */
+    connect(ui->preTrainCheck, &QCheckBox::toggled, this, [this](bool) {
+        updateMetricsLabels();
+    });
+    connect(ui->preTrainStepsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int) { updateMetricsLabels(); });
 
     /*
        ---- "自由走子"调试开关 (2026-09 用户要求) ----
@@ -1663,6 +1697,12 @@ void MainWindow::onMatchModeSelected(int index)
     }
     qInfo().noquote() << QStringLiteral("[match] 对弈模式 = %1%2")
                              .arg(ChessBoard::matchModeName(m), extra);
+
+    /*
+       [2026-10 用户报] 损失读数行会把"本场对弈模式禁止在线学习"写出来 ——
+       模式一变就要重画, 否则那句话只在下一个损失点/清空曲线时才出现。
+    */
+    updateMetricsLabels();
 }
 
 void MainWindow::onAgentSelected(int index)
@@ -2162,8 +2202,43 @@ void MainWindow::openLargeChart(CurveChart *source, const QString &title,
 void MainWindow::updateMetricsLabels()
 {
     /* 读数格式化统一在 CurveChart::readoutText 里, 免得三处各写一份 (以前就不一致) */
-    ui->lossValueLabel->setText(
-        ui->lossChart->readoutText(QStringLiteral("损失")));
+    {
+        /*
+           [2026-10 用户报] "不勾选 rollout 不能显示损失曲线": 曲线只由**真的发生了
+           在线训练**的事件驱动 (每手"探索+预训练" / SAC/PPO/DQN+AB 的"从自己的搜索
+           学一次" / 后台训练每完成一轮一个点)。[2026-10 第三轮] 给 PPO 补上了
+           learnFromSearch 之后, 勾选框关着时 PPO 也每手学一次 (回放池攒够 32 条后
+           开始更新), 所以这一行不再说"本手不训练", 而是把**当前的训练来源**写出来;
+           没有搜索学习路径的那几支 (EVAB / DQN / DQN+MCTS / 还原版) 仍旧只有后台
+           训练每轮一个点。
+        */
+        /*
+           [2026-10 用户报] "不勾选 rollout 不能显示损失曲线": 曲线只由**真的发生了
+           在线训练**的事件驱动 (每手"探索+预训练" / SAC/PPO/DQN+AB 的"从自己的搜索
+           学一次" / 后台训练每完成一轮一个点)。[2026-10 第三轮] 给 PPO 补上了
+           learnFromSearch 之后, 勾选框关着时 PPO 也每手学一次 (回放池攒够一个批才开始
+           出点 —— 默认 replayBatchSize=64, 见 PPOMCTSAgent), 所以这一行不再说
+           "本手不训练", 而是把**当前的训练来源**写出来; 没有搜索学习路径的那几支
+           (EVAB / DQN / DQN+MCTS / 还原版) 仍旧只有后台训练每轮一个点。
+        */
+        QString lossText = ui->lossChart->readoutText(QStringLiteral("损失"));
+        if (ui->lossChart->sampleCount() == 0) {
+            if (!ui->gameWidget->isPreTrainEnabled()) {
+                lossText += QStringLiteral(
+                    " —— 还没有训练事件: \"走子前先探索+预训练\"没勾选 (本手不跑 rollout); "
+                    "支持\"从自己的搜索学一次\"的 agent (SAC/PPO/DQN+AB) 仍每手学一次, "
+                    "PPO 要回放池攒够一个批 (默认 64 条) 才开始出点; 没有这条路径的 agent 等后台训练每轮一个点");
+            } else if (ui->gameWidget->getMatchMode() != ChessBoard::MATCH_TRAIN) {
+                lossText += QStringLiteral(" —— 本场对局模式禁止在线学习: %1")
+                                .arg(ChessBoard::matchModeName(ui->gameWidget->getMatchMode()));
+            } else if (ui->gameWidget->getPreTrainSteps() == 0) {
+                lossText += QStringLiteral(
+                    " —— 还没有训练事件: 探索步数=0 (本手不跑 rollout; "
+                    "SAC 的\"从搜索学一次\"不受步数控制, PPO 的决策样本要步数>0)");
+            }
+        }
+        ui->lossValueLabel->setText(lossText);
+    }
     /*
        奖励那条的前缀写明"局内累计": 它的点不是"每局一个终值", 而是**一局之内逐步
        累加**的曲线 (每手一个点), 所以"均值/最小/最大"描述的是**累计值**的分布 ——
@@ -2301,6 +2376,12 @@ void MainWindow::selfCheckWorkerLoop()
                6 个残差块): 它的结构读数 (图像口径/通道数/块数/参数量/坐标通道开没开)
                只能从这里看见, 所以在"全部模型自检"里也要有它一格 */
             ChessBoard::AGENT_PPOMCTS_CONV,
+            /* [2026-10 第五轮] 新骨干也要有它一格: 骨干读数 (seq token 宽 / 块数 /
+               摘要适配开关 / 专家 E/topK/隐层 / 位置编码) 只在这里看得见 */
+            ChessBoard::AGENT_PPOMCTS_SEQMLP,
+            /* [2026-10 第五轮] token 级 MoE 也要有它一格: E/K、换了哪几层 block 的 FFN、
+               每专家累计 token 计数 (真实路由分布) 只在这里看得见 */
+            ChessBoard::AGENT_PPOMCTS_TOKMOE,
             /* [2026-10] SAC 59e5233 还原版两支同样删除 (同上: 不再预加载, 列出来只是噪声)。
                两个类与它们的自检文本都还在, `test_sacaz` [14] 节仍在断言。 */
             /* [2026-09 dev-dqnmcts-moetb] DQN+MCTS (稀疏MoE+TB专家): 独立类, 自检面板
@@ -2498,6 +2579,11 @@ void MainWindow::resetMetricsForMatch(const QString &agentA, const QString &agen
     */
     armBcChartSeries(ChessBoard::bcHasStudent(m_matchTypeA, m_matchTypeB),
                      ui->gameWidget->bcTeacherDepth(), false);
+    /*
+       [2026-10] 新一场开局时也重画损失读数行: 若本场没有可产出的训练事件,
+       "为什么还没有点"那句话要在开局那一刻就看得见, 而不是等一个永不到来的点。
+    */
+    updateMetricsLabels();
 }
 
 /*

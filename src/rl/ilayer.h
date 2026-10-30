@@ -1,5 +1,6 @@
 #ifndef ILAYER_H
 #define ILAYER_H
+#include "moe_route_probe.hpp"   /* [2026-10 第五轮] iLayer 的 token-MoE 探针裸指针要完整类型 */
 #include "tensor.hpp"
 #include <memory>
 #include <cstdio>
@@ -93,7 +94,17 @@ public:
            混在一个 type 里会让自检面板与权重指纹张冠李戴 —— 与 LAYER_SEQTRANSFORMER
            当初从 LAYER_TRANSFORMERBLOCK 分出来是同一条理由。
         */
-        LAYER_CONVRESNET
+        LAYER_CONVRESNET,
+        /*
+           [2026-10 第五轮] "Transformer → MoE 适配层" (src/rl/seq_adapter.hpp)。
+           序列 Transformer 的输出是逐格 19 维 (每格一个 token), 而 MoE 的 router 与
+           MLP 专家只看整块向量 —— 这一层把**全局摘要** (逐平面的均值/最大值) 经一个
+           小的可学习投影 (FiLM 式逐平面偏置) 混回每个 token, 于是 router 与专家同时
+           拿到"token 特征 + 少量全局摘要"。
+           与 LAYER_SEQTRANSFORMER 分开: 它不是 Transformer (没有注意力/没有 token 轴),
+           也不该让自检面板把它当成序列层; 权重指纹同样要能区分它。
+        */
+        LAYER_SEQADAPTER
     };
     using sptr = std::shared_ptr<iLayer>;
 public:
@@ -220,6 +231,30 @@ public:
     */
     virtual bool setPosModeByKey(const std::string &key) { (void)key; return false; }
     virtual bool setExpertDropout(float p) { (void)p; return false; }
+
+    /*
+       [2026-10 第五轮] token 级 MoE 的四个转发口 (只有 SeqTransformerExpert 实现)。
+       token 级 MoE 活在 block 的 FFN 里, 而 block 藏在 seq 层内部; 训练侧 (PPO/BC) 只能
+       看到 `iLayer`。这里与 setPosModeByKey 同一手法: 默认空操作, seq 层覆写成
+       "遍历每个 block 的 TokenMoE" —— 其它骨干一个字节都不变。
+         * tokenMoeFinalizeBatch  : 批边界 (偏置回路 + 辅助梯度 + 复位统计)
+         * tokenMoeResetBatchStats: 批开头复位
+         * tokenMoeSetAuxCoef     : 设置辅助损失系数 (0 = 只走 loss-free 偏置)
+         * tokenMoeUsage          : 生命周期累计的每专家 token 计数 (诊断/面板)
+    */
+    virtual bool hasTokenMoE() const { return false; }
+    virtual void tokenMoeSetAuxCoef(float) {}
+    /* [2026-10 第五轮] token 级 MoE 的 loss-free 偏置开关 (默认开, 见 token_moe.hpp) */
+    virtual void tokenMoeSetLossFreeBias(bool, float) {}
+    virtual void tokenMoeFinalizeBatch() {}
+    virtual void tokenMoeResetBatchStats() {}
+    virtual void tokenMoeUsage(std::vector<long long> &out) const { (void)out; }
+    /*
+       [2026-10 第五轮] **呼吸灯的探针** (界面实时路由读数)。默认 nullptr = 这一层没有
+       token 级 MoE ⇒ 界面不画灯; seq 层覆写成"最后一个开着 token MoE 的 block"的探针。
+       与 `ISparseMoE::routeProbe()` 是两条并列的路: 棋盘级 MoE 走那个, token 级走这个。
+    */
+    virtual const MoERouteProbe *tokenMoeRouteProbe() const { return nullptr; }
 
     /*
        ============================================================

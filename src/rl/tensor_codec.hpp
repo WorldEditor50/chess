@@ -185,6 +185,26 @@ inline bool isMetaMarkerLine(const char *s, std::size_t n)
             return true;
         }
     }
+    /*
+        [2026-10 第五轮] token 级 MoE 的标记 `#TOKMOE:<E>:<K>:<D>:<dff>:<mask>`:
+        **前缀匹配 + 负载字符集校验**（只允许数字与冒号）。形状随配置变, 所以不能
+        像上面那样精确匹配整行; 而"负载只能是数字/冒号"这条约束保证了被截断的
+        半行、被写坏的乱码行**仍然**会被预校验挡下来。
+    */
+    struct Prefix { const char *text; std::size_t len; };
+    static const Prefix kPrefixes[] = {
+        { "#TOKMOE:", 8 },
+    };
+    for (std::size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
+        const Prefix &pf = kPrefixes[i];
+        if (n <= pf.len || std::memcmp(s, pf.text, pf.len) != 0) { continue; }
+        bool ok = true;
+        for (std::size_t k = pf.len; k < n; k++) {
+            const char c = s[k];
+            if (!((c >= '0' && c <= '9') || c == ':')) { ok = false; break; }
+        }
+        if (ok) { return true; }
+    }
     return false;
 }
 inline const std::uint32_t *crc32Table()

@@ -2497,6 +2497,154 @@ static bool testValueProbe()
     return ok;
 }
 
+/* ================================================================
+ *  测试 16: 从自己的搜索学一次 + 终局回填 (2026-10 第三轮)
+ * ================================================================
+ *  用户报: "PPO agent 不勾选走子预训练, 似乎无法使得 MOE 负载均衡, 也没有 LOSS
+ *  曲线"。修法 = learnFromSearchStep (每手一条 π_MCTS 软目标样本) +
+ *  notifyGameResult (终局回填)。这里钉住四条**结构性**事实 (随机权重, 不判数值):
+ *    [a] 默认 learnFromSearch=false: selectMove **不入池、不更新**
+ *        (工具/测试的既有行为与改动前逐位相同);
+ *    [b] 打开后: 每次真实决策入池一条 "decision 样本"; 池子攒够 replayBatchSize
+ *        后每次决策触发一次优化器更新 (getLearnSteps 前进、getLastTrainLoss 有限);
+ *    [c] notifyGameResult: 把最后一条决策样本标 done 并改写价值目标 (终局回填),
+ *        幂等 (重复通知不改样本), 池里没有样本时返回 false;
+ *    [d] 对棋盘零副作用: 决策前后 agent 棋盘的签名相同 (试走均已回退)。
+ * ================================================================ */
+static bool testLearnFromSearch()
+{
+    bool ok = true;
+    printf("\n--- 测试16: 从自己的搜索学一次 + 终局回填 ---\n");
+
+    using A = PPOMCTSAgent;
+    Chess board;
+    board.reset();
+    board.sideToMove = Stone::COLOR_RED;
+
+    /* MLP 专家骨干 = 最便宜的一支 (小模拟预算下每次几毫秒); 批缩到 8 手就能触发更新 */
+    A agent(board, 32, 0.99f, 0.005f, 1.414f, 32, 0.1f, /*withGrad=*/true,
+            RL::PPO::Backbone::MlpExperts);
+    agent.replayBatchSize = 8;
+    agent.replayEpochs = 1;
+
+    /* [a] 默认关: selectMove 不入池、不更新 */
+    const std::size_t pool0 = agent.ppo.replaySize();
+    const int steps0 = agent.getLearnSteps();
+    const Step m0 = agent.selectMove(board.sideToMove, 8, 0.0f);
+    const bool offNoSample = m0.valid && agent.ppo.replaySize() == pool0
+                             && agent.getLearnSteps() == steps0;
+    printf("    [a] 默认 off : 入池 %zu -> %zu, 更新 %d -> %d %s\n",
+           pool0, agent.ppo.replaySize(), steps0, agent.getLearnSteps(),
+           offNoSample ? "ok" : "**FAIL**");
+    ok = ok && offNoSample;
+
+    /* [b]+[d] 打开: 每手入池一条; 攒够批之后每手一次更新; 棋盘零副作用 */
+    auto sigOf = [](const Chess &c) {
+        unsigned long long h = 1469598103934665603ull;
+        for (int i = 0; i < 32; i++) {
+            const Stone *s = c.stones[i];
+            const int x = (s == nullptr || !s->alive) ? -1 : s->pos.x;
+            const int y = (s == nullptr || !s->alive) ? -1 : s->pos.y;
+            h = (h ^ (unsigned long long)(x * 100 + y)) * 1099511628211ull;
+        }
+        return h ^ (unsigned long long)c.sideToMove;
+    };
+
+    agent.learnFromSearch = true;
+    const std::size_t poolBefore = agent.ppo.replaySize();
+    int moves = 0;
+    int updates = 0;
+    bool signatureOk = true;
+    bool lossFinite = true;
+    for (int i = 0; i < 30; i++) {
+        const unsigned long long sig = sigOf(board);
+        const int sBefore = agent.getLearnSteps();
+        const Step mv = agent.selectMove(board.sideToMove, 8, 0.0f);
+        if (!mv.valid || sigOf(board) != sig) {
+            signatureOk = false;
+            break;
+        }
+        if (agent.getLearnSteps() > sBefore) {
+            updates++;
+            lossFinite = lossFinite && std::isfinite(agent.getLastTrainLoss());
+        }
+        moves++;
+        double dummy = 0.0;
+        board.moveForward(&mv, dummy);          /* 真的落子: 决策样本落在不同局面上 */
+        if (board.getResult(board.sideToMove) != Chess::RESULT_ONGOING) {
+            break;
+        }
+    }
+    const std::size_t poolAfter = agent.ppo.replaySize();
+    const bool pooled = (poolAfter == poolBefore + (std::size_t)moves);
+    printf("    [b] 打开 : 走了 %d 手, 入池 %zu -> %zu (每手 +1 = %d), 触发更新 %d 次, "
+           "损失有限 = %d\n",
+           moves, poolBefore, poolAfter, (int)pooled, updates, (int)lossFinite);
+    printf("    [d] 棋盘签名前后一致 = %d (决策全程零副作用)\n", (int)signatureOk);
+    /*
+       [b2] 界面 MoE 负载控件的**数据源**必须真的在累计 (2026-10 用户口径:
+       "MOE 负载直方图显示也不正常" —— 训练侧一直是 noforward 就是这一类症状)。
+       这里直接读 getMoeLoad 走的同一条路径 (moeUsageSplit): 上面已经触发过 updates
+       次 learnFromReplay, 每次都会 finalizeMoeBatch() -> accumulateTrainBatch(),
+       所以训练侧合计必须 > 0, 否则"训练侧/推理侧"这个拆分在 GUI 上是死的。
+    */
+    std::vector<long long> trSplit, infSplit;
+    agent.moeUsageSplit(trSplit, infSplit);
+    long long trSum = 0;
+    long long infSum = 0;
+    for (std::size_t i = 0; i < trSplit.size(); i++) { trSum += trSplit[i]; }
+    for (std::size_t i = 0; i < infSplit.size(); i++) { infSum += infSplit[i]; }
+    const bool splitOk = (trSum > 0) && (infSum > 0);
+    printf("    [b2] MoE 拆分 (界面数据源): 训练侧合计 %lld, 推理侧合计 %lld %s\n",
+           trSum, infSum, splitOk ? "ok" : "**FAIL**");
+    ok = ok && splitOk;
+    ok = ok && moves >= 10;
+    ok = ok && pooled;
+    ok = ok && updates > 0;          /* 批=8: 第 8 次决策起每手一次更新 */
+    ok = ok && lossFinite;
+    ok = ok && signatureOk;
+
+    /* [c] 终局回填 */
+    float rw = 0.0f;
+    bool dn = false;
+    const bool haveDecision = agent.lastDecisionSample(rw, dn);
+    const float targetBefore = agent.ppo.replay.back().valueTarget;
+    const bool notify1 = agent.notifyGameResult(Chess::RESULT_RED_WIN, Stone::COLOR_BLACK);
+    float rw2 = 0.0f;
+    bool dn2 = false;
+    const bool readAfter1 = agent.lastDecisionSample(rw2, dn2);
+    const float targetAfter1 = agent.ppo.replay.back().valueTarget;
+    /* 幂等: 同一局再通知一次, 样本不应再被改 */
+    const bool notify2 = agent.notifyGameResult(Chess::RESULT_RED_WIN, Stone::COLOR_BLACK);
+    float rw3 = 0.0f;
+    bool dn3 = false;
+    agent.lastDecisionSample(rw3, dn3);
+    const float targetAfter2 = agent.ppo.replay.back().valueTarget;
+    const bool backfillOk = haveDecision && notify1 && readAfter1 && dn2
+                            && (targetAfter1 != targetBefore)
+                            && notify2 && dn3 == dn2 && rw3 == rw2
+                            && (targetAfter2 == targetAfter1);
+    printf("    [c] 终局回填 : 有决策样本=%d, 交出去=%d, done=%d, "
+           "目标 %.4f -> %.4f, 幂等=%d %s\n",
+           (int)haveDecision, (int)notify1, (int)dn2,
+           (double)targetBefore, (double)targetAfter1,
+           (int)(notify2 && targetAfter2 == targetAfter1 && dn3 == dn2),
+           backfillOk ? "ok" : "**FAIL**");
+    ok = ok && backfillOk;
+
+    /* 池里没有样本时: 不接 */
+    A fresh(board, 32, 0.99f, 0.005f, 1.414f, 32, 0.1f, /*withGrad=*/true,
+            RL::PPO::Backbone::MlpExperts);
+    fresh.replayBatchSize = 8;
+    const bool emptyNotify = !fresh.notifyGameResult(Chess::RESULT_RED_WIN, Stone::COLOR_BLACK);
+    printf("    [c2] 无决策样本 -> 不接 = %d\n", (int)emptyNotify);
+    ok = ok && emptyNotify;
+
+    printf("  -> %s\n", ok ? "learnFromSearch + 终局回填机制通过"
+                           : "**learnFromSearch / 终局回填 机制 BUG**");
+    return ok;
+}
+
 int main()
 {    /* 这些程序是分钟级的训练基准: 关掉 stdout 缓冲, 这样重定向到文件或用管道
        采集时也能实时看到进度 (默认的块缓冲会在崩溃/被 kill 时把输出全部丢掉)。 */
@@ -2528,6 +2676,7 @@ int main()
     const bool maskedOk = testMaskedTrainHead();
     const bool moeBalanceOk = testPpoMoeLoadBalance();
     const bool valueProbeOk = testValueProbe();
+    const bool learnSearchOk = testLearnFromSearch();
 
     printf("\n========================================\n");
     printf("  PPO+MCTS Agent \xe6\xb5\x8b\xe8\xaf\x95\xe5\xae\x8c\xe6\x88\x90!\n");
@@ -2535,5 +2684,6 @@ int main()
 
     /* 符号约定/目标分布这类"不会自己报错"的问题要能反映到退出码上 */
     return (signOk && targetOk && puctOk && loadOk && noiseOk && replayOk && mirrorOk
-            && sparseOk && reuseOk && maskedOk && moeBalanceOk && valueProbeOk) ? 0 : 1;
+            && sparseOk && reuseOk && maskedOk && moeBalanceOk && valueProbeOk
+            && learnSearchOk) ? 0 : 1;
 }

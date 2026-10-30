@@ -17,6 +17,7 @@
 #include "expert.hpp"          /* 专家类型 / ExpertFactory / scaleExpertInit */
 #include "transformer.hpp"
 #include "seq_transformer.hpp" /* [2026-10] 真正的序列 Transformer 专家 (SeqExperts 骨干) */
+#include "seq_adapter.hpp"     /* [2026-10 第五轮] Transformer -> MoE 的全局摘要适配层 */
 #include "conv_resnet.hpp"     /* [2026-10 第三轮] conv2d+ResNet 专家 (ConvExperts 骨干) */
 
 namespace RL {
@@ -372,7 +373,54 @@ public:
            不需要一个新的 iLayer 子类 (复合层最容易在 backward 链式那一步出错)。
            它与 `ConvDense` 的差别**只有一个变量**: 多了一段注意力 —— 这正是要 A/B 的那件事。
         */
-        ConvThenSeq
+        ConvThenSeq,
+        /*
+           [2026-10 第五轮 用户口径] **序列 Transformer 提特征 -> 全局摘要适配 -> 稀疏 MoE
+           (MLP 专家)**。用户: "整理以上方法实现新的 agent, 实现全新的 Transformer 适配
+           方案, MLP 专家也同样适配优化"。
+
+           链 (actor/critic 各一份):
+             ① `PPOSeqExpert`      : 90 token x 19 维, 输出逐格 19 维特征 (1710);
+             ② `SeqSummaryAdapter` : **本次的新适配方案** —— 逐平面均值/最大值 (38 维) 经
+                                     小投影变成逐平面偏置, 广播回每个格子 (FiLM 式全局
+                                     摘要混入 token 特征, 1710 进 1710 出);
+             ③ `SparseMoE<MlpExpert, 8, 2>` : router 与 MLP 专家都吃到"token 特征 +
+                                     摘要"; 专家宽度 = expertHidden, token 宽度 = seqTokDim;
+             ④ `Tanh` + 输出头 (actor Softmax / critic Linear) 与其它骨干逐字相同。
+
+           为什么可加"少量全局摘要"而不破坏契约: 摘要是 x 的确定函数, 混回 x 的同一块
+           缓冲里 ⇒ 链仍是单进单出 (见 rl/seq_adapter.hpp 顶部)。它花的参数只有
+           19*(2*19) + 19 = 741 个/网, 算力 O(1710) —— 与 9.67 M MAC 的 trunk 相比可忽略。
+
+           ⚠ 与既有骨干的权重**互不通用** (层类型序列指纹 + 参数量都不同, `Net::load`
+             会明确拒绝); 权重前缀必须另起一个。
+           ⚠ 摘要层依赖"状态是平面优先的 19 x 90": dIn 必须是 90 的整数倍, 否则构造期
+             **响亮 abort**。SAC/DQN 的 1263 维编码不满足, 所以本骨干只接 PPO。
+           ⚠ 它**没有** token 级路由 (每格各选专家): 那是另一个架构 (见评估文档);
+             本骨干仍是"每个局面选一次 top-k 专家"。
+           ⚠ `seqTokDim` 与 `expertHidden` 是两个旋钮 (默认都 64): 前者只改 trunk 的
+             token 宽度, 后者只改 MLP 专家隐层 —— 想单独 A/B 时不会再互相拖。
+        */
+        SeqThenMlpExperts,
+        /*
+           [2026-10 第五轮 用户口径] **token 级 MoE**: 用户 "按设计实现新的 agent"
+           (设计文档 `docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
+
+           与上面 SeqThenMlpExperts 的差别**只有 FFN 的路由粒度**:
+             ① token 级骨干 (本枚举): seq trunk 的每个 block 里, 共享 FFN
+                (`ffnUp/ffnDown`) 被换成 **每个 token 各自 top-k 路由**的 E 个小 FFN
+                (`g+bias` 选 k 个, `g` 加权输出);
+             ② 棋盘级骨干 (SeqThenMlpExperts): 整局面的 1710 维向量选**一次** top-k 专家。
+           拿掉共享 FFN 之后, router 天然吃到"token 隐表示 + 少量全局摘要" ——
+           trunk 内部的注意力已经把全局信息混进每个 token, 不再需要额外摘要层。
+
+           默认形态: E=4, K=1, **只在最后一层 block 上开** (最后一层贴近输出头, 影响最直接;
+           同时把算力/参数量控制在"与共享 FFN 同量级"), loss-free 偏置均衡开, 辅助损失 0。
+           这些旋钮都在构造参数里 (见下), 关闭时与 SeqExperts 逐位相同。
+
+           ⚠ 与既有骨干权重**互不通用**, 前缀必须另起 (`weights/ppomcts_tokmoe_agent.dat`)。
+        */
+        SeqTokenMoe
     };
     static const char *backboneName(Backbone b);
     /* 骨干名 (供工具/测试做参数与文件名用; 与界面显示名分开) */
@@ -405,7 +453,37 @@ public:
                     两个参数都**不改变既有骨干的行为** (其它骨干根本不读它们)。
                  */
                  int convBlocks = 0,
-                 bool convCoordPlanes = true);
+                 bool convCoordPlanes = true,
+                 /*
+                    [2026-10 第五轮] **只对 Backbone::SeqThenMlpExperts 生效**的两个旋钮:
+                      seqTokDim   : seq trunk 的 token 宽度 (0 = 用 expertHidden)。它只影响
+                                    trunk 里每个 Linear 的形状, 与 MLP 专家隐层解耦 ——
+                                    "全新的 Transformer 适配方案"的第一步就是把这个量
+                                    从 expertHidden 里拆出来 (以前两者共用一个数, A/B 时
+                                    会一起变)。
+                      seqAdaptive : 是否在 trunk 之后、MoE 之前插入 `SeqSummaryAdapter`
+                                    (token 特征 + 全局摘要)。true = 本骨干的设计形态;
+                                    false = **对照臂** (纯 seq -> MoE), 用于
+                                    "摘要适配到底值不值" 的单变量 A/B。
+                    两个参数都**不改变既有骨干的行为** (其它骨干根本不读它们)。
+                 */
+                 int seqTokDim = 0,
+                 bool seqAdaptive = true,
+                 /*
+                    [2026-10 第五轮] **只对 Backbone::SeqTokenMoe 生效**的四个旋钮:
+                      tokenMoeE        : 每层专家数 (默认 4);
+                      tokenMoeK        : 每 token 选几个 (默认 1; 必须 1<=K<=E);
+                      tokenMoeLastOnly : true = 只替换最后一层 block 的 FFN (默认),
+                                         false = 每一层都替换 (参数/算力 ×blocks);
+                      tokenMoeAuxCoef  : Switch 式辅助负载损失系数 (默认 0 = 只走
+                                         loss-free 偏置这一条路, 见设计文档 §6)。
+                    四个参数都**不改变既有骨干的行为** (其它骨干根本不读它们); E/K 非法时
+                    构造期**响亮 abort**, 不会静默退化成"没有 MoE"。
+                 */
+                 int tokenMoeE = 4,
+                 int tokenMoeK = 1,
+                 bool tokenMoeLastOnly = true,
+                 float tokenMoeAuxCoef = 0.0f);
     virtual ~PPO(){}
 
     /* Forward - returns policy (Softmax) probabilities */
@@ -536,6 +614,20 @@ public:
         */
         std::vector<float> oldProb;
         float valueTarget;
+        /*
+           [2026-10] "这一手是**真实对弈里的决策**样本" (不是 rollout / 自对弈轨迹样本)
+           —— 由 PPOMCTSAgent::learnFromSearchStep 入池时置位。notifyGameResult 只认
+           这一种 (从池尾往前找第一条); 其它字段是"终局回填"重算价值目标时要用到的
+           原始量 (见 ppomcts_agent.cpp 的 notifyGameResult):
+             * rawReward       : 未塑形的即时奖励 r (mover 视角);
+             * phiBeforeScaled : Φ(s_i)·α —— PBRS 边界项 (终局回填时按"最后一步=终局"
+                                 换算, 推导与 exploreAndTrain 的 finalPhiScaled 同一套);
+             * done            : 终局是否已写入 (幂等标记 —— 同一局可能通知多次)。
+        */
+        bool isDecision = false;
+        bool done = false;
+        float rawReward = 0.0f;
+        float phiBeforeScaled = 0.0f;
     };
 
     /* 池容量 (条数)。20000 x 1440 x 4B ≈ 115 MB —— 这是稠密状态存储的代价。
@@ -797,10 +889,26 @@ public:
     void moeBiasSnapshot(std::vector<float> &out) const;
     void resetMoeUsage();
     /*
+       [2026-10 第五轮] token 级 MoE 的只读诊断 (只有 SeqTokenMoe 骨干非空):
+         hasTokenMoe  : 本骨干是否开了 token 级路由;
+         tokenMoeUsage: actor + critic 逐专家相加的 token 累计计数 (长度 = E)。
+    */
+    bool hasTokenMoe() const;
+    void tokenMoeUsage(std::vector<long long> &out) const;
+    /*
        [2026-10] "此刻哪个专家在工作"的**无锁**实时探针 (界面呼吸灯)。
        取的是 **actor (策略网)** 那一层 —— 理由见 ppo.cpp 里的说明。
     */
     const MoERouteProbe *moeRouteProbe() const;
+    /*
+       [2026-10 第五轮] token 级 MoE 的**呼吸灯探针** (只读、无锁; 取 actor 网里最后一个
+       开着 token MoE 的 block)。没有 token MoE 时返回 nullptr。
+       ⚠ 与上面 `moeRouteProbe()` 是**两个不同的探针**: 那个是棋盘级 `SparseMoE` 的
+       (每帧一次 top-k; `w` = 该次 top-k 的门控概率), 这个是 token 级的 (每帧 90 个 token
+       各选一次; `w` = 该专家分到的**负载份额**)。界面上两者画同一排柱子, 但量纲不同 ——
+       见 `token_moe.hpp` 里 `probe` 成员的注释。
+    */
+    const MoERouteProbe *tokenMoeRouteProbe() const;
 
     /* ----------------------------------------------------------------
      *  [2026-10] TB 专家的"结构自检"读数 (只读)
@@ -837,6 +945,22 @@ public:
     */
     int convBlocks = 0;
     bool convCoordPlanes = true;
+    /*
+       [2026-10 第五轮] 只对 Backbone::SeqThenMlpExperts 读的两个构造期量:
+         seqTokDim   : seq trunk 的 token 宽度 (0 = 用 expertHidden; 见构造函数那段);
+         seqAdaptive : 是否插入 SeqSummaryAdapter (true = 设计形态, false = 对照臂)。
+       带默认值, 所以不传的调用方行为逐位不变。
+    */
+    int seqTokDim = 0;
+    bool seqAdaptive = true;
+    /*
+       [2026-10 第五轮] 只对 Backbone::SeqTokenMoe 读的四个构造期量 (见构造函数那段):
+       tokenMoeE/K/LastOnly/AuxCoef。带默认值 ⇒ 不传的调用方行为逐位不变。
+    */
+    int tokenMoeE = 4;
+    int tokenMoeK = 1;
+    bool tokenMoeLastOnly = true;
+    float tokenMoeAuxCoef = 0.0f;
     float gamma;
     float exploringRate;
     /* 负载均衡辅助损失系数, <=0 关闭。与 SACAZAgent 的默认值一致 (0.1) */
@@ -869,6 +993,17 @@ public:
     */
     bool  moeLossFreeBias = false;
     float moeLossFreeBiasRate = 0.01f;
+    /*
+       [2026-10 第五轮] **token 级 MoE 的 loss-free 偏置** (与上面那条是两套独立开关:
+       那一条管棋盘级 SparseMoE, 这一条管 block FFN 里的 token 级路由)。
+       默认 **开** (`TokenMoEFFN` 的构造成员默认值也是开), 理由见 docs/token_moe_design.md
+       §3.3: token 级路由的选择**离散且无梯度**, 只靠辅助损失拉不平 (梯度 ∝ p≈0)。
+       `setTokenMoeLossFreeBias(on, rate)` 转发到 actor + critic 的每个 token MoE 层。
+    */
+    bool  tokenMoeLossFreeBias = true;
+    float tokenMoeLossFreeBiasRate = 0.01f;
+    /* 把 token 级 MoE 的均衡开关写给两个网络里的每一层 (幂等; 只改控制回路, 不动梯度) */
+    void setTokenMoeLossFreeBias(bool on, float rate);
 
     /*
        ================================================================
