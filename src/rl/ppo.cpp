@@ -150,6 +150,8 @@ const char *RL::PPO::backboneName(Backbone b)
         return "序列Transformer提特征+全局摘要适配 -> 稀疏MoE(MLP专家)";
     case Backbone::SeqTokenMoe:
         return "序列Transformer(token级MoE: 每格各自路由专家)";
+    case Backbone::SeqPlain:
+        return "序列Transformer 主干 (单 trunk, 共享 FFN, 无路由)";
     }
     return "?";
 }
@@ -167,6 +169,7 @@ const char *RL::PPO::backboneKey(Backbone b)
     case Backbone::ConvThenSeq:  return "conv-seq";
     case Backbone::SeqThenMlpExperts: return "seq-mlp";
     case Backbone::SeqTokenMoe:       return "tok-moe";
+    case Backbone::SeqPlain:          return "seq-plain";
     }
     return "?";
 }
@@ -204,6 +207,10 @@ bool RL::PPO::parseBackbone(const char *s, Backbone &out)
     /* [2026-10 第五轮] token 级 MoE (每格各自选专家, FFN 被替换; 见 token_moe.hpp) */
     if (v == "tok-moe" || v == "tokmoe" || v == "token-moe" || v == "tokenmoe") {
         out = Backbone::SeqTokenMoe; return true;
+    }
+    /* [2026-10 第五轮 · 下一步实验] 单 trunk + 共享 FFN, 无路由 (对照臂; 见 ppo.h) */
+    if (v == "seq-plain" || v == "seqplain" || v == "seq-plain-ffn" || v == "plain-seq") {
+        out = Backbone::SeqPlain; return true;
     }
     return false;
 }
@@ -307,6 +314,17 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
             }
             seq->tokenMoeSetAuxCoef(tokenMoeAuxCoef);
             L.push_back(seq);
+            return;
+        }
+        if (backbone == Backbone::SeqPlain) {
+            /*
+               [2026-10 第五轮 · 下一步实验] **单 trunk + 共享 FFN, 无路由**。
+               链里只有一层 `PPOSeqExpert` (它本身就是"序列 Transformer + 共享 FFN"),
+               于是它与 `SeqTokenMoe` 构成"每格路由 vs 不路由、算力相同"的单变量对照,
+               与 `SeqExperts` 构成"棋盘级路由 vs 无路由"的对照。没有新数值路径。
+            */
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            L.push_back(std::make_shared<RL::PPOSeqExpert>(stateDim, tok, withGrad));
             return;
         }
         L.push_back(makeMoeLayer(stateDim, withGrad, expertHidden, backbone,
@@ -1471,33 +1489,46 @@ const RL::MoERouteProbe *RL::PPO::tokenMoeRouteProbe() const
  * (attnHeadsRequested / attnHeadsUsed / attnHeadDim / attnElements), 所以这里
  * **不需要**知道 MoE 里装的是哪一种专家: 非 TransformerBlock 骨干返回 -1 / 0,
  * 上层照原样打印即可。骨架用 actor 的第 0 层 (MoE 层)。
+ *
+ * [2026-10 第五轮 · 下一步实验] **没有 MoE 的骨干也要能报**: `SeqPlain`(单 trunk +
+ * 共享 FFN) 与 `SeqThenMlpExperts`(trunk 在 MoE **外面**) 的第一层本身就是"带注意力的
+ * 那一层", 以前这里只看 `moeLayers[0]->firstExpertLayer()` ⇒ 两者都读到 -1, 面板于是
+ * 干脆不打印头数。现在补一条兜底: **没有 MoE 时取链里第一个"自报有注意力"的层**。
+ * 这不会改变任何既有骨干的读数 (有 MoE 时仍走原来的路)。
  */
+static RL::iLayer *backboneAttnLayerOf(const RL::Net &net)
+{
+    std::vector<RL::ISparseMoE*> moes = moeLayersOf(net);
+    if (!moes.empty()) {
+        RL::iLayer *ex = moes[0]->firstExpertLayer();
+        if (ex != nullptr) { return ex; }
+    }
+    RL::Net &self = const_cast<RL::Net&>(net);
+    for (std::size_t i = 0; i < self.size(); i++) {
+        RL::iLayer *l = self[i];
+        if (l != nullptr && l->attnHeadsRequested() > 0) { return l; }
+    }
+    return nullptr;
+}
+
 int RL::PPO::tbHeadsRequested() const
 {
-    std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    if (layers.empty()) { return -1; }
-    iLayer *ex = layers[0]->firstExpertLayer();
+    iLayer *ex = backboneAttnLayerOf(actorP);
     return (ex == nullptr) ? -1 : ex->attnHeadsRequested();
 }
 int RL::PPO::tbHeadsUsed() const
 {
-    std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    if (layers.empty()) { return -1; }
-    iLayer *ex = layers[0]->firstExpertLayer();
+    iLayer *ex = backboneAttnLayerOf(actorP);
     return (ex == nullptr) ? -1 : ex->attnHeadsUsed();
 }
 int RL::PPO::tbHeadDim() const
 {
-    std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    if (layers.empty()) { return -1; }
-    iLayer *ex = layers[0]->firstExpertLayer();
+    iLayer *ex = backboneAttnLayerOf(actorP);
     return (ex == nullptr) ? -1 : ex->attnHeadDim();
 }
 long long RL::PPO::tbAttnElements() const
 {
-    std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    if (layers.empty()) { return 0; }
-    iLayer *ex = layers[0]->firstExpertLayer();
+    iLayer *ex = backboneAttnLayerOf(actorP);
     if (ex == nullptr) { return 0; }
     const long long n = ex->attnElements();
     return (n > 0) ? n : 0;
@@ -1514,9 +1545,8 @@ long long RL::PPO::tbAttnElements() const
 void RL::PPO::tbExpertParamBreakdown(long long &attn, long long &ffn, long long &ln) const
 {
     attn = 0; ffn = 0; ln = 0;
-    std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    if (layers.empty()) { return; }
-    iLayer *ex = layers[0]->firstExpertLayer();
+    /* [2026-10 第五轮 · 下一步实验] 与 tbHeads* 同一条兜底 (无 MoE 的骨干取链里第一层) */
+    iLayer *ex = backboneAttnLayerOf(actorP);
     if (ex == nullptr || ex->attnElements() <= 0) { return; }
     ex->paramBreakdown(attn, ffn, ln);
 }

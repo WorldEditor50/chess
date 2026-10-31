@@ -359,7 +359,8 @@ int main(int argc, char *argv[])
     if (g_cfg.agent == "ppo" || g_cfg.agent == "ppo-mlp" || g_cfg.agent == "ppo-layer"
         || g_cfg.agent == "ppo-seq" || g_cfg.agent == "ppo-conv"
         || g_cfg.agent == "ppo-convd" || g_cfg.agent == "ppo-convseq"
-        || g_cfg.agent == "ppo-seqmlp" || g_cfg.agent == "ppo-tokmoe") {
+        || g_cfg.agent == "ppo-seqmlp" || g_cfg.agent == "ppo-tokmoe"
+        || g_cfg.agent == "ppo-seqplain") {
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         const char *label = "PPO+MCTS (MLP 专家)";
         if (g_cfg.agent == "ppo") {
@@ -415,6 +416,18 @@ int main(int argc, char *argv[])
             */
             bb = RL::PPO::Backbone::SeqTokenMoe;
             label = "PPO+MCTS (seq+token级MoE)";
+        } else if (g_cfg.agent == "ppo-seqplain") {
+            /*
+               [2026-10 第五轮 · 下一步实验] **单 trunk + 共享 FFN, 无任何路由** ——
+               `docs/token_moe_agent_2026_10.md` §6.2 第 3 条欠的那个对照臂。
+               它与 `ppo-tokmoe` 的差别**只有 FFN**: 算力相同 (K=1 时 FFN 的 MAC 相同)、
+               参数不同 (1 份专家 vs E 份)。所以:
+                 * `ppo-seqplain` vs `ppo-tokmoe` ⇒ "每格路由 vs 不路由"的单变量对照;
+                 * `ppo-seqplain` vs `ppo-seq`     ⇒ "棋盘级路由 vs 无路由"的对照。
+               `--seq-tok` 也适用 (trunk token 宽度; 默认 = --expert)。
+            */
+            bb = RL::PPO::Backbone::SeqPlain;
+            label = "PPO+MCTS (单trunk+共享FFN, 无路由)";
         }
         PPOMCTSAgent agent(env, g_cfg.hidden, 0.99f, 0.001f, 1.414f,
                            g_cfg.expert, 0.1f, true, bb,
@@ -466,7 +479,8 @@ int main(int argc, char *argv[])
                     if (!agent.setExpertPosMode(g_cfg.posKey)) {
                         std::fprintf(stderr,
                                      "[--pos=%s] 骨干 %s 不支持位置编码模式 "
-                                     "(只有 --agent=ppo-seq / ppo-seqmlp / ppo-tokmoe 支持)\n",
+                                     "(只有 --agent=ppo-seq / ppo-seqmlp / ppo-tokmoe / "
+                                     "ppo-seqplain 支持)\n",
                                      g_cfg.posKey.c_str(), RL::PPO::backboneName(bb));
                         return 2;
                     }
@@ -475,7 +489,8 @@ int main(int argc, char *argv[])
                     if (!agent.setExpertDropout(g_cfg.dropoutP)) {
                         std::fprintf(stderr,
                                      "[--dropout=%.3f] 骨干 %s 不支持专家 dropout "
-                                     "(只有 --agent=ppo-seq / ppo-seqmlp / ppo-tokmoe 支持)\n",
+                                     "(只有 --agent=ppo-seq / ppo-seqmlp / ppo-tokmoe / "
+                                     "ppo-seqplain 支持)\n",
                                      (double)g_cfg.dropoutP, RL::PPO::backboneName(bb));
                         return 2;
                     }

@@ -127,6 +127,13 @@ struct Cfg {
     std::string bName = "mcts";
     int games = 20;                     /* match: 对局数; train: 每个 agent 的自对弈局数 */
     int sims = 64;                      /* A/B 每步模拟次数 (MCTS 用同一数字) */
+    /*
+       [2026-10 第五轮 · 下一步实验] **双方共用的出招温度** (默认 0 = argmax)。
+       存在的理由: 200 局配对里 69~77% 是和棋 (三次重复/60 手), 分辨力全被吃掉了;
+       temp>0 时双方从访问分布抽样, 对局散开、分胜负比例上升。两边同参数 ⇒ A/B 公平。
+       写进协议行与 CSV, 否则"这批读数带不带温度"只能靠回看命令行。
+    */
+    float temp = 0.0f;
     int maxPlies = 120;                 /* 每局手数上限 (到上限判和) */
     int openingPlies = 4;               /* 随机开局步数 */
     int abDepth = 2;                    /* --b=ab 时的搜索深度 */
@@ -358,14 +365,25 @@ struct Agent {
     std::unique_ptr<MCTS> mcts;
     std::unique_ptr<ABAgent> ab;
     float lastLoss = std::numeric_limits<float>::quiet_NaN();
+    /*
+       [2026-10 第五轮 · 下一步实验] **出招温度** (默认 0 = argmax, 与改动前逐位相同)。
+
+       为什么需要它: 200 局配对里 **69~77% 的局是和棋**(三次重复 / 60 手自然限着),
+       而分辨力全被这些和棋吃掉了 (200 局只给到 ±7 点)。根因是双方都 `temp=0` ——
+       同一份权重在同一局面永远选同一手, 于是"同一开局 → 同一盘和棋"。
+       把温度给到 0.5~1.0 之后, 双方会从访问分布里抽样, 对局散开、分胜负的比例上升
+       (代价是每周期的策略"强度"略降 —— 但 **A/B 两边用同一个温度**, 比较仍然成立)。
+       ⚠ 口径: 这是**评估装置**的旋钮, 不改变任何权重/训练; CSV 与报告里会打印它。
+    */
+    float temp = 0.0f;
 
     bool trainable() const { return kind == Kind::SAC || kind == Kind::PPO; }
 
     Step move(int color, int sims)
     {
         switch (kind) {
-        case Kind::SAC:  return sac->selectMove(color, sims, 0.0f);
-        case Kind::PPO:  return ppo->selectMove(color, sims, 0.0f);
+        case Kind::SAC:  return sac->selectMove(color, sims, temp);
+        case Kind::PPO:  return ppo->selectMove(color, sims, temp);
         case Kind::MCTS: return mcts->findBestMove(color, sims);
         case Kind::AB:   return ab->getBestMove(color);
         default:         return Step();
@@ -711,6 +729,8 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                        const TokenMoeOpts &tokenMoe = TokenMoeOpts())
 {
     ag.kind = kind;
+    /* [2026-10 第五轮 · 下一步实验] 出招温度 (两边同参数; 见 Agent::temp 的注释) */
+    ag.temp = g_cfg.temp;
     switch (kind) {
     case Kind::SAC: {
         sacazx::Variant bb = sacazx::Variant::Mlp;
@@ -756,7 +776,7 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         if (!RL::PPO::parseBackbone(backbonePpo.c_str(), bb)) {
             std::printf("[错误] 未知 PPO 骨干: %s (可选 tb / mlp / layer / seq / conv / "
-                        "conv-dense / conv-seq / seq-mlp / tok-moe)\n",
+                        "conv-dense / conv-seq / seq-mlp / tok-moe / seq-plain)\n",
                         backbonePpo.c_str());
             std::exit(1);
         }
@@ -831,6 +851,17 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
             ag.expertDropoutUsed = ag.ppo->expertDropoutInUse();
             ag.tokenDimUsed = tokDim;
         }
+        if (bb == RL::PPO::Backbone::SeqPlain) {
+            /*
+               [2026-10 第五轮 · 下一步实验] 单 trunk + 共享 FFN 的**对照臂**
+               (与 tok-moe 只差 FFN: 算力相同、参数 1 份 vs E 份)。
+               标签写 pos —— 它的权重同样是"位置编码自描述"的, 两臂 pos 不同比分就没有意义。
+            */
+            ag.label += "/pos=" + ag.ppo->posModeInUse();
+            ag.posKeyUsed = ag.ppo->posModeInUse();
+            ag.expertDropoutUsed = ag.ppo->expertDropoutInUse();
+            ag.tokenDimUsed = tokDim;
+        }
         break;
     }
     case Kind::MCTS:
@@ -879,6 +910,8 @@ static void parseArgs(int argc, char **argv)
         else if (const char *v = val("--b"))      { g_cfg.bName = v; }
         else if (const char *v = val("--games"))  { g_cfg.games = std::atoi(v); }
         else if (const char *v = val("--sims"))   { g_cfg.sims = std::atoi(v); }
+    /* [2026-10 第五轮 · 下一步实验] 出招温度 (双方同参数; 见 G_cfg::temp 的注释) */
+    else if (const char *v = val("--temp"))   { g_cfg.temp = (float)std::atof(v); }
         else if (const char *v = val("--plies"))  { g_cfg.maxPlies = std::atoi(v); }
         else if (const char *v = val("--opening")){ g_cfg.openingPlies = std::atoi(v); }
         else if (const char *v = val("--depth"))  { g_cfg.abDepth = std::atoi(v); }
@@ -951,6 +984,7 @@ static void parseArgs(int argc, char **argv)
 
     if (g_cfg.maxPlies < 2)  { g_cfg.maxPlies = 2; }
     if (g_cfg.sims < 1)      { g_cfg.sims = 1; }
+    if (g_cfg.temp < 0.0f)   { g_cfg.temp = 0.0f; }   /* 负数没有意义; 0 = argmax */
     if (g_cfg.abDepth < 1)   { g_cfg.abDepth = 1; }
     if (g_cfg.games < 1)     { g_cfg.games = 1; }
     if (g_cfg.probeSamples < 1) { g_cfg.probeSamples = 1; }
@@ -1046,6 +1080,12 @@ int main(int argc, char **argv)
         std::printf("协议    : %s=%d 局 | 每步模拟 %d | 每局上限 %d 手 | 随机开局 %d 步 | seed=%u\n",
                     (g_cfg.mode == "match") ? "对局" : "自对弈/agent",
                     g_cfg.games, g_cfg.sims, g_cfg.maxPlies, g_cfg.openingPlies, g_cfg.seed);
+        /* [2026-10 第五轮 · 下一步实验] 温度写进协议行 (否则"带不带温度"只能回看命令行) */
+        if (g_cfg.temp > 0.0f) {
+            std::printf("出招温度: %.3f (**双方同参数**: 从访问分布抽样, 用来打散重复和棋;\n"
+                        "          它与训练/权重无关, 只改评估装置的方差与胜负率)\n",
+                        (double)g_cfg.temp);
+        }
         if (A.paramCount() > 0) {
             std::printf("A 结构  : %s  可训练参数=%lld\n", A.label.c_str(), A.paramCount());
         }
@@ -1202,6 +1242,9 @@ int main(int argc, char **argv)
        docs/mcts_sims_scaling.md §3 的终局评估代理)。
     */
     double aMatDiffAcc = 0.0;
+    /* [2026-10 第五轮 · 下一步实验] 材料差的二阶矩与样本数 (用来给 95% CI) */
+    double aMatDiffSqAcc = 0.0;
+    long long aMatDiffN = 0;
     bool anyBroken = false;
 
     const double tStart = nowMs();
@@ -1238,6 +1281,20 @@ int main(int argc, char **argv)
         aMatDiffAcc += (aColor == Stone::COLOR_RED)
                            ? (g.redMaterial - g.blackMaterial)
                            : (g.blackMaterial - g.redMaterial);
+        /*
+           [2026-10 第五轮 · 下一步实验] 材料差的**方差累计** (为了给出 95% CI)。
+           为什么值得单独给 CI: 200 局配对里 69~77% 是和棋, 胜负率的分辨力顶到 ±7 点;
+           而"终局材料差"是**每局一个连续读数** (单位 = 子力值), 它的均值的标准误通常
+           小得多 —— 于是同一个 200 局实验, 材料差能分辨的效应比胜负率小一个数量级。
+           这是**评估装置**的改进, 不改任何权重/行为 (与 --temp 是两条不同的路)。
+        */
+        {
+            const double d = (aColor == Stone::COLOR_RED)
+                                 ? (g.redMaterial - g.blackMaterial)
+                                 : (g.blackMaterial - g.redMaterial);
+            aMatDiffSqAcc += d * d;
+            aMatDiffN++;
+        }
 
         if (!g_cfg.quiet) {
             const char *verdict = bad ? "BROKEN"
@@ -1272,6 +1329,25 @@ int main(int argc, char **argv)
         std::printf("  搜索节点  : A %lld, B %lld\n", aNodesTotal, bNodesTotal);
         std::printf("  终局材料差: A 平均 %+.1f (A-B, 单位=子力值; 和棋多时它比得分率分辨力高)\n",
                     st.n() > 0 ? aMatDiffAcc / (double)st.n() : 0.0);
+        /*
+           [2026-10 第五轮 · 下一步实验] 材料差的 95% CI (正态近似: 均值 ± 1.96·s/√n)。
+           读法: **区间不含 0** 才说明"A 在材料上净赚/净亏"; 它与胜负率是两条独立的证据,
+           而且通常细得多 (每局一个连续读数 vs 每局一个三值读数)。
+           为什么不做配对差: 配对开局的两局(A 红 / A 黑)天然相关, 用普通 t 区间会**偏保守**
+           (方差被高估) —— 保守方向不会把"没差别"读成"有差别", 对这个用途是安全的。
+        */
+        if (aMatDiffN > 1) {
+            const double mean = aMatDiffAcc / (double)aMatDiffN;
+            const double meanSq = aMatDiffSqAcc / (double)aMatDiffN;
+            const double var = (meanSq - mean * mean) * (double)aMatDiffN / (double)(aMatDiffN - 1);
+            const double se = (var > 0.0) ? std::sqrt(var / (double)aMatDiffN) : 0.0;
+            const double ci = 1.96 * se;
+            std::printf("  材料差 95%% CI: [%+.2f, %+.2f]  (n=%lld, sx=%.2f) -> %s\n",
+                        mean - ci, mean + ci, aMatDiffN, std::sqrt(var > 0.0 ? var : 0.0),
+                        (mean - ci > 0.0) ? "**A 在材料上净赚**"
+                        : (mean + ci < 0.0) ? "**A 在材料上净亏**"
+                                            : "材料上分不出差别");
+        }
         std::printf("  损失上报  : A %d 次, B %d 次 (每次 = 一步优化器更新)\n",
                     aReportedTotal, bReportedTotal);
         std::printf("  总耗时    : %.1f s (%.2f s/局)\n", elapsedSec,

@@ -287,7 +287,7 @@ bool parseArgs(int argc, char **argv)
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
                 "                 [--lossfree-bias=0|1]   无辅助损失偏置均衡 (默认 0 = 关)\n"
                 "                 [--lossfree-bias-rate=F] 它的步长 (默认 0.01; 见 Cfg 的刻度坑)\n"
-                "                 [--backbone=tb|mlp|layer|seq|conv|conv-dense|conv-seq|seq-mlp|tok-moe]\n"
+                "                 [--backbone=tb|mlp|layer|seq|conv|conv-dense|conv-seq|seq-mlp|tok-moe|seq-plain]\n"
                 "                                          专家骨干 (默认 tb = 界面现役;\n"
                 "                                          seq = 真正的序列 Transformer, 见 rl/seq_transformer.hpp;\n"
                 "                                          seq-mlp = seq提特征 + 全局摘要适配 -> MoE(MLP专家);\n"
@@ -361,13 +361,25 @@ int main(int argc, char **argv)
     RL::PPO::Backbone bb = RL::PPO::Backbone::TbExperts;
     if (!RL::PPO::parseBackbone(g_cfg.backbone.c_str(), bb)) {
         std::printf("[错误] 未知 --backbone: %s (可选 tb / mlp / layer / seq / conv / "
-                    "seq-mlp / tok-moe)\n",
+                    "seq-mlp / tok-moe / seq-plain)\n",
                     g_cfg.backbone.c_str());
         return 2;
     }
+    /*
+       [2026-10 第五轮 · 下一步实验] `--seq-tok` 现在对 **seq-mlp 与 seq-plain** 都适用
+       (两者都只有一个 seq trunk; seq-plain 的 token 宽度同样可调 —— 它就是"单 trunk +
+       共享 FFN"那支的宽度旋钮)。`--seq-adapt` 仍然只属于 seq-mlp (那是它的适配层开关)。
+    */
     if (bb != RL::PPO::Backbone::SeqThenMlpExperts
+        && bb != RL::PPO::Backbone::SeqPlain
         && (g_cfg.seqTok != 0 || !g_cfg.seqAdapt)) {
-        std::printf("[错误] --seq-tok/--seq-adapt 只对 --backbone=seq-mlp 生效 (当前 %s)\n",
+        std::printf("[错误] --seq-tok 只对 --backbone=seq-mlp / seq-plain 生效, "
+                    "--seq-adapt 只对 seq-mlp 生效 (当前 %s)\n",
+                    RL::PPO::backboneName(bb));
+        return 2;
+    }
+    if (bb != RL::PPO::Backbone::SeqThenMlpExperts && !g_cfg.seqAdapt) {
+        std::printf("[错误] --seq-adapt 只对 --backbone=seq-mlp 生效 (当前 %s)\n",
                     RL::PPO::backboneName(bb));
         return 2;
     }

@@ -86,6 +86,13 @@ int main()
               "解析 seq-mlp");
         CHECK(RL::PPO::parseBackbone("seqmlp", b) && b == RL::PPO::Backbone::SeqThenMlpExperts,
               "解析 seqmlp (别名)");
+        /* [2026-10 第五轮 · 下一步实验] 单 trunk + 共享 FFN 的对照臂 */
+        CHECK(RL::PPO::parseBackbone("seq-plain", b) && b == RL::PPO::Backbone::SeqPlain,
+              "解析 seq-plain");
+        CHECK(RL::PPO::parseBackbone("seqplain", b) && b == RL::PPO::Backbone::SeqPlain,
+              "解析 seqplain (别名)");
+        CHECK(std::strcmp(RL::PPO::backboneKey(RL::PPO::Backbone::SeqPlain), "seq-plain") == 0,
+              "backboneKey seq-plain");
         /* 负对照: 失败必须**不改** out, 而且返回 false (调用方据此报错退出) */
         b = RL::PPO::Backbone::TbExperts;
         CHECK(!RL::PPO::parseBackbone("nonsense", b) && b == RL::PPO::Backbone::TbExperts,
@@ -190,6 +197,46 @@ int main()
         CHECK(pa == 33280 && pf == 57939 && pl == 512,
               "专家的参数构成: 注意力 33,280 / FFN+嵌入 57,939 / LN 512");
         CHECK(pa + pf + pl == expert, "参数构成之和 == 每专家参数量");
+    }
+
+    /*
+       ================= [3b] 对照骨干: SeqPlain (单 trunk + 共享 FFN, 无路由) ==========
+       2026-10 第五轮 · 下一步实验: 这是 "每格路由 vs 不路由" 的必需对照臂。它必须满足
+       三条**结构事实**, 否则 A/B 的归因会错:
+         [a] 参数量 == **恰好一个** seq 专家 + 两个头 (没有门控、没有 E 倍专家);
+         [b] 与 SeqExperts / SeqTokenMoe 的参数量都不同 ⇒ 权重互不通用 (结构指纹会拒);
+         [c] 它的 1d/2d 位置编码参数量差与 SeqExperts 的同一支一致 (= 90×64 与 19×64 之差),
+             说明它确实是同一份 trunk 实现, 而不是"看起来像"。
+    */
+    {
+        RL::PPO plain(D, H, A, 64, 0.1f, false, RL::PPO::Backbone::SeqPlain);
+        const long long expert = 91731;
+        const long long heads2 = (long long)H * D + H + (long long)A * H + A;
+        std::printf("    actor 参数量 (SeqPlain, 1d) = %lld (1 个专家 + 头 %lld)\n",
+                    plain.actorParamCount(), heads2);
+        CHECK(plain.actorParamCount() == expert + heads2,
+              "SeqPlain 的 actor 参数量 == 1 个序列专家 + 两个头 (无门控/无 E 倍专家)");
+        CHECK(plain.tbHeadsRequested() == RL::PPO::SEQ_HEADS
+                  && plain.tbHeadsUsed() == RL::PPO::SEQ_HEADS,
+              "SeqPlain 的请求头数 == 实用头数 == SEQ_HEADS (同一份 trunk 实现)");
+
+        RL::PPO moe(D, H, A, 64, 0.1f, false, RL::PPO::Backbone::SeqExperts);
+        RL::PPO tok(D, H, A, 64, 0.1f, false, RL::PPO::Backbone::SeqTokenMoe);
+        const long long pc = plain.actorParamCount();
+        std::printf("    三者 actor 参数量: SeqPlain %lld / SeqExperts %lld / tok-moe %lld\n",
+                    pc, moe.actorParamCount(), tok.actorParamCount());
+        CHECK(pc != moe.actorParamCount() && pc != tok.actorParamCount()
+                  && moe.actorParamCount() != tok.actorParamCount(),
+              "三个序列骨干的参数量两两不同 ⇒ 权重互不通用 (结构指纹会拒)");
+
+        /* [c] 位置编码的模式差: 1d -> 2d 少 90×64 - 19×64 = 4,544 参数 (与 seq 骨干同口径) */
+        const long long pc1d = plain.actorParamCount();
+        CHECK(plain.setExpertPosMode("2d"), "SeqPlain 支持位置编码模式 (seq trunk 在链里)");
+        const long long pc2d = plain.actorParamCount();
+        std::printf("    SeqPlain 1d -> 2d: %lld -> %lld (差 %lld, 期望 -%d)\n",
+                    pc1d, pc2d, pc1d - pc2d, (RL::PPO::SEQ_LEN - 19) * 64);
+        CHECK(pc1d - pc2d == (long long)(RL::PPO::SEQ_LEN - 19) * 64,
+              "SeqPlain 的 1d/2d 参数差 == (90-19)*64 (同一份位置嵌入实现)");
     }
 
     /* ================= [4] 裁剪口径的真实语义 ================= */

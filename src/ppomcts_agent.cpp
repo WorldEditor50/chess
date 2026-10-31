@@ -212,6 +212,9 @@ std::string PPOMCTSAgent::getName() const
     if (backbone == Backbone::SeqTokenMoe) {
         return "PPO+MCTS (AlphaZero, 序列Transformer+token级MoE)";
     }
+    if (backbone == Backbone::SeqPlain) {
+        return "PPO+MCTS (AlphaZero, 序列Transformer主干/无路由)";
+    }
     return "PPO+MCTS (AlphaZero)";
 }
 
@@ -1095,6 +1098,13 @@ std::string PPOMCTSAgent::selfCheckReport() const
         std::snprintf(buf, sizeof(buf),
                       "骨干: %s | token 级专家 E=%d top-%d (每格各自路由) | 隐层 %d\n",
                       backboneName(backbone), tokenMoeE, tokenMoeK, expertHidden);
+    } else if (backbone == Backbone::SeqPlain) {
+        /* [2026-10 第五轮 · 下一步实验] 单 trunk + 共享 FFN: **没有**专家/门控,
+           `moeExpertCount()` 恒为 0 —— 打成"专家 0 个"会被读成故障, 所以单列一行。 */
+        std::snprintf(buf, sizeof(buf),
+                      "骨干: %s | **无专家/无门控** (1 份 seq trunk, 共享 FFN) | token 宽 %d\n",
+                      backboneName(backbone),
+                      (seqTokDim > 0) ? seqTokDim : expertHidden);
     } else {
         std::snprintf(buf, sizeof(buf), "骨干: %s | 专家 %d 个, topK=%d | 隐层 %d\n",
                       backboneName(backbone), moeExpertCount(), moeTopK(), expertHidden);
@@ -1243,6 +1253,32 @@ std::string PPOMCTSAgent::selfCheckReport() const
             cellHeatmapReport(out);
             out += "    ⚠ 权重与 tb/mlp/seq/conv/seqmlp 全都不通用 (层类型指纹 + 参数量): "
                    "前缀另起 weights/ppomcts_tokmoe_agent.dat\n";
+        }
+        break;
+    case Backbone::SeqPlain:
+        /*
+           [2026-10 第五轮 · 下一步实验] **单 trunk + 共享 FFN, 无任何路由**。
+           它的读数必须写清"它是一个对照臂" —— 面板上它和 SeqTokenMoe 的差别只有
+           "FFN 是共享的那一个还是 E 个专家", 参数/算力/口径全在下面两行:
+             * 算力 ≈ token MoE 那一支 (K=1 时 FFN 的 MAC 相同);
+             * 参数 = 1 份 seq 专家 (tok-moe 是 E 份) ⇒ 它买的是"容量"而不是"算力"。
+           这一句是它存在的全部意义: 没有它, "每格路由值不值"这个问题的对照臂是缺的
+           (docs/token_moe_agent_2026_10.md §6.2 第 3 条)。
+        */
+        {
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            std::snprintf(buf, sizeof(buf),
+                          "  对照骨干 (未接界面): 单 trunk 序列Transformer "
+                          "(token 宽 %d, %d 头, %d 层) + **共享 FFN, 无任何路由**\n",
+                          tok, RL::PPO::SEQ_HEADS, RL::PPO::SEQ_BLOCKS);
+            out += buf;
+            std::snprintf(buf, sizeof(buf),
+                          "    与 token 级 MoE 那一支**只差 FFN**: 算力相同 (K=1 时 FFN 的 MAC "
+                          "相同), 参数 = 1 份专家 (tok-moe = %d 份) | 位置编码: %s\n",
+                          tokenMoeE, posModeInUse().c_str());
+            out += buf;
+            out += "    ⚠ 它是**对照臂**: 用来回答\"每格路由 vs 不路由\"(与 tok-moe 比)\n"
+                   "       和\"棋盘级路由 vs 无路由\"(与 seq 比)。权重与 seq / tok-moe 都不通用\n";
         }
         break;
     }

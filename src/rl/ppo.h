@@ -420,7 +420,30 @@ public:
 
            ⚠ 与既有骨干权重**互不通用**, 前缀必须另起 (`weights/ppomcts_tokmoe_agent.dat`)。
         */
-        SeqTokenMoe
+        SeqTokenMoe,
+        /*
+           ================================================================
+           [2026-10 第五轮 · 下一步实验] **单 trunk + 共享 FFN, 无任何路由**
+
+           为什么需要它 (这是 token MoE 那条线一直缺的**对照臂**):
+             现有的每个对照都换掉了不止一个变量 ——
+               * `SeqExperts`  = 4 个完整 seq trunk 的**棋盘级** MoE (参数 ×4,
+                                 每个局面只选 1 个 ⇒ 有效参数 ≈ 1 个);
+               * `SeqTokenMoe` = 1 个 trunk, 但最后一层的 FFN 被换成 E 个专家
+                                 (算力 ≈ 1 个 FFN, **参数 ×E**);
+               * `SeqPlain`(本枚举) = 1 个 trunk, FFN **就是那一个共享的**
+                                 (算力 ≈ 1 个 FFN, 参数 ×1)。
+           于是 `SeqPlain` vs `SeqTokenMoe` 才是**"每格路由 vs 不路由"的单变量对照**
+           (算力相同、参数不同 —— 路由买到的是容量), 而 `SeqPlain` vs `SeqExperts`
+           是"有没有棋盘级路由"的对照。docs/token_moe_agent_2026_10.md §6.2 第 3 条
+           一直欠的就是这一支。
+
+           实现上它极薄: 链里只放**一层** `PPOSeqExpert` —— 它本身就是"序列 Transformer
+           + 共享 FFN", 与 `ConvDense` 把 `ConvResNetExpert` 直接当一层是同一种做法。
+           骨架/参数/读写/优化器全部复用既有实现, 所以它**没有**新的数值路径。
+           ⚠ 与其它序列骨干**权重互不通用** (参数量/层类型指纹不同, `Net::load` 会拒)。
+        */
+        SeqPlain
     };
     static const char *backboneName(Backbone b);
     /* 骨干名 (供工具/测试做参数与文件名用; 与界面显示名分开) */
