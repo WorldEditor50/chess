@@ -349,7 +349,25 @@ public:
            写序全都不同, 交叉载入会被 `Net::load` 明确拒绝。
            **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
         */
-        AGENT_PPOMCTS_TOKMOE
+        AGENT_PPOMCTS_TOKMOE,
+        /*
+           ================================================================
+           [2026-10 第五轮 · 下一步实验] **PPO+MCTS 的第八种骨干 / 无路由对照臂**:
+           序列 Transformer(**单 trunk**) + **共享 FFN** —— 没有任何棋盘级、
+           也没有任何每格路由 (`Backbone::SeqPlain`, 见 rl/ppo.h)。
+           ================================================================
+           它进界面的理由**不是"更可能赢"**, 而是**它是其余序列骨干的唯一干净对照**:
+           用户看下拉框时, 需要能把"路由"与"不路由"在同一套搜索/训练/评估下对打 ——
+           这正是 `docs/token_moe_agent_2026_10.md` §6.5 做的事(读数: 与 tok-moe 的留出
+           CE 只差 0.031 nats、200 局头对头 52.8%、材料差 CI 跨 0 ⇒ 路由没换来棋力,
+           却要多付 4 倍 FFN 参数)。
+           代价: 每模拟与 seq 同档 (~2.1 ms, 实测 415 ms/步 @200 sims), 所以模拟预算
+           用 `PPO_SIMS = 1600` (与 seq / seqmlp 对齐)。
+           权重前缀独立 (`weights/ppomcts_seqplain_agent.dat`): 参数量与其它序列骨干都
+           不同(727,735 vs 802,491 vs 1,009,772), 交叉载入会被 `Net::load` 明确拒绝。
+           **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_SEQPLAIN
     };
 
 public:
@@ -1198,6 +1216,11 @@ private:
        序列 Transformer 的 FFN 换成 token 级 MoE。同一个类, 不同骨干。
     */
     static PPOMCTSAgent *m_sfPPOMCTSTokMoe;
+    /*
+       [2026-10 第五轮 · 下一步实验] PPO+MCTS 的**第八种骨干** (AGENT_PPOMCTS_SEQPLAIN):
+       单 trunk + 共享 FFN、无任何路由的**对照臂**。同一个类, 不同骨干。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSSeqPlain;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
     static DQNMCTSAgent *m_sfDQNMCTS;
@@ -1674,7 +1697,9 @@ public:
                /* [2026-10 第五轮] 新骨干的 critic 同样是标量 V(s) (同一个类) */
                || type == AGENT_PPOMCTS_SEQMLP
                /* [2026-10 第五轮] token 级 MoE 的 critic 同样是标量 V(s) (同一个类) */
-               || type == AGENT_PPOMCTS_TOKMOE;
+               || type == AGENT_PPOMCTS_TOKMOE
+               /* [2026-10 第五轮 · 下一步实验] 无路由对照臂的 critic 同样是标量 V(s) */
+               || type == AGENT_PPOMCTS_SEQPLAIN;
     }
     /*
      * 这一对选手**能不能**开"对局中克隆": 只要**至少一侧**是能做 BC 的学生就行 ——

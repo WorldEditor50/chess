@@ -563,9 +563,12 @@ BC6k 全部落在 48.8~50.5%，三个 Wilson 区间彼此重叠、都跨 50% ⇒
 
 §6.2 第 3 条一直欠一个"单 trunk + 共享 FFN"的对照臂：以前每个对照都换了不止一个变量
 （`seq` = 4 个 trunk 的棋盘级 MoE、`tok-moe` = 1 个 trunk 但 FFN 换成 E 个专家）。
-这一轮补上 **`Backbone::SeqPlain`**（短名 `seq-plain`，训练入口
-`train_bc --agent=ppo-seqplain` / `train_ppo --backbone=seq-plain` /
-`bench_agent_arena --backbone-ppo-a=seq-plain`）：
+这一轮补上 **`Backbone::SeqPlain`**（短名 `seq-plain`），并且 [2026-10 第五轮 · 集成]
+**已接进 chess 程序**：界面 agent `AGENT_PPOMCTS_SEQPLAIN`（下拉框"PPO+MCTS (seq主干/无路由)"）、
+权重前缀 `weights/ppomcts_seqplain_agent.dat_actor/_critic`、临时前缀
+`weights/_temp_train_ppomcts_seqplain`、模拟预算 `PPO_SIMS = 1600`；
+训练入口 `train_bc --agent=ppo-seqplain` / `train_ppo --backbone=seq-plain` /
+`bench_agent_arena --backbone-ppo-a=seq-plain`。
 
 | 骨干 | trunk | FFN | 每局面路由次数 | FFN 参数 | FFN 算力 (K=1) |
 | --- | --- | --- | --- | --- | --- |

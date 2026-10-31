@@ -403,6 +403,15 @@ int main(int argc, char *argv[])
             { ChessBoard::AGENT_PPOMCTS_SEQMLP,
               "PPO+MCTS (seq提特征+摘要适配+MLP专家)", true },
             /*
+               [2026-10 第五轮 · 下一步实验] PPO+MCTS 的**第六个骨干 / 无路由对照臂**
+               (AGENT_PPOMCTS_SEQPLAIN: 单 trunk + 共享 FFN)。理由与上面几支逐字相同 ——
+               它是**新增的界面 agent 类型**, 必须覆盖"下拉框里选得到 + 显示名对得上 +
+               对弈时真的上报训练损失"; 漏掉这一行会**静默跳过它**。
+               代价与 seq 那一支同档 (~2.1 ms/模拟), 10 手一局在预算内。
+            */
+            { ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+              "PPO+MCTS (seq主干/无路由)", true },
+            /*
                [2026-09 dev-dqnmcts-moetb] DQN+MCTS 的 **MoE+TB 专家骨干**那一支
                (独立类 DQNMCTSMOETbAgent)。它与上面 DQN+MCTS 那一支**不是同一个类**,
                而这里钉的是接口层面两件事: 下拉框里选得到它 (名字就是 agentDisplayName
@@ -1932,7 +1941,10 @@ int main(int argc, char *argv[])
             */
             ChessBoard::AGENT_PPOMCTS_CONV,
             /* [2026-10 第五轮] 新骨干 (seq 提特征 + 摘要适配 + MLP 专家): 走同一套轻量接口 */
-            ChessBoard::AGENT_PPOMCTS_SEQMLP
+            ChessBoard::AGENT_PPOMCTS_SEQMLP,
+            /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一套轻量接口
+               (没有实例时自检返回空串 —— 不引入建网开销) */
+            ChessBoard::AGENT_PPOMCTS_SEQPLAIN
         };
         int reported = 0;
         for (ChessBoard::AgentType t : all) {
@@ -1995,6 +2007,22 @@ int main(int argc, char *argv[])
             CHECK(curW.find("sacaz_old_agent") == std::string::npos,
                   "当前 SAC 的权重文件名**不**带这个前缀 (没有共用)");
             CHECK(oldW != curW, "两支列出的文件名清单不同 (不会互相覆盖)");
+        }
+        /*
+           [2026-10 第五轮 · 下一步实验] 新界面 agent **无路由对照臂** 的权重命名:
+           它的前缀必须与 seq / seqmlp / tok-moe 都不同 —— 四支序列骨干的参数量两两不同,
+           共用前缀会让"载入旧权重"变成一次看起来像文件损坏的失败。
+           这条同时钉住 `weightFilesOf` 的规则 (它决定启动扫描会不会去找这两个文件 ——
+           "界面上能选、退出后权重从来没写过"那一类事故就是从这里的规则漂移开始的)。
+        */
+        {
+            const std::string w = board.getAgentWeightStatus(ChessBoard::AGENT_PPOMCTS_SEQPLAIN);
+            std::printf("    无路由对照臂 权重状态:\n%s", w.c_str());
+            CHECK(w.find("ppomcts_seqplain_agent.dat") != std::string::npos,
+                  "无路由对照臂的权重文件名带 ppomcts_seqplain_agent.dat 前缀");
+            CHECK(w.find("ppomcts_seq_agent.dat") == std::string::npos
+                      && w.find("ppomcts_tokmoe_agent.dat") == std::string::npos,
+                  "...而且**不**与 seq / tok-moe 的那两个前缀混用");
         }
         /* 这两个是"现场造实例"那条路径: 它们**一定**能报 */
         CHECK(!board.getAgentSelfCheck(ChessBoard::AGENT_ALPHABETA).empty(),
@@ -2739,7 +2767,10 @@ int main(int argc, char *argv[])
                                              CB::AGENT_PPOMCTS, CB::AGENT_PPOMCTS_MLP,
                                              CB::AGENT_PPOMCTS_CONV,
                                              /* [2026-10 第五轮] 新骨干同样存"真实决策样本" */
-                                             CB::AGENT_PPOMCTS_SEQMLP };
+                                             /* [2026-10 第五轮] 新骨干同样存"真实决策样本" */
+                                             CB::AGENT_PPOMCTS_SEQMLP,
+                                             /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类 */
+                                             CB::AGENT_PPOMCTS_SEQPLAIN };
         const CB::AgentType rollout[] = { CB::AGENT_DQN, CB::AGENT_DQNMCTS,
                                           CB::AGENT_DQNAB, CB::AGENT_EVAB,
                                           CB::AGENT_SACAZ_OLD, CB::AGENT_SACAZ_OLD_MOE };

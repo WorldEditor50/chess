@@ -149,6 +149,16 @@ const AgentChoice kAgents[] = {
        weights/ppomcts_tokmoe_agent.dat_actor / _critic (权重里带 #TOKMOE 标记)。
     */
     { "PPO+MCTS (seq+token级MoE)",   ChessBoard::AGENT_PPOMCTS_TOKMOE },
+    /*
+       [2026-10 第五轮 · 下一步实验] PPO+MCTS 的**第六个骨干 / 无路由对照臂** ——
+       单 trunk 序列 Transformer + **共享 FFN** (没有棋盘级、也没有每格路由)。
+       它进下拉框不是为了"更强", 而是让"路由 vs 不路由"能在**同一套搜索/训练/评估**下
+       对打 (读数见 docs/token_moe_agent_2026_10.md §6.5: 与 tok-moe 的留出 CE 只差
+       0.031 nats、200 局头对头 52.8%、材料差 CI 跨 0 ⇒ 路由没换来棋力, 却要多付 4 倍
+       FFN 参数)。权重前缀独立: weights/ppomcts_seqplain_agent.dat_actor / _critic。
+       代价与 seq 同档 (~2.1 ms/模拟), 所以模拟预算同为 PPO_SIMS = 1600。
+    */
+    { "PPO+MCTS (seq主干/无路由)", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
     { "DQN+MCTS (AlphaZero)",        ChessBoard::AGENT_DQNMCTS },
     /*
        [2026-09 dev-dqnmcts-moetb] **同一个算法, 另一个骨干** —— 与上面那一项成对排列
@@ -279,6 +289,8 @@ bool agentIsTrainable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_SEQMLP:
     /* [2026-10 第五轮] token 级 MoE: 两个文件 (actor + critic) */
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
+    /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 两个文件 (actor + critic) */
+    case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
         return true;
     default:
         return false;
@@ -2382,6 +2394,9 @@ void MainWindow::selfCheckWorkerLoop()
             /* [2026-10 第五轮] token 级 MoE 也要有它一格: E/K、换了哪几层 block 的 FFN、
                每专家累计 token 计数 (真实路由分布) 只在这里看得见 */
             ChessBoard::AGENT_PPOMCTS_TOKMOE,
+            /* [2026-10 第五轮 · 下一步实验] 无路由对照臂也要有它一格: "骨干里没有专家/
+               没有门控"这句只有在这里能看见 (面板别处会把它读成"专家 0 个 = 故障") */
+            ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
             /* [2026-10] SAC 59e5233 还原版两支同样删除 (同上: 不再预加载, 列出来只是噪声)。
                两个类与它们的自检文本都还在, `test_sacaz` [14] 节仍在断言。 */
             /* [2026-09 dev-dqnmcts-moetb] DQN+MCTS (稀疏MoE+TB专家): 独立类, 自检面板
