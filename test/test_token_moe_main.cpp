@@ -731,6 +731,217 @@ static void part7()
 }
 
 /* ============================================================
+ *  [9] 批量 GEMM 内核 == 逐 token axpy (换内核没换语义)
+ * ============================================================
+ *  2026-10 第五轮把"专家外层 / token 内层"的 axpy 换成了"按专家 gather + 批量 GEMM"。
+ *  两者的**求和顺序不同**, 所以这一步必须用读数证明等价, 而不是靠读代码:
+ *    [a] 大配置 (每个专家 m >= 一个向量宽) 真的走的是 GEMM —— 用 gemmFwdCount 断言,
+ *        否则"测了半天其实在测兜底"这种假通过是查不出来的;
+ *    [b] 同一份权重、同一批输入: 两条路的前向输出相对差 <= 1e-5;
+ *    [c] 反向: dH 与全部参数梯度 (Wg/bg/W1/b1/W2/b2, 两个专家) 相对差 <= 1e-5;
+ *    [d] **批量 GEMM 路径的解析梯度 == 中心差分** —— 前面 [2] 的小配置 (m=4) 走的是
+ *        兜底, 所以 [2] 的 FD 从来没有覆盖过 GEMM 那条路。
+ * ============================================================ */
+static void part9()
+{
+    std::printf("\n[9] 批量 GEMM vs 逐 token axpy (同权重、同输入、同一进程)\n");
+    const int BD = 32, BDFF = 96, BT = 64;   /* 64 token / 2 专家 ⇒ 每专家约 32 行 */
+
+    TokenMoEFFN gem(BD, BDFF, BT, 2, 1, true);
+    /* 门控放大: 让 top-k 远离边界 (FD 时不能因为 eps 扰动就换专家) */
+    for (std::size_t i = 0; i < gem.Wg.size(); i++) { gem.Wg[i] *= 4.0f; }
+    TokenMoEFFN scal(BD, BDFF, BT, 2, 1, true);
+    gem.copyTo(&scal);
+    scal.batchKernel = false;                 /* 同一份权重, 另一条内核 */
+
+    const std::vector<float> h = randVec((std::size_t)BT * BD, 19u, 0.7f);
+    const std::vector<float> e = randVec((std::size_t)BT * BD, 23u, 0.2f);
+    std::vector<float> Fg((std::size_t)BT * BD, 0.0f);
+    std::vector<float> Fs((std::size_t)BT * BD, 0.0f);
+
+    /* [a] 覆盖面: 大配置下每个有 token 的专家都必须走 GEMM */
+    gem.gemmFwdCount = 0; gem.scalarFwdCount = 0;
+    scal.gemmFwdCount = 0; scal.scalarFwdCount = 0;
+    gem.forward(h, Fg, true);
+    scal.forward(h, Fs, true);
+    std::printf("    [a] 前向分支: GEMM 配置 gemm=%lld scalar=%lld | axpy 配置 gemm=%lld scalar=%lld\n",
+                gem.gemmFwdCount, gem.scalarFwdCount, scal.gemmFwdCount, scal.scalarFwdCount);
+    CHECK(gem.gemmFwdCount == 2 && gem.scalarFwdCount == 0,
+          "大配置 (每专家 32 行) 走的是批量 GEMM, 不是兜底");
+    CHECK(scal.gemmFwdCount == 0 && scal.scalarFwdCount == 2,
+          "batchKernel=false 时全部退回 axpy (A/B 开关是活的)");
+    CHECK(gem.sel == scal.sel, "两条内核选出同一批专家 (路由只由门控决定)");
+
+    /* [b] 前向逐元素相对差 */
+    double worstF = 0.0, maxAbs = 0.0;
+    for (std::size_t i = 0; i < Fg.size(); i++) {
+        const double a = Fg[i], b = Fs[i];
+        maxAbs = std::fmax(maxAbs, std::fabs(a));
+        worstF = std::fmax(worstF, std::fabs(a - b) / std::fmax(1.0, std::fabs(b)));
+    }
+    std::printf("    [b] 前向: max_rel=%.2e (|F|max=%.3e)\n", worstF, maxAbs);
+    CHECK(maxAbs > 0.0, "前向输出非零 (比的是一个真实函数)");
+    CHECK(worstF < 1e-5, "批量 GEMM 与 axpy 的前向相对差 <= 1e-5");
+
+    /* [c] 反向: dH + 全部参数梯度 */
+    std::vector<float> dHg((std::size_t)BT * BD, 0.0f);
+    std::vector<float> dHs((std::size_t)BT * BD, 0.0f);
+    gem.SGDClear(); scal.SGDClear();
+    gem.forward(h, Fg, true);  gem.backward(h, e, dHg);
+    scal.forward(h, Fs, true); scal.backward(h, e, dHs);
+
+    double worstB = 0.0, maxB = 0.0;
+    auto cmpVec = [&](const float *a, const float *b, std::size_t n) {
+        for (std::size_t i = 0; i < n; i++) {
+            const double x = a[i], y = b[i];
+            maxB = std::fmax(maxB, std::fabs(x));
+            worstB = std::fmax(worstB, std::fabs(x - y) / std::fmax(1.0, std::fabs(y)));
+        }
+    };
+    cmpVec(dHg.data(), dHs.data(), dHg.size());
+    cmpVec(gem.gWg.data(), scal.gWg.data(), gem.gWg.size());
+    cmpVec(gem.gbg.data(), scal.gbg.data(), gem.gbg.size());
+    for (int i = 0; i < 2; i++) {
+        cmpVec(gem.gW1[(std::size_t)i].data(), scal.gW1[(std::size_t)i].data(), gem.gW1[(std::size_t)i].size());
+        cmpVec(gem.gb1[(std::size_t)i].data(), scal.gb1[(std::size_t)i].data(), gem.gb1[(std::size_t)i].size());
+        cmpVec(gem.gW2[(std::size_t)i].data(), scal.gW2[(std::size_t)i].data(), gem.gW2[(std::size_t)i].size());
+        cmpVec(gem.gb2[(std::size_t)i].data(), scal.gb2[(std::size_t)i].data(), gem.gb2[(std::size_t)i].size());
+    }
+    std::printf("    [c] 反向: max_rel=%.2e (|g|max=%.3e)\n", worstB, maxB);
+    CHECK(maxB > 0.0, "反向梯度非零 (比的是一个真实梯度)");
+    CHECK(worstB < 1e-5, "批量 GEMM 与 axpy 的反向 (dH + 全部参数梯度) 相对差 <= 1e-5");
+
+    /* [d] 批量 GEMM 路径的解析梯度 vs 中心差分 (小批量抽样: 每次扰动要重跑前向) */
+    {
+        const float eps = 1e-2f;
+        const std::vector<int> sel0 = gem.sel;
+        std::vector<float> F((std::size_t)BT * BD, 0.0f);
+        auto fdOn = [&](Tensor &w, Tensor &gw, const char *tag, int stride, int count) -> double {
+            double worst = 0.0;
+            int n = 0;
+            for (std::size_t i = 0; i < w.size() && n < count; i += (std::size_t)stride, n++) {
+                const float save = w[i];
+                w[i] = save + eps;
+                gem.invalidateCaches();
+                gem.forward(h, F, true);
+                const bool sp = (gem.sel == sel0);
+                const double lp = dotVec(F, e);
+                w[i] = save - eps;
+                gem.invalidateCaches();
+                gem.forward(h, F, true);
+                const bool sm = (gem.sel == sel0);
+                const double lm = dotVec(F, e);
+                w[i] = save;
+                if (!sp || !sm) { continue; }
+                const double num = (lp - lm) / (2.0 * (double)eps);
+                const double ana = (double)gw[i];
+                const double denom = std::fmax(1.0, std::fmax(std::fabs(num), std::fabs(ana)));
+                worst = std::fmax(worst, std::fabs(num - ana) / denom);
+            }
+            gem.invalidateCaches();
+            gem.forward(h, F, true);
+            std::printf("    [d] %-14s 中心差分 max_rel=%.2e\n", tag, worst);
+            return worst;
+        };
+        gem.SGDClear();
+        std::fill(dHg.begin(), dHg.end(), 0.0f);
+        gem.forward(h, F, true);
+        gem.backward(h, e, dHg);
+        const double fdW1 = fdOn(gem.W1[0], gem.gW1[0], "expert0 W1", 97, 24);
+        const double fdW2 = fdOn(gem.W2[1], gem.gW2[1], "expert1 W2", 97, 24);
+        const double fdWg = fdOn(gem.Wg, gem.gWg, "Wg (门控)", 13, 24);
+        CHECK(fdW1 < 5e-2 && fdW2 < 5e-2 && fdWg < 5e-2,
+              "批量 GEMM 路径的解析梯度 == 中心差分 (专家 W1/W2 + 门控)");
+    }
+}
+
+/* ============================================================
+ *  [10] 诊断: 每格 × 每专家 计数 / 路由纯度 / 主导专家
+ * ============================================================
+ *  这三条读数是"专家到底学到了什么分工"的唯一依据 (设计文档 §6.10)。它们不进参数/
+ *  梯度/权重, 所以必须在**结构层面**钉死它们的口径, 否则"面板上看着有数字"就等于没问题:
+ *    [a] 长度 == T*E (格子数 × 专家数), 是行主序 t*E+i;
+ *    [b] 一次前向让合计 +T*K (K 个槽位每个专家各记一票);
+ *    [c] 路由被钉死时纯度 == 1、主导专家就是那个被钉死的;
+ *    [d] 随机路由时纯度**不低于** 1/E 的基线 (数学下界: 每格最大值 >= 均值), 且 <= 1;
+ *    [e] `resetCellUsage` 之后回到"还没有前向"(-1), 面板据此说"不适用", 而不是报 0。
+ * ============================================================ */
+static void part10()
+{
+    std::printf("\n[10] 诊断: 每格 x 每专家 计数 / 路由纯度\n");
+    const int E = 4, K = 1;
+    const int frames = 3;
+    TokenMoEFFN m(SD, SDFF, ST, E, K, true);
+    const std::vector<float> h = randVec((std::size_t)ST * SD, 29u, 0.5f);
+    std::vector<float> F((std::size_t)ST * SD, 0.0f);
+
+    m.resetCellUsage();
+    CHECK(m.routePurity() < 0.0f, "复位之后纯度 = -1 (还没有前向)");
+
+    /* 钉死路由: 0 号专家的偏置 +50, 其它 -50 ⇒ 与输入无关的强 argmax */
+    m.Wg.zero();
+    m.bg[0] = 50.0f;
+    for (int i = 1; i < E; i++) { m.bg[(std::size_t)i] = -50.0f; }
+    m.invalidateCaches();
+    for (int r = 0; r < frames; r++) { m.forward(h, F, true); }
+
+    std::vector<long long> cells;
+    m.cellUsageSnapshot(cells);
+    CHECK(cells.size() == (std::size_t)ST * E, "cellUsage 长度 == T*E (行主序 t*E+i)");
+    long long sum = 0;
+    for (std::size_t i = 0; i < cells.size(); i++) { sum += cells[i]; }
+    std::printf("    [b] 计数合计 %lld (期望 T*K*帧数 = %d), 纯度 %.3f\n",
+                sum, ST * K * frames, m.routePurity());
+    CHECK(sum == (long long)ST * K * frames, "一次前向让合计 +T*K");
+    CHECK(std::fabs(m.routePurity() - 1.0f) < 1e-6f, "钉死路由时纯度 == 1");
+    {
+        float share = 0.0f;
+        const int dom = m.dominantExpertAt(ST - 1, share);
+        CHECK(dom == 0, "dominantExpertAt 读回被钉死的专家 0");
+        CHECK(std::fabs(share - 1.0f) < 1e-6f, "主导份额 == 1");
+        CHECK(m.dominantExpertAt(-1, share) < 0 && m.dominantExpertAt(ST, share) < 0,
+              "越界的格子下标返回 -1 (不越界读)");
+    }
+
+    /* 随机路由: 纯度必须落在 [1/E, 1] 里 (每格最大值 >= 均值 => 下界是数学性质) */
+    m.resetCellUsage();
+    for (int i = 0; i < E; i++) {
+        for (int d = 0; d < SD; d++) {
+            /* 每个专家一条不同的正弦"模板" ⇒ 不同 token 会偏好不同专家 (不是全同一家) */
+            m.Wg[(std::size_t)i * SD + (std::size_t)d] =
+                std::sin(0.7f * (float)((i + 1) * (d + 3)));
+        }
+    }
+    for (int i = 0; i < E; i++) { m.bg[(std::size_t)i] = 0.0f; }
+    m.invalidateCaches();
+    /*
+       每帧换一个**轻微不同的输入**: 同一个 h 反复前向会让路由完全确定 (每格份额恒为 1),
+       纯度必然 = 1, 那样的读数测不到"波动"。这里加一个确定性的小扰动, 让同一格在不同帧
+       可能选中不同专家 —— 这才是真实推理/训练时的情形 (局面在变)。
+    */
+    std::vector<float> hc = h;
+    for (int r = 0; r < frames * 4; r++) {
+        for (std::size_t j = 0; j < hc.size(); j++) {
+            hc[j] = h[j] + 0.05f * (float)((int)((r * 7 + (int)j * 3) % 5) - 2);
+        }
+        m.forward(hc, F, true);
+    }
+    const float purity = m.routePurity();
+    const float baseline = 1.0f / (float)E;
+    std::printf("    [d] 随机路由: 纯度 %.3f (随机基线 %.3f, 数学下界) | 逐格主导专家:", purity, baseline);
+    for (int t = 0; t < ST; t++) {
+        float sh = 0.0f;
+        std::printf(" %d", m.dominantExpertAt(t, sh));
+    }
+    std::printf("\n");
+    CHECK(purity >= baseline - 1e-6f, "纯度不低于随机基线 1/E (每格最大值 >= 均值)");
+    CHECK(purity <= 1.0f + 1e-6f, "纯度不超过 1");
+
+    m.resetCellUsage();
+    CHECK(m.routePurity() < 0.0f, "再次复位后又回到 -1");
+}
+
+/* ============================================================
  *  [8] 代价基准 (`--bench`): 同一份 seq trunk, 开/关 token MoE 的每局面耗时
  * ============================================================
  *  为什么把基准放进测试: 这个骨干唯一真正的"性能账"就是 (开 − 关) 的每局面耗时差；
@@ -815,6 +1026,8 @@ int main(int argc, char **argv)
     if (only == 0 || only == 5) { part5(); }
     if (only == 0 || only == 6) { part6(); }
     if (only == 0 || only == 7) { part7(); }
+    if (only == 0 || only == 9) { part9(); }
+    if (only == 0 || only == 10) { part10(); }
     std::printf("\n==== token-MoE 测试: %d 项检查, %d 项失败 ====\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

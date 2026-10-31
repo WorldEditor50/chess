@@ -1014,6 +1014,22 @@ public:
             }
         }
     }
+    /*
+       [2026-10 第五轮 · 诊断] **每格 × 每专家**的累计选中计数 (长度 T*E)。
+       多个 block 都开了 token MoE 时**跨 block 相加** (与 tokenMoeUsage 同口径):
+       它们共用同一套 token 顺序 (T 个 token = T 个格子), 所以相加仍然良定义。
+    */
+    void tokenMoeCellUsage(std::vector<long long> &out) const override
+    {
+        out.clear();
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (!moeFFN[b]) { continue; }
+            std::vector<long long> u;
+            moeFFN[b]->cellUsageSnapshot(u);
+            if (out.size() < u.size()) { out.assign(u.size(), 0); }
+            for (std::size_t k = 0; k < u.size(); k++) { out[k] += u[k]; }
+        }
+    }
     /* 每个有人 MoE 的 block 占 1 位 (给权重标记/诊断用) */
     int tokenMoeBlockMask() const
     {

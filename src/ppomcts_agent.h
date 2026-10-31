@@ -971,6 +971,20 @@ public:
         if (p != nullptr) { return p; }
         return ppo.tokenMoeRouteProbe();
     }
+    /*
+       ------------------------------------------------------------------
+       [2026-10 第五轮 · 诊断] **专家 × 格子** 的路由图与路由纯度
+       ------------------------------------------------------------------
+       设计文档 §6.10 承诺过、一直没做的那张图。只有"每专家累计 token 计数"时,
+       "E 个专家各 1/E" 与 "专家按格子分工" 在读数上完全一样 —— 于是"扩到两层 /
+       k=2 / E=8"这种决定没有依据。这里补上两条读数:
+         * `tokenMoeCellUsage`: 长度 T*E 的计数表 (行主序 t*E+i), 只统计 actor;
+         * `cellHeatmapReport`: 自检面板里的 10 行 × 9 列热图 + 路由纯度
+           (随机基线 = 1/E; 明显高于它才叫分工)。
+       两者都**只读**, 不进参数/梯度/权重; 没有 token 级 MoE 时返回空/一行"不适用"。
+    */
+    void tokenMoeCellUsage(std::vector<long long> &out) const { ppo.tokenMoeCellUsage(out); }
+    void cellHeatmapReport(std::string &out) const;
 
     /*
        ----------------------------------------------------------------

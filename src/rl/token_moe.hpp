@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <istream>
 #include <ostream>
 #include <string>
@@ -44,6 +45,7 @@
 #include "ilayer.h"
 #include "moe_route_probe.hpp"   /* [2026-10 第五轮] 呼吸灯 (与棋盘级 MoE 同一份实现) */
 #include "optimize.h"
+#include "simd_ops.hpp"          /* [2026-10 第五轮 · 性能之三] 批量 GEMM 内核 */
 #include "tensor.hpp"
 #include "util.hpp"
 
@@ -84,10 +86,42 @@ public:
     /* ---- 前向缓存 (向后需要) ---- */
     std::vector<float> gate;   /* (T, E) 门控概率 */
     std::vector<int>   sel;    /* (T, K) 选中的专家下标 */
-    std::vector<float> pre;    /* (T, K, dff) W1·h + b1 */
-    std::vector<float> act;    /* (T, K, dff) GELU(pre) */
-    std::vector<float> out;    /* (T, K, D)   专家输出 (未乘 g) */
+    /*
+       [2026-10 第五轮 · 性能之三] **gather 布局的缓存** —— 按专家分组之后，同一专家
+       的那些 (token, 槽位) 在内存里是**连续的一段行**（行号 = order 里的下表 k），
+       于是前向/反向的每一段都可以直接喂给 `simdops::mm_*`（批量 GEMM），而不是
+       逐 token 做 axpy。
+       为什么这比之前的 axpy 快：axpy 版对**每个** token 都要把该专家的 W1ᵀ (48 KB)
+       整个读一遍（22 个 token ⇒ 读 22 遍）；GEMM 版对 (m×D)·(D×dff) 只读一遍权重，
+       而且内层是连续的、可以吃满 AVX2。见 docs/token_moe_agent_2026_10.md §5.3。
+       下标约定：`xxxG[k * 行宽 + ...]`，k ∈ [0, T*K)，与 orderT/orderS 同序；
+       槽位布局的 `out` 仍然保留（测试/诊断按 (t,s) 读专家输出，见 §[1] 的不变量 B）。
+    */
+    std::vector<float> preG;   /* (T*K, dff) W1·h + b1 (gather 序) */
+    std::vector<float> actG;   /* (T*K, dff) GELU(pre)     (gather 序) */
+    std::vector<float> outG;   /* (T*K, D)   专家输出 (未乘 g, gather 序) */
+    std::vector<float> out;    /* (T, K, D)  同上, 槽位序 (对外缓存) */
+    std::vector<float> Xg;     /* (T*K, D)   gather 的 token 输入 (反向的 dW1 要用) */
+    std::vector<float> dOutG;  /* (T*K, D)   g·dF (反向) */
+    std::vector<float> dactG;  /* (T*K, dff) 反向中间量 */
+    std::vector<float> dpreG;  /* (T*K, dff) 反向中间量 */
+    std::vector<float> dHg;    /* (T*K, D)   每行的 dH, 再 scatter 回 token 行 */
     std::vector<int>   taken;  /* 选择时的临时标记 (E) */
+    /*
+       A/B 开关: `false` = 强制走**逐 token axpy** 那条老路 (与 2026-10 第五轮之前的
+       数值逐位相同)。存在的理由不是怀旧 —— 批量 GEMM 的求和顺序与 axpy 不同, 所以
+       "换内核没换语义"这件事必须能被**同一进程内**测量: `test_token_moe` 的 [9] 节
+       用同一个对象、同一批输入跑两条路, 断言相对差 <= 1e-5 且梯度也一致。
+    */
+    bool batchKernel = true;
+    /*
+       [2026-10 第五轮 · 性能之三] **诊断计数**: 前向里每个"有 token 的专家"各记一次 ——
+       `gemmFwdCount` = 走了批量 GEMM, `scalarFwdCount` = 退回了逐 token axpy。
+       存在的理由: "小尺寸配置永远走兜底"这件事在读数上完全看不见 (结果一样对), 于是
+       批量内核的真实覆盖面只能靠这两个数断言 (test_token_moe 的 [9] 节)。
+    */
+    long long gemmFwdCount = 0;
+    long long scalarFwdCount = 0;
     /*
        [2026-10 第五轮 · 性能] "按专家分组"的 token 走法 (设计文档 §4.1 的那一条):
        把 (t, s) 这对"第 t 个 token 的第 s 个被选槽位"按专家归类, 前向/反向都以
@@ -104,22 +138,17 @@ public:
        一千次/步 ⇒ 可测; 现在一次分配, 永不重分配) */
     std::vector<float> logitBuf;        /* (E) */
     std::vector<float> dlogitBuf;       /* (E) */
-    std::vector<float> dGBuf;           /* (E) */
-    std::vector<float> dOutBuf;         /* (D) */
-    std::vector<float> dpreBuf;         /* (dff) */
-    std::vector<float> dactBuf;         /* (dff) */
     std::vector<float> gateTmpBuf;      /* (T, E) 反向时逐 token 的门控偏导 dG */
     /*
-       [2026-10 第五轮 · 性能之二] **转置权重缓存**: `W1T (D×dff)` 与 `W2T (dff×D)`。
-       为什么需要它 (这是 2.2x -> ~1.1x 的关键): 前向的 `pre = W1·h` 在原生布局
-       (dff×D) 下只能写成"逐元素点积" —— 累加器在循环里, 编译器对**归约**的向量化很保守;
-       而把 `W1ᵀ` 按 (d-major, j 连续) 存好之后, 同一件事写成 axpy 形式:
-
-           for d:  xv = h[d];  for j:  pre[j] += xv * W1T[d*dff + j];
-
-       内层是对**连续 192 个 float** 的乘加, 可以吃满 SIMD。`W2` 的转置同理用于 `out`。
-       反向**不需要**转置缓存 (`dH`、`gW1`、`dact` 三条在原生布局下本来就是 axpy)。
-       缓存只在"权重变了"之后重建一次 (优化器 / copyTo / read / clamp), 不是每次前向。
+       [2026-10 第五轮 · 性能之二/之三] **转置权重缓存**: `W1T (D×dff)` 与 `W2T (dff×D)`。
+       它们现在是批量 GEMM 的 `x2` 操作数 (矩阵乘要求"行 = 输出维, 列 = 收缩维"):
+         * `pre   = gather(X) · W1ᵀ`   ⇒ x2 必须是 (D×dff) = W1T;
+         * `out   = act · W2ᵀ`         ⇒ x2 必须是 (dff×D) = W2T。
+       反向**不需要**转置缓存: `dact = W2ᵀ·dOut` 吃原生 W2 (D×dff), `dH = W1ᵀ·dpre`
+       吃原生 W1 (dff×D), 两条正好都是"行 = 输出维"。
+       缓存只在"权重变了"之后重建一次 (优化器 / copyTo / read / clamp / softUpdateTo
+       各自置脏)。⚠ **直接写 `W1`/`W2` 张量的人必须自己调 `invalidateCaches()`** ——
+       这个坑被 FD 测试当场抓到过 (漏置脏时数值梯度整片为 0)。
     */
     std::vector<std::vector<float> > W1T, W2T;   /* 每专家一份 (D×dff) / (dff×D) */
     bool cacheDirty = true;
@@ -127,6 +156,17 @@ public:
     /* ---- 批统计 / 均衡 ---- */
     std::vector<float>     bias;        /* (E) 无辅助损失偏置（非参数） */    std::vector<long long> usageBatch;  /* (E) 本批该专家被选中的 token 次数 */
     std::vector<long long> usageTotal;  /* (E) 生命周期累计 */
+    /*
+       [2026-10 第五轮 · 诊断] **每格 × 每专家**的累计选中计数，长度 T*E，下标 `t*E+i`。
+       为什么需要它 (设计文档 §6.10 一直欠着的那张图): 只有"每专家总计数"时,
+       "4 个专家各 25%"与"专家真的按格子分工"在读数上完全一样。有了这张表才能问:
+         * 某几格是否**总是**走同一个专家 (分工), 还是每格都在随机漂 (噪声);
+         * 分工是按棋盘位置 (边兵/中路/九宫) 出现的, 还是按"token 序号"出现的
+           (后者说明学到的是位置偏置, 不是棋理)。
+       它是**只读诊断**: 不进参数/梯度/权重, 也不影响任何数值。生命周期累计 (不清零),
+       复位接口单列 (`resetCellUsage`), 与每批统计的复位互不干扰。
+    */
+    std::vector<long long> cellUsage;   /* (T, E) 每格每专家选中计数 */
     std::vector<double>    probSumBatch;/* (E) 本批门控概率和 */
     std::vector<float>     xSum;        /* (D) 本批 token 输入和 (辅助损失的平均场) */
     long long batchForwardCount = 0;    /* 本批前向的 token 数 */
@@ -203,13 +243,20 @@ public:
         }
         gate.assign((std::size_t)T * E, 0.0f);
         sel.assign((std::size_t)T * K, 0);
-        pre.assign((std::size_t)T * K * dff, 0.0f);
-        act.assign((std::size_t)T * K * dff, 0.0f);
+        preG.assign((std::size_t)T * K * dff, 0.0f);
+        actG.assign((std::size_t)T * K * dff, 0.0f);
+        outG.assign((std::size_t)T * K * D, 0.0f);
         out.assign((std::size_t)T * K * D, 0.0f);
+        Xg.assign((std::size_t)T * K * D, 0.0f);
+        dOutG.assign((std::size_t)T * K * D, 0.0f);
+        dactG.assign((std::size_t)T * K * dff, 0.0f);
+        dpreG.assign((std::size_t)T * K * dff, 0.0f);
+        dHg.assign((std::size_t)T * K * D, 0.0f);
         taken.assign((std::size_t)E, 0);
         bias.assign((std::size_t)E, 0.0f);
         usageBatch.assign((std::size_t)E, 0);
         usageTotal.assign((std::size_t)E, 0);
+        cellUsage.assign((std::size_t)T * E, 0);
         probSumBatch.assign((std::size_t)E, 0.0);
         xSum.assign((std::size_t)D, 0.0f);
         /* [性能] 按专家分组的索引与逐调用复用缓冲 (只分配一次) */
@@ -219,10 +266,6 @@ public:
         orderCursor.assign((std::size_t)E, 0);
         logitBuf.assign((std::size_t)E, 0.0f);
         dlogitBuf.assign((std::size_t)E, 0.0f);
-        dGBuf.assign((std::size_t)E, 0.0f);
-        dOutBuf.assign((std::size_t)D, 0.0f);
-        dpreBuf.assign((std::size_t)dff, 0.0f);
-        dactBuf.assign((std::size_t)dff, 0.0f);
         gateTmpBuf.assign((std::size_t)T * E, 0.0f);
         /* [性能] 转置权重缓存 (首次前向时填充; 之后只在权重变了才重建) */
         W1T.assign((std::size_t)E, std::vector<float>((std::size_t)D * dff, 0.0f));
@@ -337,49 +380,111 @@ public:
         /* ---- 按专家分组 ---- */
         buildOrder();
 
-        /* ---- 第二趟: 专家外层, 属于它的 token 内层 (同一份 W1/W2 反复命中) ---- */
+        /*
+           ---- 第二趟: 专家外层, **每个专家一次批量 GEMM** ----
+           2026-10 第五轮之前的写法是"专家外层 / token 内层"的 axpy: 对每个 token 都
+           把该专家的 W1ᵀ (D×dff = 48 KB) 完整读一遍。现在先把该专家的 m 个 token
+           **gather** 成连续的一段 (m×D), 再一次性算 (m×D)·(D×dff) —— 权重只读一遍,
+           而且内层是连续 192 个 float 的批量乘加, 直接吃 SIMD。
+           规模不够 (m < 一个向量宽, 或内核以其它理由拒接) 时**逐 token 退回 axpy 兜底**,
+           兜底路径的算术顺序与改动前逐位相同 (小尺寸测试因此一位都不变)。
+        */
         syncCaches();
+        const std::size_t st = simdops::step<float>();
+        const bool batchAllowed = batchKernel && simdops::hasKernel<float>();
         for (int i = 0; i < E; i++) {
             const int lo = orderStart[(std::size_t)i];
             const int hi = orderStart[(std::size_t)i + 1];
             if (hi <= lo) { continue; }
+            const int m = hi - lo;
+            const std::size_t zlo = (std::size_t)lo;
+            float *preBase = preG.data() + zlo * dff;
+            float *actBase = actG.data() + zlo * dff;
+            float *outBase = outG.data() + zlo * D;
+            float *Xbase = Xg.data() + zlo * D;
             const float *W1Ti = W1T[(std::size_t)i].data();   /* (D×dff) */
             const float *W2Ti = W2T[(std::size_t)i].data();   /* (dff×D) */
             const float *b1i = b1[(std::size_t)i].data();
             const float *b2i = b2[(std::size_t)i].data();
-            usageBatch[(std::size_t)i] += (hi - lo);
-            usageTotal[(std::size_t)i] += (hi - lo);
+            usageBatch[(std::size_t)i] += m;
+            usageTotal[(std::size_t)i] += m;
+
+            /* 1) gather 该专家的 m 个 token 输入 (反向的 dW1 也要用它) */
+            for (int k = lo; k < hi; k++) {
+                const int t = orderT[(std::size_t)k];
+                std::memcpy(Xbase + (std::size_t)(k - lo) * D, hd + (std::size_t)t * D,
+                            (std::size_t)D * sizeof(float));
+            }
+
+            /* 2) pre = gather(X)·W1ᵀ + b1 */
+            const bool gemmable = batchAllowed && m >= (int)st;
+            if (gemmable) {
+                for (int r = 0; r < m; r++) {
+                    float *row = preBase + (std::size_t)r * dff;
+                    for (int j = 0; j < dff; j++) { row[j] = b1i[j]; }
+                }
+            }
+            const bool okPre = gemmable
+                && simdops::mm_ikkj(preBase, (std::size_t)m, (std::size_t)dff,
+                                    Xbase, (std::size_t)m, (std::size_t)D,
+                                    W1Ti, (std::size_t)D, (std::size_t)dff);
+            if (!okPre) {
+                for (int k = lo; k < hi; k++) {
+                    const int t = orderT[(std::size_t)k];
+                    const float *ht = hd + (std::size_t)t * D;
+                    float *preS = preG.data() + (std::size_t)k * dff;
+                    for (int j = 0; j < dff; j++) { preS[j] = b1i[j]; }
+                    for (int d = 0; d < D; d++) {
+                        const float xv = ht[d];
+                        const float *wd = W1Ti + (std::size_t)d * dff;
+                        for (int j = 0; j < dff; j++) { preS[j] += xv * wd[j]; }
+                    }
+                }
+            }
+
+            /* 3) GELU */
+            for (std::size_t n = 0; n < (std::size_t)m * dff; n++) {
+                actBase[n] = Gelu::f(preBase[n]);
+            }
+
+            /* 4) out = GELU(pre)·W2ᵀ + b2 */
+            if (gemmable) {
+                for (int r = 0; r < m; r++) {
+                    float *row = outBase + (std::size_t)r * D;
+                    for (int c = 0; c < D; c++) { row[c] = b2i[c]; }
+                }
+            }
+            const bool okOut = gemmable
+                && simdops::mm_ikkj(outBase, (std::size_t)m, (std::size_t)D,
+                                    actBase, (std::size_t)m, (std::size_t)dff,
+                                    W2Ti, (std::size_t)dff, (std::size_t)D);
+            if (!okOut) {
+                for (int k = lo; k < hi; k++) {
+                    float *outS = outG.data() + (std::size_t)k * D;
+                    const float *actS = actG.data() + (std::size_t)k * dff;
+                    for (int c = 0; c < D; c++) { outS[c] = b2i[c]; }
+                    for (int j = 0; j < dff; j++) {
+                        const float av = actS[j];
+                        const float *wj = W2Ti + (std::size_t)j * D;
+                        for (int c = 0; c < D; c++) { outS[c] += av * wj[c]; }
+                    }
+                }
+            }
+            if (okPre && okOut) { gemmFwdCount++; } else { scalarFwdCount++; }
+
+            /* 5) 门控加权累加进 F; 同时把专家输出镜像到槽位序的 out (对外缓存) */
             for (int k = lo; k < hi; k++) {
                 const int t = orderT[(std::size_t)k];
                 const int s = orderS[(std::size_t)k];
-                const float *ht = hd + (std::size_t)t * D;
-                const std::size_t slot = (std::size_t)t * K + (std::size_t)s;
-                float *preS = pre.data() + slot * dff;
-                float *actS = act.data() + slot * dff;
-                float *outS = out.data() + slot * D;
                 const float gi = gate[(std::size_t)t * E + (std::size_t)i];
-                /*
-                   pre = W1_i·h + b1_i  —— **axpy 形式**: 外层 d, 内层 j (连续 192 个 float)。
-                   这是本文件里最热的一段 (90 个 token x 12288 MAC)。试过再按 4 个 token
-                   分块复用同一条 W1T[d] (想省权重流量), 实测**没有收益** (1.51x -> 1.57x,
-                   噪声内), 所以保留这个更简单的版本。
-                */
-                for (int j = 0; j < dff; j++) { preS[j] = b1i[j]; }
-                for (int d = 0; d < D; d++) {
-                    const float xv = ht[d];
-                    const float *wd = W1Ti + (std::size_t)d * dff;
-                    for (int j = 0; j < dff; j++) { preS[j] += xv * wd[j]; }
-                }
-                for (int j = 0; j < dff; j++) { actS[j] = Gelu::f(preS[j]); }
-                /* out = W2_i·act + b2_i  (同样 axpy: 外层 j, 内层 c 连续) */
-                for (int c = 0; c < D; c++) { outS[c] = b2i[c]; }
-                for (int j = 0; j < dff; j++) {
-                    const float av = actS[j];
-                    const float *wj = W2Ti + (std::size_t)j * D;
-                    for (int c = 0; c < D; c++) { outS[c] += av * wj[c]; }
-                }
+                const float *oz = outG.data() + (std::size_t)k * D;
                 float *y = Fd + (std::size_t)t * D;
-                for (int c = 0; c < D; c++) { y[c] += gi * outS[c]; }
+                float *mirror = out.data() + ((std::size_t)t * K + (std::size_t)s) * D;
+                for (int c = 0; c < D; c++) {
+                    y[c] += gi * oz[c];
+                    mirror[c] = oz[c];
+                }
+                cellUsage[(std::size_t)t * E + (std::size_t)i]++;
             }
         }
 
@@ -454,10 +559,6 @@ public:
             return;
         }
         std::vector<float> &dlogit = dlogitBuf;
-        std::vector<float> &dpre = dpreBuf;
-        std::vector<float> &dOut = dOutBuf;
-        std::vector<float> &dact = dactBuf;
-        std::vector<float> &dG = dGBuf;
         const float *hd = h.data();
         const float *dFd = dF.data();
         float *dHd = dH.data();
@@ -472,68 +573,133 @@ public:
         for (std::size_t k = 0; k < dGateT.size(); k++) { dGateT[k] = 0.0f; }
 
         buildOrder();
+        const std::size_t st = simdops::step<float>();
+        const bool batchAllowed = batchKernel && simdops::hasKernel<float>();
         for (int i = 0; i < E; i++) {
             const int lo = orderStart[(std::size_t)i];
             const int hi = orderStart[(std::size_t)i + 1];
             if (hi <= lo) { continue; }
+            const int m = hi - lo;
+            const std::size_t zlo = (std::size_t)lo;
             float *gW1i = gW1[(std::size_t)i].data();
             float *gb1i = gb1[(std::size_t)i].data();
             float *gW2i = gW2[(std::size_t)i].data();
             float *gb2i = gb2[(std::size_t)i].data();
-            const float *W1i = W1[(std::size_t)i].data();
-            const float *W2i = W2[(std::size_t)i].data();
+            const float *W1i = W1[(std::size_t)i].data();     /* (dff×D) */
+            const float *W2i = W2[(std::size_t)i].data();     /* (D×dff) */
+            float *dOutBase = dOutG.data() + zlo * D;
+            const float *actBase = actG.data() + zlo * dff;
+            const float *preBase = preG.data() + zlo * dff;
+            const float *outBase = outG.data() + zlo * D;
+            const float *Xbase = Xg.data() + zlo * D;
+            float *dactBase = dactG.data() + zlo * dff;
+            float *dpreBase = dpreG.data() + zlo * dff;
+            float *dHbase = dHg.data() + zlo * D;
+            const bool gemmable = batchAllowed && m >= (int)st;
+
+            /*
+               1) dOut = g·dF, 同时把门控对输出的偏导 dF·out 累加进 dGateT[t][i]。
+                  dOut 是 (m×D) 的**连续一段**, 后面三条 GEMM 都直接吃它。
+            */
             for (int k = lo; k < hi; k++) {
                 const int t = orderT[(std::size_t)k];
-                const int s = orderS[(std::size_t)k];
-                const std::size_t slot = (std::size_t)t * K + (std::size_t)s;
-                const float *ht = hd + (std::size_t)t * D;
                 const float *dFt = dFd + (std::size_t)t * D;
-                float *dHt = dHd + (std::size_t)t * D;
-                const float *preS = pre.data() + slot * dff;
-                const float *actS = act.data() + slot * dff;
-                const float *outS = out.data() + slot * D;
+                const float *outS = outBase + (std::size_t)(k - lo) * D;
+                float *dOutS = dOutBase + (std::size_t)(k - lo) * D;
                 const float gi = gate[(std::size_t)t * E + (std::size_t)i];
-                /* dOut = g·dF ; 门控对输出的梯度 = dF·out (按 index 累加到 dGateT) */
                 float *dGt = dGateT.data() + (std::size_t)t * E;
-                for (int c = 0; c < D; c++) {
-                    dOut[(std::size_t)c] = gi * dFt[c];
-                    dGt[i] += dFt[c] * outS[c];
+                for (int c = 0; c < D; c++) { dOutS[c] = gi * dFt[c]; }
+                dGt[i] += (float)simdops::dot(dFt, outS, (std::size_t)D);
+            }
+
+            /* 2) dW2 += dOutᵀ·act ; db2 += Σ dOut (列和) */
+            for (int r = 0; r < m; r++) {
+                const float *dOutS = dOutBase + (std::size_t)r * D;
+                for (int c = 0; c < D; c++) { gb2i[c] += dOutS[c]; }
+            }
+            const bool okGW2 = gemmable
+                && simdops::mm_kikj(gW2i, (std::size_t)D, (std::size_t)dff,
+                                    dOutBase, (std::size_t)m, (std::size_t)D,
+                                    actBase, (std::size_t)m, (std::size_t)dff);
+            if (!okGW2) {
+                for (int r = 0; r < m; r++) {
+                    const float *dOutS = dOutBase + (std::size_t)r * D;
+                    const float *actS = actBase + (std::size_t)r * dff;
+                    for (int c = 0; c < D; c++) {
+                        const float d = dOutS[c];
+                        float *grow = gW2i + (std::size_t)c * dff;
+                        for (int j = 0; j < dff; j++) { grow[j] += d * actS[j]; }
+                    }
                 }
-                /*
-                   下面四条全部写成 axpy 形式 (内层是对连续 dff / D 个 float 的乘加) ——
-                   在原生布局下这已经是逐元素最省的那一种, 不需要转置缓存:
-                     gW2 (D×dff) 行 c 连续 over j  ✓
-                     dact (dff) 用 W2 行 c 连续 over j ✓
-                     gW1 (dff×D) 行 j 连续 over d ✓
-                     dH (D) 用 W1 行 j 连续 over d ✓
-                */
-                /* dW2 += dOut ⊗ act ; db2 += dOut */
-                for (int c = 0; c < D; c++) {
-                    const float d = dOut[(std::size_t)c];
-                    gb2i[c] += d;
-                    const std::size_t base = (std::size_t)c * dff;
-                    float *grow = gW2i + base;
-                    for (int j = 0; j < dff; j++) { grow[j] += d * actS[j]; }
+            }
+
+            /* 3) dact = W2ᵀ·dOut, 然后 dpre = dact ⊙ GELU'(pre) */
+            for (std::size_t n = 0; n < (std::size_t)m * dff; n++) { dactBase[n] = 0.0f; }
+            const bool okDAct = gemmable
+                && simdops::mm_ikkj(dactBase, (std::size_t)m, (std::size_t)dff,
+                                    dOutBase, (std::size_t)m, (std::size_t)D,
+                                    W2i, (std::size_t)D, (std::size_t)dff);
+            if (!okDAct) {
+                for (int r = 0; r < m; r++) {
+                    const float *dOutS = dOutBase + (std::size_t)r * D;
+                    float *dactS = dactBase + (std::size_t)r * dff;
+                    for (int c = 0; c < D; c++) {
+                        const float d = dOutS[c];
+                        if (d == 0.0f) { continue; }
+                        const float *row = W2i + (std::size_t)c * dff;
+                        for (int j = 0; j < dff; j++) { dactS[j] += d * row[j]; }
+                    }
                 }
-                /* dact = W2ᵀ·dOut ; dpre = dact ⊙ GELU'(pre) */
-                for (int j = 0; j < dff; j++) { dact[(std::size_t)j] = 0.0f; }
-                for (int c = 0; c < D; c++) {
-                    const float d = dOut[(std::size_t)c];
-                    if (d == 0.0f) { continue; }
-                    const float *row = W2i + (std::size_t)c * dff;
-                    for (int j = 0; j < dff; j++) { dact[(std::size_t)j] += d * row[j]; }
+            }
+            for (std::size_t n = 0; n < (std::size_t)m * dff; n++) {
+                dpreBase[n] = dactBase[n] * Gelu::df(preBase[n]);
+            }
+
+            /* 4) dW1 += dpreᵀ·X ; db1 += Σ dpre */
+            for (int r = 0; r < m; r++) {
+                const float *dpreS = dpreBase + (std::size_t)r * dff;
+                for (int j = 0; j < dff; j++) { gb1i[j] += dpreS[j]; }
+            }
+            const bool okGW1 = gemmable
+                && simdops::mm_kikj(gW1i, (std::size_t)dff, (std::size_t)D,
+                                    dpreBase, (std::size_t)m, (std::size_t)dff,
+                                    Xbase, (std::size_t)m, (std::size_t)D);
+            if (!okGW1) {
+                for (int r = 0; r < m; r++) {
+                    const float *dpreS = dpreBase + (std::size_t)r * dff;
+                    const float *xr = Xbase + (std::size_t)r * D;
+                    for (int j = 0; j < dff; j++) {
+                        const float d = dpreS[j];
+                        if (d == 0.0f) { continue; }
+                        float *grow = gW1i + (std::size_t)j * D;
+                        for (int dd = 0; dd < D; dd++) { grow[dd] += d * xr[dd]; }
+                    }
                 }
-                for (int j = 0; j < dff; j++) { dpre[(std::size_t)j] = dact[(std::size_t)j] * Gelu::df(preS[j]); }
-                /* dW1 += dpre ⊗ h ; db1 += dpre ; dH += W1ᵀ·dpre */
-                for (int j = 0; j < dff; j++) {
-                    const float d = dpre[(std::size_t)j];
-                    gb1i[j] += d;
-                    if (d == 0.0f) { continue; }
-                    float *grow = gW1i + (std::size_t)j * D;
-                    for (int dd = 0; dd < D; dd++) { grow[dd] += d * ht[dd]; }
-                    const float *row = W1i + (std::size_t)j * D;
-                    for (int dd = 0; dd < D; dd++) { dHt[dd] += d * row[dd]; }
+            }
+
+            /* 5) dH += W1ᵀ·dpre (先在 gather 段里算, 再 scatter 回 token 行) */
+            for (std::size_t n = 0; n < (std::size_t)m * D; n++) { dHbase[n] = 0.0f; }
+            const bool okDH = gemmable
+                && simdops::mm_ikkj(dHbase, (std::size_t)m, (std::size_t)D,
+                                    dpreBase, (std::size_t)m, (std::size_t)dff,
+                                    W1i, (std::size_t)dff, (std::size_t)D);
+            if (!okDH) {
+                for (int r = 0; r < m; r++) {
+                    const float *dpreS = dpreBase + (std::size_t)r * dff;
+                    float *dHr = dHbase + (std::size_t)r * D;
+                    for (int j = 0; j < dff; j++) {
+                        const float d = dpreS[j];
+                        if (d == 0.0f) { continue; }
+                        const float *row = W1i + (std::size_t)j * D;
+                        for (int dd = 0; dd < D; dd++) { dHr[dd] += d * row[dd]; }
+                    }
                 }
+            }
+            for (int k = lo; k < hi; k++) {
+                const int t = orderT[(std::size_t)k];
+                const float *dHr = dHbase + (std::size_t)(k - lo) * D;
+                float *dHt = dHd + (std::size_t)t * D;
+                for (int c = 0; c < D; c++) { dHt[c] += dHr[c]; }
             }
         }
 
@@ -644,6 +810,51 @@ public:
     {
         out.resize((std::size_t)E);
         for (int i = 0; i < E; i++) { out[(std::size_t)i] = usageTotal[(std::size_t)i]; }
+    }
+    /* [诊断] 每格 × 每专家 的累计选中计数 (T*E, 行主序 t*E+i) */
+    void cellUsageSnapshot(std::vector<long long> &out) const { out = cellUsage; }
+    void resetCellUsage() { cellUsage.assign((std::size_t)T * E, 0); }
+
+    /*
+       [诊断] **路由纯度** = 每格"主导专家份额"的平均 (0..1)。
+       随机路由的基线是 1/E (E=4 时 0.25), 所以读数要跟它比, 而不是跟 1.0 比。
+       返回 -1 表示还没有任何计数 (面板据此说"还没有前向")。
+       口径: 份额 = max_i count[t][i] / Σ_i count[t][i]; K>1 时每格有 K 票, 归一后同义。
+    */
+    float routePurity() const
+    {
+        if (T <= 0 || E <= 0) { return -1.0f; }
+        double sum = 0.0;
+        long long cells = 0;
+        for (int t = 0; t < T; t++) {
+            long long tot = 0;
+            long long best = 0;
+            for (int i = 0; i < E; i++) {
+                const long long c = cellUsage[(std::size_t)t * E + (std::size_t)i];
+                tot += c;
+                if (c > best) { best = c; }
+            }
+            if (tot <= 0) { continue; }
+            sum += (double)best / (double)tot;
+            cells++;
+        }
+        return (cells > 0) ? (float)(sum / (double)cells) : -1.0f;
+    }
+    /* [诊断] 某格的主导专家下标 (计数为 0 时返回 -1); `share` 回填该专家的份额 */
+    int dominantExpertAt(int t, float &share) const
+    {
+        share = 0.0f;
+        if (t < 0 || t >= T) { return -1; }
+        long long tot = 0, best = 0;
+        int bi = -1;
+        for (int i = 0; i < E; i++) {
+            const long long c = cellUsage[(std::size_t)t * E + (std::size_t)i];
+            tot += c;
+            if (c > best) { best = c; bi = i; }
+        }
+        if (tot <= 0) { return -1; }
+        share = (float)((double)best / (double)tot);
+        return bi;
     }
     void biasSnapshot(std::vector<float> &out) const
     {

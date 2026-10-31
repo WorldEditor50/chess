@@ -988,6 +988,91 @@ bool PPOMCTSAgent::rootDiag(RL::Diag::RootDiag &out) const
  *  不起新搜索。开销: 一次开局合法着法生成 + 一次 MoE 计数快照, 远低于一帧;
  *  合法着法列表是从 Steps 池里借的, 用完立刻 put 回去。
  * ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------
+ *  cellHeatmapReport —— "专家 × 格子" 路由热图 + 路由纯度 (2026-10 第五轮 · 诊断)
+ *
+ *  为什么需要它 (设计文档 §6.10 一直欠着的那张图):
+ *    自检面板原来只有"每专家累计 token 计数"。而 E 个专家**均匀轮流**与"专家真的按
+ *    格子分工"在那种读数上完全一样 (都是 1/E 上下) —— 于是"要不要扩到两层 block /
+ *    k=2 / E=8"这类决定没有依据, 只能凭感觉加参数。这张 10 行 × 9 列的表能直接看出:
+ *      * 哪些格子**总是**走同一个专家 (分工);
+ *      * 分工是按棋盘位置出现的 (边兵/中路/九宫), 还是按 token 序号出现的
+ *        (后者说明学到的是"光栅位置偏置", 不是棋理);
+ *      * 路由纯度明显高于 1/E 才叫分工; 贴着基线的部分就是"没有偏好"。
+ *
+ *  口径 (三处必须写清, 否则读数会被误读):
+ *    * 只统计 **actor** (策略网), 生命周期累计 (`PPO::tokenMoeCellUsage` 的注释解释了
+ *      为什么不与 critic 相加);
+ *    * 一个 token = 一个格子: 状态是"19 通道 × 10 行 × 9 列"的平面优先展平, 所以
+ *      第 t 个 token 对应棋盘 (行 t/9, 列 t%9);
+ *    * K>1 时每格一帧有 K 票, 份额按列归一后同义; `.` 的门槛 = 基线 + 10 个百分点。
+ *  只读: 一次 vector 拷贝 (T*E 个 long long = 90*4), 不起搜索、不改任何成员。
+ * ------------------------------------------------------------------ */
+void PPOMCTSAgent::cellHeatmapReport(std::string &out) const
+{
+    const int rows = 10;
+    const int cols = 9;
+    const int T = rows * cols;
+    const int E = (tokenMoeE > 0) ? tokenMoeE : 0;
+    std::vector<long long> cells;
+    ppo.tokenMoeCellUsage(cells);
+    if (E <= 0 || (int)cells.size() < T * E) {
+        out += "    专家 x 格子 热图: 不适用 (本骨干没有 token 级 MoE, 或还没有任何前向)\n";
+        return;
+    }
+    const double baseline = 1.0 / (double)E;
+    const double mark = baseline + 0.10;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "    专家 x 格子 热图 (每格的主导专家下标 0..%d; '.' = 主导份额 < %.0f%%"
+                  " = 没有明显偏好; '?' = 该格还没有计数):\n",
+                  E - 1, mark * 100.0);
+    out += buf;
+    double puritySum = 0.0;
+    int counted = 0;
+    for (int r = 0; r < rows; r++) {
+        std::string line = "      ";
+        for (int c = 0; c < cols; c++) {
+            const int t = r * cols + c;
+            long long tot = 0;
+            long long best = 0;
+            int bi = -1;
+            for (int i = 0; i < E; i++) {
+                const long long v = cells[(std::size_t)t * E + (std::size_t)i];
+                tot += v;
+                if (v > best) { best = v; bi = i; }
+            }
+            if (tot <= 0) {
+                line += " ?";
+                continue;
+            }
+            const double share = (double)best / (double)tot;
+            puritySum += share;
+            counted++;
+            if (share >= mark) {
+                std::snprintf(buf, sizeof(buf), " %d", bi);
+            } else {
+                std::snprintf(buf, sizeof(buf), " .");
+            }
+            line += buf;
+        }
+        out += line + "\n";
+    }
+    const double purity = (counted > 0) ? puritySum / (double)counted : -1.0;
+    std::snprintf(buf, sizeof(buf),
+                  "    路由纯度 (每格主导份额均值) = %.3f | 随机基线 = %.3f (E=%d) ⇒ %s\n",
+                  purity, baseline, E,
+                  (purity < 0.0) ? "还没有前向"
+                  : (purity < baseline * 1.10) ? "**接近随机 = 还没有学到分工** (此时扩 E/K 只会加参数)"
+                  : (purity < baseline * 1.40) ? "弱分工 (有一部分格子偏固定专家)"
+                  : "有明显分工 (值得继续用这支骨干的结构)");
+    out += buf;
+    std::snprintf(buf, sizeof(buf),
+                  "    ⚠ 读法: 纯度是**actor** 的生命周期累计; 与 critic 的路由是两回事 "
+                  "(不要拿棋盘级 MoE 的\"一帧只挑 1~2 个\"的口径来读这张表)\n");
+    out += buf;
+}
+
 std::string PPOMCTSAgent::selfCheckReport() const
 {
     char buf[512];
@@ -1143,6 +1228,19 @@ std::string PPOMCTSAgent::selfCheckReport() const
                     out += line + "\n";
                 }
             }
+            /*
+               [2026-10 第五轮 · 诊断] **专家 × 格子 的路由图** (设计文档 §6.10)。
+               只有总量时, "E 个专家各 1/E" 与 "专家按格子分工" 在读数上完全一样; 这张
+               10 行 × 9 列的表才是"分工 vs 噪声"的判据:
+                 * 打印的是**每格的主导专家下标** (0..E-1), `.` = 该格的主导份额还不到
+                   随机基线 + 10 个百分点 (没有明显偏好);
+                 * 第二行给出**路由纯度** = 每格主导份额的平均 —— 随机路由的基线是 1/E
+                   (E=4 时 25%), 所以"明显高于 25%"才叫分工;
+                 * 口径: 只统计 actor (策略网), 生命周期累计, 多 block 相加 (见 ppo.cpp)。
+               面板放它的理由: 这是唯一能回答"专家到底学到了什么"的读数, 也是决定要不要
+               扩到"两层 block / k=2 / E=8"的依据 —— 没有它就只是在加参数。
+            */
+            cellHeatmapReport(out);
             out += "    ⚠ 权重与 tb/mlp/seq/conv/seqmlp 全都不通用 (层类型指纹 + 参数量): "
                    "前缀另起 weights/ppomcts_tokmoe_agent.dat\n";
         }

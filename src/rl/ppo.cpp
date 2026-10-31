@@ -647,7 +647,27 @@ void RL::PPO::applyGradients(float lr)
         criticGradNorm = critic.gradNorm();
     }
     actorP.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
-    critic.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+    /*
+       [2026-10 第五轮] **冻结 critic** (`freezeCritic`): 只清零梯度、不移动权重。
+       为什么需要这个开关 (不是"多一个超参"): docs/token_moe_agent_2026_10.md §6.0.1 的
+       混搭消融给出了一个明确的读数 —— 一次 800 模拟的自我对弈微调之后, actor 与 critic
+       **双双变差** (62.5% -> 40.0% / 47.5%)。叶子估值用的就是 critic, 所以"只想调策略
+       却把估值一起带偏"是那条退化最可能的机制。这个开关把两半拆开:
+         * 冻结时走**同一条** `RMSPropMode` 调用, 只是 `lr = 0` **且 `decay = 0`** ——
+           ⚠ 只把 lr 设成 0 **不够**: `Optimize::RMSProp` 的更新式是
+           `w = (1 − gamma)·w − lr·…`, 所以 `decay` 那一项会让权重每步缩 0.1%, 12 步后
+           V(s) 就能测出差 (这个坑是 `test_ppomcts` 的测试 17 的 [a] 断言当场抓到的:
+           `V(s) 0.17643763 -> 0.17532152`)。冻结必须两个都为 0。
+         * 该调用末尾会把该批梯度清零 (`Layer::RMSProp` 里的 `g.zero()`), 所以不会留下
+           "冻结期间累积、解冻后突然生效"的旧梯度。
+         * 冻结时 critic 仍然**前向** (叶子估值要用它), 只是不更新。
+       默认 `false` ⇒ 既有训练路径逐位不变 (这条 if 之外没有别的改动)。
+    */
+    if (freezeCritic) {
+        critic.RMSPropMode(0.0f, 0.9f, 0.0f, gradClipMode, gradClipNorm);
+    } else {
+        critic.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+    }
     learningSteps++;
 
     if (batchLossCount > 0) {
@@ -1601,6 +1621,24 @@ void RL::PPO::tokenMoeUsage(std::vector<long long> &out) const
     for (std::size_t i = 0; i < layers.size(); i++) {
         std::vector<long long> u;
         layers[i]->tokenMoeUsage(u);
+        if (out.size() < u.size()) { out.resize(u.size(), 0); }
+        for (std::size_t k = 0; k < u.size(); k++) { out[k] += u[k]; }
+    }
+}
+
+/*
+   [2026-10 第五轮 · 诊断] 每格 × 每专家 的累计选中计数 (长度 T*E)。
+   ⚠ 只取 **actor** (策略网): "专家学到的分工"问的是策略怎么分流, 而 critic 的 FFN
+   是另一套参数、路由也不同; 把两边相加会得到一张"两个分布的平均", 反而看不清。
+   (上面 tokenMoeUsage 相加两边是历史口径: 那张图只用于"有没有塌到少数专家"。)
+*/
+void RL::PPO::tokenMoeCellUsage(std::vector<long long> &out) const
+{
+    out.clear();
+    std::vector<iLayer*> layers = tokenMoeLayersOf(actorP);
+    for (std::size_t i = 0; i < layers.size(); i++) {
+        std::vector<long long> u;
+        layers[i]->tokenMoeCellUsage(u);
         if (out.size() < u.size()) { out.resize(u.size(), 0); }
         for (std::size_t k = 0; k < u.size(); k++) { out[k] += u[k]; }
     }

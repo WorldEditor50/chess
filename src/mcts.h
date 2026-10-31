@@ -92,6 +92,23 @@ public:
     Step findBestMove(int color, int iterations);
     void clearTree();
 
+    /*
+       ------------------------------------------------------------------
+       [2026-10 第五轮] **根节点的访问分布** (π ∝ N) —— 给"蒸馏 MCTS"的 BC teacher 用
+       ------------------------------------------------------------------
+       用户口径: docs/token_moe_agent_2026_10.md §6.0.3 列的下一步之一是"目标换成蒸馏
+       MCTS-800 的访问分布 (teacher = 搜索本身)"。这里给的是**纯 MCTS** 那一版 (叶子信号
+       = 随机走子终局结果): 它正是 tok-moe 那支要打的基线 (62.5%), 所以"能不能把一个
+       800 模拟的 MCTS 学下来"是一个独立的问题, 与 PPO 网自己的搜索 (那是另一条路,
+       `learnFromSearchStep`) 不混。
+
+       `moves[k]` / `probs[k]` 等长, 只含 visits > 0 的根孩子, probs 已归一 (Σ = 1)。
+       返回 false = 还没有在根上搜出任何孩子 (调用方记一次 teacherInvalid, 不要当成
+       "这个局面没棋可走" —— 那是 NoLegalMoves)。
+       只读: 不改树、不动棋盘 (`nodes` 是上一手搜索留下的快照)。
+    */
+    bool rootVisitDistribution(std::vector<Step> &moves, std::vector<float> &probs) const;
+
     /* ----------------------------------------------------------------
      *  自检 (界面"模型自检"面板) —— 口径说明见 aiagent.h 的 selfCheckReport
      *

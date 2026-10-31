@@ -357,21 +357,19 @@ static constexpr int PPO_MLP_SIMS = PPO_SIMS; /* = PPO_SIMS (两支刻意对齐)
 /*
  * PPO+MCTS (token 级 MoE 骨干) 每次决策的模拟次数。
  *
- * ⚠ **与另外几支不同的地方**: 这一支的每**模拟**代价实测约为 seq 的 **1.9~2.0x**
- * (同机 Release、同协议: 200 模拟/步 ⇒ 769 ms/步 vs 389 ms/步; 见
- *  docs/token_moe_agent_2026_10.md §5)。这个倍数由两个因素乘起来:
+ * ⚠ [2026-10 第五轮 · 性能之三] 这一支的每**模拟**代价实测是 seq 的 **1.15x**
+ * (同机 Release、同协议、同一进程: 200 模拟/步 ⇒ 477 ms/步 vs 415 ms/步; 见
+ *  docs/token_moe_agent_2026_10.md §5.3)。这个数是这样来的:
  *   ① 一次模拟要跑**两遍网络** (actor 的 trunk + critic 的整网) ⇒ "每网络前向"的增量
  *      在模拟层被放大一倍;
- *   ② 每网络前向的增量 = +0.97 ms/局面 (实测 `test_token_moe --bench`; 同 FLOPs 的共享
- *      FFN 走批量 GEMM)。这是把 FFN 改成 axpy 形式 + 转置权重缓存**之后**的数 ——
- *      之前是 +1.61 ms ⇒ 内核改造把每前向的额外代价砍掉约 40%。
- *
- *  所以这里按**墙钟时间对齐**而不是按模拟数对齐: 800/1600 = 0.5, 与 1/1.9 同量级
- *  ⇒ 一手 ≈ 6 s, 与 seq / seqmlp / conv 三支同档。
+ *   ② 每网络前向现在是 **0.95x**(!!) —— 把 FFN 从"逐 token axpy"换成"按专家 gather +
+ *      批量 GEMM"之后, token MoE 的 FFN 反而比同 FLOPs 的共享 FFN 略便宜 (权重只读
+ *      一遍 + 批量乘加吃满 AVX2)。改动前那一档是 1.50x / 每模拟 1.9x。
+ *  于是按**墙钟对齐**的模拟数从 800 提到 1400: 1400/1600 = 0.875 ≈ 1/1.15。
  *  ⚠ 想按模拟数比较棋力时, 请用 bench_agent_arena 显式 `--sims=`, 不要把界面预算
  *    当成"同预算"证据 (界面上这几个骨干的模拟数本来就不同档, 见上面 MLP 那一条)。
  */
-static constexpr int PPO_TOKMOE_SIMS = 800;
+static constexpr int PPO_TOKMOE_SIMS = 1400;
 static constexpr int DQNMCTS_ITERATIONS = 200;/* DQN+MCTS 每次决策的迭代次数 */
 /*
  * SAC+AZ 每次决策的 MCTS 模拟次数。实测 (test_sacaz, 本机 AVX2): 64 次模拟约 3 ms,
@@ -5360,8 +5358,8 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         /*
            [2026-10 第五轮] token 级 MoE: 与另外几支 PPO 共享同一份实现, 只有骨干不同。
            构造走 makePpomctsTokMoeAgent (含 E/K/只换最后一层 + 2d 编码)。
-           模拟次数 = PPO_TOKMOE_SIMS (700): 实测每模拟代价 ≈ seq 的 2.2x, 700 让一手
-           仍 ≈ 6 s —— 理由与实测读数写在那个常量的注释里。
+           模拟次数 = PPO_TOKMOE_SIMS (1400): 实测每模拟代价 ≈ seq 的 1.15x (批量 GEMM
+           内核之后), 1400 让一手仍 ≈ 6 s —— 理由与实测读数写在那个常量的注释里。
         */
         PPOMCTSAgent *ag = decisionInstance(m_sfPPOMCTSTokMoe, AGENT_PPOMCTS_TOKMOE);
         if (ag == nullptr) {

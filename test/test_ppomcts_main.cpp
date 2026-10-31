@@ -2645,6 +2645,72 @@ static bool testLearnFromSearch()
     return ok;
 }
 
+/* ================================================================
+ *  测试 17: **冻结 critic** (`RL::PPO::freezeCritic`, 2026-10 第五轮)
+ * ================================================================
+ *  用户口径的背景: docs/token_moe_agent_2026_10.md §6.0.1 的混搭消融显示, 一次 800 模拟
+ *  的自我对弈微调之后 actor 与 critic **双双变差** —— 叶子估值用的就是 critic, 所以
+ *  "只想调策略"必须能把两半拆开。这个开关的证据必须落在**权重**上, 而不是损失曲线:
+ *    [a] 冻结时: 同样的批学习跑 N 步, `V(s)` **逐位不变** (critic 权重一个都没动);
+ *    [b] 同一批学习里 actor **确实变了** (不是"整段训练被冻住了");
+ *    [c] 解冻之后 `V(s)` 会变 (证明 [a] 不是"critic 根本没训练"的假象)。
+ *  [a]+[c] 是这一对的核心: 只测 [a] 的话, "critic 从来没被训练过" 也会通过。
+ * ================================================================ */
+static bool testFreezeCritic()
+{
+    bool ok = true;
+    printf("\n--- 测试17: 冻结 critic 的作用面 ---\n");
+
+    using A = PPOMCTSAgent;
+    Chess board;
+    board.reset();
+    board.sideToMove = Stone::COLOR_RED;
+
+    A agent(board, 32, 0.99f, 0.005f, 1.414f, 32, 0.1f, /*withGrad=*/true,
+            RL::PPO::Backbone::MlpExperts);
+    agent.replayBatchSize = 8;
+    agent.replayEpochs = 1;
+
+    RL::Tensor s(A::STATE_DIM, 1);
+    agent.encodeState(s);
+    const int t0 = 11, t1 = 222, t2 = 3333;
+    std::vector<int> idx;
+    std::vector<float> prob;
+    idx.push_back(t0); prob.push_back(0.8f);
+    idx.push_back(t1); prob.push_back(0.15f);
+    idx.push_back(t2); prob.push_back(0.05f);
+    for (int i = 0; i < 64; i++) { agent.ppo.addReplay(s, idx, prob, 0.75f); }
+
+    const float vBefore = agent.ppo.value(s);
+    const float pBefore = agent.ppo.action(s)[t0];
+
+    /* [a]+[b] 冻结 6 步 */
+    agent.ppo.freezeCritic = true;
+    for (int i = 0; i < 6; i++) { agent.ppo.learnFromReplay(8, 1, 0.005f); }
+    const float vFrozen = agent.ppo.value(s);
+    const float pAfter = agent.ppo.action(s)[t0];
+    const bool criticStill = (vFrozen == vBefore);
+    const bool actorMoved = (pAfter != pBefore);
+    printf("    [a] 冻结 6 步: V(s) %.8f -> %.8f (%s)\n", (double)vBefore, (double)vFrozen,
+           criticStill ? "逐位不变 ok" : "**critic 被动了 = FAIL**");
+    printf("    [b] 同一批学习里 P(a0) %.6f -> %.6f (%s)\n", (double)pBefore, (double)pAfter,
+           actorMoved ? "actor 学到了 ok" : "**actor 没动 = FAIL**");
+    ok = ok && criticStill && actorMoved;
+
+    /* [c] 解冻之后 critic 真的会变 (否则 [a] 可能只是"critic 从未被训练") */
+    agent.ppo.freezeCritic = false;
+    for (int i = 0; i < 6; i++) { agent.ppo.learnFromReplay(8, 1, 0.005f); }
+    const float vAfter = agent.ppo.value(s);
+    const bool criticMoved = (vAfter != vFrozen);
+    printf("    [c] 解冻 6 步:  V(s) %.8f -> %.8f (%s)\n", (double)vFrozen, (double)vAfter,
+           criticMoved ? "critic 又学了 ok" : "**解冻后仍不动 = FAIL**");
+    ok = ok && criticMoved;
+
+    printf("  -> %s\n", ok ? "freezeCritic 作用面正确"
+                           : "**freezeCritic 作用面 BUG**");
+    return ok;
+}
+
 int main()
 {    /* 这些程序是分钟级的训练基准: 关掉 stdout 缓冲, 这样重定向到文件或用管道
        采集时也能实时看到进度 (默认的块缓冲会在崩溃/被 kill 时把输出全部丢掉)。 */
@@ -2677,6 +2743,7 @@ int main()
     const bool moeBalanceOk = testPpoMoeLoadBalance();
     const bool valueProbeOk = testValueProbe();
     const bool learnSearchOk = testLearnFromSearch();
+    const bool freezeOk = testFreezeCritic();
 
     printf("\n========================================\n");
     printf("  PPO+MCTS Agent \xe6\xb5\x8b\xe8\xaf\x95\xe5\xae\x8c\xe6\x88\x90!\n");
@@ -2685,5 +2752,5 @@ int main()
     /* 符号约定/目标分布这类"不会自己报错"的问题要能反映到退出码上 */
     return (signOk && targetOk && puctOk && loadOk && noiseOk && replayOk && mirrorOk
             && sparseOk && reuseOk && maskedOk && moeBalanceOk && valueProbeOk
-            && learnSearchOk) ? 0 : 1;
+            && learnSearchOk && freezeOk) ? 0 : 1;
 }

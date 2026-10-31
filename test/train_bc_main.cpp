@@ -254,6 +254,15 @@ bool parseArgs(int argc, char **argv)
             g_cfg.tokenGiven = true;
         }
         else if (k == "--token-aux")   { g_cfg.tokenAux = (float)atof(v.c_str()); g_cfg.tokenGiven = true; }
+        /*
+           [2026-10 第五轮] teacher 换成纯 MCTS (用户口径: "蒸馏 MCTS-800 的访问分布")。
+             --teacher-sims=N  老师 = MCTS 跑 N 次模拟, 标签 = 根访问分布 π ∝ N
+                               (0 = 默认的 AB 深度老师; 800 = 与界面对 MCTS 基线同档)
+             --teacher-c=F     UCB1 的探索常数 (默认 1.414, 与界面 MCTS 同口径)
+           ⚠ 代价 1.0 s/局面左右 ⇒ 这个臂的读数必须与**同数据量**的 AB 老师对照才有意义。
+        */
+        else if (k == "--teacher-sims") { g_cfg.bc.teacherSims = std::atoi(v.c_str()); }
+        else if (k == "--teacher-c")    { g_cfg.bc.teacherExploration = (double)atof(v.c_str()); }
         else if (k == "--load")    { g_cfg.loadPrefix = v; }
         else if (k == "--save")    { g_cfg.savePrefix = v; }
         else if (k == "--max-positions") { g_cfg.bc.maxPositions = std::atoi(v.c_str()); }
@@ -476,7 +485,23 @@ int main(int argc, char *argv[])
             }
         }
         if (!loadOrFail(agent)) { return 2; }
-        return runBc(agent, label, RL::PPO::backboneName(agent.getBackbone()));
+        {
+            const int rc = runBc(agent, label, RL::PPO::backboneName(agent.getBackbone()));
+            /*
+               [2026-10 第五轮 · 诊断] BC 跑完之后把"专家 x 格子"的路由图打出来。
+               为什么在这里而不是测试里: 这张图只有在**真实权重 + 大量真实局面**上才有
+               意义 (测试用的是随机权重)。BC 每批都要前向一次, 所以一次 6000 局面 / 8 轮的
+               BC 已经给了十几万次路由样本 —— 这正是"专家学到了什么分工"的第一手读数。
+               (`cellHeatmapReport` 只读, 不打它也不影响训练结果。)
+            */
+            if (bb == RL::PPO::Backbone::SeqTokenMoe) {
+                std::string heat;
+                agent.cellHeatmapReport(heat);
+                std::printf("\n[路由热图] %s\n", "actor 的生命周期累计 (每个 token = 一个格子)");
+                std::printf("%s", heat.c_str());
+            }
+            return rc;
+        }
     }
     if (g_cfg.agent == "sac") {
         SACAZAgent agent(env, g_cfg.hidden, 0.99f, 0.001f, 1.5f,

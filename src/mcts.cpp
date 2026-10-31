@@ -386,6 +386,35 @@ Step MCTS::findBestMove(int color, int iterations)
 }
 
 /* ============================================================
+ *  根节点访问分布 (蒸馏 MCTS 的 BC teacher 用; 见 mcts.h 的声明)
+ * ============================================================ */
+bool MCTS::rootVisitDistribution(std::vector<Step> &moves, std::vector<float> &probs) const
+{
+    moves.clear();
+    probs.clear();
+    if (nodes.empty()) { return false; }
+    const MCTSNode &root = nodes[0];          /* findBestMove 的根恒为 0 号节点 */
+    double total = 0.0;
+    for (std::size_t i = 0; i < root.childIDs.size(); i++) {
+        const int id = root.childIDs[i];
+        if (id < 0 || (std::size_t)id >= nodes.size()) { continue; }
+        const int v = nodes[(std::size_t)id].visitCount;
+        if (v <= 0) { continue; }
+        moves.push_back(nodes[(std::size_t)id].step);
+        probs.push_back((float)v);            /* 先存原始访问数, 下面统一归一 */
+        total += (double)v;
+    }
+    if (moves.empty() || total <= 0.0) {
+        moves.clear();
+        probs.clear();
+        return false;
+    }
+    const float inv = (float)(1.0 / total);
+    for (std::size_t i = 0; i < probs.size(); i++) { probs[i] *= inv; }
+    return true;
+}
+
+/* ============================================================
  *  自检报告
  * ============================================================ */
 

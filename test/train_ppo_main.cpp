@@ -100,6 +100,16 @@ struct Cfg {
     float clampValue = -1.0f;
     float clipEps = -1.0f;
     float entropyCoef = -1.0f;
+    /* [2026-10 第五轮] `--lr=F`: `<0` = 不改 (用类默认 0.001), 见 main 里那段说明 */
+    float learningRate = -1.0f;
+    /*
+       ---- [2026-10 第五轮] 冻结 critic (`--freeze-critic=0|1`, 默认 0) ----
+       背景: docs/token_moe_agent_2026_10.md §6.0.1 的混搭消融 —— 一次 800 模拟的自我
+       对弈微调之后 actor 与 critic **双双变差**。叶子估值用的就是 critic, 所以这个开关
+       的作用是"只调策略" (实现: rl/ppo.cpp 的 applyGradients 里走 lr=0 的同一条
+       RMSProp 调用, 位移为 0 且顺带清零梯度)。默认关 ⇒ 既有训练路径逐位不变。
+    */
+    bool freezeCritic = false;
     /*
        ---- [2026-10] MoE 负载均衡: 无辅助损失偏置 (Loss-Free Balancing) ----
        背景 (为什么 PPO 这条骨干需要它): 本工程实测过**只靠辅助损失 `moeAuxCoef` 拉不平
@@ -210,6 +220,17 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--mixed-material-delta") { g_cfg.mixedMaterialDelta = true; }
         else if (k == "--no-root-noise") { g_cfg.rootNoise = false; }
         else if (k == "--learn-per-episode") { g_cfg.learnPerEpisode = std::atoi(v.c_str()); }
+        /*
+           [2026-10 第五轮] **`--lr=F`** —— 学习率。
+
+           ⚠ 为什么现在才加: `docs/token_moe_agent_2026_10.md` §6.0 的 rl3/rl4/rl5 三档在
+           命令行里写的是 `--lr=0.0002`, 但这个开关**以前根本不存在** ⇒ 那三档其实全部跑在
+           类默认的 0.001 上 (程序只打了一行 `[警告] 未知参数: --lr=...`, 而报告里没有任何
+           一行能反映它)。这正是"参数写了但没生效"这一族事故的又一例 —— 与
+           docs/expert_width_search_2026_10.md §6 的宏事故同源。
+           所以: 现在它是**真开关** (打印在配置那几行里), 并且 `<=0` 表示"不改默认"。
+        */
+        else if (k == "--lr") { g_cfg.learningRate = (float)std::atof(v.c_str()); }
         else if (k == "--clamp") { g_cfg.clampValue = (float)std::atof(v.c_str()); }
         else if (k == "--clip-eps") { g_cfg.clipEps = (float)std::atof(v.c_str()); }
         else if (k == "--entropy") { g_cfg.entropyCoef = (float)std::atof(v.c_str()); }
@@ -245,6 +266,11 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--ab-max-depth") { g_cfg.abMaxDepth = std::atoi(v.c_str()); }
         else if (k == "--grad-clip") { g_cfg.gradClip = v; }
         else if (k == "--grad-clip-norm") { g_cfg.gradClipNorm = (float)std::atof(v.c_str()); }
+        /*
+           [2026-10 第五轮] 冻结 critic (见 rl/ppo.h 的 freezeCritic): RL 微调时只动策略。
+           存在理由: 800 模拟自我对弈那一档的混搭消融显示 actor/critic 双双变差。
+        */
+        else if (k == "--freeze-critic") { g_cfg.freezeCritic = (std::atoi(v.c_str()) != 0); }
         else if (k == "--quiet") { g_cfg.verbose = false; }
         else if (k == "--help" || k == "-h") {
             std::printf(
@@ -256,6 +282,7 @@ bool parseArgs(int argc, char **argv)
                 "                 [--no-bootstrap] [--no-root-noise] [--quiet]\n"
                 "                 [--no-az-cache] [--mixed-material-delta]\n"
                 "                 [--learn-per-episode=K] 每局几次批学习 (默认 1; 见头文件)\n"
+                "                 [--lr=F]                学习率 (默认类内值 0.001; 现在**真的**生效)\n"
                 "                 [--clamp=F] [--clip-eps=F] [--entropy=F]\n"
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
                 "                 [--lossfree-bias=0|1]   无辅助损失偏置均衡 (默认 0 = 关)\n"
@@ -281,7 +308,8 @@ bool parseArgs(int argc, char **argv)
                 "                 [--mcts-share=F]        MCTS 的对局占比 (默认 0.5)\n"
                 "                 [--opponent-mcts-sims=N] MCTS 对手每手的模拟次数 (默认 800 = 界面 MCTS)\n"
                 "                 [--ab-max-depth=N]      AB 对手的最高深度 (默认 4 ⇒ L1..L4 各 12.5%)\n"
-                "                 [--grad-clip=legacy|global|none] [--grad-clip-norm=F]\n");
+                "                 [--grad-clip=legacy|global|none] [--grad-clip-norm=F]\n"
+                "                 [--freeze-critic=0|1]   冻结 critic (只更新 actor; 默认 0)\n");
             return false;
         } else {
             std::printf("[警告] 未知参数: %s (--help 看用法)\n", argv[i]);
@@ -430,6 +458,24 @@ int main(int argc, char **argv)
                        (g_cfg.lossFreeBiasRate >= 0.0f) ? g_cfg.lossFreeBiasRate
                                                         : ag.lossFreeBiasRate);
     ag.ppo.resetCriticDiag();
+    /*
+       [2026-10 第五轮] `--lr`: 写 agent 的 learningRate (同一个数喂给 learnSelfPlay /
+       learnFromReplay 两条路)。打印两行, 因为"lr 到底是多少"在这份报告里以前无处可查。
+    */
+    if (g_cfg.learningRate > 0.0f) { ag.learningRate = g_cfg.learningRate; }
+    std::printf("[配置] learningRate=%.5f%s | freezeCritic=%d\n",
+                (double)ag.learningRate,
+                (g_cfg.learningRate > 0.0f) ? "" : " (类默认)",
+                (int)ag.ppo.freezeCritic);
+    /*
+       [2026-10 第五轮] 冻结 critic: 直接写 `ppo` 的成员 (单一真源, 与 clipEps/entropy
+       同一种做法; 它没有 agent 级的镜像成员, 不需要 setter)。打印一行, 否则"这次到底
+       冻没冻"在读数上完全看不出来 (critic 的损失曲线在冻结时照样有值)。
+    */
+    ag.ppo.freezeCritic = g_cfg.freezeCritic;
+    if (g_cfg.freezeCritic) {
+        std::printf("[配置] critic 已冻结 (只更新 actor; 叶子估值仍走 critic 的前向)\n");
+    }
     const int stepsBefore = ag.ppo.learningSteps;
     std::printf("[配置] 每局批学习 %d 次 (批 %d x %d epoch) | clampValue=%.2f clipEps=%.2f "
                 "entropyCoef=%.3f\n",

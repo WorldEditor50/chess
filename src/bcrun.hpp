@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <random>
 #include <set>
 #include <string>
@@ -43,6 +44,7 @@
 
 #include "abagent.h"
 #include "bcagent.hpp"
+#include "mcts.h"
 /*
    [2026-10] Q 类 agent (DQN+AB / DQN+MCTS) 的 BC 重载**必须在这里就可见**:
    `BC::evaluate` / `BC::update` 在 `run()` 里是**限定名的依赖调用**
@@ -84,6 +86,22 @@ struct Config {
     bool softTargets = false;
     int softDepths = 0;
     bool softLinearWeight = false;
+
+    /*
+       ---- [2026-10 第五轮] **teacher 换成 MCTS**(用户口径见
+            docs/token_moe_agent_2026_10.md §6.0.3 的"目标换成蒸馏 MCTS 的访问分布") ----
+       `teacherSims > 0` = 老师不是 AB 深度, 而是**纯 MCTS 跑 `teacherSims` 次模拟**,
+       标签 = 根节点的访问分布 π ∝ N (见 `MCTS::rootVisitDistribution`)。这些着法天然
+       都在合法集里 (树的孩子来自走法生成器), 所以 `TeacherIllegal` 那一档理论上恒为 0 ——
+       若不为 0, 说明视角/索引有问题, 报告里会直接看见。
+       `0`(默认) = 原来的 ABAgent 老师, 既有行为逐位不变。
+
+       ⚠ 代价: 1.0 s/局面左右 (本机 MCTS-800 实测出手 ≈ 1.0 s) ⇒ 600 局面约 10 分钟。
+       所以这个臂的读数必须**与"同数据量的 AB 老师"对照**才成立 (600 vs 600), 不能拿它
+       去比 6000 条数据的那一臂 —— 那样"换了 teacher"与"少了 10 倍数据"两个原因混在一起。
+    */
+    int teacherSims = 0;
+    double teacherExploration = 1.414;   /* UCB1 的 C (与界面 MCTS 同一口径) */
 
     /*
        ---- 取消钩子 (可省; 空 = 从不取消) ----
@@ -175,6 +193,17 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
     Chess envAb;
     envAb.reset();
     ABAgent ab(envAb, cfg.teacherDepth);
+    /*
+       [2026-10 第五轮] teacher = 纯 MCTS 那一档 (cfg.teacherSims > 0)。
+       与 AB 老师互斥、且**不共用棋盘**: MCTS 会真的在 envM 上走子/回退, 而 AB 老师也会动
+       envAb —— 两个对象分开, 免得"老师之间互相污染局面"这种很难查的读数漂移。
+    */
+    Chess envM;
+    envM.reset();
+    std::unique_ptr<MCTS> mcts;
+    if (cfg.teacherSims > 0) {
+        mcts.reset(new MCTS(envM, cfg.teacherExploration));
+    }
 
     std::vector<RL::BCSample> trainSet, holdout;
     std::set<unsigned long long> uniq;
@@ -203,7 +232,20 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
         RL::BCSample s;
         BC::SampleFail why = BC::SampleFail::None;
         bool sampled = false;
-        if (cfg.softTargets) {
+        if (mcts != nullptr) {
+            /* ---- teacher = MCTS: 标签是根访问分布 (π ∝ N) ---- */
+            envM = pos;
+            mcts->clearTree();
+            const Step best = mcts->findBestMove(color, cfg.teacherSims);
+            std::vector<Step> mv;
+            std::vector<float> pr;
+            if (!best.valid || !mcts->rootVisitDistribution(mv, pr)) {
+                out.teacherInvalid++;
+                continue;
+            }
+            sampled = BC::sampleFrom(agent, pos, color, mv, pr, s, &why);
+            if (sampled) { softLabelEntropySum += BC::targetEntropyOf(s); softLabelN++; }
+        } else if (cfg.softTargets) {
             const int depths = (cfg.softDepths > 0) ? cfg.softDepths : cfg.teacherDepth;
             std::vector<float> weights;
             if (cfg.softLinearWeight) {
@@ -242,7 +284,7 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
     out.holdoutN = (int)holdout.size();
     out.uniquePositions = (unsigned long long)uniq.size();
     out.labelEntropy = (softLabelN > 0) ? (softLabelEntropySum / (double)softLabelN) : 0.0;
-    out.softLabels = cfg.softTargets;
+    out.softLabels = cfg.softTargets || (mcts != nullptr);   /* MCTS teacher 也是分布标签 */
 
     if (trainSet.empty() || holdout.empty()) {
         if (out.holdoutN == 0 && out.trainN > 0) {
@@ -382,17 +424,29 @@ inline std::string formatHeader(const Config &cfg, const char *agentLabel,
                                 const char *backboneDesc, const char *modeDesc)
 {
     char buf[1024];
+    /* 老师那一栏: AB 深度 / MCTS 模拟次数 (两者互斥, 见 Config::teacherSims) */
+    char teacher[96];
+    char label[160];
+    if (cfg.teacherSims > 0) {
+        std::snprintf(teacher, sizeof(teacher), "MCTS %d 次模拟 (根访问分布 π ∝ N)",
+                      cfg.teacherSims);
+        std::snprintf(label, sizeof(label),
+                      "**软目标 (MCTS 根访问分布)**: 只含 visits > 0 的孩子, 已归一");
+    } else {
+        std::snprintf(teacher, sizeof(teacher), "Alpha-Beta 深度 %d", cfg.teacherDepth);
+        std::snprintf(label, sizeof(label), "%s",
+                      cfg.softTargets
+                          ? "**软目标 (多深度一致性)**: 深度 1..N 各投一票, 票数占比 = 分布"
+                          : "one-hot (老师那一手)");
+    }
     std::snprintf(buf, sizeof(buf),
-                  "=== 行为克隆 (BC): 老师 = Alpha-Beta 深度 %d ===\n"
+                  "=== 行为克隆 (BC): 老师 = %s ===\n"
                   "agent    : %s (%s)\n"
                   "口径     : %s\n"
                   "标签     : %s\n"
                   "样本     : %d 个局面 (随机开局 %d 手, seed=%u)\n"
                   "训练     : batch=%d, epochs=%d, lr=%.4f (只更新策略头)\n",
-                  cfg.teacherDepth, agentLabel, backboneDesc, modeDesc,
-                  cfg.softTargets
-                      ? "**软目标 (多深度一致性)**: 深度 1..N 各投一票, 票数占比 = 分布"
-                      : "one-hot (老师那一手)",
+                  teacher, agentLabel, backboneDesc, modeDesc, label,
                   cfg.positions, cfg.openingPlies, cfg.seed,
                   cfg.batch, cfg.epochs, (double)cfg.lr);
     return std::string(buf);
@@ -435,7 +489,9 @@ inline std::string formatReport(const Config &cfg, const Result &r,
                   r.holdoutAfter.ce, r.holdoutAfter.entropy,
                   r.trainBefore.ce, r.trainAfter.ce, trainCeDrop,
                   r.holdoutBefore.ce, r.holdoutAfter.ce, holdCeDrop,
-                  r.softLabels ? "软目标 (多深度一致性)" : "one-hot",
+                  (cfg.teacherSims > 0)
+                      ? "软目标 (MCTS 根访问分布)"
+                      : (r.softLabels ? "软目标 (多深度一致性)" : "one-hot"),
                   r.trainAfter.targetEntropy,
                   r.holdoutAfter.targetEntropy,
                   r.holdoutAfter.ce - r.trainAfter.ce,

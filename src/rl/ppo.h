@@ -896,6 +896,13 @@ public:
     bool hasTokenMoe() const;
     void tokenMoeUsage(std::vector<long long> &out) const;
     /*
+       [2026-10 第五轮 · 诊断] **每格 × 每专家**的累计选中计数 (长度 = T*E, 行主序 t*E+i)。
+       只取 **actor**: 这张表用来回答"专家的分工是按棋盘位置出现的吗", 而 critic 的路由
+       是另一套参数 —— 两边相加等于把两个分布平均, 读不出分工 (见 ppo.cpp 的注释)。
+       没有 token 级 MoE 时返回**空** (长度 0), 调用方据此说"这一支不适用"。
+    */
+    void tokenMoeCellUsage(std::vector<long long> &out) const;
+    /*
        [2026-10] "此刻哪个专家在工作"的**无锁**实时探针 (界面呼吸灯)。
        取的是 **actor (策略网)** 那一层 —— 理由见 ppo.cpp 里的说明。
     */
@@ -1004,6 +1011,20 @@ public:
     float tokenMoeLossFreeBiasRate = 0.01f;
     /* 把 token 级 MoE 的均衡开关写给两个网络里的每一层 (幂等; 只改控制回路, 不动梯度) */
     void setTokenMoeLossFreeBias(bool on, float rate);
+
+    /*
+       ================================================================
+       [2026-10 第五轮] **冻结 critic** (`--freeze-critic`)
+       ================================================================
+       背景是 `docs/token_moe_agent_2026_10.md` §6.0.1 的混搭消融: 一次 800 模拟的自我
+       对弈微调之后, actor 与 critic **双双变差** (相对 BC6k 分别 -22.5 / -15 点)。
+       叶子估值用的就是 critic, 而 PPO 的批更新里两半是同一个优化器步 —— 于是"只想调
+       策略"必然连带把估值一起拖走。
+       打开后: critic 仍**前向** (叶子要用), 只是**不更新** (走 `lr = 0` 的同一条
+       RMSProp 调用 —— 语义是"位移为 0", 并顺带把该批梯度清零, 不留下会在解冻后突然
+       生效的累积梯度)。默认 `false` ⇒ 既有训练路径逐位不变。
+    */
+    bool freezeCritic = false;
 
     /*
        ================================================================
