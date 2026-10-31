@@ -2708,6 +2708,34 @@ static bool testFreezeCritic()
 
     printf("  -> %s\n", ok ? "freezeCritic 作用面正确"
                            : "**freezeCritic 作用面 BUG**");
+
+    /*
+       [2026-10 第五轮] 自检面板里的"专家 x 格子"热图必须**真的出现**在 tok-moe 那一支
+       的报告里 (它是一条用户可见的读数; 本工程被"接了线但没生效"咬过多次 ——
+       呼吸灯不亮、宏没到达 TU、MoE 面板报错口径都是同一族)。
+       反例同时钉住: 非 token MoE 骨干的报告里**不该**出现这张表 (否则就是无条件打印)。
+    */
+    {
+        Chess b2;
+        b2.reset();
+        b2.sideToMove = Stone::COLOR_RED;
+        A tok(b2, 32, 0.99f, 0.005f, 1.414f, 32, 0.1f, /*withGrad=*/true,
+              RL::PPO::Backbone::SeqTokenMoe);
+        std::vector<long long> cell;
+        tok.tokenMoeCellUsage(cell);
+        const std::string rep = tok.selfCheckReport();
+        const bool hasHeat = rep.find("专家 x 格子") != std::string::npos;
+        const bool hasPurity = rep.find("路由纯度") != std::string::npos;
+        const std::string repPlain = agent.selfCheckReport();
+        const bool plainClean = repPlain.find("专家 x 格子") == std::string::npos;
+        printf("    [面板] tok-moe 报告: 热图=%d 纯度=%d (cellUsage 长度 %zu); "
+               "非 token-MoE 报告里没有这张表 = %d\n",
+               (int)hasHeat, (int)hasPurity, cell.size(), (int)plainClean);
+        ok = ok && hasHeat && hasPurity && plainClean;
+        ok = ok && (cell.size() == 90u * 4u);   /* T=90 x E=4, 一次前向就会有计数 */
+    }
+    printf("  -> %s\n", ok ? "冻结 critic + 自检面板热图 都正确"
+                           : "**冻结 critic / 自检面板 BUG**");
     return ok;
 }
 

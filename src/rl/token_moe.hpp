@@ -124,12 +124,13 @@ public:
     long long scalarFwdCount = 0;
     /*
        [2026-10 第五轮 · 性能] "按专家分组"的 token 走法 (设计文档 §4.1 的那一条):
-       把 (t, s) 这对"第 t 个 token 的第 s 个被选槽位"按专家归类, 前向/反向都以
-       **专家为外层、属于它的 token 为内层** 循环。收益是实测出来的, 不是审美:
-       原来是 token 外层 —— 每个 token 都要换一套 W1/W2 (192x64 的矩阵), 4 个专家的权重
-       在 L1/L2 里来回抖动; 换序之后同一个专家的权重被它那 ~T/E 个 token 反复命中,
-       而且内层只剩 float 累加 (原来是 double)。同一台机器实测把这一层的代价降了 ~2x
-       (整模拟 546 ms -> 见 docs/token_moe_agent_2026_10.md §5 的表)。
+       把 (t, s) 这对"第 t 个 token 的第 s 个被选槽位"按专家归类 —— 前向/反向都以
+       **专家为外层**, 于是同一个专家的权重只被读一遍 (而不是每个 token 一遍)。
+       [性能之三] 之后这个分组多了一个身份: 它就是 **gather 的行序** (行号 k ∈ [0,T*K)
+       与 orderT/orderS 同序), 所以 (T*K × dff)/(T*K × D) 的缓存全按这个序排布, 每个
+       专家那一段是连续的 (m×dff), 可以直接喂 `simdops::mm_*`。
+       第一轮改成"专家外层"时实测降了约 11% (546 ms/步那一档); 第三轮的批量 GEMM 才是
+       把每模拟 1.9x 压到 1.15x 的那一步 (docs/token_moe_agent_2026_10.md §5.3)。
     */
     std::vector<int> orderT, orderS;    /* (T*K) 按专家分组的 (t, s) 列表 */
     std::vector<int> orderStart;        /* (E+1) 每个专家的区间 [start, next) */
@@ -275,7 +276,8 @@ public:
     }
 
     /*
-       把原生布局的 W1 (dff×D) / W2 (D×dff) 转成 axpy 需要的 (D×dff) / (dff×D)。
+       把原生布局的 W1 (dff×D) / W2 (D×dff) 转成批量 GEMM 需要的 (D×dff) / (dff×D)
+       (矩阵乘的 x2 必须"行 = 输出维", 见上面 W1T/W2T 的说明)。
        ⚠ **直接改 `W1`/`W2` 张量的人必须调 `invalidateCaches()`**: 优化器 / `copyTo` /
        `read` / `clamp` / `softUpdateTo` 都已各自置脏, 但那几条是"本类自己的写路径" ——
        外部直接写张量 (测试里的有限差分、将来的加载器) 不会被自动感知。
