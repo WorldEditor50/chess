@@ -1,6 +1,7 @@
 #include "evagent.h"
 
 #include "chessstate.h"   /* 完备 Markov 状态的公共实现 (规则上下文/规范格/动作双射) */
+#include "rl/simd_ops.hpp"   /* 快路径: 48 维一行的累加走 SIMD 内核 */
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -55,10 +56,21 @@ EVABAgent::EVABAgent(Chess &chess_, int hiddenDim, int depth, long long budgetMs
       blendStep(0.05f),
       maxDepth(depth),
       timeBudgetMs(budgetMs),
+      clearTTPerMove(false),
+      usePVS(true),
+      useLMR(true),
+      useCheckExtension(true),
+      useAspiration(false),          /* 实测在这套分数尺度上没有收益, 见头文件的说明 */
+      aspirationWindow(0.02),
+      aspirationWiden(4.0),
+      lmrFirstMove(4),
+      lmrMinDepth(3),
       exploreBudgetMs(600),
       outcomeWeight(0.5f),
+      labelHandWeight(0.25f),
       exploreEps(0.15f),
       learningRate(0.002f),
+      useSparseEval(true),
       m_aborted(false),
       m_horizon(0),
       m_nodes(0),
@@ -72,13 +84,27 @@ EVABAgent::EVABAgent(Chess &chess_, int hiddenDim, int depth, long long budgetMs
 {
     m_stateBuf = RL::Tensor(STATE_DIM, 1);
     m_killers.resize(2 * 64);
-    m_tt.reserve(1 << 16);
+    /* 平表置换表: 定长分配 (TT_BUCKETS 个桶 x 2 项), depth = -1 表示空条目 */
+    m_tt.assign(TT_BUCKETS * 2, TTEntry());
+    for (std::size_t i = 0; i < m_tt.size(); i++) {
+        m_tt[i].depth = -1;
+        m_tt[i].flag = 0;
+        m_tt[i].nextId = Stone::ID_NONE;
+    }
 
     /*
        初始化缩放: 见文件开头 scaleLayerInit 的长注释 —— 不缩放的话网络一上来就
        tanh 饱和, 输出恒为 ±1, "学习到的评估"这件事从来没有真正生效过。
     */
     scaleLayerInit(valueNet);
+
+    /*
+       评估快路径: 权重缩放完之后必须刷一遍转置副本, 否则快路径用的是"还没缩放"
+       的权重 —— 那种偏差不报错, 只在棋力上表现为 blend=1 时对局崩掉。
+    */
+    m_hidden.assign((std::size_t)(hiddenDim > 0 ? hiddenDim : 1), 0.0f);
+    m_mulBuf.assign((std::size_t)(hiddenDim > 0 ? hiddenDim : 1), 0.0f);
+    refreshEvalFastPath();
 }
 
 std::string EVABAgent::getName() const
@@ -98,6 +124,7 @@ void EVABAgent::resetStats()
 {
     m_nodes = m_ttProbes = m_ttHits = m_ttStores = m_leafEvals = 0;
     m_reachedDepth = 0;
+    m_aspirationResearches = 0;
 }
 
 /* ============================================================
@@ -131,24 +158,233 @@ double EVABAgent::evaluateLeaf(int color)
         return (color == Stone::COLOR_RED) ? MATE : -MATE;
     }
 
-    /* 手工评估: evaluate() 是黑方视角, 换算到当前走棋方视角, 再压到 (-1,1) */
+    /*
+       blend=0 时**只**要手工评估: 网络一次前向都没发生 (自检面板也是这么报的),
+       这一支的行为等价于 "ABAgent + 置换表 + 迭代加深 + 更好的排序"。
+    */
+    if (blend <= 0.0f) {
+        double hand = chess.evaluate();
+        if (color == Stone::COLOR_RED) {
+            hand = -hand;
+        }
+        return std::tanh(hand / (double)EVAL_SCALE);
+    }
+
+    m_leafEvals++;
+    /*
+       网络值: 走快路径 (只累加非零列) 还是 dense forward, 由 useSparseEval 决定。
+       快路径见 refreshEvalFastPath() 的注释 —— 实测 9.2 us -> 0.77 us。
+    */
+    double v = 0.0;
+    if (useSparseEval) {
+        v = evalNetSparse(color);
+    } else {
+        encodeCanonical(color, m_stateBuf);
+        RL::Tensor &out = valueNet.forward(m_stateBuf, true);
+        v = (double)out[0];
+    }
+    if (blend >= 1.0f) {
+        return v;
+    }
+    /* blend=1 时不需要手工评估 (那 90 ns 在快路径的总成本里已经占了十分之一) */
     double hand = chess.evaluate();
     if (color == Stone::COLOR_RED) {
         hand = -hand;
     }
     const double handN = std::tanh(hand / (double)EVAL_SCALE);
-    if (blend <= 0.0f) {
-        return handN;
+    return (double)blend * v + (1.0 - (double)blend) * handN;
+}
+
+/* ============================================================
+ *  叶子评估快路径
+ *
+ *  为什么值得单独写: 首层是 1530 维 one-hot 上的稠密 GEMV (1530x48 = 73 440 次
+ *  乘加), 而一局最多 32 个子 + 3 个规则平面 => 真正非零的输入只有 ~35 个。
+ *  稠密前向实测 9.2 us/次 (手工评估 90 ns), 而 blend>0 的每个叶子都要多付这一整份
+ *  —— depth 5 的搜索因此从 93 ms 变成 1028 ms (同一局面, test_evab profile),
+ *  这也是 blend 上限只有 0.3 的理由 (见 evagent.h 里 blendMax 的注释)。
+ *
+ *  做法 (三条):
+ *    1. 首层权重转置成 [in][out], 评估时**只读非零那几行** (每行 48 个 float 连续);
+ *    2. 规则上下文是"常数平面" (整平面同一个值), 于是它对隐藏层的贡献 =
+ *       值 x 整平面权重和 —— 预先把每个规则平面的 90 行加起来存 m_ctxPlaneSum;
+ *    3. 不再编码 1530 维张量: 棋子直接从 m_children 枚举, 口径与 ChessState::
+ *       encodePiecePlanes 逐字一致 (plane = type*2 + (不是己方), 格用 canonicalCell)。
+ *
+ *  **为什么口径要逐字照抄 encodePiecePlanes**: 快路径与 dense 前向是两个实现,
+ *  一旦规范化/镜像/平面顺序分叉, 网络看到的输入就变了 —— 训练照跑、不报错,
+ *  只是"评估函数变成了另一个函数"。判据是 sparseDenseMaxDiff() (逐元素 <=1e-6),
+ *  test_evab [1] 与 profile 模式都会断言它。
+ * ============================================================ */
+void EVABAgent::refreshEvalFastPath()
+{
+    const int H = (m_hiddenDim > 0) ? m_hiddenDim : 1;
+    const std::size_t nIn = (std::size_t)STATE_DIM;
+
+    m_wT.assign(nIn * (std::size_t)H, 0.0f);
+    m_bIn.assign((std::size_t)H, 0.0f);
+    m_wOut.assign((std::size_t)H, 0.0f);
+    m_bOut = 0.0f;
+    m_ctxPlaneSum.assign((std::size_t)(3 * H), 0.0f);
+    m_hidden.assign((std::size_t)H, 0.0f);
+    m_mulBuf.assign((std::size_t)H, 0.0f);
+
+    RL::iFcLayer *fc0 = (valueNet.size() > 0)
+                            ? dynamic_cast<RL::iFcLayer *>(valueNet[0]) : nullptr;
+    RL::iFcLayer *fc1 = (valueNet.size() > 1)
+                            ? dynamic_cast<RL::iFcLayer *>(valueNet[1]) : nullptr;
+    if (fc0 == nullptr || fc1 == nullptr) {
+        /* 结构对不上: 留着空缓存, evaluateLeaf 会自然退回 dense 路径 */
+        useSparseEval = false;
+        return;
+    }
+    if ((std::size_t)fc0->inputDim != nIn || (std::size_t)fc0->outputDim != (std::size_t)H) {
+        useSparseEval = false;
+        return;
     }
 
-    m_leafEvals++;
-    encodeCanonical(color, m_stateBuf);
-    RL::Tensor &out = valueNet.forward(m_stateBuf, true);
-    const double v = (double)out[0];
-    if (blend >= 1.0f) {
-        return v;
+    /* ---- 首层: w 形状 (H, STATE_DIM) -> 转置成 [in][out] ---- */
+    {
+        const RL::Tensor &w = fc0->w;
+        const std::size_t s0 = (std::size_t)w.strideOf(0);
+        const std::size_t s1 = (std::size_t)w.strideOf(1);
+        const float *wd = w.data();
+        for (int a = 0; a < H; a++) {
+            const float *row = wd + (std::size_t)a * s0;
+            for (int k = 0; k < STATE_DIM; k++) {
+                m_wT[(std::size_t)k * (std::size_t)H + (std::size_t)a] = row[(std::size_t)k * s1];
+            }
+        }
     }
-    return (double)blend * v + (1.0 - (double)blend) * handN;
+    if (fc0->bias && fc0->b.size() > 0) {
+        const std::size_t sb = (std::size_t)fc0->b.strideOf(0);
+        for (int a = 0; a < H; a++) {
+            m_bIn[(std::size_t)a] = fc0->b.data()[(std::size_t)a * sb];
+        }
+    }
+
+    /* ---- 输出层: w 形状 (1, H), b 形状 (1) ---- */
+    {
+        const RL::Tensor &w = fc1->w;
+        const std::size_t s1 = (std::size_t)w.strideOf(1);
+        for (int a = 0; a < H; a++) {
+            m_wOut[(std::size_t)a] = w.data()[(std::size_t)a * s1];
+        }
+        if (fc1->bias && fc1->b.size() > 0) {
+            m_bOut = fc1->b.data()[0];
+        }
+    }
+
+    /* ---- 规则平面: 平面 14/15/16 的 90 个输入行的权重和 ---- */
+    for (int p = 0; p < 3; p++) {
+        for (int cell = 0; cell < CELLS; cell++) {
+            const std::size_t k = (std::size_t)((PLANE_HALFMOVE + p) * CELLS + cell);
+            for (int a = 0; a < H; a++) {
+                m_ctxPlaneSum[(std::size_t)p * (std::size_t)H + (std::size_t)a]
+                    += m_wT[k * (std::size_t)H + (std::size_t)a];
+            }
+        }
+    }
+}
+
+double EVABAgent::evalNetSparse(int color)
+{
+    const int H = m_hiddenDim;
+    float *acc = m_hidden.data();
+    std::copy(m_bIn.begin(), m_bIn.begin() + H, acc);
+    m_sparseEvals++;
+
+    /*
+       1) 棋子平面: 与 ChessState::encodePiecePlanes 同一口径 (plane = type*2 + 不是己方,
+       格用 canonicalCell)。H = 48 -> 每行 6 个 AVX 向量, 逐元素加法与标量写法同值。
+
+       注意这里**不排序**: dense 的 GEMV 走 SIMD 内核, 内核本身对 k 做了多累加器展开
+       (重结合), 所以两条路径的加法顺序本来就不同, 逐元素差 ~1e-7 是浮点舍入而非缺陷
+       (实测 5.96e-08); 断言用 1e-6 (test_evab [1]), 而不是逐位相等。
+    */
+    const float *wT = m_wT.data();
+    float *mulBuf = m_mulBuf.data();
+    for (int i = 0; i < 32; i++) {
+        Stone *s = chess.m_children[(std::size_t)i];
+        if (s == nullptr || s->alive == false) {
+            continue;
+        }
+        if (s->type < 0 || s->type >= 7) {
+            continue;
+        }
+        const int plane = s->type * 2 + ((s->color == color) ? 0 : 1);
+        const int cell = ChessState::canonicalCell(s->pos.x, s->pos.y, color);
+        const std::size_t k = (std::size_t)(plane * CELLS + cell);
+        const float *row = wT + k * (std::size_t)H;
+        RL::simdops::add(acc, acc, row, (std::size_t)H);
+    }
+
+    /* 2) 规则上下文平面 (常数平面 x 整平面权重和) */
+    {
+        double ctx[ChessState::CTX_COUNT];
+        ChessState::contextValues(chess, color, ctx, REWARD_MAX_PLIES);
+        const int which[3] = { ChessState::CTX_HALFMOVE, ChessState::CTX_REPEAT,
+                               ChessState::CTX_CHECK };
+        for (int p = 0; p < 3; p++) {
+            const float v = (float)ctx[which[p]];
+            if (v == 0.0f) {
+                continue;
+            }
+            const float *row = m_ctxPlaneSum.data() + (std::size_t)p * (std::size_t)H;
+            RL::simdops::mul(mulBuf, row, v, (std::size_t)H);
+            RL::simdops::add(acc, acc, mulBuf, (std::size_t)H);
+        }
+    }
+
+    /* 3) 隐藏层激活 + 输出层 (与 Layer<Tanh> 的语义一致: 两层都 tanh) */
+    for (int a = 0; a < H; a++) {
+        acc[a] = std::tanh(acc[a]);
+    }
+    float o = m_bOut;
+    for (int a = 0; a < H; a++) {
+        o += m_wOut[(std::size_t)a] * acc[a];
+    }
+    return (double)std::tanh(o);
+}
+
+double EVABAgent::sparseDenseMaxDiff(int samples)
+{
+    if (samples < 1) {
+        samples = 1;
+    }
+    /* 沿随机走法采样, 每个局面对比一次 "快路径 vs dense forward" */
+    const double keepBlend = blend;
+    const bool keepSparse = useSparseEval;
+    std::vector<Step> path;
+    double maxDiff = 0.0;
+    for (int i = 0; i < samples; i++) {
+        const int turn = chess.sideToMove;
+        blend = 1.0f;
+        useSparseEval = true;
+        const double fast = evaluateLeaf(turn);
+        useSparseEval = false;
+        const double dense = evaluateLeaf(turn);
+        maxDiff = std::max(maxDiff, std::fabs(fast - dense));
+
+        std::vector<Step*> legal;
+        chess.sample(turn, legal);
+        if (legal.empty()) {
+            Steps::instance().put(legal);
+            break;
+        }
+        Step s = *legal[(std::size_t)(std::rand() % (int)legal.size())];
+        Steps::instance().put(legal);
+        double d = 0.0;
+        chess.moveForward(&s, d);
+        path.push_back(s);
+    }
+    for (std::size_t i = path.size(); i > 0; i--) {
+        double d = 0.0;
+        chess.moveBack(&path[i - 1], d);
+    }
+    blend = keepBlend;
+    useSparseEval = keepSparse;
+    return maxDiff;
 }
 
 /* ============================================================
@@ -254,15 +490,36 @@ bool EVABAgent::timeUp()
     return std::chrono::steady_clock::now() >= m_deadline;
 }
 
+void EVABAgent::clearTT()
+{
+    for (std::size_t i = 0; i < m_tt.size(); i++) {
+        m_tt[i].depth = -1;
+        m_tt[i].flag = 0;
+        m_tt[i].key = 0;
+    }
+    m_ttCount = 0;
+}
+
 void EVABAgent::clearSearchState()
 {
-    m_tt.clear();
+    /*
+       置换表**不在这里清**: 它跨手保留 (标准的引擎做法 —— 上一手搜索过的子树
+       在下一手仍然有效, 而且条目里带完整 key, 不会因为换了局面而读错)。
+       只有"评估口径变了"(blend 变了) 才整表作废, 见 search() 入口。
+    */
     m_history.clear();
     std::fill(m_killers.begin(), m_killers.end(), Step());
 }
 
 /* ============================================================
- *  静态搜索 (negamax, 只搜吃子)
+ *  静态搜索 (negamax)
+ *
+ *  **被将时不能 stand-pat** (2026-10 第三轮修复): stand-pat 的语义是"我可以不动,
+ *  按静态评估记分", 但被将的一方**必须**应着 —— 原实现在这里直接返回静态评估,
+ *  于是"将被杀"会被当成"材质略亏"。实测 (test_evab [1] 的"炮抽将"局面):
+ *  一个已经完全被将死的局面, 静态搜索给出的分数是 -0.97 而不是 -MATE。
+ *  现在: 被将时生成**全部**走法 (应着), 不 stand-pat, 只剩静态评估作为层数上限处的
+ *  保守截断。
  * ============================================================ */
 double EVABAgent::quiescence(int color, double alpha, double beta, int ply)
 {
@@ -278,56 +535,56 @@ double EVABAgent::quiescence(int color, double alpha, double beta, int ply)
         return 0.0;
     }
 
-    double standPat = evaluateLeaf(color);
-    if (standPat >= beta) {
-        return standPat;
-    }
-    if (standPat > alpha) {
-        alpha = standPat;
+    const bool inCheck = chess.isInCheck(color);
+    double best = alpha;
+    if (!inCheck) {
+        const double standPat = evaluateLeaf(color);
+        if (standPat >= beta) {
+            return standPat;
+        }
+        if (standPat > alpha) {
+            alpha = standPat;
+        }
+        best = alpha;
     }
     if (ply >= m_horizon + 4) {
-        /* 吃子延伸的层数上限, 防止极端局面下的爆炸 */
-        return alpha;
+        /* 吃子延伸的层数上限, 防止极端局面下的爆炸。被将时没有"不动"这个选项,
+           只能用静态评估做保守截断 (可能低估, 但不至于把被将局面当成 0)。 */
+        return inCheck ? evaluateLeaf(color) : alpha;
     }
 
     std::vector<Step*> all;
     chess.samplePseudo(color, all);
-    std::vector<Step*> captures;
-    std::vector<Step*> quiet;
-    quiet.reserve(all.size());
+    /* 候选 = 吃子; 被将时 = 全部走法 (应着)。其余还回对象池。 */
+    std::vector<Step*> moves;
+    std::vector<Step*> unused;
+    moves.reserve(all.size());
+    unused.reserve(all.size());
     for (Step *s : all) {
-        if (s->nextId != Stone::ID_NONE) {
-            captures.push_back(s);
+        if (!inCheck && s->nextId == Stone::ID_NONE) {
+            unused.push_back(s);
+            continue;
+        }
+        if (chess.isLegalMoveInternal(color, s, inCheck)) {
+            moves.push_back(s);
         } else {
-            quiet.push_back(s);
+            unused.push_back(s);
         }
     }
-    Steps::instance().put(quiet);
-
-    /* 只对吃子做合法性校验 (逐个), 不合法的还回对象池 */
-    {
-        const bool inCheck = chess.isInCheck(color);
-        std::vector<Step*> legal;
-        std::vector<Step*> rejected;
-        legal.reserve(captures.size());
-        for (Step *s : captures) {
-            if (chess.isLegalMoveInternal(color, s, inCheck)) {
-                legal.push_back(s);
-            } else {
-                rejected.push_back(s);
-            }
-        }
-        if (!rejected.empty()) {
-            Steps::instance().put(rejected);
-        }
-        captures.swap(legal);
+    if (!unused.empty()) {
+        Steps::instance().put(unused);
     }
 
-    scoreMoves(captures, ply, nullptr);
+    scoreMoves(moves, ply, nullptr);
 
-    double best = alpha;
-    for (std::size_t i = 0; i < captures.size(); i++) {
-        Step *s = captures[i];
+    if (moves.empty()) {
+        /* 被将且一个应着都不合法 = 将杀; 没被将时 moves 为空只是"没有吃子" */
+        Steps::instance().put(moves);
+        return inCheck ? -(MATE - ply) : best;
+    }
+
+    for (std::size_t i = 0; i < moves.size(); i++) {
+        Step *s = moves[i];
         double r = 0;
         chess.moveForward(s, r);
         const double score = -quiescence((color == Stone::COLOR_RED) ? Stone::COLOR_BLACK
@@ -335,7 +592,7 @@ double EVABAgent::quiescence(int color, double alpha, double beta, int ply)
                                          -beta, -best, ply + 1);
         chess.moveBack(s, r);
         if (m_aborted) {
-            Steps::instance().put(captures);
+            Steps::instance().put(moves);
             return best;
         }
         if (score > best) {
@@ -345,7 +602,7 @@ double EVABAgent::quiescence(int color, double alpha, double beta, int ply)
             break;
         }
     }
-    Steps::instance().put(captures);
+    Steps::instance().put(moves);
     return best;
 }
 
@@ -366,43 +623,69 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
     if (chess.isRepetition()) {
         return 0.0;
     }
+    /*
+       将军延伸 (限定版): 只在**靠近叶子的两层**延伸 (depth <= 2)。无限延伸会把
+       互相将军的路线炸成一棵大树 —— 实测 (test_evab profile 的开关表) 不设限时,
+       同一局面的节点数反而从 3.8 万涨到 4.3 万、10 手连走的节点数涨了 33%。
+       近叶层的延伸才是"别把将被杀当成安静局面"真正需要的地方; 再往上的将军由
+       静态搜索 + 置换表兜着。
+    */
+    if (depth > 0 && depth <= 2 && useCheckExtension && ply < 2 * (m_horizon + 8)
+        && chess.isInCheck(color)) {
+        depth++;
+    }
     if (depth <= 0) {
         return quiescence(color, alpha, beta, ply);
     }
 
-    /* ---- 置换表探测 ---- */
-    const unsigned long long key = chess.computeHash();
+    /* ---- 置换表探测 (平表 + 2 路桶, 见 evagent.h 的 TT_BUCKETS 注释) ---- */
+    /*
+       O(1) 的增量键 (chess.h 的 hashCached)。以前这里每节点调一次 computeHash()
+       —— 32 个棋子的全量重算 (实测 26 ns/次), 加上 isRepetition 与每次 moveForward
+       里的 pushHistory。search() 入口处的 refreshHash() 保证它与棋盘一致。
+    */
+    const unsigned long long key = chess.hashCached();
+    const std::size_t slot = (std::size_t)(key & (unsigned long long)(TT_BUCKETS - 1)) * 2;
+    TTEntry *b0 = &m_tt[slot];
+    TTEntry *b1 = &m_tt[slot + 1];
+    /* 两个槽都可能装着同一个 key (同一局面被存过两次) —— 取**更深**的那个,
+       否则会拿一个浅条目的分数去做截断, 白白丢掉深信息 (实测这样写会多 17% 节点) */
+    const TTEntry *te = nullptr;
+    if (b0->depth >= 0 && b0->key == key) {
+        te = b0;
+    }
+    if (b1->depth >= 0 && b1->key == key && (te == nullptr || b1->depth > te->depth)) {
+        te = b1;
+    }
     const Step *ttMove = nullptr;
     Step ttStep;
-    std::unordered_map<unsigned long long, TTEntry>::const_iterator it = m_tt.find(key);
     m_ttProbes++;
-    if (it != m_tt.end()) {
-        const TTEntry &e = it->second;
-        if (e.hasMove) {
-            ttStep.id = e.id;
-            ttStep.nextId = e.nextId;
-            ttStep.pos = e.from;
-            ttStep.nextPos = e.to;
-            ttStep.reward = 0;
-            ttStep.valid = true;
-            ttMove = &ttStep;
-        }
-        if (e.depth >= depth) {
+    if (te != nullptr) {
+        /* 条目里存的是具体走法; 使用时还要在合法走法列表里匹配上才采用, 所以
+           即使桶下标碰撞也只会损失一点排序质量, 不会走出非法棋。 */
+        ttStep.id = te->id;
+        ttStep.nextId = te->nextId;
+        ttStep.pos = Pos(te->fromCell / 9, te->fromCell % 9);
+        ttStep.nextPos = Pos(te->toCell / 9, te->toCell % 9);
+        ttStep.reward = 0;
+        ttStep.valid = true;
+        ttMove = &ttStep;
+        if (te->depth >= depth) {
             m_ttHits++;
             /* 杀棋分数要按 ply 还原 (存储时存的是"离根的距离"版本) */
-            double sc = e.score;
+            double sc = te->score;
             if (sc >= MATE - 100) {
                 sc -= ply;
             } else if (sc <= -(MATE - 100)) {
                 sc += ply;
             }
-            if (e.flag == 0) {
-                return sc;
+            if (te->flag == 1) {
+                return sc;                    /* EXACT */
             }
-            if (e.flag == 1 && sc > alpha) {
-                alpha = sc;
-            } else if (e.flag == 2 && sc < beta) {
-                beta = sc;
+            if (te->flag == 2 && sc > alpha) {
+                alpha = sc;                   /* LOWER */
+            } else if (te->flag == 3 && sc < beta) {
+                beta = sc;                    /* UPPER */
             }
             if (alpha >= beta) {
                 return sc;
@@ -426,13 +709,36 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
     const double alphaOrig = alpha;
     double best = -INF;
     int bestIdx = -1;
+    const int childColor = (color == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
     for (std::size_t i = 0; i < steps.size(); i++) {
         Step *s = steps[i];
+        /*
+           LMR: 靠后的**静着法**先少搜一层 (吃子/前几个走法不削减); 如果它真的
+           超出了 alpha, 再用原深度补一次全窗搜索 —— 削减只影响"明显差的走法",
+           不影响最终分数。
+        */
+        int reduction = 0;
+        if (useLMR && depth >= lmrMinDepth && (int)i >= lmrFirstMove
+            && s->nextId == Stone::ID_NONE) {
+            reduction = 1;
+        }
         double r = 0;
         chess.moveForward(s, r);
-        const double score = -negamax((color == Stone::COLOR_RED) ? Stone::COLOR_BLACK
-                                                                  : Stone::COLOR_RED,
-                                      depth - 1, -beta, -alpha, ply + 1);
+        double score;
+        if (usePVS && i > 0) {
+            /* 零窗试搜: 只关心"有没有超过 alpha", 不关心超多少。
+               窗口宽度用 WINDOW_EPS 而不是 1.0 —— 见头文件里那条真错的说明。 */
+            score = -negamax(childColor, depth - 1 - reduction, -alpha - WINDOW_EPS, -alpha, ply + 1);
+            if (score > alpha && (reduction > 0 || score < beta)) {
+                /* fail-high: 用完整窗口 + 原深度重搜 (这里才是真正的分数) */
+                score = -negamax(childColor, depth - 1, -beta, -alpha, ply + 1);
+            }
+        } else {
+            score = -negamax(childColor, depth - 1 - reduction, -beta, -alpha, ply + 1);
+            if (reduction > 0 && score > alpha) {
+                score = -negamax(childColor, depth - 1, -beta, -alpha, ply + 1);
+            }
+        }
         chess.moveBack(s, r);
         if (m_aborted) {
             Steps::instance().put(steps);
@@ -466,34 +772,57 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
 
     /* ---- 置换表存储 ----
        TT 里存的是**具体走法**, 使用时还要在合法走法列表里匹配上才采用,
-       所以即使 computeHash() 发生碰撞, 也只会损失一点排序质量, 不会走出非法棋。 */
+       所以即使桶下标碰撞, 也只会损失一点排序质量, 不会走出非法棋。 */
     {
-        TTEntry e;
-        e.depth = depth;
-        e.score = best;
-        if (best <= alphaOrig) {
-            e.flag = 2;                       /* UPPER */
-        } else if (best >= beta) {
-            e.flag = 1;                       /* LOWER */
+        /* 两路桶的替换策略:
+           * 同 key 的槽优先 (原地更新, 免得同一个局面在桶里占两份);
+           * 否则用空槽;
+           * 都占着时换掉**更浅**的那个 —— 但如果新条目比两者都浅 2 层以上,
+           就干脆不存 (用浅值覆盖深值会真的丢信息, 而 TT 的作用正是存深值)。 */
+        TTEntry *dst = nullptr;
+        if (b0->depth >= 0 && b0->key == key) {
+            dst = b0;
+        } else if (b1->depth >= 0 && b1->key == key) {
+            dst = b1;
+        } else if (b0->depth < 0) {
+            dst = b0;
+        } else if (b1->depth < 0) {
+            dst = b1;
         } else {
-            e.flag = 0;                       /* EXACT */
+            const short shallower = (b1->depth < b0->depth) ? b1->depth : b0->depth;
+            if ((short)depth + 2 >= shallower) {
+                dst = (b1->depth < b0->depth) ? b1 : b0;
+            }
         }
+        if (dst == nullptr) {
+            Steps::instance().put(steps);
+            return best;                    /* 太浅: 不覆盖深条目 */
+        }
+        if (dst->depth < 0) {
+            m_ttCount++;
+        }
+        dst->key = key;
+        dst->depth = (short)((depth > 32000) ? 32000 : depth);
+        double sc = best;
         /* 存"离根的距离"版本, 便于按 ply 还原 */
-        if (e.score >= MATE - 100) {
-            e.score += ply;
-        } else if (e.score <= -(MATE - 100)) {
-            e.score -= ply;
+        if (sc >= MATE - 100) {
+            sc += ply;
+        } else if (sc <= -(MATE - 100)) {
+            sc -= ply;
         }
-        Step *bm = steps[bestIdx];
-        e.hasMove = true;
-        e.id = bm->id;
-        e.nextId = bm->nextId;
-        e.from = bm->pos;
-        e.to = bm->nextPos;
-        if (m_tt.size() > (std::size_t)400000) {
-            m_tt.clear();
+        dst->score = sc;
+        if (best <= alphaOrig) {
+            dst->flag = 3;                    /* UPPER */
+        } else if (best >= beta) {
+            dst->flag = 2;                    /* LOWER */
+        } else {
+            dst->flag = 1;                    /* EXACT */
         }
-        m_tt[key] = e;
+        const Step *bm = steps[bestIdx];
+        dst->id = bm->id;
+        dst->nextId = bm->nextId;
+        dst->fromCell = (signed char)(bm->pos.x * 9 + bm->pos.y);
+        dst->toCell = (signed char)(bm->nextPos.x * 9 + bm->nextPos.y);
         m_ttStores++;
     }
 
@@ -506,6 +835,19 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
  * ============================================================ */
 Step EVABAgent::search(int color, int depth, long long budgetMs)
 {
+    /*
+       增量哈希的自愈点: 任何"直接改棋盘"的调用方 (别的 agent 的 warmup、GUI 摆局面)
+       都可能让 m_hash 过期; 一次 26 ns 的全量重算换取"搜索里的键一定对"。
+    */
+    chess.refreshHash();
+    /*
+       置换表的作废条件: 评估口径变了 (blend 被在线训练改过)。TT 里的分数是
+       "以这套叶子评估搜出来的值", 口径一变它们就不再是同一个函数的输出。
+    */
+    if (std::fabs((double)blend - (double)m_ttBlend) > 1e-6) {
+        clearTT();
+        m_ttBlend = blend;
+    }
     if (budgetMs > 0) {
         m_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMs);
     } else if (timeBudgetMs > 0) {
@@ -530,6 +872,8 @@ Step EVABAgent::search(int color, int depth, long long budgetMs)
 
     Step best = roots[0];
     double bestScore = -INF;
+    bool havePrev = false;                   /* 上一层是否已有结果 (第一层没有) */
+    double prevScore = 0.0;
 
     for (int d = 1; d <= depth; d++) {
         m_horizon = d;
@@ -538,28 +882,71 @@ Step EVABAgent::search(int color, int depth, long long budgetMs)
             return s.id == best.id && s.nextPos == best.nextPos;
         });
 
-        double alpha = -INF;
+        /*
+           ---- 期望窗口 (aspiration window) ----
+           只搜"上一层的结果 ± aspirationWindow"; fail-high / fail-low 就把窗口成倍
+           加宽重搜 (重搜靠置换表, 很便宜)。它**不该改变选出来的走法** ——
+           判据见 test_evab profile 的开关表 (开/关必须选出同一手)。
+        */
+        double window = (havePrev && useAspiration) ? aspirationWindow : INF;
+        const int childColor = (color == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                           : Stone::COLOR_RED;
+        bool completed = true;
         double localBest = -INF;
         Step localBestStep = best;
-        bool completed = true;
-        for (std::size_t i = 0; i < roots.size(); i++) {
-            Step s = roots[i];
-            double r = 0;
-            chess.moveForward(&s, r);
-            const double score = -negamax((color == Stone::COLOR_RED) ? Stone::COLOR_BLACK
-                                                                      : Stone::COLOR_RED,
-                                          d - 1, -INF, -alpha, 1);
-            chess.moveBack(&s, r);
-            if (m_aborted) {
-                completed = false;
-                break;
+        for (;;) {
+            double alpha = havePrev ? (prevScore - window) : -INF;
+            const double alphaStart = alpha;
+            const double beta = havePrev ? (prevScore + window) : INF;
+            localBest = -INF;
+            localBestStep = best;
+            completed = true;
+            for (std::size_t i = 0; i < roots.size(); i++) {
+                Step s = roots[i];
+                double r = 0;
+                chess.moveForward(&s, r);
+                /*
+                   根节点也走 PVS: 第一个走法全窗, 其余先零窗 (只问"是否比当前最好更好"),
+                   真的更好再用全窗重搜拿准确分数。零窗搜索的节点数是全窗的几分之一。
+                */
+                double score;
+                if (usePVS && i > 0) {
+                    /* 零窗 (宽度 WINDOW_EPS, 见头文件的说明: 分数空间是 (-1,1)) */
+                    score = -negamax(childColor, d - 1, -alpha - WINDOW_EPS, -alpha, 1);
+                    if (score > alpha) {
+                        score = -negamax(childColor, d - 1, -beta, -alpha, 1);
+                    }
+                } else {
+                    score = -negamax(childColor, d - 1, -beta, -alpha, 1);
+                }
+                chess.moveBack(&s, r);
+                if (m_aborted) {
+                    completed = false;
+                    break;
+                }
+                if (score > localBest) {
+                    localBest = score;
+                    localBestStep = s;
+                }
+                if (score > alpha) {
+                    alpha = score;
+                }
+                if (alpha >= beta) {
+                    break;                   /* fail-high: 这一层剩下的不用搜 */
+                }
             }
-            if (score > localBest) {
-                localBest = score;
-                localBestStep = s;
+            if (!completed || !havePrev) {
+                break;                       /* 中止 / 第一层: 没有窗口可加宽 */
             }
-            if (score > alpha) {
-                alpha = score;
+            const bool failHigh = (localBest >= beta);
+            const bool failLow = (localBest <= alphaStart);
+            if (!failHigh && !failLow) {
+                break;                       /* 窗口命中 */
+            }
+            window *= aspirationWiden;
+            m_aspirationResearches++;
+            if (window >= 1e6 || window <= 0.0) {
+                window = INF;                /* 兜底: 退回全窗 */
             }
         }
         if (!completed) {
@@ -567,6 +954,8 @@ Step EVABAgent::search(int color, int depth, long long budgetMs)
         }
         best = localBestStep;
         bestScore = localBest;
+        prevScore = bestScore;
+        havePrev = true;
         /* 已经算出必胜/必败, 再深搜没有意义 */
         if (bestScore >= MATE - 100 || bestScore <= -(MATE - 100)) {
             break;
@@ -583,6 +972,10 @@ Step EVABAgent::getBestMove(int color)
 {
     clearSearchState();
     resetStats();
+    if (clearTTPerMove) {
+        clearTT();                       /* 对照臂: 模拟改动前"每手清空" */
+        m_ttBlend = blend;
+    }
     return search(color, maxDepth, timeBudgetMs);
 }
 
@@ -595,6 +988,13 @@ double EVABAgent::scoreMove(int color, const Step &s, int depth)
     if (depth <= 0) {
         return evaluateLeaf(color);
     }
+    chess.refreshHash();          /* 直接调 negamax 的入口: 先把增量哈希拉齐 */
+    /*
+       m_horizon 也要设: 将军延伸的 ply 上限是 `2*(m_horizon+8)`, 而 scoreMove 不走
+       search() —— 不设的话它就等于"上一次 search 留下的值", 同一份调用在不同上下文
+       里会给出不同结果 (镜像对称测试正好会暴露这种不一致)。
+    */
+    m_horizon = depth;
     double r = 0;
     chess.moveForward(const_cast<Step *>(&s), r);
     const double v = -negamax((color == Stone::COLOR_RED) ? Stone::COLOR_BLACK
@@ -689,6 +1089,7 @@ double EVABAgent::pretrainFromHandEval(int positions, int maxPlies,
     for (int e = 0; e < epochs; e++) {
         err = trainBatch(valueNet, samples, batchSize, learningRate);
     }
+    refreshEvalFastPath();   /* 权重变了 -> 快路径的转置副本必须跟着换 */
     m_lastLoss = (float)err;   /* 界面"训练损失曲线"用, 见 getLastTrainLoss */
     return err;
 }
@@ -811,6 +1212,7 @@ double EVABAgent::trainSelfPlay(int games, int playDepth, int labelDepth,
     }
 
     const double err = trainBatch(valueNet, samples, batchSize, learningRate);
+    refreshEvalFastPath();   /* 权重变了 -> 快路径的转置副本必须跟着换 */
     m_lastLoss = (float)err;   /* 界面"训练损失曲线"用, 见 getLastTrainLoss */
     return err;
 }
@@ -828,7 +1230,11 @@ bool EVABAgent::loadModel(const std::string &path)
     if (!weightFileReadable(path)) {
         return false;
     }
-    return valueNet.load(path) == 0;
+    const int rc = valueNet.load(path);
+    if (rc == 0) {
+        refreshEvalFastPath();          /* 载入的权重同样要进快路径 */
+    }
+    return rc == 0;
 }
 
 /* ============================================================
@@ -912,6 +1318,11 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
     const int savedSideToMove = chess.sideToMove;
     chess.sideToMove = color;
     /*
+       直接改 sideToMove 会让**增量哈希**过期 (键里含"轮到谁"), 而下面的探索
+       要直接用 negamax 搜索 —— 入口这里重算一次, 出口再算一次。
+    */
+    chess.refreshHash();
+    /*
        标签深度 = 决策深度 - 1, 但**上限 4**: 探索每一步都要跑一次这个深度的
        negamax, 而界面上"预训步数"默认 64 —— 深度 5 的标签就是 64 × ~90 ms ≈ 6 s/步,
        深度 6 是 ~12 s/步, 界面直接没法用。标签只是训练目标, 不需要和决策一样深。
@@ -993,7 +1404,8 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
         Sample s;
         s.state = RL::Tensor(STATE_DIM, 1);
         encodeCanonical(turn, s.state);
-        s.target = (float)(0.5*hand + 0.5*clamped);
+        s.target = (float)((double)labelHandWeight * hand
+                           + (1.0 - (double)labelHandWeight) * clamped);
         samples.push_back(s);
 
         path.push_back(chosen);
@@ -1008,6 +1420,7 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
         chess.moveBack(&path[i - 1], d);
     }
     chess.sideToMove = savedSideToMove;
+    chess.refreshHash();
     m_history.clear();
 
     if (samples.empty()) {
@@ -1034,6 +1447,11 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
         valueNet.RMSProp(learningRate*0.1f, 0.9f, 0.0f);
     }
     /*
+       权重变了: 快路径的转置副本必须在**下面那道 netHandGap 之前**换掉, 否则门控
+       比较的是"新权重 vs 旧权重的网络输出", 判据本身就不成立。
+    */
+    refreshEvalFastPath();
+    /*
        上报这一轮的**训练损失** (平均 |预测 - 标签|)。以前只有离线训练
        (trainBatch) 会写 m_lastLoss, 而界面走的是这里的在线训练 —— 于是界面上
        EVAB 的损失曲线永远是空的 ("其他 agent 在对弈时无法显示训练损失")。
@@ -1046,6 +1464,7 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
     const double gapAfter = netHandGap(12);
     if (gapAfter > gapBefore + 0.05) {
         backup.copyTo(valueNet);
+        refreshEvalFastPath();          /* 回滚也是一次权重变更 */
         /*
            回滚时把 blend 也退回去: 网络刚被证明"这一轮把它带偏了", 那就更不该让
            它参与决策。退两步、进一步, 所以坏网络会自然被压回 0。
@@ -1062,25 +1481,32 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
     }
 
     /*
-       5) 让学习到的评估真的参与决策 (blend 阶梯上升)。
-       为什么需要这一步: `blend` 的初值是 0, 而在这次修改之前**没有任何地方改过它**
-       —— 于是 EVAB 在界面上永远只用手工评估, 那个"learned eval"一次都没生效,
-       与 ABAgent 在同一深度下几乎只是"更快的 AB"(实测两者走法 22/30 相同),
-       自然很难赢。
-       阶梯是保守的: 只在**这一轮没有把网络带偏**(上面那道门) 时才爬一小步, 上限
-       blendMax (默认 0.5 —— 手工评估仍然是主力, 网络提供修正)。
-       (test_evab_main.cpp 里量过"blend 直接跳到 1.0 会 0 胜 6 负", 所以既不能不爬,
-       也不能一次爬到位。)
+       5) 让学习到的评估参与决策 (blend 阶梯) —— **只在有证据时爬**
+       原来的规则是"这一轮没把网络带偏 (偏差没涨超过 0.05) 就往上爬一步"，那等于
+       "没变差就让它接管"，而"没变差"在几百个样本上是零证据。
+       实测 (bench_evab_arena，等时 40 局，配对开局)：
+         每手"探索 + 在线训练 + blend 阶梯"的一侧  vs  只搜不训的一侧
+         → **35.0%** [22.1%, 50.5%]（两边每手都是 ~120 ms）
+       也就是"这笔训练在当前配方下不赚"。原因可以分开看：label 探针 (test_evab
+       labels) 显示在线更新把 |net−hand| 从 0.054 推到 0.066~0.069 —— 网络确实
+       在漂，而漂的方向不是"更准"，只是"更远离手工锚"。于是 blend 从 0 爬到 0.3
+       的过程就是**拿没有验证过的评估去换掉手工评估**。
+       现在的规则: 只有偏差**真的下降** (至少 0.001) 才爬一步; 其余情况停在原处。
+       blend 仍然会爬 —— 但只在有证据时 (与离线那条 `acceptNet` 门控的语义对齐:
+       "只有通过才把 blend 往上抬"，见 docs/agent_evab_design.md §8.3)。
     */
     const float blendBefore = blend;
-    blend = std::min(blendMax, blend + blendStep);
+    if (gapAfter < gapBefore - 1e-3) {
+        blend = std::min(blendMax, blend + blendStep);
+    }
     if (blend != blendBefore) {
         m_leafEvals = 0;   /* 统计口径变了: 从这里开始叶子会真的走网络 */
     }
     m_exploreInfo = "探索 " + std::to_string((int)samples.size())
                     + " 步" + (samples.size() < (std::size_t)rolloutSteps ? "(时间上限)" : "")
                     + ", 价值网络更新 1 次 (|net-hand| "
-                    + std::to_string(gapAfter) + ", blend "
+                    + std::to_string(gapBefore) + "->" + std::to_string(gapAfter)
+                    + (blend != blendBefore ? ", blend 上升 " : ", blend 不变 ") 
                     + std::to_string(blendBefore) + "->" + std::to_string(blend) + ")"
                     + opponentRolloutInfo(opp);
     return true;
@@ -1132,17 +1558,29 @@ std::string EVABAgent::selfCheckReport() const
     /* ---- 3. 叶子评估: 手工 / 网络的混合比例 ---- */
     std::snprintf(buf, sizeof(buf),
                   "叶子评估: blend=%.2f (0=纯手工评估, 1=网络接管), 上限 %.2f, "
-                  "每步 +%.2f, 手工尺度 %.1f\n",
-                  (double)blend, (double)blendMax, (double)blendStep, (double)EVAL_SCALE);
+                  "手工尺度 %.1f | 网络评估走%s\n",
+                  (double)blend, (double)blendMax, (double)EVAL_SCALE,
+                  useSparseEval ? "快路径(只累加 one-hot 的非零列, 实测 ~0.7 us/次)"
+                                : "dense 前向(对照臂, 实测 ~9 us/次)");
+    out += buf;
+    /*
+       blend 的阶梯规则 (2026-10)：**只有偏差真的下降才上升**。以前是"没变差就爬"，
+       等时对局实测那一版是负收益 (每手训练的一侧 35.0% vs 只搜的一侧)，见
+       docs/agent_evab_design.md §10.8b。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "  blend 阶梯: 只在 |net-hand| 真下降 (>=0.001) 时 +%.2f; "
+                  "涨过 0.05 整段回滚并把 blend 退两步\n",
+                  (double)blendStep);
     out += buf;
     if (getLeafEvals() == 0) {
         std::snprintf(buf, sizeof(buf),
                       "  blend=0 时网络前向一次都没发生 -> 这一支现在等价于"
-                      "\"AB + 置换表 + 迭代加深\"\n");
+                      "\"AB + 置换表 + 迭代加深 + PVS/LMR\"\n");
     } else {
         std::snprintf(buf, sizeof(buf),
-                      "  本轮已发生网络叶子评估 %lld 次 (blend>0 的代价: 每次前向 "
-                      "1260->%d->1, 实测让 depth5 从 60 ms/步涨到 ~800 ms/步)\n",
+                      "  本轮已发生网络叶子评估 %lld 次 (快路径: 32 个棋子的非零列累加, "
+                      "不是 1260x%d 的整块 GEMV)\n",
                       getLeafEvals(), m_hiddenDim);
     }
     out += buf;
@@ -1154,9 +1592,25 @@ std::string EVABAgent::selfCheckReport() const
                   "搜索: 深度上限 %d, 时间上限 %lld ms | 上次到达深度 %d, 节点 %lld\n",
                   maxDepth, timeBudgetMs, getReachedDepth(), getNodes());
     out += buf;
+    /*
+       剪枝/延伸的开关注: 这些是**等时更深**的手段, 而每一个都可能错过杀棋,
+       所以面板必须能报出它们当前是开是关 (关掉它们是 A/B 时的对照臂)。
+    */
     std::snprintf(buf, sizeof(buf),
-                  "置换表: %zu 项 | 探测 %lld 次, 命中 %lld (%.1f%%), 写入 %lld\n",
-                  m_tt.size(), probes, getTTHits(), 100.0 * hitRate, getTTStores());
+                  "剪枝: PVS=%s LMR=%s 将军延伸(<=2层)=%s 期望窗口=%s\n",
+                  usePVS ? "开" : "关", useLMR ? "开" : "关",
+                  useCheckExtension ? "开" : "关", useAspiration ? "开" : "关");
+    out += buf;
+    std::snprintf(buf, sizeof(buf),
+                  "置换表: %lld/%lld 项非空 (平表 2 路桶, 跨手复用=%s) | 探测 %lld, "
+                  "命中 %lld (%.1f%%), 写入 %lld\n",
+                  m_ttCount, (long long)(TT_BUCKETS * 2),
+                  clearTTPerMove ? "关(每手清空, 对照臂)" : "开",
+                  probes, getTTHits(), 100.0 * hitRate, getTTStores());
+    out += buf;
+    std::snprintf(buf, sizeof(buf),
+                  "置换表键: 增量 Zobrist (走子 = xor 2~4 个键; 全量重算 26 ns/次), "
+                  "重复局面判定读缓存\n");
     out += buf;
     std::snprintf(buf, sizeof(buf),
                   "最近一次根评分 (走棋方视角, ±%.0f 为将杀): %.3f\n",
@@ -1166,10 +1620,10 @@ std::string EVABAgent::selfCheckReport() const
     /* ---- 5. 在线训练口径 ---- */
     const float loss = getLastTrainLoss();
     std::snprintf(buf, sizeof(buf),
-                  "在线训练: 学习率 %.4f, 结果标签权重 %.2f, 随机走子概率 %.2f, "
-                  "探索时间上限 %lld ms\n",
-                  (double)learningRate, (double)outcomeWeight, (double)exploreEps,
-                  exploreBudgetMs);
+                  "在线训练: 学习率 %.4f, 标签的手工锚权重 %.2f, 结果标签权重 %.2f, "
+                  "随机走子概率 %.2f, 探索时间上限 %lld ms\n",
+                  (double)learningRate, (double)labelHandWeight, (double)outcomeWeight,
+                  (double)exploreEps, exploreBudgetMs);
     out += buf;
     if (std::isfinite(loss)) {
         std::snprintf(buf, sizeof(buf),

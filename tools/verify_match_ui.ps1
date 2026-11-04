@@ -345,9 +345,20 @@ try {
     $comboTypes = @()
     # 注意字符类是 [A-Z0-9_]: 枚举名里有数字 (AGENT_AB_L1) —— 写成 [A-Z_] 会**静默漏掉**
     # 带数字的枚举名 (tools/verify_agent_combo.ps1 正是踩过这个坑)。
+    #
+    # [2026-10] **#if / #else 的成对行只算一个下拉槽位**: kAgents[] 里有三处
+    # `#if defined(X) && X ... #else ... #endif`（DQN+MCTS、SAC+AZ-MoE、DQN+AB 的
+    # seq/TB 专家），两个分支写的是**同一个枚举**，运行时只编译其中一个。按行数数
+    # 会得到 22 项，而界面里只有 19 项 —— 于是 `-AIndex 15` 实际点到了 SAC+AZ，
+    # 脚本却拿 EVAB 的名字去断言结果标签（实测 "A side in result = False
+    # (want 'EVAB')"）。两个分支枚举相同，所以"跳过与上一项相同的枚举"正好抵掉偏差。
     foreach ($mm in [regex]::Matches($kAgentsBody.Groups['body'].Value,
             'ChessBoard::(?<type>AGENT_[A-Z0-9_]+)')) {
-        $comboTypes += $mm.Groups['type'].Value
+        $t = $mm.Groups['type'].Value
+        if ($comboTypes.Count -gt 0 -and $comboTypes[-1] -eq $t) {
+            continue;   /* #if/#else 的另一支: 同一个槽位, 不重复计 */
+        }
+        $comboTypes += $t
     }
     $dispSrc = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot "..\src\chessboard.cpp")
     $dispBody = [regex]::Match($dispSrc,
@@ -371,6 +382,23 @@ try {
         # ("Alpha-Beta L2"), 它既是实际标签的前缀, 又与同族的其它档位可区分。
         $nm = ($nm -split '\(')[0]
         $shortName += $nm
+    }
+    # 哪些 agent 的奖励曲线是**学习口径**（材质 x0.1 + 每步代价 + 终局±1）。
+    # 权威来源是 chessboard.cpp 的 agentHasLearningRewardTable()；脚本不再按
+    # "AIndex > 1" 猜 —— EVAB 有可训练权重但口径按设计是引擎口径（见下面的用法注释）。
+    $learnRewardTypes = $null
+    $learnBody = [regex]::Match($dispSrc,
+        'bool agentHasLearningRewardTable\(ChessBoard::AgentType type\)\s*\{(?<body>.*?)\n\}',
+        [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if ($learnBody.Success) {
+        $learnRewardTypes = @()
+        foreach ($mm in [regex]::Matches($learnBody.Groups['body'].Value,
+                'case\s+ChessBoard::(?<type>AGENT_[A-Z0-9_]+):')) {
+            $learnRewardTypes += $mm.Groups['type'].Value
+        }
+        Write-Output ("学习口径 agent (parsed): {0}" -f ($learnRewardTypes -join ", "))
+    } else {
+        Write-Output "   [warn] agentHasLearningRewardTable() 没解析到: 口径断言退回宽松判据"
     }
     Write-Output ("combo order parsed from source: {0} entries -> {1}" -f
                   $shortName.Count, ($shortName -join ", "))
@@ -557,8 +585,21 @@ try {
     $caliperOk = (($learnTags + $engineTags) -eq 2)
     if (-not $caliperOk) { Write-Output "   [warn] 奖励曲线的口径标签不见了 (曲线名/口径改动后漏了标注?)" }
     $rewardOk = $rewardOk -and $caliperOk
-    if ($expectSave) {
-        # 可训练的 agent 一定有学习口径; 这条把"标签写反"也钉住 (A/B 两方各一个标签)
+    # "哪几方有学习口径"**不能**按"可训练 ⇒ 有学习口径"推：EVAB 有可训练权重，但它的
+    # 奖励口径按设计是**引擎口径**（chessboard.cpp 的 agentHasLearningRewardTable 里
+    # 默认分支明确写着 AGENT_ALPHABETA / AGENT_MCTS / AGENT_EVAB）。按 AIndex>1 推的
+    # 结果是 EVAB vs Alpha-Beta 这一场要求出现 [学习口径]，而产品正确地只给了引擎口径
+    # —— 实测就是这一条把整次验证判成 FAIL。现在从源码里解析那张表来算期望。
+    if ($AIndex -ge 0 -and $BIndex -ge 0 -and $null -ne $learnRewardTypes) {
+        $wantLearn = 0
+        if ($learnRewardTypes -contains $comboTypes[$AIndex]) { $wantLearn++ }
+        if ($learnRewardTypes -contains $comboTypes[$BIndex]) { $wantLearn++ }
+        $caliperStrict = ($learnTags -eq $wantLearn) -and ($engineTags -eq (2 - $wantLearn))
+        Write-Output ("   口径期望 (按 agentHasLearningRewardTable): 学习 x{0} / 引擎 x{1} -> {2}" -f `
+            $wantLearn, (2 - $wantLearn), $caliperStrict)
+        $rewardOk = $rewardOk -and $caliperStrict
+    } elseif ($expectSave) {
+        # 没给 AIndex/BIndex (走默认对阵) 时退回原来的宽松判据
         Write-Output ("   (A 方是可训练 agent => 至少应有一个 [学习口径] 标签: {0})" -f `
             ($learnTags -ge 1))
         $rewardOk = $rewardOk -and ($learnTags -ge 1)
@@ -587,22 +628,34 @@ try {
     # **本来就不该有**这一行 —— 不当成失败, 打印跳过原因 (否则脚本会把自己的配置错误
     # 报成产品 bug)。$expectSave 在上面按 A/B 序号算好了。
     $silentSave = $false
+    $deferredSave = $false
     $saveDeadline = (Get-Date).AddSeconds(60)
-    while ($expectSave -and -not $silentSave -and (Get-Date) -lt $saveDeadline) {
+    # [2026-10] 产品在 2026-09 改过口径 (mainwindow.cpp："对局结束**不再保存权重**"，
+    # 用户要求"只有程序退出时再保存模型"；代价是未正常退出则这一场丢失)。于是列表里
+    # 现在写的是 "—— 本场结束 (权重将在**退出程序时**统一保存) ——"，而不是每场一条
+    # "已静默保存权重"。两种都算"落盘路径正常"，关键判据是**没有文件对话框残留**。
+    # (PowerShell 的 `while (...)` 条件不能跨行: 第一行以 `)` 结尾会直接报
+    #  "Missing closing ')'"，所以这里先抽一个变量, 不写多行条件。)
+    $stillWaiting = $expectSave -and (-not $silentSave) -and (-not $deferredSave)
+    while ($stillWaiting -and (Get-Date) -lt $saveDeadline) {
         foreach ($it in (All-ListItems)) {
             if ($it -like "*静默保存权重*") { $silentSave = $true; Write-Output ("   | " + $it) }
+            if ($it -like "*退出程序时*统一保存*") { $deferredSave = $true; Write-Output ("   | " + $it) }
         }
-        if (-not $silentSave) { Start-Sleep -Milliseconds 500 }
+        $stillWaiting = $expectSave -and (-not $silentSave) -and (-not $deferredSave)
+        if ($stillWaiting) { Start-Sleep -Milliseconds 500 }
     }
-    if (-not $silentSave) {
+    if (-not $silentSave -and -not $deferredSave) {
         foreach ($it in $items) {
             if ($it -like "*静默保存权重*") { $silentSave = $true }
+            if ($it -like "*退出程序时*统一保存*") { $deferredSave = $true }
         }
     }
     if (-not $expectSave) {
         Write-Output ("   (跳过静默保存检查: A/B 都是无可训练参数的 agent, 本来就不存权重)")
         $silentSave = $true
     }
+    $savePathOk = ($silentSave -or $deferredSave)
     # 以前对弈结束会弹一个**模态**文件对话框, 它的文件列表会混进 ListItem 里
     # (目录项、.dat 文件名...)。现在静默保存, 这些"杂物"必须一条都没有。
     $stray = @()
@@ -610,6 +663,8 @@ try {
         if ($it -notlike "第*局*" -and $it -notlike "——*" -and $it -notlike "(*" -and $it -notlike "思考耗时*") { $stray += $it }
     }
     Write-Output ("silent weight save line   = {0}" -f $silentSave)
+    Write-Output ("deferred save (exit only) = {0}" -f $deferredSave)
+    Write-Output ("save path ok              = {0}" -f $savePathOk)
     Write-Output ("stray list items (dialogs)= {0}" -f $stray.Count)
     foreach ($s in $stray) { Write-Output ("   ? " + $s) }
 
@@ -712,7 +767,7 @@ try {
     $alive = ($null -ne (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue))
     Write-Output ("app_still_alive = {0}" -f $alive)
 
-    $ok = $running -and $alive -and ($final -ne "") -and $listOk -and $scoreOk -and $rewardOk -and $lossOk -and $largeOk -and $largeDataOk -and $silentSave -and ($stray.Count -eq 0)
+    $ok = $running -and $alive -and ($final -ne "") -and $listOk -and $scoreOk -and $rewardOk -and $lossOk -and $largeOk -and $largeDataOk -and $savePathOk -and ($stray.Count -eq 0)
 
     # 选择是否真的生效: 用结果标签里的 agent 名字核对 (这是唯一可靠的证据)。
     # 必须按**完整词**匹配: "SAC+AZ" 是 "SAC+AZ-MoE" 的前缀, 用 -like "*$want*"
@@ -724,11 +779,15 @@ try {
     # ("Alpha-Beta", "PPO+MCTS", ...), 行首前面没有空白字符, 旧的 "(^|\s)" 要求
     # "名称前必须有空白或行首"其实成立, 但一旦有人把 summary 的格式改成
     # "  名字 ..." 就会假失败。^\s* 同时接受这两种写法。
+    # [2026-10] **界面标签后来多了前缀** "最终比分:" / "当前比分:"（比分改成
+    # 比例格式时加的）, 于是 `^\s*EVAB` 再也不成立 —— 实测 EVAB vs Alpha-Beta
+    # 跑完整场却报 "A side in result = False (want 'EVAB')"。现在允许
+    # 行首/空白/冒号三种前缀。
     # 结尾仍然要求空白/行尾 (挡 "SAC+AZ" 误配 "SAC+AZ-MoE"), 而带 .arg() 的档位
     # ("Alpha-Beta L2") 由解析处退化成不带括号的前缀, 实际标签是 "Alpha-Beta L2(深2)",
     # 中间有空格 -> 结尾那一段天然匹配。
     if ($wantA -ne "") {
-        $hitA = ($final -match ("^\s*" + [regex]::Escape($wantA) + "(\s|$)"))
+        $hitA = ($final -match ("(^|[\s:：])" + [regex]::Escape($wantA) + "(\s|$)"))
         Write-Output ("A side in result = {0} (want '{1}')" -f $hitA, $wantA)
         $ok = $ok -and $hitA
     }

@@ -544,6 +544,8 @@ Chess::Chess(const Chess &other):
             m_map[s->pos] = s;
         }
     }
+    /* 增量哈希跟着复制 (直接全量重算, 与"快照/恢复"路径同一口径) */
+    m_hash = computeHashFull();
 }
 
 Chess& Chess::operator=(const Chess &other)
@@ -569,6 +571,7 @@ Chess& Chess::operator=(const Chess &other)
     history = other.history;
     sideToMove = other.sideToMove;
     halfMoveClock = other.halfMoveClock;
+    m_hash = computeHashFull();
     return *this;
 }
 
@@ -612,6 +615,8 @@ void Chess::reset()
         stone->alive = 1;
         m_map[pos] = stone;
     }
+    /* 增量哈希: 起始局面从零重算一次 (之后全靠 moveForward/moveBack 维护) */
+    m_hash = computeHashFull();
     return;
 }
 
@@ -711,6 +716,23 @@ void Chess::moveForward(const Step *s, double &totalReward)
             totalReward -= dst->value;
         }
     }
+    /*
+       ---- 增量 Zobrist (见 chess.h 里 hashCached 的注释) ----
+       起点键 ^ 终点键 ^ (被吃子键) ^ 换手键。与 moveBack 严格对称, 也与
+       computeHashFull() 的口径一致 (棋子 id * 90 + 格, 轮到黑方多一个键)。
+    */
+    {
+        const unsigned long long *z = zobrist().data();
+        m_hash ^= z[(std::size_t)s->id * 90
+                    + (std::size_t)(s->pos.x * 9 + s->pos.y)];
+        if (captured) {
+            m_hash ^= z[(std::size_t)s->nextId * 90
+                        + (std::size_t)(s->nextPos.x * 9 + s->nextPos.y)];
+        }
+        m_hash ^= z[(std::size_t)s->id * 90
+                    + (std::size_t)(s->nextPos.x * 9 + s->nextPos.y)];
+        m_hash ^= z[32 * 90];
+    }
     sideToMove = (mover == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
     /*
        先在"更新计数之前"记录, HistoryRecord.halfMoveClock 保存的就是走这一步
@@ -740,6 +762,19 @@ void Chess::moveBack(const Step *s, double &totalReward)
         return;
     }
     undoMove(s);
+    /* 增量 Zobrist: 与 moveForward 严格对称 (xor 同一个集合, 顺序无关) */
+    {
+        const unsigned long long *z = zobrist().data();
+        m_hash ^= z[(std::size_t)s->id * 90
+                    + (std::size_t)(s->nextPos.x * 9 + s->nextPos.y)];
+        if (s->nextId != Stone::ID_NONE) {
+            m_hash ^= z[(std::size_t)s->nextId * 90
+                        + (std::size_t)(s->nextPos.x * 9 + s->nextPos.y)];
+        }
+        m_hash ^= z[(std::size_t)s->id * 90
+                    + (std::size_t)(s->pos.x * 9 + s->pos.y)];
+        m_hash ^= z[32 * 90];
+    }
     if (s->nextId != Stone::ID_NONE) {
         Stone *dst = m_children[s->nextId];
         if (dst->color == Stone::COLOR_RED) {
@@ -1028,7 +1063,8 @@ bool Chess::hasLegalMoves(int color)
 
 bool Chess::isRepetition()
 {
-    unsigned long long h = computeHash();
+    /* O(1) 的增量键 (见 chess.h 里 hashCached 的注释); 窗口扫描保持不变 */
+    unsigned long long h = hashCached();
     int count = 0;
     /*
        只需要看最近 halfMoveClock 步: 局面只有在"这段没有吃子、没有走兵"的可逆
@@ -1050,6 +1086,14 @@ bool Chess::isRepetition()
 
 bool Chess::isDraw(DrawReason *reason)
 {
+    /*
+       对外的终局判定入口: 先把增量哈希拉回一致 (26 ns), 再判和。
+       理由: isRepetition() 读的是 m_hash 这个缓存, 而"直接改棋盘"的调用方
+       (各 agent 的快照/恢复、测试里的摆局面) 不会更新它 —— 它们恢复到的局面
+       通常正是 m_hash 描述的那个, 但这里宁可多算一次全量哈希, 也不让"判和"
+       依赖这个约定。搜索热路径不走这里 (它逐节点调 isRepetition)。
+    */
+    refreshHash();
     if (reason != nullptr) {
         *reason = DRAW_NONE;
     }
@@ -1121,12 +1165,12 @@ const std::array<unsigned long long, 32*90 + 1> &Chess::zobrist()
     return table;
 }
 
-unsigned long long Chess::computeHash()
+unsigned long long Chess::computeHashFull() const
 {
     const std::array<unsigned long long, 32*90 + 1> &z = zobrist();
     unsigned long long h = 0;
     for (int i = 0; i < 32; i++) {
-        Stone *s = m_children[i];
+        Stone *s = m_children[(std::size_t)i];
         if (s == nullptr || s->alive == false) {
             continue;
         }
@@ -1138,10 +1182,17 @@ unsigned long long Chess::computeHash()
     return h;
 }
 
+unsigned long long Chess::computeHash()
+{
+    /* 语义不变: 全量重算. O(1) 的版本是 hashCached() (见 chess.h 的注释). */
+    return computeHashFull();
+}
+
 void Chess::pushHistory()
 {
     HistoryRecord r;
-    r.hash = computeHash();
+    /* 增量维护的键 (moveForward 在落子后已经更新过它) —— 不再全量重算 */
+    r.hash = m_hash;
     /* 记录当前 (即这一步**之前**) 的计数, 供 moveBack 精确恢复 */
     r.halfMoveClock = halfMoveClock;
     history.push_back(r);

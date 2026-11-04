@@ -678,6 +678,31 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(test_evab)
 
+    # ------------------------------------------------- EVAB arena (等时锚点对局)
+    # 为什么单独一个目标而不是进 test_evab: 它的用途是"这一轮改动变强了吗",
+    # 需要**等时 + 配对开局 + Wilson 区间**, 而且要能只跑一种配置 (分钟级),
+    # 而不是每次都把训练/对抗整套跑一遍。见文件头的用法说明。
+    #   cmake --build <build> --target bench_evab_arena
+    #   <build>/bench_evab_arena --a=evab:6:800 --b=ab:4 --openings=40 --plies=8
+    add_executable(bench_evab_arena
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_evab_arena_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/evagent.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(bench_evab_arena PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_evab_arena PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core)
+    target_compile_options(bench_evab_arena PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_evab_arena PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(bench_evab_arena)
+
     # ------------------------------------------------- 走子前探索+预训练 的验证
     # 盯住"探索不能改动真棋局"这条性质 (象棋没法像贪吃蛇那样在局部坐标上模拟,
     # 试走只能落在真棋盘上, 所以必须原样回退), 并检查探索后仍能给出合法走法。

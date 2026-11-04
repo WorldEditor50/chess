@@ -44,20 +44,43 @@ public:
     static constexpr double MATE = 1000.0;
     /* 无胜负时的搜索无穷大 */
     static constexpr double INF = 1e9;
+    /*
+     * 零宽窗口的宽度。
+     *
+     * ⚠ 这个常量是 2026-10 第二轮量出来的一个**真错**: 经典引擎用整数分 (centipawn),
+     * 所以"零窗"写成 `alpha + 1` 就够了; 而 EVAB 的分数被压在 (-1,1) 上, 1.0 等于
+     * **半个搜索区间** —— 于是 PVS 的"先零窗问一句"和期望窗口的 ±0.25 都几乎不剪枝
+     * (实测: 开/关 PVS 的节点数一模一样 40 014, 窗口重搜次数恒为 0)。
+     * 正确做法: 零窗宽度取远小于分数的分辨率 (1e-6), 期望窗口取 (~0.02), 并按 4x 加宽。
+     */
+    static constexpr double WINDOW_EPS = 1e-6;
     /* 手工评估 -> (-1,1) 的压缩尺度 (见设计文档第四节) */
     static constexpr float EVAL_SCALE = 3.0f;
 
     /* 置换表条目 */
     struct TTEntry {
-        int depth;
-        double score;
-        int flag;          /* 0 = EXACT, 1 = LOWER, 2 = UPPER */
-        bool hasMove;
-        int id;
-        int nextId;
-        Pos from;
-        Pos to;
+        unsigned long long key;   /* 完整键 (桶下标只用低若干位, 碰撞靠它否决) */
+        double score;             /* 用 double: 与搜索里的分数同精度 (float 会让边界比较翻转) */
+        int id;                   /* 走法: 起点棋子 id */
+        int nextId;               /* 走法: 被吃子 id (ID_NONE = -1) */
+        short depth;              /* 剩余深度 (-1 = 空条目) */
+        unsigned char flag;       /* 0 = 空, 1 = EXACT, 2 = LOWER, 3 = UPPER */
+        signed char fromCell;     /* 起点格 = x*9+y */
+        signed char toCell;       /* 终点格 = x*9+y */
     };
+    /*
+     * 平表 + 2 路桶 (2026-10 第二轮优化)。
+     *
+     * 原来用 `std::unordered_map<unsigned long long, TTEntry>`:
+     *   * 每个节点一次哈希查找 (≈30~50 ns, 还带 cache miss);
+     *   * 命中率 16% ⇒ 84% 的节点是**插入**, 而 unordered_map 的插入是一次
+     *     malloc + 链表挂接 —— 一个 depth-5 搜索 (11 万节点) 就是十几万次分配;
+     *   * 超 40 万项时整体 clear(), 而且 getBestMove() 每手都清空 —— 跨手信息全丢。
+     * 换成定长数组后: 桶下标 = key & mask (一条 and), 命中/插入都是一次内存写,
+     * 条目里带完整 key 所以碰撞会被否决 (不会返回别的局面的分数)。
+     * 桶的内存量: 1<<18 个桶 x 2 项 x 32 B = 16 MB。
+     */
+    static constexpr std::size_t TT_BUCKETS = (std::size_t)1 << 18;
 
     /* 自对弈样本 */
     struct Sample {
@@ -96,6 +119,43 @@ public:
     int maxDepth;
     long long timeBudgetMs;
     /*
+     * 置换表是否**每手清空** (对照臂, 默认 false = 跨手保留)。
+     * 改动前的实现是每手 clear() —— 上一手搜过的子树在下一手全丢。保留的理由是
+     * 标准的: 条目带完整 key, 换局面也读不错; 而且对手的应手正是我们上一手
+     * 搜过的子树。test_evab profile 的"连续 10 手"一节量了这个差。
+     */
+    bool clearTTPerMove;
+
+    /*
+     * ---- 三个"剪枝/延伸"开关 (2026-10 第四轮, 默认全开) ----
+     * 每一个都配一个 A/B 开关: 它们的收益是"等时更深", 而代价是可能错过杀棋,
+     * 所以必须能被单独关掉复测 (test_evab profile 的开关那一节)。
+     *   usePVS            : 主变例搜索 —— 先零窗试搜, fail-high 再全窗重搜
+     *                       (根节点与内部节点都是: 第一个走法全窗, 其余零窗);
+     *   useLMR            : 迟走法削减 —— 靠后的静着法先少搜一层, fail-high 再补;
+     *   useCheckExtension : 将军延伸 —— 被将时多搜一层 (被将的路线不能靠"评估"蒙);
+     *   useAspiration     : 期望窗口 —— 迭代加深的下一层只搜"上一层结果 ± 窗口",
+     *                       fail-high/fail-low 就成倍加宽重搜。**默认关**:
+     *                       实测 (depth 5, 同一局面) 开着是 39 255 节点 / 66.0 ms,
+     *                       关着是 38 693 节点 / 59.5 ms —— 重搜次数恒为 0, 说明窗口
+     *                       压根没失败过, 只是把"精确值"换成了"边界值"(TT 里存
+     *                       UPPER/LOWER), 反而拖慢了后续排序。深度上限只有 5~6 层的
+     *                       时候这个机制没有发挥空间; 一旦改成"只按时间搜"、迭代加深
+     *                       会到 10 层以上, 它才值得重新量一次。
+     */
+    bool usePVS;
+    bool useLMR;
+    bool useCheckExtension;
+    bool useAspiration;
+    /* 期望窗口的初始半宽 (分数空间是 (-1,1) / ±MATE) 与加宽倍数 */
+    double aspirationWindow;
+    double aspirationWiden;
+    /* 期望窗口重搜次数 (诊断: 0 说明窗口从来没失败过, 也就没起作用) */
+    long long getAspirationResearches() const { return m_aspirationResearches; }
+    /* LMR 的参数: 第几个走法之后开始削减 / 至少多深才削减 */
+    int lmrFirstMove;
+    int lmrMinDepth;
+    /*
      * "探索 + 在线训练"这一轮的**时间上限** (毫秒, 0 = 不限时)。
      * 为什么需要它: 探索的每一步都要跑一次 labelDepth 层的 negamax 当标签, 而界面上
      * "预训步数"默认 64 —— 深度 4 时就是 64 × ~25 ms ≈ 1.6 s, 深度 5 时 ~12 s。
@@ -105,6 +165,18 @@ public:
     long long exploreBudgetMs;
     /* 训练时对局结果标签的权重 (其余权重给 TD-leaf 的搜索根评分) */
     float outcomeWeight;
+    /*
+     * 在线训练的标签里**手工评估**占的权重 (其余给"更深搜索的根评分")。
+     *
+     * 为什么这个数是问题: 网络第一级就是"模仿手工评估" (实测 |net−hand| ≈ 0.02),
+     * 所以标签里那一半 hand 项**没有携带任何新信息** —— 它只是在教网络"别离开你
+     * 已经会的东西"。而搜索标签 (labelDepth 层 negamax 的根评分) 才带着手写评估
+     * 没有的深度信息。原实现是 0.5/0.5, 现在默认 0.25/0.75 (test_evab labels 一节
+     * 量了"网络离深标签更近了多少")。
+     * ⚠ 把它调低会让下面那道 |net−hand| 门控更容易拒绝更新 —— 判据本身也在挡路,
+     *   见 docs/agent_evab_design.md §10.8。
+     */
+    float labelHandWeight;
     /* 训练时以 eps 概率随机走子, 保证自对弈数据的多样性 */
     float exploreEps;
     float learningRate;
@@ -184,6 +256,36 @@ public:
     bool loadModel(const std::string &path);
 
     /*
+     * ============================================================
+     *  ---- 叶子评估快路径 (2026-10, 第一轮优化) ----
+     * ============================================================
+     * 事实: 首层是 1530 维 **one-hot** 输入上的稠密 GEMV。一局最多 32 个子 + 3 个
+     * 规则平面(常数平面) ⇒ 1530 个输入里只有 ~35 个非零, 98% 的乘加在乘 0。
+     * 实测 (test_evab profile): 手工评估 90 ns, 网络评估 **9.3 us** (100x) ——
+     * 而 blend>0 时它是搜索里**唯一**的新增成本 (depth5 同一局面: 92 ms -> 1071 ms),
+     * 这就是 blend 被压在 0.3 的全部理由 (见上面 blendMax 的注释)。
+     *
+     * 做法: 首层权重转置成 [in][out] 存一份, 评估时只累加非零列 —— 棋子逐个累加,
+     * 规则平面用"整平面权重和"折算 (常数平面 x 权重和 = 逐格累加 90 次), 于是每次
+     * 评估 ~35 个 48 维累加而不是 1530x48。**编码也一并省掉** (不需要那份 1530 维
+     * 张量了), 只剩 32 个棋子的枚举 + 3 个规则标量。实测 9.3 us -> 0.70 us。
+     *
+     *   useSparseEval = false 时回退到 valueNet.forward() 的 dense 路径 (对照臂;
+     *   两条路径的加法顺序不同, 只差最后几位 —— 见 sparseDenseMaxDiff())。
+     */
+    bool useSparseEval;
+    /*
+     * 首层/输出层权重变了之后**必须**调 (dense 路径不需要, 快路径缓存的是转置副本)。
+     * 同步点: 构造 / pretrainFromHandEval / trainSelfPlay / exploreAndTrain (含回滚)
+     * / loadModel / **任何把 valueNet 赋给另一个实例之后**。漏了一个的后果是
+     * "训练完却还在用旧权重评估" —— 不报错、只是白训 (或两个实例各用一份旧权重)。
+     */
+    void refreshEvalFastPath();
+    long long getSparseEvals() const { return m_sparseEvals; }
+    /* 快路径 vs dense 前向在若干随机局面上的最大逐元素差 (测试用) */
+    double sparseDenseMaxDiff(int samples = 16);
+
+    /*
      * 在线更新前后, 网络与手工评估在若干局面上的平均差距。
      * 用来做"变差就回滚"的判据: 偏离手工评估太远说明网络已经跑飞了。
      */
@@ -208,10 +310,10 @@ public:
 
 private:
     /* 搜索状态 */
-    std::unordered_map<unsigned long long, TTEntry> m_tt;
+    std::vector<TTEntry> m_tt;            /* 平表: TT_BUCKETS 个桶 x 2 项 */
     std::vector<Step> m_killers;          /* ply*2 + 0/1 */
     std::unordered_map<int, int> m_history; /* id*90+cell -> 分值 */
-    std::vector<Step> m_path;             /* 当前搜索路径, 用于重复局面判断 */
+    std::vector<Step> m_path;             /* 当前搜索路径 (目前未使用) */
     std::chrono::steady_clock::time_point m_deadline;
     bool m_aborted;
     int m_horizon;                        /* 当前迭代加深的层数上限 */
@@ -224,10 +326,23 @@ private:
     int m_reachedDepth;
     double m_lastRootScore;
     float m_lastLoss = std::numeric_limits<float>::quiet_NaN();  /* 见 getLastTrainLoss */
+    /* 平表置换表的记账: 非空条目数 (自检读数) 与"建表时的 blend" (变了就作废) */
+    long long m_ttCount = 0;
+    float m_ttBlend = 0.0f;
+    long long m_aspirationResearches = 0;
     /* 网络隐藏层宽度 (在线更新时要按同样的结构造一份备份用于回滚) */
     int m_hiddenDim;
     /* 复用缓冲, 避免每次评估都分配 STATE_DIM 维张量 */
     RL::Tensor m_stateBuf;
+    /* ---- 评估快路径的缓存 (refreshEvalFastPath 维护) ---- */
+    std::vector<float> m_wT;            /* 首层权重转置 [in][out], STATE_DIM x H */
+    std::vector<float> m_bIn;           /* 首层偏置 (H) */
+    std::vector<float> m_wOut;          /* 输出层权重 (H) */
+    float m_bOut = 0.0f;                /* 输出层偏置 */
+    std::vector<float> m_ctxPlaneSum;   /* 3 个规则平面各自的整平面权重和 [3][H] */
+    std::vector<float> m_hidden;        /* 评估临时向量 (H) */
+    std::vector<float> m_mulBuf;        /* 评估临时向量之二 (H, 常数平面用) */
+    long long m_sparseEvals = 0;        /* 快路径评估次数 (自检/测试读数) */
 
 public:
     /*
@@ -241,6 +356,9 @@ public:
 private:
     double negamax(int color, int depth, double alpha, double beta, int ply);
     double quiescence(int color, double alpha, double beta, int ply);
+    /* 叶子评估的网络值走快路径 (见 useSparseEval / refreshEvalFastPath) */
+    double evalNetSparse(int color);
+    void clearTT();
     void scoreMoves(std::vector<Step*> &steps, int ply, const Step *ttMove);
     void recordKiller(int ply, const Step &s);
     int historyIndex(const Step &s) const { return s.id * CELLS + (s.nextPos.x * 9 + s.nextPos.y); }

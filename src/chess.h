@@ -186,6 +186,28 @@ public:
     std::vector<HistoryRecord> history;
     unsigned long long computeHash();
     /*
+     * ============================================================
+     *  ---- 增量 Zobrist 哈希 (2026-10) ----
+     * ============================================================
+     * 事实: computeHash() 每次都要扫 32 个棋子重算键 (实测 26 ns), 而它在搜索里
+     * 每个**节点**至少付两次 (置换表探测 + isRepetition), 每次 moveForward 里的
+     * pushHistory() 还要再付一次 —— depth-5 (11 万节点) 光哈希就是百万次量级,
+     * 实测约占节点成本的 30~40% (test_evab profile 的 computeHash/isRepetition 读数)。
+     *
+     * 做法: moveForward/moveBack 用 Zobrist 增量维护 m_hash (一步 = xor 2~4 个键),
+     * pushHistory() / isRepetition() / 置换表都读它。**computeHash() 的语义一字不变
+     * (仍然是全量重算)** —— 既有调用方不受影响; 需要 O(1) 的新代码读 hashCached()。
+     *
+     * ⚠ 唯一的新约定: 直接改棋盘 (不走 moveForward/moveBack) 的调用方必须调
+     *   refreshHash()。本工程里的这类调用方 (DQN/PG 系的 warmup: 先快照、再原地
+     *   恢复) 恢复到的正是 m_hash 描述的那个局面, 所以它自然仍然一致; refreshHash()
+     *   是兜底手段, 也是 test_evab [1] 用来构造"直接改棋盘"场景的入口。
+     */
+    unsigned long long hashCached() const { return m_hash; }
+    void refreshHash() { m_hash = computeHashFull(); }
+    /* 全量重算 (const): refreshHash 与 "增量值是否还正确" 的断言用 */
+    unsigned long long computeHashFull() const;
+    /*
      * Zobrist 随机键表 (32 棋子 x 90 格 + 1 个"轮到黑方"键)。
      * computeHash() 用它算置换表键与重复局面键: 随机键之间的相关性远低于原来那种
      * (id | x<<8 | y<<12) 的结构化异或, 因此适合作为 TT 的键。
@@ -201,6 +223,8 @@ private:
     /* 只改棋盘, 不做 history / sideToMove / 收益记账 (供 moveForward 与 isLegalMove 共用) */
     bool applyMove(const Step *s);
     void undoMove(const Step *s);
+    /* 增量维护的 Zobrist 键 (见 hashCached() 的注释) */
+    unsigned long long m_hash = 0;
 };
 
 /* ====================================================================
