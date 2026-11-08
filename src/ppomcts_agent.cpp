@@ -3,6 +3,7 @@
 #include "chessstate.h"   /* 完备 Markov 状态的公共实现 (规则上下文/规范格/动作双射) */
 #include "rl/layer.h"
 #include "rl/loss.h"
+#include "rl/mixed_opponents.hpp"   /* [2026-10 第六轮] PFSP 重排 (纯头文件, 不引入链接面) */
 #include "agentrollout.hpp"
 #include "rl/util.hpp"
 
@@ -1920,7 +1921,9 @@ float PPOMCTSAgent::bootstrapOutcome()
 
 void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                                  float finalOutcome,
-                                 const std::vector<std::vector<int>> *legalPerStep)
+                                 const std::vector<std::vector<int>> *legalPerStep,
+                                 float searchValueRoot,
+                                 bool searchValueValid)
 {
     if (trajectory.empty()) {
         return;
@@ -1944,7 +1947,23 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        而 Φ(s_end+1) 正是最后一步记下的 trajectory.back().potential。
     */
     const float shiftedOutcome = finalOutcome - finalPhiScaled(trajectory);
-    const std::vector<float> returns = ppo.discountedReturns(trajectory, shiftedOutcome);
+    /*
+       ---- [2026-10 第六轮] 价值目标混合 (默认关: β = 0 ⇒ 与改动前逐位相同) ----
+       终局结果是所有学习信号里最依赖"跟谁下"的那一个: 打弱对手多半是"赢",
+       于是 critic 的 V 均值被系统性抬高, 而搜索的 PUCT 又是拿这个 V 当尺子的
+       —— 这条通路一旦漂移,**策略会跟着变差但 loss 照降** (本工程最怕的那类)。
+       搜索根的 Q 与对手强弱无关(它是自己搜出来的), 所以按 β 把两者混起来。
+       量纲: critic 学的就是塑形后的值, 根 Q 也是塑形后的值 ⇒ 可以直接线性混合。
+       视角: 只在"最后搜索的根"与"最后走子方"同一边时才混 (否则两者差一个负号,
+       而这种错**不会报错**, 只会把价值头教反)。
+    */
+    float valueTarget = shiftedOutcome;
+    if (valueMixSearch > 0.0f && searchValueValid) {
+        float beta = valueMixSearch;
+        if (beta > 1.0f) { beta = 1.0f; }
+        valueTarget = (1.0f - beta) * shiftedOutcome + beta * searchValueRoot;
+    }
+    const std::vector<float> returns = ppo.discountedReturns(trajectory, valueTarget);
 
     std::vector<int> idx;
     std::vector<float> prob;
@@ -1991,6 +2010,50 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             if (!ppo.actionMasked(trajectory[t].state, legal, oldProb)) {
                 oldProb.clear();
             }
+        }
+        /*
+           ---- [2026-10 第六轮] 入池前的样本过滤 (两个阈值都默认 0 = 关) ----
+           为什么要有它: 打弱对手时"已经赢定的局面"会占掉很大一部分样本, 而那种
+           局面上 π 目标近乎 one-hot —— 交叉熵的梯度信息量≈0, 但样本量照占。
+           两条判据各管一件事:
+             * `sampleFilterTop1Share`: π 的最大份额超过它 ⇒ 这一手没有选择余地;
+             * `sampleFilterValueAbs`  : |折现回报| 超过它 ⇒ 一边倒的局面。
+           计数写在 `keptSamples/filteredSamples` 里 —— "过滤掉多少"必须是个读数,
+           否则调阈值就成了没依据的手感 (本工程的惯例如是)。
+        */
+        bool keepSample = true;
+        double sumProb = 0.0;
+        float maxProb = 0.0f;
+        for (std::size_t i = 0; i < prob.size(); i++) {
+            sumProb += (double)prob[i];
+            if (prob[i] > maxProb) { maxProb = prob[i]; }
+        }
+        const double top1Share = (sumProb > 0.0) ? ((double)maxProb / sumProb) : 0.0;
+        if (sampleFilterTop1Share > 0.0f && top1Share > (double)sampleFilterTop1Share) {
+            keepSample = false;
+        }
+        if (keepSample && sampleFilterValueAbs > 0.0f &&
+            std::fabs((double)returns[t]) > (double)sampleFilterValueAbs) {
+            keepSample = false;
+        }
+        if (!keepSample) {
+            filteredSamples++;
+            continue;
+        }
+        keptSamples++;
+        /*
+           阈值校准用的读数（与过滤开关无关, 总是记）: π 的 top-1 份额落在哪一档。
+           第一轮实测就是靠它发现的"8 sims 下 0.9 的阈值一个都没滤掉"。
+        */
+        {
+            int bin = 0;
+            if (top1Share > 0.8) { bin = 4; }
+            else if (top1Share > 0.6) { bin = 3; }
+            else if (top1Share > 0.4) { bin = 2; }
+            else if (top1Share > 0.2) { bin = 1; }
+            keptShareBins[bin]++;
+            keptTop1ShareSum += top1Share;
+            keptShareCount++;
         }
         ppo.addReplay(trajectory[t].state, idx, prob, returns[t], legal, oldProb);
 
@@ -2793,6 +2856,15 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
     const int printInterval = std::max(1, episodes / 10);
 
     for (int ep = 0; ep < episodes; ep++) {
+        /*
+           [2026-10 第六轮] 显式的每局 `std::srand`: MCTS 对手 (BudgetMcts) 的 rollout
+           用的是 `std::rand()`, 而它由 `time()` 播种 ⇒ 不给播种时"同一 seed 两次跑出不同
+           对局", PFSP 的权重跟着不同 (权重来自对局结果)。0 = 不播种 (默认)。
+        */
+        if (plainRngSeed != 0 && m_mixedOpponents) {
+            std::srand(plainRngSeed + 7919u * (m_plainRngEpisode + 1));
+            m_plainRngEpisode++;
+        }
         chess.reset();
         int currentColor = Stone::COLOR_BLACK;
         /*
@@ -2848,11 +2920,53 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
             }
         }
         /*
+           [2026-10 第六轮] PFSP 的记账入口。学习方 = 对手的对侧。
+           `learnerScore2Of` 把终局换算成学习方视角的得分 ×2 (胜 2 / 和 1 / 负 0);
+           `finishEpisodePfsp` 累计得分并按 `pfspRefreshGames` 的边界重排权重。
+           **默认关** (pfspEnabled=false) ⇒ 只读一个 bool, 与改动前逐位相同。
+        */
+        const int learnerColorForScore = (oppColor == Stone::COLOR_RED)
+                                             ? Stone::COLOR_BLACK
+                                             : Stone::COLOR_RED;
+        auto learnerScore2Of = [&](int winnerColor, bool isDraw) -> int {
+            if (isDraw) { return 1; }
+            return (winnerColor == learnerColorForScore) ? 2 : 0;
+        };
+        auto finishEpisodePfsp = [&](int learnerScore2) {
+            if (!m_mixedOpponents || oppIdx < 0) { return; }
+            /*
+               ⚠ 记账**不受** `pfspEnabled` 管: 这是报告里的读数 (得分率/权重归因),
+               而不是只有 PFSP 才需要的东西。第一版把两件事绑在一起, 于是 PFSP 关着时
+               报告里每一档都显示"得分率 0.14 (0/10 分)" —— 而那些局其实是**截断和棋**
+               (应当记 1 分)。那是"读数会说谎"的又一例 (本工程同型事故见
+               docs/moe_gate_experiment_2026_10.md §8.3)。int 累加不舍入、不画随机数 ⇒
+               对训练数值没有任何影响, 默认路径仍然逐位相同。
+            */
+            m_opponents[(std::size_t)oppIdx].score2 += learnerScore2;
+            if (!pfspEnabled) { return; }
+            m_pfspGamesSinceRefresh++;
+            const int refresh = (pfspRefreshGames > 0) ? pfspRefreshGames : 1;
+            if (m_pfspGamesSinceRefresh >= refresh) {
+                m_pfspGamesSinceRefresh = 0;
+                refreshOpponentWeightsPfsp();
+            }
+        };
+        /*
            B-5: **每局**清一次树 (而不是每 ply 清一次)。一局之内子树跨 ply 复用,
            跨局必须失效 —— 否则每个新对局都会在初始局面上命中上一局的根。
            (acquireRoot 的"≤2 步可达"判据也会挡住跨局命中, 这里是显式的双保险。)
         */
         resetSearchTree();
+
+        /*
+           [2026-10 第六轮] "最后搜索的根"的值与走子方 —— 只给价值目标混合用
+           (`valueMixSearch > 0` 时才会被写; 默认关 ⇒ 这些变量一行都不影响数值)。
+           `lastRootMover` 必须是**搜索那一手的走子方**, 不是当前轮到的走子方:
+           两者在"对手那一手直接把棋走完"的分支上是相反的, 混进去等于给价值头上反号。
+        */
+        float lastRootQ = 0.0f;
+        bool lastRootQValid = false;
+        int lastRootMover = Stone::COLOR_NONE;
 
         /* Store trajectories for training */
         std::vector<RL::Step> trajectory;
@@ -2948,10 +3062,18 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                         const float outcomeForLastMover =
                             outcomeForMover(gameResult, currentColor);
                         if (!trajectory.empty()) {
-                            commitEpisode(trajectory, outcomeForLastMover, &legalPerStep);
+                            /* [2026-10 第六轮] 价值目标混合: 对手这一手不是搜索出来的,
+                               所以 `lastRootMover == currentColor` 必然为假 (对手没搜索)
+                               ⇒ 这一支**不会**混入根 Q。条件写出来而不是省略, 是为了让
+                               "为什么这里没混"在代码里可读。 */
+                            commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
+                                          lastRootQ,
+                                          lastRootQValid && lastRootMover == currentColor);
                         }
-                        totalEpisodes++;
                         const int winnerColor = winnerOfResult(gameResult);
+                        finishEpisodePfsp(learnerScore2Of(winnerColor,
+                                                          gameResult == Chess::RESULT_DRAW));
+                        totalEpisodes++;
                         if (winnerColor == Stone::COLOR_BLACK) { totalWins[1]++; }
                         if (winnerColor == Stone::COLOR_RED) { totalWins[0]++; }
                         if (gameLog != nullptr) {
@@ -3024,9 +3146,14 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
 
                 /* Train PPO on trajectory with terminal outcome */
                 if (!trajectory.empty()) {
-                    commitEpisode(trajectory, outcomeForLastMover, &legalPerStep);
+                    /* [2026-10 第六轮] 最后搜索的根是**赢家**那一手的 (它刚把对方将死),
+                       与"最后走子方"同一边 ⇒ 可以混入它的 Q。 */
+                    commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
+                                  lastRootQ,
+                                  lastRootQValid && lastRootMover == winner);
                 }
 
+                finishEpisodePfsp(learnerScore2Of(winner, /*isDraw=*/false));
                 totalEpisodes++;
                 if (winner == Stone::COLOR_BLACK) totalWins[1]++;
                 if (winner == Stone::COLOR_RED) totalWins[0]++;
@@ -3195,6 +3322,17 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
 
             ppoTrainTrace("[ppo] ep=%d move=%d 模拟循环结束 (nodes=%zu)\n",
                           ep, moveNum, nodes.size());
+            /*
+               [2026-10 第六轮] 记下这一手搜索根的 Q（塑形后的值、根走棋方视角）。
+               只在 `valueMixSearch > 0` 时读 —— 关着时连 `getQ()` 都不调,
+               保证默认路径与改动前逐位相同。
+            */
+            if (valueMixSearch > 0.0f) {
+                const AZNode &rootNode = nodes[(std::size_t)rootID];
+                lastRootQ = (float)rootNode.getQ();
+                lastRootQValid = (rootNode.visitCount > 0);
+                lastRootMover = currentColor;
+            }
             const int chosenID = pickRootChildByVisits(rootID, temp);
             ppoTrainTrace("[ppo] ep=%d move=%d chosenID=%d\n", ep, moveNum, chosenID);
             if (chosenID >= 0) {
@@ -3266,10 +3404,15 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                         ppoTrainTrace("[ppo] ep=%d move=%d commitEpisode(终局) 开始 "
                                       "(traj=%zu, legalPerStep=%zu)\n",
                                       ep, moveNum, trajectory.size(), legalPerStep.size());
-                        commitEpisode(trajectory, outcomeForLastMover, &legalPerStep);
+                        commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
+                                      lastRootQ,
+                                      lastRootQValid && lastRootMover == currentColor);
                         ppoTrainTrace("[ppo] ep=%d move=%d commitEpisode(终局) 结束\n",
                                       ep, moveNum);
                     }
+                    /* [2026-10 第六轮] PFSP 记账 (胜 2 / 和 1 / 负 0, 学习方视角) */
+                    finishEpisodePfsp(learnerScore2Of(winnerOfResult(gameResult),
+                                                      gameResult == Chess::RESULT_DRAW));
 
                     totalEpisodes++;
                     /*
@@ -3366,8 +3509,13 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                    truncationBootstrap=false 可切回旧口径做 A/B。
                 */
                 const float bootOutcome = truncationBootstrap ? bootstrapOutcome() : 0.0f;
+                /* [2026-10 第六轮] 截断局**不做**价值混合: 这里的终局项已经是
+                   critic 自举值 (与对手强弱无关), 再混一个根 Q 等于把同一份估计
+                   加两次。β 关着时这条分支与改动前逐位相同。 */
                 commitEpisode(trajectory, bootOutcome, &legalPerStep);
             }
+            /* [2026-10 第六轮] 截断/规则判和: 学习方视角算和 (得分 ×2 = 1) */
+            finishEpisodePfsp(1);
             totalEpisodes++;
             /*
                P0.1: 按局统计 —— 截断局必须与"规则判和"分开记 (END_TRUNCATED)。
@@ -3399,6 +3547,72 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
             }
         }
     }
+}
+
+/* ==================================================================
+ *  [2026-10 第六轮] 训练侧防漂移: PFSP 重排 + 三个 setter
+ * ==================================================================
+ *  为什么住在这里而不是 `ppo_train_opponents.cpp`（对手池的构造在那里）:
+ *  `trainSelfPlay` 会调 `refreshOpponentWeightsPfsp`, 而本文件被 20+ 个目标直接
+ *  链接（test_ppomcts / bench_ppo_* / test_diag …），那些目标**不含**
+ *  ppo_train_opponents.cpp（它存在的唯一理由是 MCTS/ABAgent 的符号，见它的顶部 §4）。
+ *  放在那里会让全部那些目标 LNK2019 —— 第一次构建就是这样炸的，所以写在这里当路标。
+ *  这里只依赖 `rl/mixed_opponents.hpp` 这个纯头文件 ⇒ 不增加任何链接面。
+ */
+void PPOMCTSAgent::enablePfsp(bool on, float eta, float mctsFloor,
+                              float minShare, int refreshGames)
+{
+    if (eta < 0.0f) { eta = 0.0f; }
+    if (mctsFloor < 0.0f) { mctsFloor = 0.0f; }
+    if (mctsFloor > 1.0f) { mctsFloor = 1.0f; }
+    if (minShare < 0.0f) { minShare = 0.0f; }
+    if (refreshGames <= 0) { refreshGames = 1; }
+    pfspEnabled = on;
+    pfspEta = eta;
+    pfspMctsFloor = mctsFloor;
+    pfspMinShare = minShare;
+    pfspRefreshGames = refreshGames;
+    m_pfspGamesSinceRefresh = 0;
+    /*
+       打开时**立刻**按现有统计重排一次: 池子刚建好时统计全 0, 重排结果与均匀分布
+       一致（拉普拉斯先验让"没打过"不被当成"弱"）。这样"打开 PFSP"从第一局就生效,
+       而不是要等 `pfspRefreshGames` 局之后。
+    */
+    if (pfspEnabled) { refreshOpponentWeightsPfsp(); }
+}
+
+void PPOMCTSAgent::refreshOpponentWeightsPfsp()
+{
+    if (m_opponents.empty()) { return; }
+    std::vector<RL::MixedPool::Entry> pool(m_opponents.size());
+    std::vector<RL::MixedPool::StrengthStat> stat(m_opponents.size());
+    for (std::size_t i = 0; i < m_opponents.size(); i++) {
+        pool[i].name = m_opponents[i].name;
+        pool[i].weight = m_opponents[i].weight;
+        pool[i].abDepth = m_opponents[i].abDepth;
+        pool[i].mctsSims = (m_opponents[i].abDepth == 0) ? m_mctsIterations : 0;
+        stat[i].games = m_opponents[i].games;
+        stat[i].score2 = m_opponents[i].score2;
+    }
+    const std::vector<float> w = RL::MixedPool::pfspWeights(pool, stat, pfspEta,
+                                                           pfspMctsFloor,
+                                                           pfspMinShare);
+    for (std::size_t i = 0; i < m_opponents.size() && i < w.size(); i++) {
+        m_opponents[i].weight = w[i];
+    }
+}
+
+void PPOMCTSAgent::setSampleFilter(float top1Share, float valueAbs)
+{
+    sampleFilterTop1Share = (top1Share > 0.0f) ? top1Share : 0.0f;
+    sampleFilterValueAbs = (valueAbs > 0.0f) ? valueAbs : 0.0f;
+}
+
+void PPOMCTSAgent::setValueMixSearch(float mix)
+{
+    if (mix < 0.0f) { mix = 0.0f; }
+    if (mix > 1.0f) { mix = 1.0f; }
+    valueMixSearch = mix;
 }
 
 /* ------------------------------------------------------------------

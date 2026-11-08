@@ -119,6 +119,140 @@ inline std::string describe(const std::vector<Entry> &pool)
     return s;
 }
 
+/* ================================================================
+ *  PFSP 重排（2026-10 第六轮：训练侧防漂移）
+ * ================================================================
+ *  问题：`defaultPool` 是**均匀/固定**的（MCTS 50% + AB 各 12.5%），
+ *  而弱档（AB-L1/L2）在前几轮之后得分率就饱和到接近 1.0 —— 它们**永久占用**
+ *  25% 的局数却不再提供任何信息，反而把样本推向"如何惩罚送子"这类不可迁移的局面。
+ *
+ *  PFSP（prioritized fictitious self-play）的取舍是：把局数花在**前沿**上，
+ *  即"当前还没打赢的那一档"。同时必须留两条地板，否则会掉进相反的病：
+ *    * **MCTS 强度地板**：锚点份额不允许低于 `mctsFloor`（默认 0.5）——
+ *      没有强对手在池子里，学出来的只是"欺负弱手"的技巧；
+ *    * **每档最小份额**：任何 AB 档不允许低于 `minShare`（默认 0.05）——
+ *      否则一旦被打到 1.0 就再也不会被抽到，从此**永远看不到**它是否已经变强
+ *      （前沿会单边移动，且这是不可逆的）。
+ *
+ *  权重只由"学习方对该档的得分率"决定，**不碰随机数**、**不改采样** ——
+ *  采样仍然是 `sampleIndex(pool, u)`，所以同一 seed 下对手序列依旧可复现
+ *  （前提：重排发生在**同样的局数边界**上，见 pfspRefreshGames）。
+ *
+ *  ⚠ **重排只在 AB 档之间进行**：锚点（MCTS）的份额固定为 `max(基准权重, mctsFloor)`，
+ *  不会因为"已经打赢 MCTS"而被调低。理由：锚点是**绝对强度参照**，不是陪练——
+ *  它的份额被调低之后，"还打不打得过强手"这件事就再也没有读数了。
+ *  要让锚点占比变小，改的是 `mctsShare`（池子的口径），不是 PFSP。
+ *
+ *  ⚠ 默认**关闭**（`PPOMCTSAgent::pfspEnabled = false`）：关着时训练侧一行都不执行，
+ *  与"均匀分布采样"那条既有口径逐位相同。
+ */
+
+/* 某一档的强度统计（学习方视角的得分） */
+struct StrengthStat
+{
+    int games = 0;     /* 已经和这一档下过多少局 */
+    int score2 = 0;    /* 得分 ×2：胜 2 / 和 1 / 负 0（整数累加，避免浮点漂移） */
+
+    /*
+       拉普拉斯先验 (score+1)/(games+2)：**0 局时恰为 0.5**。
+       没有它，一个还没抽到过的档位会被当成"得分率 0 = 最弱"顶到最大权重，
+       于是重排的第一轮就把局数全压在它身上 —— 那是"没数据"被当成"弱证据"。
+    */
+    float scoreRate() const
+    {
+        const float g = (float)games;
+        const float s = (float)score2 * 0.5f;
+        return (s + 1.0f) / (g + 2.0f);
+    }
+};
+
+/*
+   `abDepth` 的三值约定（训练侧与对局侧共用）：
+       0    ⇒ **锚点**：MCTS（它的份额固定为 `max(基准, mctsFloor)`，不参与重排）
+     > 0    ⇒ ABAgent 的搜索深度（参与 PFSP 重排）
+     = -2   ⇒ **冻结快照对手**（一个载入了历史权重的同构 agent）——它**参与重排**
+              （已经打爆的旧版本会像别的弱档一样被压低，只保留 minShare 地板），
+              但**不是锚点**：锚点回答的是"还打不打得过强手"，快照回答的是"有没有
+              被过去的自己超过"。两者不能混成一个槽位。
+
+   重排：返回与 `pool` 等长、和为 1 的权重。
+     * 锚点取 `max(基准权重, mctsFloor)`；没有锚点时全部份额在其余档之间分配。
+     * 其余各项的相对权重 = `(1 - p)^eta`（p = 该档得分率，eta 默认 2）：
+       打不赢的档权重高（去前沿），已经打爆的档权重按幂次衰减。
+     * 每档再抬到 `minShare` 的地板上（若地板之和大于剩余份额，按可行性等比压小）。
+   边界：`pool` 为空返回空；`eta = 0` 退化成"其余档均匀"，只保留强度地板。
+*/
+inline std::vector<float> pfspWeights(const std::vector<Entry> &pool,
+                                      const std::vector<StrengthStat> &stat,
+                                      float eta = 2.0f,
+                                      float mctsFloor = 0.5f,
+                                      float minShare = 0.05f)
+{
+    std::vector<float> out(pool.size(), 0.0f);
+    if (pool.empty()) { return out; }
+    if (eta < 0.0f) { eta = 0.0f; }
+    if (mctsFloor < 0.0f) { mctsFloor = 0.0f; }
+    if (mctsFloor > 1.0f) { mctsFloor = 1.0f; }
+    if (minShare < 0.0f) { minShare = 0.0f; }
+
+    /* 1) 找锚点（**只认 abDepth == 0**；快照条目 abDepth = -2 不是锚点，见上面的约定） */
+    int anchor = -1;
+    for (std::size_t i = 0; i < pool.size(); i++) {
+        if (pool[i].abDepth == 0) { anchor = (int)i; break; }
+    }
+    float anchorW = 0.0f;
+    if (anchor >= 0) {
+        anchorW = (pool[(std::size_t)anchor].weight > mctsFloor)
+                      ? pool[(std::size_t)anchor].weight
+                      : mctsFloor;
+        if (anchorW > 1.0f) { anchorW = 1.0f; }
+    }
+
+    /* 2) AB 的相对强度 */
+    const std::size_t nAb = pool.size() - (anchor >= 0 ? 1u : 0u);
+    if (nAb == 0) {
+        if (anchor >= 0) { out[(std::size_t)anchor] = 1.0f; }
+        return out;
+    }
+    std::vector<float> raw(pool.size(), 0.0f);
+    float rawSum = 0.0f;
+    for (std::size_t i = 0; i < pool.size(); i++) {
+        if ((int)i == anchor) { continue; }
+        const float p = (i < stat.size()) ? stat[i].scoreRate() : 0.5f;
+        float r = 1.0f;
+        if (eta > 0.0f) {
+            const float edge = (p < 1.0f) ? (1.0f - p) : 0.0f;
+            r = std::pow(edge, eta);
+        }
+        /* 打爆的档（p = 1 ⇒ r = 0）不能真给 0：地板在下面兜底，这里只防除零 */
+        if (!(r > 0.0f)) { r = 1e-6f; }
+        raw[i] = r;
+        rawSum += r;
+    }
+
+    /* 3) 剩余份额 + 最小份额地板（地板之和不得超过剩余，否则等比压小） */
+    float rest = 1.0f - anchorW;
+    if (rest < 0.0f) { rest = 0.0f; }
+    float ms = minShare;
+    if (ms * (float)nAb > rest) { ms = rest / (float)nAb; }
+    const float free = rest - ms * (float)nAb;
+
+    for (std::size_t i = 0; i < pool.size(); i++) {
+        if ((int)i == anchor) { continue; }
+        const float share = (rawSum > 0.0f) ? (raw[i] / rawSum) : (1.0f / (float)nAb);
+        out[i] = ms + free * share;
+    }
+    if (anchor >= 0) { out[(std::size_t)anchor] = anchorW; }
+
+    /* 4) 归一（浮点上界；和为 1 让"权重"与"概率"永远是一回事） */
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < out.size(); i++) { sum += out[i]; }
+    if (sum > 0.0f) {
+        for (std::size_t i = 0; i < out.size(); i++) { out[i] /= sum; }
+    }
+    return out;
+}
+
 /* 逐对手的计数（两处使用者各自的统计表都用它） */
 struct Tally
 {

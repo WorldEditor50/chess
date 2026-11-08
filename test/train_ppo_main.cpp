@@ -179,6 +179,40 @@ struct Cfg {
     float mctsShare = 0.5f;
     int opponentMctsSims = 800;   /* = 界面 MCTS agent 的预算 (MCTS_SIMS) */
     int abMaxDepth = 4;
+    /*
+       ---- [2026-10 第六轮] 训练侧防漂移的三个开关 (全部默认关) ----
+       理由与量纲见 `src/ppomcts_agent.h` 同名成员那一节; 这里只放命令行口径:
+         * `--pfsp[=1]` + `--pfsp-eta/-mcts-floor/-min-share/-refresh`:
+           混合对手池从均匀分布改成前沿采样 (只改权重, 不改采样器);
+         * `--filter-top1=X` / `--filter-value-abs=X`: 入池前的样本过滤;
+         * `--value-mix-search=X`: 终局目标与搜索根 Q 的混合比 β。
+       不传这些参数时训练路径与改动前**逐位相同**。
+    */
+    bool pfsp = false;
+    float pfspEta = 2.0f;
+    float pfspMctsFloor = 0.5f;
+    float pfspMinShare = 0.05f;
+    int pfspRefresh = 1;
+    float filterTop1 = 0.0f;
+    float filterValueAbs = 0.0f;
+    float valueMixSearch = 0.0f;
+    /*
+       [2026-10 第六轮] 混合对手里的 MCTS 走 `std::rand()` (time 播种) ⇒ 不播种时
+       "同一 seed 两次跑出不同对局", PFSP 的权重跟着不同。打开它 = 每局按 seed 播种,
+       语义与 `bench_agent_arena --seed-mcts-rng` 完全相同。**默认关** (改动前口径)。
+    */
+    bool seedMctsRng = false;
+    /*
+       [2026-10 第七轮] **冻结快照对手**: 把一份历史权重 (`--snapshot=<prefix>`) 载进
+       一个同构的 PPO 实例, 接成对手池里的一档 (`abDepth = -2`)。
+       它是唯一"会跟着你一起变强"的参照 —— AB/MCTS 是脚本型陪练, 强度不随你成长。
+         * `snapshotShare` : 初始份额 (会与池里其它档一起归一化; PFSP 打开时会被重排);
+         * `snapshotSims`  : 快照每手的模拟预算 (<=0 ⇒ 用 --sims)。
+       ⚠ 权重必须与当前 `--backbone` 同构, 否则 `loadModel` **响亮失败**并退出。
+    */
+    std::string snapshotPrefix;
+    float snapshotShare = 0.25f;
+    int snapshotSims = 0;
 };
 
 Cfg g_cfg;
@@ -264,6 +298,22 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--mcts-share") { g_cfg.mctsShare = (float)std::atof(v.c_str()); }
         else if (k == "--opponent-mcts-sims") { g_cfg.opponentMctsSims = std::atoi(v.c_str()); }
         else if (k == "--ab-max-depth") { g_cfg.abMaxDepth = std::atoi(v.c_str()); }
+        /*
+           [2026-10 第六轮] 训练侧防漂移的开关 (见 Cfg 里那一节的说明)。
+           `--pfsp` 可以不带值 (不带值 = 打开), 所以同时认 "--pfsp" 与 "--pfsp=1"。
+        */
+        else if (k == "--pfsp") { g_cfg.pfsp = (v.empty() || v == "1" || v == "mixed"); }
+        else if (k == "--pfsp-eta") { g_cfg.pfspEta = (float)std::atof(v.c_str()); }
+        else if (k == "--pfsp-mcts-floor") { g_cfg.pfspMctsFloor = (float)std::atof(v.c_str()); }
+        else if (k == "--pfsp-min-share") { g_cfg.pfspMinShare = (float)std::atof(v.c_str()); }
+        else if (k == "--pfsp-refresh") { g_cfg.pfspRefresh = std::atoi(v.c_str()); }
+        else if (k == "--filter-top1") { g_cfg.filterTop1 = (float)std::atof(v.c_str()); }
+        else if (k == "--filter-value-abs") { g_cfg.filterValueAbs = (float)std::atof(v.c_str()); }
+        else if (k == "--value-mix-search") { g_cfg.valueMixSearch = (float)std::atof(v.c_str()); }
+        else if (k == "--seed-mcts-rng") { g_cfg.seedMctsRng = (v.empty() || v != "0"); }
+        else if (k == "--snapshot") { g_cfg.snapshotPrefix = v; }
+        else if (k == "--snapshot-share") { g_cfg.snapshotShare = (float)std::atof(v.c_str()); }
+        else if (k == "--snapshot-sims") { g_cfg.snapshotSims = std::atoi(v.c_str()); }
         else if (k == "--grad-clip") { g_cfg.gradClip = v; }
         else if (k == "--grad-clip-norm") { g_cfg.gradClipNorm = (float)std::atof(v.c_str()); }
         /*
@@ -344,6 +394,31 @@ const char *endKindName(int k)
 /* ============================================================
  *  main
  * ============================================================ */
+namespace {
+
+/*
+   [2026-10 第七轮] 冻结快照对手: 把 PPOMCTSAgent 包成 `AgentBase`, 用**指定的**模拟
+   预算走推理路径 (`selectMove(..., temp=0)`, 不加根噪声 —— 与评测口径一致)。
+   为什么需要这层薄壳: `PPOMCTSAgent::getBestMove` 写死了 400 次模拟, 而快照对手的
+   预算要能与 `--sims` 对上 (否则"快照 vs 学习方"的等预算前提不成立)。
+   (与 `ppo_train_opponents.cpp` 的 `BudgetMcts` 同一种手法: 只在需要它的 TU 里定义。)
+*/
+class SnapshotPpoOpponent : public AgentBase
+{
+public:
+    SnapshotPpoOpponent(PPOMCTSAgent &a, int sims, const std::string &name)
+        : agent(a), sims_(sims > 0 ? sims : 400), name_(name) {}
+    Step getBestMove(int color) override { return agent.selectMove(color, sims_, 0.0f); }
+    std::string getName() const override { return name_; }
+
+private:
+    PPOMCTSAgent &agent;
+    int sims_;
+    std::string name_;
+};
+
+}  // namespace
+
 int main(int argc, char **argv)
 {
     if (!parseArgs(argc, argv)) {
@@ -530,7 +605,44 @@ int main(int argc, char **argv)
     if (g_cfg.mixedOpponents) {
         ag.enableMixedOpponentTraining(g_cfg.mctsShare, g_cfg.opponentMctsSims,
                                        g_cfg.abMaxDepth);
-        std::printf("  对手池 : **混合对局** (均匀分布采样, 每局抽一次)\n");
+        if (g_cfg.seedMctsRng) {
+            ag.plainRngSeed = g_cfg.seed;
+            std::printf("  RNG    : --seed-mcts-rng 打开 (对手的 std::rand 每局按 seed 播种, 可复现)\n");
+        }
+        std::printf("  对手池 : **混合对局** (每局抽一次)\n");
+        /*
+           [2026-10 第六轮] PFSP / 过滤 / 价值混合 —— 三个开关都在池子建好之后接,
+           顺序有意: `enablePfsp` 会立刻按"现有统计"重排一次 (统计全 0 ⇒ 与均匀分布
+           同形), 这样第一局的权重就是从 PFSP 口径出来的。
+           ⚠ `--pfsp` 而没开 `--opponents=mixed` 时它是**空操作** (池子为空), 这里
+           直接报出来, 不让"看起来开了其实没池子"这种静默失效发生。
+        */
+        if (g_cfg.pfsp && ag.mixedOpponentTrainingEnabled()) {
+            ag.enablePfsp(true, g_cfg.pfspEta, g_cfg.pfspMctsFloor,
+                          g_cfg.pfspMinShare, g_cfg.pfspRefresh);
+            std::printf("  PFSP   : 开 (eta=%.2f 地板: MCTS>=%.3f, 每档>=%.3f, 每 %d 局重排)\n",
+                        (double)g_cfg.pfspEta, (double)g_cfg.pfspMctsFloor,
+                        (double)g_cfg.pfspMinShare, g_cfg.pfspRefresh);
+        } else if (g_cfg.pfsp) {
+            std::printf("  PFSP   : **忽略** (没有混合对手池: 需要 --opponents=mixed)\n");
+        } else {
+            std::printf("  PFSP   : 关 (均匀分布采样, 与既有口径逐位相同)\n");
+        }
+        if (g_cfg.filterTop1 > 0.0f || g_cfg.filterValueAbs > 0.0f) {
+            ag.setSampleFilter(g_cfg.filterTop1, g_cfg.filterValueAbs);
+            std::printf("  样本过滤: π top-1 份额 > %.3f 或 |回报| > %.3f 的样本不入池\n",
+                        (double)g_cfg.filterTop1, (double)g_cfg.filterValueAbs);
+        } else {
+            std::printf("  样本过滤: 关 (0/0)\n");
+        }
+        if (g_cfg.valueMixSearch > 0.0f) {
+            ag.setValueMixSearch(g_cfg.valueMixSearch);
+            std::printf("  价值目标: 终局 %.2f + 搜索根 Q %.2f (β=%.2f)\n",
+                        (double)(1.0f - g_cfg.valueMixSearch), (double)g_cfg.valueMixSearch,
+                        (double)g_cfg.valueMixSearch);
+        } else {
+            std::printf("  价值目标: 纯终局 (β=0, 与改动前逐位相同)\n");
+        }
         const std::vector<PPOMCTSAgent::OpponentUse> pool = ag.trainOpponentUsage();
         for (std::size_t i = 0; i < pool.size(); i++) {
             std::printf("           %-6s 占比 %.3f (%d 局 / %d 手)\n", pool[i].name.c_str(),
@@ -538,6 +650,51 @@ int main(int argc, char **argv)
         }
         std::printf("           ⚠ 对手的着法**不进学习方的样本** (只推进局面), 见 "
                     "ppomcts_agent.h 的'训练对手池'一节\n");
+    }
+
+    /*
+       ================================================================
+       [2026-10 第七轮] **冻结快照对手** (`--snapshot=<prefix>`)
+       ================================================================
+       把一份历史权重载进一个**同构**的 PPO 实例，接成对手池里的一档（`abDepth=-2`）。
+         * 池子没开时自动开一个"只有快照"的池子（否则这个参数会被静默忽略 ——
+           本工程最忌讳的那类失效）；
+         * 快照实例 `withGrad=false`（只推理）：参数量与布局不变，只是不分配梯度缓冲；
+         * **权重与骨干不同构时 `loadModel` 会响亮失败并退出**（参数量守卫），
+           不静默跳过 —— 否则你会以为在跟过去的自己下棋，其实池子里没有它。
+       ================================================================
+    */
+    std::shared_ptr<PPOMCTSAgent> snapAgent;
+    if (!g_cfg.snapshotPrefix.empty()) {
+        if (!ag.mixedOpponentTrainingEnabled()) {
+            std::printf("  快照对手: 池子未开 ⇒ 自动开一个**只有快照**的池子 "
+                        "(= 纯自对弈 + 过去的自己)\n");
+            ag.enableMixedOpponentTraining(0.0f, g_cfg.opponentMctsSims, 0);
+        }
+        snapAgent = std::make_shared<PPOMCTSAgent>(
+            board, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
+            /*withGrad=*/false, bb, 0, true, g_cfg.seqTok, g_cfg.seqAdapt,
+            g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly, g_cfg.tokenAux);
+        if (!g_cfg.posKey.empty()) {
+            (void)snapAgent->setExpertPosMode(g_cfg.posKey);   /* 失败已在主 agent 那边报过 */
+        }
+        if (!snapAgent->loadModel(g_cfg.snapshotPrefix)) {
+            std::printf("[错误] 快照权重载入失败: %s (与 --backbone=%s 不同构?)\n",
+                        g_cfg.snapshotPrefix.c_str(), RL::PPO::backboneName(bb));
+            return 2;
+        }
+        /* 名字取路径最后一段, 报告里要能一眼看出是哪一份快照 */
+        std::string base = g_cfg.snapshotPrefix;
+        const std::size_t slash = base.find_last_of("/\\");
+        if (slash != std::string::npos) { base = base.substr(slash + 1); }
+        const int snapSims = (g_cfg.snapshotSims > 0) ? g_cfg.snapshotSims : g_cfg.sims;
+        auto snapOpp = std::make_shared<SnapshotPpoOpponent>(*snapAgent, snapSims,
+                                                            "SNAP(" + base + ")");
+        ag.addFrozenSnapshotOpponent("SNAP(" + base + ")", g_cfg.snapshotShare, snapOpp);
+        const int snapParams = (int)(snapAgent->actorParamCount());
+        std::printf("  快照对手: %s | 每手 %d sims | 初始占比 %.3f | 参数量 %d (只推理)\n",
+                    g_cfg.snapshotPrefix.c_str(), snapSims,
+                    (double)g_cfg.snapshotShare, snapParams);
     }
 
     if (!g_cfg.loadPrefix.empty()) {
@@ -785,13 +942,47 @@ int main(int argc, char **argv)
         for (std::size_t i = 0; i < pool.size(); i++) {
             const double expect = (double)pool[i].weight * (double)total;
             std::printf("  %-6s 权重 %.3f | 实测 %3d 局 (期望 %.1f, 偏差 %+d) | 走了 %4d 手"
-                        " | 回退 %d 次\n",
+                        " | 回退 %d 次 | 得分率 %.3f (%d/%d 分)\n",
                         pool[i].name.c_str(), (double)pool[i].weight, pool[i].games, expect,
                         pool[i].games - (int)(expect + 0.5), pool[i].plies,
-                        pool[i].unmatched);
+                        pool[i].unmatched, (double)pool[i].scoreRate,
+                        pool[i].score2, pool[i].games * 2);
         }
         std::printf("  学习方进轨迹的手数 = %d (对手的手不计, 这就是"
                     "\"对手不进样本\"的读数)\n", ag.learnerPlyCount());
+        /*
+           [2026-10 第六轮] 两个"开了才看得见"的读数:
+             * 样本过滤的入池/丢弃比 —— 它就是"这一批里有多少已决定局面"的读数,
+               调 `--filter-top1` 之前必须先看它;
+             * PFSP 的开关状态 —— 否则"权重为什么会变"只能靠回看命令行。
+        */
+        std::printf("  样本: 入池 %lld / 过滤 %lld (%.1f%%) | PFSP %s\n",
+                    ag.keptSampleCount(), ag.filteredSampleCount(),
+                    (ag.keptSampleCount() + ag.filteredSampleCount()) > 0
+                        ? 100.0 * (double)ag.filteredSampleCount()
+                              / (double)(ag.keptSampleCount() + ag.filteredSampleCount())
+                        : 0.0,
+                    ag.pfspOn() ? "开" : "关");
+        /*
+           π 的 top-1 份额分布 = 过滤阈值的**校准读数**。第一轮实测（8 sims /
+           12 局）里 `--filter-top1=0.9` 的过滤率是 0.0% —— 没有这份分布，
+           那个"开了但什么都没发生"的开关与"过滤本来就是零收益"看起来一模一样。
+        */
+        {
+            const long long *bins = ag.keptShareBins;
+            long long n = 0;
+            for (int i = 0; i < 5; i++) { n += bins[i]; }
+            if (n > 0) {
+                std::printf("  π top-1 份额: <=0.2 %.1f%% | <=0.4 %.1f%% | <=0.6 %.1f%%"
+                            " | <=0.8 %.1f%% | >0.8 %.1f%% | 均值 %.3f (n=%lld)\n",
+                            100.0 * (double)bins[0] / (double)n,
+                            100.0 * (double)bins[1] / (double)n,
+                            100.0 * (double)bins[2] / (double)n,
+                            100.0 * (double)bins[3] / (double)n,
+                            100.0 * (double)bins[4] / (double)n,
+                            (double)(ag.keptTop1ShareSum / (double)n), n);
+            }
+        }
     }
 
     if (!g_cfg.savePrefix.empty()) {

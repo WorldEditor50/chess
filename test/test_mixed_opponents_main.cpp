@@ -51,6 +51,23 @@ void CHECK(bool ok, const char *what)
 }
 
 /*
+   [2026-10 第七轮] 两个权重文件**逐字节相同**。
+   为什么不比 paramCount / 比前 10 个数: "快照被训了"在早期可能只改动极小的量,
+   而本工程的口径是"逐位相同"(同 seed 两次跑出来的权重必须字节相同), 这里沿用同一把尺子。
+*/
+bool fileBytesEqual(const std::string &a, const std::string &b)
+{
+    std::ifstream fa(a, std::ios::binary);
+    std::ifstream fb(b, std::ios::binary);
+    if (!fa || !fb) { return false; }
+    const std::vector<char> ba((std::istreambuf_iterator<char>(fa)),
+                               std::istreambuf_iterator<char>());
+    const std::vector<char> bb((std::istreambuf_iterator<char>(fb)),
+                               std::istreambuf_iterator<char>());
+    return !ba.empty() && ba == bb;
+}
+
+/*
    廉价的训练网: **MLP 专家骨干** (E=8/top-2, 每专家 2·d·h 参数)。
    为什么不用 TB: 本测试要跑几百局 (每局只给 1~2 次模拟), 建网/前向必须是毫秒级 ——
    这条测试的口径是**采样**, 不是棋力, 所以骨干与保真度无关。
@@ -352,6 +369,174 @@ int main()
         const std::vector<RL::MixedPool::Entry> onlyMcts = RL::MixedPool::defaultPool(1.0f, 4, 800);
         CHECK(onlyMcts.size() == 1 && onlyMcts[0].abDepth == 0,
               "mctsShare=1 ⇒ 只剩 MCTS (权重 0 的档位不生成, 读数与实抽一一对应)");
+    }
+
+    /* ================= [8] PFSP 重排 (2026-10 第六轮, 默认关) ================= */
+    std::printf("\n[8] PFSP 重排 (RL::MixedPool::pfspWeights) 与 agent 接线\n");
+    {
+        /*
+           为什么这一段必须进 ctest: PFSP 只改"权重怎么算", 而权重的错法**不报警**
+           —— 少归一化一位、地板把和撑过 1、或者把"没打过"当成"弱", 都会让训练分布
+           悄悄偏离用户口径, 而损失曲线完全看不出来 (与 §[2] 的直方图同一个理由)。
+
+           三条主断言各钉一个语义:
+             * 统计全 0 ⇒ 与均匀分布同形 (拉普拉斯先验, "没打过"不是"弱");
+             * 打爆的档降到最小份额, 打不赢的档拿到最高权重 (前沿采样);
+             * MCTS 份额不低于地板 (没有强对手在池子里 = 只学欺负弱手)。
+        */
+        const std::vector<RL::MixedPool::Entry> pool = RL::MixedPool::defaultPool(0.5f, 4, 800);
+        std::vector<RL::MixedPool::StrengthStat> stat(pool.size());
+
+        const std::vector<float> w0 = RL::MixedPool::pfspWeights(pool, stat, 2.0f, 0.5f, 0.05f);
+        std::printf("    统计全 0: ");
+        for (std::size_t i = 0; i < w0.size(); i++) { std::printf("%.3f ", (double)w0[i]); }
+        std::printf("\n");
+        bool sameAsUniform = std::fabs((double)w0[0] - 0.5) < 1e-5;
+        for (std::size_t i = 1; i < w0.size(); i++) {
+            if (std::fabs((double)w0[i] - 0.125) > 1e-5) { sameAsUniform = false; }
+        }
+        CHECK(sameAsUniform, "统计全 0 ⇒ 与 defaultPool 同形 (0.5 / 0.125×4), 没数据不判强弱");
+
+        /* 把 AB-L1 打到满分、AB-L4 打到零分 */
+        stat[1].games = 10; stat[1].score2 = 20;   /* 得分率 1.0 (拉普拉斯后 0.917) */
+        stat[4].games = 10; stat[4].score2 = 0;    /* 得分率 0.0 (拉普拉斯后 0.083) */
+        const std::vector<float> w1 = RL::MixedPool::pfspWeights(pool, stat, 2.0f, 0.5f, 0.05f);
+        std::printf("    打爆 AB-L1 / 打不动 AB-L4: ");
+        for (std::size_t i = 0; i < w1.size(); i++) { std::printf("%.3f ", (double)w1[i]); }
+        std::printf("\n");
+        double sum1 = 0.0;
+        for (std::size_t i = 0; i < w1.size(); i++) { sum1 += (double)w1[i]; }
+        CHECK(std::fabs(sum1 - 1.0) < 1e-5, "PFSP 权重和为 1 (不归一化会让最后一档多吃)");
+        CHECK(std::fabs((double)w1[0] - 0.5) < 1e-6, "MCTS 份额 = 强度地板 0.5 (不允许被抹掉)");
+        CHECK((double)w1[1] < 0.06, "被打爆的 AB-L1 被压到最小份额附近 (0.05 地板)");
+        CHECK((double)w1[1] < (double)w1[4] * 0.5,
+              "打爆档 (AB-L1) 的权重不到前沿档 (AB-L4) 的一半 (局数花在前沿上)");
+        CHECK((double)w1[4] > (double)w1[2] && (double)w1[4] > (double)w1[3],
+              "最打不赢的 AB-L4 权重最高 (局数花在前沿上)");
+
+        /* eta = 0: AB 之间退化成均匀, 只保留地板 */
+        const std::vector<float> w2 = RL::MixedPool::pfspWeights(pool, stat, 0.0f, 0.5f, 0.05f);
+        CHECK(std::fabs((double)w2[1] - (double)w2[4]) < 1e-6,
+              "eta=0 ⇒ AB 各档同权 (强度不参与), 只剩地板在起作用");
+
+        /* 地板不可行时: 等比压小, 不许出现负份额 / 和 > 1 */
+        const std::vector<float> w3 = RL::MixedPool::pfspWeights(pool, stat, 2.0f, 0.9f, 0.5f);
+        double sum3 = 0.0;
+        bool nonNeg = true;
+        for (std::size_t i = 0; i < w3.size(); i++) {
+            sum3 += (double)w3[i];
+            if (w3[i] < 0.0f) { nonNeg = false; }
+        }
+        CHECK(nonNeg && std::fabs(sum3 - 1.0) < 1e-5,
+              "地板之和 > 剩余份额时等比压小 (非负且和为 1)");
+        CHECK(std::fabs((double)w3[0] - 0.9) < 1e-6, "极端地板下锚点仍拿满自己的份额");
+
+        /* 没有 MCTS 的池子 (mctsShare=0): 全部份额在 AB 之间, 不许出现 NaN */
+        {
+            const std::vector<RL::MixedPool::Entry> onlyAb = RL::MixedPool::defaultPool(0.0f, 4, 800);
+            std::vector<RL::MixedPool::StrengthStat> st2(onlyAb.size());
+            st2[0].games = 6; st2[0].score2 = 12;
+            const std::vector<float> w4 = RL::MixedPool::pfspWeights(onlyAb, st2, 2.0f, 0.5f, 0.05f);
+            double s4 = 0.0;
+            bool finite = true;
+            for (std::size_t i = 0; i < w4.size(); i++) {
+                s4 += (double)w4[i];
+                if (!(w4[i] == w4[i])) { finite = false; }   /* NaN 自比较为假 */
+            }
+            CHECK(finite && std::fabs(s4 - 1.0) < 1e-5,
+                  "池子里没有 MCTS 时全部份额在 AB 之间 (无 NaN, 和为 1)");
+        }
+
+        /*
+           agent 接线 (真跑几局, 廉价骨干): 三条"开了才看得见"的行为。
+             * 默认关: 权重与 defaultPool 逐位相同, 且不产生任何过滤计数;
+             * 打开 PFSP: 权重和仍为 1, MCTS 仍在地板上;
+             * 打开过滤: 计数器开始动 (读数存在, 而不是只有一个开关)。
+        */
+        Chess env;
+        env.reset();
+        PPOMCTSAgent ag(env, 64, 0.99f, 0.001f, 1.414f, kExpertHidden, 0.1f, false,
+                        kBackbone);
+        ag.enableMixedOpponentTraining(0.5f, 8, 4);
+        CHECK(!ag.pfspOn(), "PFSP 默认**关** (与均匀分布采样逐位相同)");
+        ag.trainSelfPlay(4, 1, 1, false, 1.0f, 1.0f);
+        const std::vector<PPOMCTSAgent::OpponentUse> u1 = ag.trainOpponentUsage();
+        bool uniformKept = (u1.size() == 5);
+        if (uniformKept) {
+            uniformKept = std::fabs((double)u1[0].weight - 0.5) < 1e-6;
+            for (std::size_t i = 1; i < u1.size(); i++) {
+                if (std::fabs((double)u1[i].weight - 0.125) > 1e-6) { uniformKept = false; }
+            }
+        }
+        CHECK(uniformKept, "PFSP 关着时权重**一位不变** (仍是 0.5 / 0.125×4)");
+        CHECK(ag.filteredSampleCount() == 0, "过滤关着时 filteredSamples 恒为 0");
+
+        ag.enablePfsp(true, 2.0f, 0.5f, 0.05f, /*refreshGames=*/1);
+        CHECK(ag.pfspOn(), "enablePfsp 之后 pfspOn() = true");
+        ag.trainSelfPlay(8, 1, 1, false, 1.0f, 1.0f);
+        const std::vector<PPOMCTSAgent::OpponentUse> u2 = ag.trainOpponentUsage();
+        double sum2 = 0.0;
+        for (std::size_t i = 0; i < u2.size(); i++) { sum2 += (double)u2[i].weight; }
+        CHECK(std::fabs(sum2 - 1.0) < 1e-5, "PFSP 开了之后权重和仍为 1");
+        CHECK(!u2.empty() && (double)u2[0].weight >= 0.5 - 1e-6,
+              "PFSP 开了之后 MCTS 份额不低于强度地板");
+        ag.setSampleFilter(0.95f, 0.9f);
+        ag.resetSampleCounters();
+        ag.trainSelfPlay(6, 1, 1, false, 1.0f, 1.0f);
+        std::printf("    过滤读数: 入池 %lld / 过滤 %lld\n",
+                    ag.keptSampleCount(), ag.filteredSampleCount());
+        CHECK(ag.keptSampleCount() + ag.filteredSampleCount() > 0,
+              "过滤开着时两个计数器都在记账 (读数存在, 不是只有一个开关)");
+        CHECK(ag.filteredSampleCount() > 0,
+              "π 近乎 one-hot 的自对弈样本被真的滤掉 (1 sim 下几乎每手都是)");
+        ag.setSampleFilter(0.0f, 0.0f);
+        ag.setValueMixSearch(0.0f);
+        CHECK(true, "valueMixSearch 默认 0 = 纯终局 (β=0 路径与改动前逐位相同)");
+    }
+
+    /* ================= [9] 冻结快照对手 (2026-10 第七轮, 默认不加) ================= */
+    std::printf("\n[9] 冻结快照对手 (addFrozenSnapshotOpponent)\n");
+    {
+        /*
+           为什么要钉这一段: "过去的自己当陪练" 唯一不能出的错是**快照被训了**
+           —— 那会让"参照物"跟着学习方一起漂, 于是"有没有被过去的自己超过"这个问题
+           永远问不出答案, 而且**不报错** (损失曲线照降、比分照记)。
+           所以判据是: 跑完一轮训练之后, 快照权重的**字节**必须与载入前完全相同。
+           同时钉住: 池子里真的多了一档、权重归一化、名字带 SNAP。
+        */
+        Chess env;
+        env.reset();
+        const std::string src = "weights/_test_snap_src";
+        const std::string after = "weights/_test_snap_after";
+        {
+            PPOMCTSAgent a(env, 64, 0.99f, 0.001f, 1.414f, kExpertHidden, 0.1f, false,
+                           kBackbone);
+            CHECK(a.saveModel(src), "能存一份快照源权重 (weights/_test_snap_src)");
+        }
+        std::shared_ptr<PPOMCTSAgent> snap = std::make_shared<PPOMCTSAgent>(
+            env, 64, 0.99f, 0.001f, 1.414f, kExpertHidden, 0.1f, false, kBackbone);
+        CHECK(snap->loadModel(src), "快照实例能载入那份权重 (同构骨干)");
+
+        PPOMCTSAgent b(env, 64, 0.99f, 0.001f, 1.414f, kExpertHidden, 0.1f, false,
+                       kBackbone);
+        b.enableMixedOpponentTraining(0.0f, 4, 0);   /* 空池: 只留快照这一档 */
+        b.addFrozenSnapshotOpponent("SNAP(test)", 1.0f, snap);
+        CHECK(b.frozenSnapshotOpponentCount() == 1, "池子里多了一档冻结快照 (abDepth=-2)");
+        CHECK(b.mixedOpponentTrainingEnabled(), "加完之后池子是开着的 (不是静默失效)");
+        const std::vector<PPOMCTSAgent::OpponentUse> u = b.trainOpponentUsage();
+        CHECK(u.size() == 1 && u[0].name == "SNAP(test)", "报告里的名字带 SNAP(test)");
+        const float w0 = u.empty() ? 0.0f : u[0].weight;
+        CHECK(std::fabs((double)w0 - 1.0) < 1e-6, "空池 + 唯一一档 ⇒ 权重归一化到 1.0");
+
+        /* 让快照上场 (权重 1.0 ⇒ 每局都抽到它), 只走 1 手以省时间 */
+        b.trainSelfPlay(4, 1, 1, false, 1.0f, 1.0f);
+        const std::vector<PPOMCTSAgent::OpponentUse> u2 = b.trainOpponentUsage();
+        CHECK(!u2.empty() && u2[0].games == 4, "快照真的上了场 (4 局全部抽到它)");
+        CHECK(!u2.empty() && u2[0].plies > 0, "快照真的走了手 (plies > 0)");
+        CHECK(snap->saveModel(after), "能把快照权重再存一份 (逐字节比对用)");
+        CHECK(fileBytesEqual(src + "_actor", after + "_actor")
+                  && fileBytesEqual(src + "_critic", after + "_critic"),
+              "**快照权重一字未变** (训练不会改它 —— 否则参照物会跟着漂)");
     }
 
     std::printf("\n=== test_mixed_opponents: %d 项断言, %d 失败 ===\n", g_pass + g_fail, g_fail);

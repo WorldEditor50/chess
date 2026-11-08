@@ -345,6 +345,12 @@ public:
         int games = 0;               /* 被抽中的局数 */
         int plies = 0;               /* 它真的走了多少手 */
         int unmatched = 0;           /* 着法非法/问不到而回退给学习方的次数 */
+        /*
+           [2026-10 第六轮] PFSP 的强度统计: 学习方对这一档的得分 ×2
+           (胜 2 / 和 1 / 负 0)。整数累加 —— 用 float 累加会让"同一 seed 两次跑"
+           在长会话里漂开一位, 而本工程的复现口径是逐行相同。
+        */
+        int score2 = 0;
     };
     struct OpponentUse
     {
@@ -353,6 +359,9 @@ public:
         int games = 0;
         int plies = 0;
         int unmatched = 0;
+        int score2 = 0;
+        /* 学习方对这一档的得分率 (含拉普拉斯先验, 0 局 = 0.5), 见 RL::MixedPool::StrengthStat */
+        float scoreRate = 0.5f;
     };
     std::vector<TrainOpponent> m_opponents;
     bool m_mixedOpponents = false;
@@ -364,6 +373,67 @@ public:
        对手走的手只推进局面, 不计进这里)。纯自对弈时它 == "学习方走的手数"。
     */
     int m_learnerPlies = 0;
+    /*
+       [2026-10 第六轮] **可复现性**: 混合对手里的 MCTS 与 `MCTS` 自己的 rollout 都走
+       `std::rand()`, 而它是 `std::srand(time(nullptr))` 播种的 (`mcts.cpp:67`、
+       本文件构造处) ⇒ 同一条命令两次跑出**不同的对局**, 进而 PFSP 的权重也不同。
+       非零 = 每局用 `plainRngSeed + 7919*(局号+1)` 显式播种 (语义与
+       `bench_agent_arena --seed-mcts-rng` 完全相同)。0 = 不播种 (默认, 与改动前逐位相同)。
+       ⚠ 只影响 `std::rand()`; 学习方自己的搜索走 `RL::Random` (由 setSeed 控制)。
+    */
+    unsigned plainRngSeed = 0;
+    unsigned m_plainRngEpisode = 0;
+
+    /* ================================================================
+     *  [2026-10 第六轮] 训练侧防漂移的三个旋钮（**全部默认关**）
+     * ================================================================
+     *  背景（`docs/moe_gate_experiment_2026_10.md` §12 与第六轮的诊断）：
+     *  弱对手能把训练拖慢、把价值基线抬高，而"实力是否下降"在本工程**从来没有
+     *  被测出过**（`bench_agent_arena` 等时对局全是和棋）。所以这三项都不是
+     *  "更强的训练法"，而是**降低漂移概率**的手段；每一项都独立可测、可单独回退。
+     *
+     *  1. `pfspEnabled` —— 混合对手池从"均匀分布"改成"前沿采样"：
+     *     `w_i ∝ (1 - 得分率_i)^eta`，MCTS 份额不低于 `pfspMctsFloor`，
+     *     每一档不低于 `pfspMinShare`。理由与地板的作用见
+     *     `rl/mixed_opponents.hpp` 的 `pfspWeights` 说明。
+     *     关 = 与"均匀分布采样"那条既有口径**逐位相同**（不画随机数、不改权重）。
+     *  2. `sampleFilterTop1Share` / `sampleFilterValueAbs` —— 入池前的**样本过滤**：
+     *     π 目标的最大份额超过 `top1Share`（已决定的局面，CE 梯度信息量≈0），
+     *     或 |折现回报| 超过 `valueAbs`（一边倒）的样本**不入池**。
+     *     0 = 不过滤（默认，与改动前逐位相同）。先量再加：`keptSamples/filteredSamples`
+     *     两个计数器就是"这一批里有多少已决定局面"的读数。
+     *  3. `valueMixSearch` —— 终局价值目标与**搜索根的 Q** 混合：
+     *     `target = (1-β)·终局回报 + β·Q_root`，β = `valueMixSearch`（0 = 纯终局）。
+     *     动机：终局结果是所有学习信号里**最依赖对手强弱**的那一个（对弱手多半是
+     *     "赢"），而搜索根 Q 与对手无关。单位是同一个（critic 学的就是塑形后的值，
+     *     根 Q 也是塑形后的值），但这一项是本轮**证据最弱**的一条，默认关，
+     *     且只在"最后搜索的根与最后走子方是同一边"时生效（否则符号会反）。
+     */
+    bool pfspEnabled = false;
+    float pfspEta = 2.0f;
+    float pfspMctsFloor = 0.5f;
+    float pfspMinShare = 0.05f;
+    int pfspRefreshGames = 1;         /* 每 N 局重排一次 (<=0 当 1) */
+    int m_pfspGamesSinceRefresh = 0;  /* 距上次重排又下了几局 (成员: 跨 trainSelfPlay 调用累计) */
+
+    float sampleFilterTop1Share = 0.0f;
+    float sampleFilterValueAbs = 0.0f;
+
+    float valueMixSearch = 0.0f;
+
+    /* 入池计数的**分母**（没有它们，"过滤掉多少"只能靠猜） */
+    long long keptSamples = 0;
+    long long filteredSamples = 0;
+    /*
+       [2026-10 第六轮] π 目标 top-1 份额的**分布**（5 档直方图 + 均值）。
+       为什么必须有它: 样本过滤的阈值不能拍脑袋 —— 第一轮实测（8 sims）里
+       `--filter-top1=0.9` 过滤率是 **0.0%**，说明那个模拟预算下 π 根本不尖。
+       先看这份分布，再决定阈值要放多高（或换到多少 sims）。
+       代价: 每个样本一次 `|合法集|` 的循环（几十次浮点加法），相对一次前向可忽略。
+    */
+    long long keptShareBins[5] = {0, 0, 0, 0, 0};   /* <=0.2 / <=0.4 / <=0.6 / <=0.8 / >0.8 */
+    double keptTop1ShareSum = 0.0;
+    long long keptShareCount = 0;
 
     /* ================================================================
      *  根节点 Dirichlet 噪声 (AlphaZero 的探索机制, 2026-09 补)
@@ -904,8 +974,19 @@ public:
        而访问分布只是合法集的一个**子集**, 拿它当分母等于把没被搜索访问到的合法着法
        从策略里抹掉。不给 = 旧的全量 8100 维口径。
     */
+    /*
+       `searchValueRoot` / `searchValueValid` ([2026-10 第六轮], 可选):
+       最后搜索根节点的 Q（塑形后的值, 与 `finalOutcome` 同一量纲、同一视角）。
+       只在 `valueMixSearch > 0` **且** `searchValueValid` 时参与混合:
+           target = (1-β)·(终局项) + β·Q_root
+       动机: 终局结果是所有学习信号里**最依赖对手强弱**的那一个。跳过它的条件
+       （β=0 / 根 Q 无效 / 最后搜索的根与最后走子方不是同一边）都不改任何数值
+       ⇒ 默认路径与改动前逐位相同。
+    */
     void commitEpisode(std::vector<RL::Step> &trajectory, float finalOutcome,
-                       const std::vector<std::vector<int>> *legalPerStep = nullptr);
+                       const std::vector<std::vector<int>> *legalPerStep = nullptr,
+                       float searchValueRoot = 0.0f,
+                       bool searchValueValid = false);
 
     /*
        ---- 截断局的自举 (2026-09) ----
@@ -1186,6 +1267,22 @@ public:
     void enableMixedOpponentTraining(float mctsShare = 0.5f,
                                      int mctsIterations = 800,
                                      int abMaxDepth = 4);
+    /*
+       [2026-10 第七轮] **冻结快照对手**：把一个"已经载入历史权重的 agent 实例"接成
+       池子里的一档（`abDepth = -2`，见 `rl/mixed_opponents.hpp` 的约定）。
+       为什么要它: "当前最优快照"是最标准的防遗忘对手 —— AB/MCTS 是**脚本型**陪练，
+       它们的强度不随你成长；而过去的自己是唯一"会跟着你一起变强"的参照。
+       ⚠ 实例必须
+           * 绑定**同一个** `Chess`（与 `bench_agent_arena` 的同一条纪律）；
+           * 已经载入了权重（`loadModel(prefix)` 成功）；
+           * **不学习**（`getBestMove` 本身不训；不要去调 learnFromSearch）。
+       份额参与归一化；`weight <= 0` 时按 0.2 处理（避免"加了却永远抽不到"这种静默失效）。
+    */
+    void addFrozenSnapshotOpponent(const std::string &name, float weight,
+                                   const std::shared_ptr<AgentBase> &agent,
+                                   int abDepth = -2);
+    /* 池子里有没有冻结快照这种条目（读数/测试用） */
+    int frozenSnapshotOpponentCount() const;
     void disableMixedOpponentTraining();
     bool mixedOpponentTrainingEnabled() const { return m_mixedOpponents; }
     float mixedOpponentMctsShare() const { return m_mctsShare; }
@@ -1280,6 +1377,34 @@ public:
     int getLearnSteps() const { return learnSteps; }
     /* 测试/诊断: 最后一条"真实决策样本"的 (reward, done)。只读, 不改任何状态。 */
     bool lastDecisionSample(float &reward, bool &done) const;
+
+    /* ================================================================
+     *  [2026-10 第六轮] 训练侧防漂移的接线口 (全部默认关; 见成员那一节的说明)
+     * ================================================================
+     *  `enablePfsp` 只改"混合对手池的权重怎么算", 不碰采样器本身:
+     *  采样仍然是每局一次 U(0,1) 落在累积权重区间上 ⇒ 同一 seed 下对手序列
+     *  与"每 N 局重排一次"的边界一起可复现。
+     *  ⚠ 池子为空 (= 纯自对弈) 时它是**空操作**; 关掉时训练路径一行额外代码都不执行。
+     */
+    void enablePfsp(bool on, float eta = 2.0f, float mctsFloor = 0.5f,
+                    float minShare = 0.05f, int refreshGames = 1);
+    bool pfspOn() const { return pfspEnabled; }
+    /*
+       按当前逐对手统计重排一遍权重（纯函数 `RL::MixedPool::pfspWeights`）。
+       实现在 `ppo_train_opponents.cpp`（与池子构造同一个 TU）。
+       池子为空 ⇒ 空操作；`pfspEnabled == false` 时**不要**调它（否则会改权重）。
+    */
+    void refreshOpponentWeightsPfsp();
+    /*
+       样本过滤 / 价值目标混合的 setter (理由与量纲见上面成员那一节)。
+       `top1Share <= 0` / `valueAbs <= 0` / `mix <= 0` 一律表示"关"。
+    */
+    void setSampleFilter(float top1Share, float valueAbs);
+    void setValueMixSearch(float mix);
+    /* 本轮累计的"入池 / 被过滤"样本数 (过滤关着时 filteredSamples 恒为 0) */
+    long long keptSampleCount() const { return keptSamples; }
+    long long filteredSampleCount() const { return filteredSamples; }
+    void resetSampleCounters() { keptSamples = 0; filteredSamples = 0; }
 };
 
 #endif // PPOMCTS_AGENT_H

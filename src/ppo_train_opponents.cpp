@@ -25,6 +25,7 @@
 
 #include "abagent.h"
 #include "mcts.h"
+#include "rl/mixed_opponents.hpp"   /* [2026-10 第六轮] PFSP 重排 (与对局侧同一份实现) */
 
 namespace {
 
@@ -113,6 +114,47 @@ void PPOMCTSAgent::disableMixedOpponentTraining()
     m_oppGames = 0;
 }
 
+/* ================================================================
+ *  [2026-10 第七轮] 冻结快照对手
+ * ================================================================
+ *  住在**本 TU** 而不是 ppomcts_agent.cpp 的理由: 它只动池子的成员 (与
+ *  `enableMixedOpponentTraining` 同一件事), 不引入任何新符号 ⇒ 不会把那些
+ *  不链接本文件的 20+ 个目标拖下水 (踩过这个坑, 见 ppomcts_agent.cpp 的同名注释)。
+ */
+void PPOMCTSAgent::addFrozenSnapshotOpponent(const std::string &name, float weight,
+                                             const std::shared_ptr<AgentBase> &agent,
+                                             int abDepth)
+{
+    if (!agent) { return; }
+    float w = (weight > 0.0f) ? weight : 0.2f;
+    TrainOpponent o;
+    o.name = name;
+    o.weight = w;
+    /* -2 = 冻结快照 (见 rl/mixed_opponents.hpp 的三值约定: 0=锚点, >0=AB, -2=快照) */
+    o.abDepth = (abDepth == 0) ? -2 : abDepth;
+    o.agent = agent;
+    m_opponents.push_back(o);
+
+    /* 归一化: 与 enableMixedOpponentTraining 同一条纪律 ("权重"与"概率"是一回事) */
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < m_opponents.size(); i++) { sum += m_opponents[i].weight; }
+    if (sum > 0.0f) {
+        for (std::size_t i = 0; i < m_opponents.size(); i++) { m_opponents[i].weight /= sum; }
+    }
+    m_mixedOpponents = !m_opponents.empty();
+    /* 打开 PFSP 时立刻按新池子重排一次: 否则新加的这一档要等下一次边界才拿到权重 */
+    if (pfspEnabled) { refreshOpponentWeightsPfsp(); }
+}
+
+int PPOMCTSAgent::frozenSnapshotOpponentCount() const
+{
+    int n = 0;
+    for (std::size_t i = 0; i < m_opponents.size(); i++) {
+        if (m_opponents[i].abDepth == -2) { n++; }
+    }
+    return n;
+}
+
 std::vector<PPOMCTSAgent::OpponentUse> PPOMCTSAgent::trainOpponentUsage() const
 {
     std::vector<OpponentUse> out;
@@ -124,7 +166,25 @@ std::vector<PPOMCTSAgent::OpponentUse> PPOMCTSAgent::trainOpponentUsage() const
         u.games = m_opponents[i].games;
         u.plies = m_opponents[i].plies;
         u.unmatched = m_opponents[i].unmatched;
+        /* [2026-10 第六轮] PFSP 的强度读数: 得分率必须在报告里看得见,
+           否则"权重为什么变成这样"无法归因 (只能靠回看命令行参数)。 */
+        u.score2 = m_opponents[i].score2;
+        RL::MixedPool::StrengthStat st;
+        st.games = m_opponents[i].games;
+        st.score2 = m_opponents[i].score2;
+        u.scoreRate = st.scoreRate();
         out.push_back(u);
     }
     return out;
 }
+
+/* ================================================================
+ *  [2026-10 第六轮] 训练侧防漂移: PFSP 重排 + 三个 setter
+ * ================================================================
+ *  ⚠ 它们**不住在这个 TU**: `trainSelfPlay` (ppomcts_agent.cpp) 会调
+ *  `refreshOpponentWeightsPfsp`, 而 `ppomcts_agent.cpp` 被 20+ 个目标直接链接
+ *  (test_ppomcts / bench_ppo_* …), 那些目标**不**包含本文件 (本文件存在的理由是
+ *  MCTS/ABAgent 的符号, 见顶部 §4)。把 PFSP 放在这里会让全部那些目标 LNK2019。
+ *  它们的实现在 `ppomcts_agent.cpp` 的 `trainSelfPlay` 之后 —— 那边只依赖
+ *  `rl/mixed_opponents.hpp` 这个纯头文件, 不引入任何新链接面。
+ */

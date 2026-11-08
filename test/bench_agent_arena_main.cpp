@@ -231,6 +231,18 @@ struct Cfg {
     std::string loadA, loadB;           /* 权重前缀 */
     std::string savePrefix;             /* train 模式的存盘前缀 (-> <prefix>_sac_* / _ppo_*) */
     std::string csvPath;
+    /*
+       [2026-10 第七轮] **逐局 CSV**（`--games-csv=<path>`）：每局一行。
+       为什么需要它：汇总 CSV 只有一行（胜负/得分率/Wilson），而**配对检验**
+       （同一开局下 A 先执红再执黑的两局天然相关）必须看到**逐局**结果才能做 ——
+       池化 Wilson 把配对的方差信息丢掉了，同样局数下分辨力差一大截。
+       列：game,opening,a_color,a_score,plies,end_reason,broken
+         * `opening` = 第 i/2 个开局（同一开局的相邻两局构成一对）；
+         * `a_score` = A 视角 +1/0/-1（胜/和/负）；
+         * `broken`  = 1 表示该局出现非法走法（配对检验必须整场作废）。
+       默认空 = 不写（与改动前逐位相同）。
+    */
+    std::string gamesCsvPath;
     unsigned seed = 20240901;
     int probeSamples = 40;
     bool verbose = false;
@@ -973,6 +985,7 @@ static void parseArgs(int argc, char **argv)
         else if (const char *v = val("--load-b")) { g_cfg.loadB = v; }
         else if (const char *v = val("--save-prefix")) { g_cfg.savePrefix = v; }
         else if (const char *v = val("--csv"))    { g_cfg.csvPath = v; }
+        else if (const char *v = val("--games-csv")) { g_cfg.gamesCsvPath = v; }
         else if (const char *v = val("--probe-samples")) { g_cfg.probeSamples = std::atoi(v); }
         else if (const char *v = val("--seed"))   { g_cfg.seed = (unsigned)std::atoi(v); }
         else if (std::strcmp(a, "--verbose") == 0) { g_cfg.verbose = true; }
@@ -1248,6 +1261,20 @@ int main(int argc, char **argv)
     bool anyBroken = false;
 
     const double tStart = nowMs();
+    /*
+       [2026-10 第七轮] 逐局 CSV（见 Cfg::gamesCsvPath 的说明）。配对检验要用它；
+       写不进去时**大声警告**（否则门禁会拿着旧文件做配对检验，读数看着正常）。
+    */
+    FILE *gamesCsv = nullptr;
+    if (!g_cfg.gamesCsvPath.empty()) {
+        gamesCsv = std::fopen(g_cfg.gamesCsvPath.c_str(), "w");
+        if (gamesCsv != nullptr) {
+            std::fprintf(gamesCsv, "game,opening,a_color,a_score,plies,end_reason,broken\n");
+        } else {
+            std::printf("[警告] 逐局 CSV 打不开: %s (配对检验将不可用)\n",
+                        g_cfg.gamesCsvPath.c_str());
+        }
+    }
     for (int i = 0; i < g_cfg.games; i++) {
         const bool aIsRed = (i % 2 == 0);   /* 交换先后手 */
         const int aColor = aIsRed ? Stone::COLOR_RED : Stone::COLOR_BLACK;
@@ -1266,6 +1293,12 @@ int main(int argc, char **argv)
         const GameStat g = playGame(board, A, B, aColor, g_cfg.sims, op);
 
         const bool bad = g.aIllegal || g.bIllegal;
+        if (gamesCsv != nullptr) {
+            std::fprintf(gamesCsv, "%d,%d,%d,%d,%d,%s,%d\n", i + 1, i / 2,
+                         aIsRed ? 1 : 0, g.score, g.plies,
+                         g.endReason != nullptr ? g.endReason : "", bad ? 1 : 0);
+            std::fflush(gamesCsv);   /* 中途被打断时保留已下完的局 */
+        }
         if (bad)            { st.broken++; anyBroken = true; }
         else if (g.score > 0) { st.wins++; }
         else if (g.score < 0) { st.losses++; }
@@ -1308,6 +1341,11 @@ int main(int argc, char **argv)
         }
     }
     const double elapsedSec = (nowMs() - tStart) / 1000.0;
+    if (gamesCsv != nullptr) {
+        std::fclose(gamesCsv);
+        gamesCsv = nullptr;
+        if (!g_cfg.quiet) { std::printf("  逐局 CSV  : %s\n", g_cfg.gamesCsvPath.c_str()); }
+    }
 
     double lo = 0.0, hi = 1.0;
     st.interval(lo, hi);
