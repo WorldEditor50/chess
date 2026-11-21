@@ -802,8 +802,17 @@ int main(int argc, char *argv[])
 
             const std::string ppoW = "weights/_temp_match_selfplay_probe_ppo";
             const bool saved = board.saveCurrentAgentModel(ChessBoard::AGENT_PPOMCTS, ppoW);
-            std::printf("    实验3 前置: 快照 PPO 起始权重 = %s\n", saved ? "成功" : "失败");
-            CHECK(saved, "能把 PPO 的起始权重快照下来 (还原两次实验的同一出发点)");
+            /*
+               [2026-11] 快照点也要先把非参数状态复位到初值 —— 否则"快照"里嵌着
+               第一小局训练留下的偏置残留, 两条臂从同一个**脏**状态起跑仍然可比,
+               但那份偏置不是"同一个模型"的一部分, 会让读数含义变模糊。复位之后
+               快照 = "刚建出来的模型 + 训过的权重"。见 resetAgentNonParamState。
+            */
+            board.resetAgentNonParamState(ChessBoard::AGENT_PPOMCTS);
+            const bool saved2 = board.saveCurrentAgentModel(ChessBoard::AGENT_PPOMCTS, ppoW);
+            std::printf("    实验3 前置: 快照 PPO 起始权重 = %s\n",
+                        (saved && saved2) ? "成功" : "失败");
+            CHECK(saved && saved2, "能把 PPO 的起始权重快照下来 (还原两次实验的同一出发点)");
 
             board.setMaxPliesPerGame(40);
             auto firstLoss = [&board](ChessBoard::AgentType opponent) -> double {
@@ -826,7 +835,18 @@ int main(int argc, char *argv[])
 
             /* 还原到同一份起始权重, 再换对手跑一遍 */
             const bool restored = board.loadAgentModel(ChessBoard::AGENT_PPOMCTS, ppoW);
-            std::printf("    实验3 还原权重 = %s\n", restored ? "成功" : "失败");
+            /*
+               [2026-11] **再复位非参数状态** —— 这一步原来缺了, 也正是这条断言在
+               HEAD 上一直红的原因:
+                 PPO 的 MoE loss-free 均衡偏置**故意不进权重文件、也不被 copyTo 复制**
+                 (它是控制回路的状态, 不是参数)。所以 `loadModel` 之后偏置还带着
+                 第一场训练留下的残留, 而它直接参与专家选择 ⇒ 第二场的第一次前向
+                 就已经不同了。这不是"对手进了数据", 而是"出发点没对齐"。
+               ⇒ 现在显式复位 (两套偏置 + 批统计), 两场实验的唯二差别才真的只剩对手。
+            */
+            board.resetAgentNonParamState(ChessBoard::AGENT_PPOMCTS);
+            std::printf("    实验3 还原权重 = %s (+ 非参数状态已复位)\n",
+                        restored ? "成功" : "失败");
             CHECK(restored, "能把权重还原回快照 (两场实验的唯二差别只剩对手)");
 
             RL::Random::setSeed(20240901u);
@@ -1263,7 +1283,15 @@ int main(int argc, char *argv[])
             return readFileBytes(w);
         };
         board.setAgentType(ChessBoard::AGENT_PG);
-        board.setBackgroundTrainRound(1, 40);   /* >32: 一轮里真的会发生梯度更新 */
+        /*
+           [2026-11] 第三个参数 = 这一轮每手的模拟次数。原来不传 ⇒ BG_TRAIN_SIMS(400),
+           TB 骨干下 `40 手 x 400 x ~3 ms ≈ 48 s` 比下面 30 s 的等待窗口还长 ⇒
+           两条正对照必然红, 而红线说的是"机器慢", 不是"机制坏了"(那次日志里
+           "模式跳过 26 轮" 证明线程是活的)。32 模拟让一轮回到 1~2 s,
+           测试回到"验接线"这件事本身。
+           ⚠ 这不改生产口径: 不传/传 <=0 就是原来的 BG_TRAIN_SIMS。
+        */
+        board.setBackgroundTrainRound(1, 40, /*sims=*/32);   /* >32 手: 一轮里真的会发生梯度更新 */
         /*
            同一个前置条件: 先把常驻 PG 装回健康权重 (见 [2.7j] 与 main 开头那段) ——
            否则"后台训练没改动权重"这条断言在 nan 上恒为假, 读起来像"闸门没生效"。
@@ -1273,6 +1301,19 @@ int main(int argc, char *argv[])
 
         /* ---- (1) 正对照: 训练模式下后台训练会改权重 ---- */
         board.setMatchMode(ChessBoard::MATCH_TRAIN);
+        /*
+           [2026-11] **把前置条件显式化** —— 这两条正对照在 HEAD 上一直是红的。
+           根因不是训练坏掉, 而是这里少了这一步: 前面的 [2.7f] 小节调用过
+           `pauseBackgroundTraining()`, 若没有配对地 resume, 闸门就一直是闭的
+           (`m_bgPaused = true`)。而"因为模式停摆"与"因为显式暂停"在读数上**长得
+           一样** (都让线程 `continue`), 于是症状看起来就是"训练不干活"。
+           ⇒ 这里显式恢复, 并断言"训练模式下闸门是开的" —— 这条断言本身就是这个
+             不变量的钉子: 以后谁再留下一个漏配的 pause, 这里当场红, 而不是让
+             三条正对照一起变成"训练不动"的谜题。
+        */
+        board.resumeBackgroundTraining();
+        CHECK(!board.isBackgroundTrainingPaused(),
+              "训练模式下后台训练的闸门是**开的** (漏配的 pause 会让下面的正对照假红)");
         board.startBackgroundTraining();
         const std::string t0 = pgBytes();
         std::string t1 = t0;

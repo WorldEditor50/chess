@@ -990,6 +990,13 @@ public:
             if (moeFFN[b]) { moeFFN[b]->setLossFreeBias(on, rate); }
         }
     }
+    /* [2026-11] 把非参数偏置复位 (A/B 从同一出发点起跑的前提; 见 iLayer 那段说明) */
+    void tokenMoeResetBias() override
+    {
+        for (std::size_t b = 0; b < moeFFN.size(); b++) {
+            if (moeFFN[b]) { moeFFN[b]->resetLossFreeBias(); }
+        }
+    }
     void tokenMoeFinalizeBatch() override
     {
         for (std::size_t b = 0; b < moeFFN.size(); b++) {

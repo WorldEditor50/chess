@@ -3338,9 +3338,42 @@ int ChessBoard::abDepthOf(AgentType type)
     }
 }
 
-AgentBase *ChessBoard::agentInstance(AgentType type) const
+/*
+ * ==================================================================
+ *  [2026-11] 把某个 agent 的**非参数状态**复位 (PPO 家族: MoE loss-free 偏置 + 批统计)
+ * ==================================================================
+ *  为什么需要它 (本轮修 test_match 那 3 条红时挖出来的): PPO 的 loss-free 均衡偏置
+ *  **故意不进权重文件、也不被 copyTo 复制** (它们不是参数)。于是
+ *      "saveModel 快照 -> 训练 -> loadModel 还原"
+ *  **并不能**把 agent 带回同一个出发点 —— 偏置还带着上一段训练的残留, 而它直接参与
+ *  专家选择。表现就是"同一份权重、同一个开局、只换对手, 第一次训练损失就不一样",
+ *  而且不报任何错。
+ *  ⇒ 任何"从同一出发点跑两条臂"的实验 (测试/bench) 在 loadModel 之后必须调它。
+ *  生产路径**不调用** (那会改变训练行为); 它默认只作用于已存在的实例, 没有实例时
+ *  什么也不做。
+ */
+void ChessBoard::resetAgentNonParamState(AgentType type)
 {
-    /* 静态成员: 与 aiThinkForAgentRaw 里按需 new 出来的是**同一批对象** (单一来源)。 */
+    AgentBase *inst = agentInstance(type);
+    if (inst == nullptr) {
+        return;
+    }
+    switch (type) {
+    case AGENT_PPOMCTS:
+    case AGENT_PPOMCTS_MLP:
+    case AGENT_PPOMCTS_CONV:
+    case AGENT_PPOMCTS_SEQMLP:
+    case AGENT_PPOMCTS_SEQPLAIN:
+    case AGENT_PPOMCTS_TOKMOE:
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
+        static_cast<PPOMCTSAgent *>(inst)->ppo.resetNonParamState();
+        break;
+    default:
+        break;      /* 其它 agent 没有这类非参数控制回路 (或者不该被这个测试碰) */
+    }
+}
+AgentBase *ChessBoard::agentInstance(AgentType type) const
+{    /* 静态成员: 与 aiThinkForAgentRaw 里按需 new 出来的是**同一批对象** (单一来源)。 */
     switch (type) {
     case AGENT_PG:          return m_sfPG;
     case AGENT_DQN:         return m_sfDQN;
@@ -7388,10 +7421,12 @@ void ChessBoard::setMixedOpponentConfig(float mctsShare, int mctsSims, int abMax
     m_mixedAbDepth.store(abMaxDepth);
 }
 
-void ChessBoard::setBackgroundTrainRound(int episodes, int maxMoves)
+void ChessBoard::setBackgroundTrainRound(int episodes, int maxMoves, int sims)
 {
     m_bgTrainEpisodes = (episodes > 0) ? episodes : 1;
     m_bgTrainMaxMoves = (maxMoves > 0) ? maxMoves : 1;
+    /* sims <= 0 ⇒ 保持原口径 (BG_TRAIN_SIMS); 见头文件那段"为什么需要这个旋钮" */
+    m_bgTrainSims = (sims > 0) ? sims : -1;
 }
 
 /*
@@ -8368,6 +8403,13 @@ void ChessBoard::backgroundTrainLoop()
         /* 本轮的规模 (默认 = BG_TRAIN_*, 测试可以调小, 见 setBackgroundTrainRound) */
         const int roundEpisodes = m_bgTrainEpisodes.load();
         const int roundMaxMoves = m_bgTrainMaxMoves.load();
+        /*
+           [2026-11] 这一轮每手的模拟次数。默认 BG_TRAIN_SIMS (生产口径),
+           `setBackgroundTrainRound(..., sims)` 可以把它调小 —— 只给"验证接线"的
+           测试用: TB 骨干下一轮 (40 手 x 400 模拟 x ~3 ms ≈ 48 s) 比测试的等待窗口
+           还长, 于是正对照会红在"机器慢"上 (见头文件那段说明)。
+        */
+        const int roundSims = (m_bgTrainSims.load() > 0) ? m_bgTrainSims.load() : BG_TRAIN_SIMS;
 
         /*
            ---- 这一步的后台训练接没接? (2026-09) ----
@@ -8783,7 +8825,7 @@ void ChessBoard::backgroundTrainLoop()
                     const QString line = mixedOpponentRoundLine(clone);
                     if (!line.isEmpty()) { qInfo().noquote() << line; }
                 }
-                clone.trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone.trainSelfPlay(roundEpisodes, roundSims,
                                     roundMaxMoves, false);
                 roundLoss = clone.getLastTrainLoss();
                 if (!clone.saveModel(tmpWeights)) {
@@ -8851,7 +8893,7 @@ void ChessBoard::backgroundTrainLoop()
                     const QString line = mixedOpponentRoundLine(*clone);
                     if (!line.isEmpty()) { qInfo().noquote() << line; }
                 }
-                clone->trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone->trainSelfPlay(roundEpisodes, roundSims,
                                      roundMaxMoves, false);
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
@@ -8886,7 +8928,7 @@ void ChessBoard::backgroundTrainLoop()
                     const QString line = mixedOpponentRoundLine(*clone);
                     if (!line.isEmpty()) { qInfo().noquote() << line; }
                 }
-                clone->trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone->trainSelfPlay(roundEpisodes, roundSims,
                                      roundMaxMoves, false);
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
@@ -8920,7 +8962,7 @@ void ChessBoard::backgroundTrainLoop()
                     const QString line = mixedOpponentRoundLine(*clone);
                     if (!line.isEmpty()) { qInfo().noquote() << line; }
                 }
-                clone->trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone->trainSelfPlay(roundEpisodes, roundSims,
                                      roundMaxMoves, false);
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
@@ -8956,7 +8998,7 @@ void ChessBoard::backgroundTrainLoop()
                     const QString line = mixedOpponentRoundLine(*clone);
                     if (!line.isEmpty()) { qInfo().noquote() << line; }
                 }
-                clone->trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone->trainSelfPlay(roundEpisodes, roundSims,
                                      roundMaxMoves, false);
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
@@ -8989,7 +9031,7 @@ void ChessBoard::backgroundTrainLoop()
                     const QString line = mixedOpponentRoundLine(*clone);
                     if (!line.isEmpty()) { qInfo().noquote() << line; }
                 }
-                clone->trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone->trainSelfPlay(roundEpisodes, roundSims,
                                      roundMaxMoves, false);
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
@@ -9005,7 +9047,7 @@ void ChessBoard::backgroundTrainLoop()
                     qWarning() << "[train] DQN+MCTS clone 载入种子权重失败, 本轮丢弃";
                     break;
                 }
-                clone.trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                clone.trainSelfPlay(roundEpisodes, roundSims,
                                     roundMaxMoves, false);
                 roundLoss = clone.getLastTrainLoss();
                 if (!clone.saveModel(tmpWeights)) {

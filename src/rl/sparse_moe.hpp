@@ -136,6 +136,13 @@ public:
     virtual GateActivation gateActivation() const { return GateActivation::Softmax; }
     virtual GateStructure gateStructure() const { return GateStructure::Linear; }
     virtual void setLossFreeBias(bool, float) {}
+    /*
+       [2026-11] 把非参数偏置复位成 0。**默认空操作** ⇒ 没开偏置的层不受影响。
+       为什么需要: 偏置是控制回路状态、不进权重文件也不被 copyTo 复制 (见本文件
+       第 939/982 行), 所以"载入同一份权重"不保证同一个可观测行为 —— 任何
+       "从同一出发点跑两条臂"的 A/B 都必须显式复位它。
+    */
+    virtual void resetLossFreeBias() {}
     virtual bool lossFreeBiasEnabled() const { return false; }
     /* 读一份偏置快照 (诊断) */
     virtual void lossFreeBiasSnapshot(std::vector<float> &out) const { out.clear(); }
@@ -404,6 +411,7 @@ public:
         biasRate = (rate > 0.0f) ? rate : 0.0f;
     }
     bool lossFreeBiasEnabled() const override { return biasEnabled; }
+    void resetLossFreeBias() override { biasGate.zero(); }
     void lossFreeBiasSnapshot(std::vector<float> &out) const override
     {
         out.resize((std::size_t)NumExperts);

@@ -760,6 +760,15 @@ public:
      */
     bool loadAgentModel(AgentType agentType, const std::string &filepath);
     /*
+       [2026-11] 把某个 agent 的**非参数状态**复位 (PPO 家族: MoE 的 loss-free 均衡偏置
+       + 批统计)。**为什么"载入权重"不够**: 那两套偏置故意不进权重文件、也不被
+       `copyTo` 复制 (它们是控制回路的状态, 不是参数), 而它们直接参与专家选择 ⇒
+       "同一份权重" 与 "同一个行为" 不是一回事。任何"从同一出发点跑两条臂"的
+       A/B 实验 (测试 / bench) 都必须在 `loadAgentModel` 之后调它。
+       生产路径不调用 (那会改变训练行为); 没有实例时是空操作。
+    */
+    void resetAgentNonParamState(AgentType agentType);
+    /*
      * 某个 agent 的"标准权重路径" (weights/ 下的正式文件名)。
      * shutdownSave() 与"对弈结束后静默保存"都用它 —— 以前这两处各写一份, 很容易
      * 出现"存到 A 处、启动时读 B 处"这种静默失效。
@@ -971,9 +980,21 @@ public:
      * (它们的 learnBatch 在"回放池 < batchSize(32)"时直接返回), 损失曲线也不会上报
      * —— 表现是"训练在跑但什么都没发生"。缩短轮次只适合验证**接线**是否通。
      */
-    void setBackgroundTrainRound(int episodes, int maxMoves);
+    /*
+       [2026-11] `sims` = 这一轮每手的模拟次数 (<=0 ⇒ 用 BG_TRAIN_SIMS)。
+       **为什么需要这个旋钮** (`test_match` 的 [2.7k] 两条正对照一直红):
+       那条测试验的是"后台训练真的会把权重同步回主 agent", 它等了 30 s。而一轮的
+       墙钟时间 ≈ roundMaxMoves × sims × 每模拟代价 —— TB 骨干下
+       `40 手 × BG_TRAIN_SIMS(400) × ~3 ms ≈ 48 s` **比等待窗口还长**, 于是正对照
+       必然红, 而红线说的是"这台机器慢", 不是"机制坏了"(实测 [2.7k] 那段日志里
+       "模式跳过 26 轮" 说明线程是活的、只是在忙)。
+       ⇒ 验证**接线**时把 sims 调小 (例如 32), 一轮就回到 1~2 s;
+         `-1` 保持原口径, 所以既有调用方与生产行为一个字节都不变。
+    */
+    void setBackgroundTrainRound(int episodes, int maxMoves, int sims = -1);
     int getBackgroundTrainEpisodes() const { return m_bgTrainEpisodes.load(); }
     int getBackgroundTrainMaxMoves() const { return m_bgTrainMaxMoves.load(); }
+    int getBackgroundTrainSims() const { return m_bgTrainSims.load(); }
 
 signals:
     /*
@@ -2334,6 +2355,8 @@ private:
     std::atomic<bool> m_bgTraining{false};
     /* "因为对弈模式不是训练对弈"而被跳过的轮数 (见 backgroundRoundsSkippedByMode) */
     std::atomic<int> m_bgRoundsSkippedByMode{0};
+    /* [2026-11] 一轮每手的模拟次数 (<=0 = BG_TRAIN_SIMS); 见 setBackgroundTrainRound */
+    std::atomic<int> m_bgTrainSims{-1};
     /*
      * 一轮的规模 (见 setBackgroundTrainRound)。用 atomic: GUI/测试线程写、训练线程
      * 每轮开头读, 两边不需要更强的同步 (读到的是"上一轮或这一轮"的规模, 都合法)。

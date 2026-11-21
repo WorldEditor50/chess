@@ -3124,8 +3124,17 @@ static bool testSharedTrunkAgent()
     env.reset();
     env.sideToMove = Stone::COLOR_RED;
     /* 小骨干: token 宽 32 (SEQ_HEADS=4 ⇒ dk=8), 只为验机制, 不为棋力 */
+    /*
+       [2026-11] 这一支要验 C5 的两条控制律, 所以**必须带思考头** (它是构造期开关) ——
+       第一版忘开, 于是 `thinkingHeadEnabled()` 为假, C5 那两段被整个挡掉, 读数全是
+       0 (测试当场红: "控制次数 0 -> 0")。"开关没打开, 所以看起来没生效"正是本工程
+       反复记过的那类账。
+    */
     A ag(env, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, /*withGrad=*/false,
-         RL::PPO::Backbone::SeqTokenMoeShared);
+         RL::PPO::Backbone::SeqTokenMoeShared,
+         /*convBlocks=*/0, /*convCoordPlanes=*/true, /*seqTokDim=*/0, /*seqAdaptive=*/true,
+         /*tokenMoeE=*/4, /*tokenMoeK=*/1, /*tokenMoeLastOnly=*/true, /*tokenMoeAuxCoef=*/0.0f,
+         /*hierPolicy=*/true, /*thinkingHead=*/true);
     ag.replayBatchSize = 0;
     ag.treeReuse = false;
     ag.learnFromSearch = false;
@@ -3195,6 +3204,116 @@ static bool testSharedTrunkAgent()
                           && m1.nextPos.x == m2.nextPos.x && m1.nextPos.y == m2.nextPos.y;
         printf("     (d) 关掉融合后连跑两次: 同一手=%d\n", (int)same);
         ok = ok && same;
+    }
+
+    /* ---- (e) [C5-②] 复核门槛由思考信号驱动 ---- */
+    {
+        const float savedMargin = ag.verifyMargin;
+        ag.thinkControl = true;
+        ag.verifyPass = true;
+        ag.candidateBand = 4;
+        const long long before = ag.thinkControls();
+        ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const long long after = ag.thinkControls();
+        const float mb = ag.lastVerifyMarginByThink();
+        const bool inRange = (mb >= 0.002f - 1e-9f && mb <= 0.20f + 1e-9f);
+        const bool restored = (ag.verifyMargin == savedMargin);
+        printf("     (e) C5-② 复核门槛: 控制次数 %lld -> %lld, 门槛 %g (夹在 [0.002,0.20]=%d), "
+               "字段已还原=%d\n",
+               before, after, (double)mb, (int)inRange, (int)restored);
+        ok = ok && (after > before);        /* 至少改了一次 (带宽 + 门槛) */
+        ok = ok && inRange;                 /* 夹紧是语义的一部分, 不是保险丝 */
+        ok = ok && restored;                /* 常驻字段必须还原 */
+        /* 关掉之后不再增长 (同一个实例, 只切开关) */
+        ag.thinkControl = false;
+        const long long b2 = ag.thinkControls();
+        ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        printf("         关掉 thinkControl 之后: 控制次数 %lld -> %lld (必须不变)\n",
+               b2, ag.thinkControls());
+        ok = ok && (ag.thinkControls() == b2);
+        ag.verifyPass = false;
+        ag.candidateBand = 0;
+    }
+
+    /* ---- (f) [C5-③] 将军延伸: 找到一个真有"将军着法"的局面再验 ---- */
+    {
+        /*
+           为什么要在测试里**先摆局面**: 开局没有一步能将军, 而"扫描器找到了 0 个"
+           既可能是"确实没有"、也可能是"判将军写错了"。必须用一个**确实有将军着法**的
+           局面, 计数才说明得了事。
+           构造方式与 `test_evab` 的 clearBoardOf/placeStoneOf 同一套: 清空 32 个子,
+           只摆 红帅(9,4) / 黑将(0,4) / 红车(1,0), 轮红走。
+             * 走之前: 红车在 (1,0), 不在第 4 列也不在第 0 行 ⇒ 黑将**没被将**;
+             * `车(1,0)->(1,4)` 之后与黑将同列相邻 ⇒ **确实将军**。
+           于是"这一手是不是将军"有确定的答案。
+        */
+        Chess b;
+        b.reset();
+        for (int i = 0; i < 32; i++) {
+            b.m_children[(std::size_t)i]->alive = false;
+        }
+        b.m_map.clear();
+        b.history.clear();
+        b.halfMoveClock = 0;
+        {
+            Stone *rj = &b.redJiang;
+            Stone *bj = &b.blackJiang;
+            Stone *rc = &b.redChe1;
+            rj->alive = true; rj->pos = Pos(9, 4); b.m_map[Pos(9, 4)] = rj;
+            bj->alive = true; bj->pos = Pos(0, 4); b.m_map[Pos(0, 4)] = bj;
+            rc->alive = true; rc->pos = Pos(1, 0); b.m_map[Pos(1, 0)] = rc;
+        }
+        b.sideToMove = Stone::COLOR_RED;
+        b.refreshHash();
+        const bool found = true;      /* 局面是构造出来的, 已知有将军着法 */
+        const int foundPly = 0;
+        printf("     (f) C5-③ 将军延伸: 摆好一个车可平到将列将军的局面\n");
+        if (found) {
+            /* 现在轮到**被将军**的一方; 我们在这个局面上跑一次决策, 它至少有一手
+               "应将"——但那不是"将军延伸"要找的东西。真正要验的是: 从**将军方**的角度
+               再走一手后, 它自己有没有将军着法。简化: 直接在被将军方决策时把阈值设为
+               -1(无条件触发) 并断言"扫描器跑过了、且棋盘被完整还原"。 */
+            /* 棋盘签名 (存活棋子位置 + 走子方): 只用来断言"make/unmake 完整还原" */
+            auto sigOf = [](const Chess &c) {
+                unsigned long long h = 1469598103934665603ull;
+                for (int i = 0; i < 32; i++) {
+                    const Stone *s = c.stones[i];
+                    const int x = (s == nullptr || !s->alive) ? -1 : s->pos.x;
+                    const int y = (s == nullptr || !s->alive) ? -1 : s->pos.y;
+                    h = (h ^ (unsigned long long)(x * 100 + y)) * 1099511628211ull;
+                }
+                return h ^ (unsigned long long)c.sideToMove;
+            };
+            const unsigned long long sig0 = sigOf(b);
+            A ag2(b, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false,
+                  RL::PPO::Backbone::SeqTokenMoeShared);
+            ag2.thinkControl = true;
+            ag2.checkExtension = true;
+            ag2.checkExtThreshold = -1.0f;     /* 无条件触发: 只验机制与还原 */
+            /*
+               带宽的 warm-up 刻意给大: "将军着法被挡在带外"这件事只有在**它已经有孩子
+               节点**时才可能发生 (带里放的是节点下标)。默认 warm-up 是 simulations/8,
+               这个 3 子局面下未必把将军那一手展开过 —— 第一版就是这样跑出 0 的,
+               而 0 既可能是"机制没生效"也可能是"没有可挡的东西"。给到 64 让前提成立。
+            */
+            ag2.bandWarmupSims = 64;
+            ag2.candidateBand = 4;
+            ag2.replayBatchSize = 0;
+            ag2.treeReuse = false;
+            ag2.learnFromSearch = false;
+            const Step mv = ag2.selectMove(b.sideToMove, 96, 0.0f);
+            const unsigned long long sig1 = sigOf(b);
+            printf("         决策合法=%d, 棋盘还原=%d, 并进带内的将军着法 %d 个 (累计 %lld)\n",
+                   (int)mv.valid, (int)(sig0 == sig1), ag2.lastCheckExt(),
+                   ag2.checkExtensions());
+            ok = ok && mv.valid;
+            ok = ok && (sig0 == sig1);      /* make/unmake 必须完整还原 */
+            /* 无条件触发时扫描器一定跑过; 该局面下"轮走方"的将军着法数就是计数 */
+            ok = ok && (ag2.lastCheckExt() > 0);   /* 该局面确实有将军着法可挡 */
+        } else {
+            printf("         24 ply 内没找到含将军着法的局面 (视为机制未被覆盖, 记 FAIL)\n");
+            ok = false;
+        }
     }
 
     printf("  -> %s\n", ok ? "shared trunk on agent verified"

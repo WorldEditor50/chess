@@ -267,6 +267,20 @@ public:
     virtual void tokenMoeSetLossFreeBias(bool, float) {}
     virtual void tokenMoeFinalizeBatch() {}
     virtual void tokenMoeResetBatchStats() {}
+    /*
+       [2026-11] **把非参数的 loss-free 偏置复位成 0** (默认空操作)。
+
+       为什么需要它 (这是本轮修 `test_match` 那 3 条红时挖出来的):
+       偏置是**控制回路的状态**, 不是参数 —— 它**故意不进权重文件、也不被 copyTo 复制**
+       (见 sparse_moe.hpp 第 939/982 行那段说明, 论文口径也是"非参数缓冲")。
+       于是"载入同一份权重"**不能**把模型恢复到同一个可观测行为: 偏置还带着上一段
+       训练残留。表现是"同一份权重、同一局面, 两次跑出不同的先验/损失" ——
+       而这类不一致不会报任何错。
+       ⇒ 任何"从同一出发点跑两条臂"的 A/B (测试或 bench) 都必须显式复位它,
+         否则比出来的是"上一段训练的历史", 不是这两条臂的差别。
+       默认空操作 ⇒ 既有骨干与生产路径一个字节都不变。
+    */
+    virtual void tokenMoeResetBias() {}
     virtual void tokenMoeUsage(std::vector<long long> &out) const { (void)out; }
     /*
        [2026-10 第五轮 · 诊断] **每格 × 每专家**的累计选中计数 (长度 T*E, 行主序 t*E+i)。

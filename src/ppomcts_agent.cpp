@@ -3378,6 +3378,65 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
                 }
             }
         }
+        /*
+           ================================================================
+            [2026-11 C5-③] **将军延伸**: 决胜局面下，走出将军的那几手**不许被带宽挡掉**
+           ================================================================
+            先说清它在这个搜索里**是什么** —— 这一步不能靠类比:
+            经典引擎的"将军延伸"是"对将军的着法多搜一层"，而这条搜索是 AZ 式的:
+            **没有深度概念**（每个节点一旦展开就由 critic 给一个标量值，不存在
+            "再深一层"），所以"多搜一层"没有对应物。它在 AZ 里的**等价物**是
+            "让这几步不被候选带挤出去" —— 带宽把模拟预算收窄到 k 个候选，而被收窄
+            掉的里面如果正好有"走出将军"的那一手，搜索就**结构性地看不见**它。
+            这恰恰是本工程记过的病灶类型（"搜索看不见将杀"不可接受）。
+
+            触发条件（与 C5 的意图一致：只在决胜局面触发，避免常态开销）:
+                `decisive > checkExtThreshold`（默认 0.5）
+            动作: 把根上"走出将军"的合法着法**并进候选带**（已在带内则不动）。
+            代价: 根上一次 make/unmake 扫描（中局约 40 手），一次决策一次。
+            读数: `m_checkExtensions`（真的被并进带内的着法数）与
+                  `m_lastCheckExt`（最近一次加了几个）。
+            默认 `checkExtension=false` ⇒ 一行都不执行 ⇒ 与 C7 口径**逐位相同**。
+
+            ⚠ 判"将军"必须**逐手 make/unmake**（不是近似）: 用
+              `chess.isInCheck(对手色)`, 并在**同一手**上 moveBack 还原。
+              还原顺序与搜索里那三处同一条纪律（错了会让整棵后续搜索都在假局面上跑）。
+           ================================================================
+        */
+        if (checkExtension && thinkControl && ppo.hasSharedTrunk() &&
+            m_lastDecisive > checkExtThreshold) {
+            const AZNode &root = nodes[(std::size_t)rootID];
+            /* 根上"还没进带"的合法着法 = 未展开的那些 (孩子已经在带里了) */
+            int added = 0;
+            double restoreReward = 0.0;
+            const int mover = root.currentColor;
+            for (std::size_t i = 0; i < root.untriedSteps.size(); i++) {
+                Step s = root.untriedSteps[i];
+                chess.moveForward(&s, restoreReward);
+                const bool givesCheck = chess.isInCheck(-mover);
+                chess.moveBack(&s, restoreReward);
+                if (!givesCheck) { continue; }
+                const int act = root.untriedActionIndices[i];
+                bool inBand = false;
+                for (std::size_t q = 0; q < m_band.size(); q++) {
+                    if (nodes[(std::size_t)m_band[q]].parentAction == act) { inBand = true; break; }
+                }
+                if (inBand) { continue; }
+                /* 并进候选带: 需要它已经有一个孩子才有节点下标可放 */
+                for (std::size_t q = 0; q < root.childIDs.size(); q++) {
+                    const int cid = root.childIDs[q];
+                    if (nodes[(std::size_t)cid].parentAction == act) {
+                        m_band.push_back(cid);
+                        added++;
+                        break;
+                    }
+                }
+            }
+            if (added > 0) {
+                m_lastCheckExt = added;
+                m_checkExtensions += added;
+            }
+        }
         int warm = bandWarmupSims;
         if (warm <= 0) {
             warm = bandK * 2;
@@ -3428,11 +3487,59 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
        ================================================================
     */
     if (verifyPass && chosenID >= 0) {
+        /*
+           ================================================================
+            [2026-11 C5-②] **复核门槛也由思考头驱动** (开关 `thinkControl`)
+           ================================================================
+            这是 C5 的第二条控制律 (第一条是候选带宽度, 见上面那一段)。
+
+            为什么门槛该随局面变: `verifyMargin` 的语义是"次优那手要高出多少才值得
+            改判", 它对应的是"这一手有多确定"。在**决胜局面** (一颗子树很快见分晓)
+            上, 一次复核加深的 Q 估计本身更可信, 门槛该低一点 (愿意改判); 在**平坦
+            局面** (大量着法估值相近) 上, Q 的噪声就是主导, 门槛该高一点 (别乱改)。
+
+            控制律 (单调、可断言、双向都有界):
+                m' = verifyMargin · (1.5 − decisive)          // decisive ∈ (0,1)
+                m' 夹在 [marginLo, marginHi] = [0.002, 0.20]
+            即 decisive→1 时 m' → 0.5·verifyMargin (更愿意改判),
+               decisive→0 时 m' → 1.5·verifyMargin (更保守)。
+            ⚠ **必须夹紧**: 不夹的话一个训练早期乱跳的头会把门槛推到 0 (每步都改判,
+              C2 退化成"随机换手") 或推到 > 1 (永不改判, 复核变成纯开销)。
+              这两个失效都不会报错, 只会让 `verifySwaps` 跑到 0 或 100% ——
+              所以夹紧的上下界是**语义的一部分**, 不是保险丝。
+            ⚠ 只在**这一次决策**里生效: 复核结束后立刻还原 `verifyMargin`
+              (它是 agent 的常驻字段, 改完不还会污染下一次决策与面板读数)。
+
+            读数: `m_verifyMarginByThink` (最近一次被改成的门槛, 0 = 没改) 与
+                  `m_thinkControls` (累计次数, 与候选带那条合用一个计数器)。
+            关掉 `thinkControl` 时这一整段不执行 ⇒ 与 C7/C2 口径**逐位相同**。
+           ================================================================
+        */
+        double effectiveMargin = (double)verifyMargin;
+        bool thinkTouched = false;
+        if (thinkControl && ppo.hasSharedTrunk() && ppo.thinkingHeadEnabled() &&
+            !ppo.lastThinkSignals().empty() && ppo.lastThinkSignals().size() >= 2) {
+            const float decisive = ppo.lastThinkSignals()[1];
+            double m = (double)verifyMargin * (1.5 - (double)decisive);
+            const double kLo = 0.002, kHi = 0.20;
+            if (m < kLo) { m = kLo; }
+            if (m > kHi) { m = kHi; }
+            effectiveMargin = m;
+            m_verifyMarginByThink = (float)m;
+            m_thinkControls++;
+            thinkTouched = true;
+        }
+        const float savedMargin = verifyMargin;
+        if (thinkTouched) {
+            verifyMargin = (float)effectiveMargin;
+        }
         const int picked = verifyDecision(rootID, chosenID, simulations);
+        verifyMargin = savedMargin;      /* 立刻还原: 它是常驻字段, 不能留在临时值上 */
         verifyRuns++;
         if (picked != chosenID) {
             verifySwaps++;
-            ppoTrainTrace("[verify] 复核改判: %d -> %d\n", chosenID, picked);
+            ppoTrainTrace("[verify] 复核改判: %d -> %d (margin=%g)\n",
+                          chosenID, picked, (double)effectiveMargin);
         }
         chosenID = picked;
     }

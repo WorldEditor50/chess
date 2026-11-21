@@ -1118,9 +1118,36 @@ public:
     float m_lastSharpness = 0.5f;   /* 0 = 搜索目标平坦, 1 = 一手独大 */
     float m_lastDecisive = 0.5f;    /* 0 = 和棋倾向, 1 = 决胜 */
     int m_lastBandByThink = 0;      /* 最近一次被思考信号改成的带宽 (0 = 没改过) */
+    /*
+       [2026-11 C5-②] 最近一次被思考信号改成的**复核门槛** (0 = 没改过)。
+       候选带宽度与复核门槛是两条**独立**控制律, 各有自己的读数 ——
+       同一次决策里两条都开时 `m_thinkControls` 会 +2 (它数的是"控制动作次数")。
+    */
+    float m_verifyMarginByThink = 0.0f;
+    /*
+       ================================================================
+        [2026-11 C5-③] **将军延伸** (默认关)
+       ================================================================
+        经典引擎的"将军延伸"是"对将军的着法多搜一层"; 本条搜索是 AZ 式的、**没有深度
+        概念**, 所以它在 AZ 里的等价物是: **让走出将军的那几手不被候选带挤出去**。
+        触发条件 = 思考头的决胜信号超过阈值; 动作 = 把它们并进根上的候选带;
+        代价 = 根上一次 make/unmake 扫描; 读数 = `checkExtensions()`。
+
+        为什么需要显式开关: 它会**改变根的带宽内容**（带内成员多了几个），也就改变了
+        搜索树形状。默认关 ⇒ 与 C7 口径逐位相同。
+       ================================================================
+    */
+    bool checkExtension = false;
+    float checkExtThreshold = 0.5f;   /* decisive 超过它就触发 */
+    long long m_checkExtensions = 0;  /* 累计并进带内的着法数 */
+    int m_lastCheckExt = 0;           /* 最近一次加了几个 */
+    long long checkExtensions() const { return m_checkExtensions; }
+    int lastCheckExt() const { return m_lastCheckExt; }
     long long thinkControls() const { return m_thinkControls; }
     float lastThinkSharpness() const { return m_lastSharpness; }
     float lastThinkDecisive() const { return m_lastDecisive; }
+    int lastBandByThink() const { return m_lastBandByThink; }
+    float lastVerifyMarginByThink() const { return m_verifyMarginByThink; }
     /* 命中 = 复用了缓存 (省下一次前向); 未命中 = 真的做了前向 (≈ 被展开过的节点数) */
     long long azPriorCacheHits() const { return m_priorCacheHits; }
     long long azPriorCacheMisses() const { return m_priorCacheMisses; }

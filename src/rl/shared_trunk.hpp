@@ -717,22 +717,46 @@ public:
     long long hierForwards = 0;
 
     /*
-       [C4] 分层口径下的 dL/dlogit 与 dL/du。
+       [C4] 分层口径下的梯度 (纯 CE / PPO 裁剪代理目标 两种口径)
 
-       损失精确地分成两项 (推导见类顶部):
+       损失精确地分成两项 (推导见类顶部) —— **前提是没有信任域** (oldProb 为空):
             L = −Σ_f t_f·log π_from(f) − Σ_f Σ_t t_ft·log π_to(t|f)
        于是
             dL/du_f  = π_from(f) − t_f              (逐 from 一个数)
             dL/dz_ft = π_to(t|f) − t_ft / t_f       (逐合法动作一个数; t_f = 0 的块全部 0)
-       `tgt` 与 `legalIdx` 等长 (目标在合法集上的值), `probs` 是 policyProbs 的输出。
-       这是**纯数学**, 与 clipEps / entropyCoef 无关 —— 那两个开关属于"扁平口径的
-       裁剪代理目标", 分层口径下先只做交叉熵 (文档里写明: 两者叠加是下一项)。
+
+       ================================================================
+        [2026-11 C4+clip] **裁剪代理目标在分层口径下 ρ 是哪一级?**
+       ================================================================
+        答案: ρ 仍然是**动作概率**的比值, 只是它按层乘开:
+              ρ_a = π_new(a)/π_old(a) = [π_f_new(f)/π_f_old(f)] · [π_t_new(t|f)/π_t_old(t|f)]
+        这**不是**一个可以随便选的口径 —— PPO 的代理目标理论要求 ρ 是"行为策略对
+        目标策略的似然比", 而"行为策略"在这里就是 π_new(a) 本身。把 ρ 定义成
+        "某一级的比值"会让裁剪的语义变成"只裁那一级", 而 action 的似然比没被约束。
+        ⚠ π_old **不需要新存**: agent 入库时存的 `oldProb` 就是合法集上的 π_old(a),
+          它的按 from 分块求和**就是** π_f_old。所以没有新的样本字段、也没有新格式。
+
+        设 k_a = [未裁剪]·ρ_a·A_a (A_a = t_a − π_old,a, 与扁平口径同一个优势定义),
+        则 (推导: 对两级 softmax 各用 ∂ρ/∂z = ρ(δ−p)、∂ρf/∂u = ρf(δ−pf)):
+              dL/dz_i = π_to(i|f)·K_block(i) − k_i        K_block = Σ_{a∈同一块} k_a
+              dL/du_g = π_from(g)·K − K_g                K = Σ_a k_a, K_g = Σ_{a∈g} k_a
+        **退化校验**: 若把 ρf ≡ 1 (即 from 头不存在) 且只有一块, 这两式分别变成
+        `p_i·Σk − k_i` 与 `pf·K − K`(= 0) —— 与扁平口径的公式**逐字相同**,
+        所以这不是另一套算法, 而是同一套在两级上的形式。
+
+        ⚠ **熵奖励在分层口径下不参与** (诚实记录): H(π) = H(π_from) + Σ_f π_f·H(π_to|f),
+          它对 u 与 z 的梯度是另一套推导 (含 E_pf[H] 那一项), 本轮不做 ——
+          `entropyCoef` 在这一支里被**忽略**, 并由 `test_shared_trunk` 断言"改它
+          不改变梯度", 免得后人以为它生效了。
+       ================================================================
     */
     void hierGradients(const std::vector<int> &legalIdx,
                        const std::vector<float> &probs,
                        const std::vector<float> &tgt,
+                       const std::vector<float> &oldProb,
+                       float clipEps,
                        std::vector<float> &dlogit,
-                       std::vector<float> &fromIdxOut,
+                       std::vector<int> &fromIdxOut,
                        std::vector<float> &dFrom)
     {
         const std::size_t n = legalIdx.size();
@@ -742,56 +766,83 @@ public:
         if (n == 0 || probs.size() != n || tgt.size() != n) {
             return;
         }
-        /* ---- ① 目标在 from 上的边缘 t_f ---- */
-        std::vector<float> tFrom;
+        /* ---- ① from 的下标集合 + 目标在 from 上的边缘 t_f + π_f(new)/π_f(old) ---- */
+        std::vector<float> tFrom, pFrom, pFromOld;
         for (std::size_t i = 0; i < n; i++) {
             const int f = legalIdx[i] / nCells;
             bool seen = false;
             for (std::size_t q = 0; q < fromIdxOut.size(); q++) {
-                if ((int)fromIdxOut[q] == f) { seen = true; break; }
+                if (fromIdxOut[q] == f) { seen = true; break; }
             }
             if (!seen) {
-                fromIdxOut.push_back((float)f);
+                fromIdxOut.push_back(f);
                 tFrom.push_back(0.0f);
+                pFrom.push_back(0.0f);
+                pFromOld.push_back(0.0f);
             }
         }
         for (std::size_t i = 0; i < n; i++) {
             const int f = legalIdx[i] / nCells;
             for (std::size_t q = 0; q < fromIdxOut.size(); q++) {
-                if ((int)fromIdxOut[q] == f) { tFrom[q] += tgt[i]; break; }
+                if (fromIdxOut[q] != f) { continue; }
+                tFrom[q] += tgt[i];
+                pFrom[q] += probs[i];
+                if (i < oldProb.size()) { pFromOld[q] += oldProb[i]; }
+                break;
             }
         }
-        /* ---- ② π_from(f): 由 π(a) 的边缘反推 (与 policyProbs 同一份 probs) ---- */
-        std::vector<float> pFrom(fromIdxOut.size(), 0.0f);
-        for (std::size_t i = 0; i < n; i++) {
-            const int f = legalIdx[i] / nCells;
+        const bool useRatio = (clipEps > 0.0f) && (oldProb.size() == n);
+        if (!useRatio) {
+            /* ---- 纯交叉熵 (没有信任域): 与类顶部那两条公式一致 ---- */
+            dFrom.resize(fromIdxOut.size(), 0.0f);
             for (std::size_t q = 0; q < fromIdxOut.size(); q++) {
-                if ((int)fromIdxOut[q] == f) { pFrom[q] += probs[i]; break; }
+                dFrom[q] = pFrom[q] - tFrom[q];
             }
+            for (std::size_t i = 0; i < n; i++) {
+                const int f = legalIdx[i] / nCells;
+                std::size_t q = 0;
+                for (; q < fromIdxOut.size(); q++) { if (fromIdxOut[q] == f) { break; } }
+                const float tf = (q < tFrom.size()) ? tFrom[q] : 0.0f;
+                const float pf = (q < pFrom.size()) ? pFrom[q] : 0.0f;
+                if (pf > 1e-12f) {
+                    dlogit[i] = probs[i] / pf - ((tf > 1e-12f) ? (tgt[i] / tf) : 0.0f);
+                }
+            }
+            return;
         }
-        /* ---- ③ dL/du = π_from − t_f ---- */
-        dFrom.resize(fromIdxOut.size(), 0.0f);
-        for (std::size_t q = 0; q < fromIdxOut.size(); q++) {
-            dFrom[q] = pFrom[q] - tFrom[q];
+        /* ---- 裁剪代理目标: k_a = [未裁剪]·ρ_a·A_a, 然后两级各回传一次 ---- */
+        std::vector<float> k(n, 0.0f);
+        for (std::size_t i = 0; i < n; i++) {
+            const float po = (oldProb[i] > 1e-8f) ? oldProb[i] : 1e-8f;
+            const float rho = probs[i] / po;                 /* = ρf·ρt (乘开的同一件事) */
+            const float adv = tgt[i] - oldProb[i];
+            const float rhoClipped = std::min(std::max(rho, 1.0f - clipEps), 1.0f + clipEps);
+            const bool clipped = (rhoClipped * adv) < (rho * adv);
+            k[i] = clipped ? 0.0f : (rho * adv);
         }
-        /* ---- ④ dL/dz = π_to(t|f) − t_ft / t_f (块内; t_f = 0 的块无目标 ⇒ 无梯度) ---- */
+        std::vector<float> kBlock(fromIdxOut.size(), 0.0f);
+        double kAll = 0.0;
+        for (std::size_t i = 0; i < n; i++) {
+            for (std::size_t q = 0; q < fromIdxOut.size(); q++) {
+                if (fromIdxOut[q] == legalIdx[i] / nCells) { kBlock[q] += k[i]; break; }
+            }
+            kAll += (double)k[i];
+        }
+        /* dL/dz_i = π_to(i|f)·K_block(i) − k_i */
         for (std::size_t i = 0; i < n; i++) {
             const int f = legalIdx[i] / nCells;
             std::size_t q = 0;
-            for (; q < fromIdxOut.size(); q++) {
-                if ((int)fromIdxOut[q] == f) { break; }
-            }
-            const float tf = (q < tFrom.size()) ? tFrom[q] : 0.0f;
+            for (; q < fromIdxOut.size(); q++) { if (fromIdxOut[q] == f) { break; } }
             const float pf = (q < pFrom.size()) ? pFrom[q] : 0.0f;
             if (pf > 1e-12f) {
-                /* π_to(t|f) = π(a) / π_from(f) */
-                const float pCond = probs[i] / pf;
-                dlogit[i] = pCond - ((tf > 1e-12f) ? (tgt[i] / tf) : 0.0f);
-            } else {
-                dlogit[i] = 0.0f;
+                dlogit[i] = (probs[i] / pf) * kBlock[q] - k[i];
             }
         }
-        /* hierGradients 用的是 from 的**下标集合**, 由调用方转成 int 再交给 from 头 */
+        /* dL/du_g = π_from(g)·K − K_g */
+        dFrom.resize(fromIdxOut.size(), 0.0f);
+        for (std::size_t q = 0; q < fromIdxOut.size(); q++) {
+            dFrom[q] = (float)((double)pFrom[q] * kAll) - kBlock[q];
+        }
     }
 
     /*

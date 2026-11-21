@@ -1316,6 +1316,13 @@ public:
        分离口径下它返回的东西与 `sparseMoeLayers(critic)` 逐项相同 (顺序也相同),
        所以既有读数与行为一个字节都不变。
     */
+    /*
+       [2026-11] **把非参数状态复位** (两套 MoE 的 loss-free 偏置 + 批统计)。
+       它们故意不进权重文件、也不被 copyTo 复制 ⇒ "载入同一份权重"不等于"回到同一个
+       模型"。任何"从同一出发点跑两条臂"的 A/B 都必须先调它 (见 ppo.cpp 的说明)。
+       生产路径不调用 (那会改变训练行为)。
+    */
+    void resetNonParamState();
     std::vector<ISparseMoE *> actorSideMoes();
     std::vector<ISparseMoE *> criticSideMoes();
     std::vector<iLayer *>     actorSideTokenMoes();

@@ -528,6 +528,62 @@ int main()
         CHECK(ph != nullptr && polG > 0.0, "策略头拿到了梯度 (dL/dz = π_to − t_ft/t_f)");
         CHECK(hier.sharedTrunk()->trunkBackwards == 1,
               "两个头 + 价值头 + 骨干: **一共只反向一次骨干** (O17 的基础设施复用)");
+
+        /* ----------------------------------------------------------------
+            [C4+clip] 分层口径的 ρ 是"两级乘开"的动作似然比。
+            最硬的判据是**退化一致性**: 当合法集只落在**一个 from** 上时,
+              π_f ≡ 1 (单块) ⇒ ρ ≡ ρt, 且 K_block ≡ K
+            ⇒ 分层公式 `π_to(i|f)·K − k_i` 必须**逐位等于**扁平公式 `p_i·Σk − k_i`,
+               同时 dL/du 必须恰为 0 (单块下 ∂/∂u 恒等 0)。
+            这一条同时钉住两件事: 两套公式没有各写各的, 以及 from 头的梯度不是乱给的。
+           ---------------------------------------------------------------- */
+        {
+            /* 单 from: 全部落在一个块里 (a = f*8 + t, 只取 f = 2) */
+            std::vector<int> one;
+            for (int t = 0; t < 5; t++) { one.push_back(2 * cellsH + t + 1); }
+            /* 一份"旧策略" (合法集上的 π_old) + 目标 */
+            std::vector<float> oldP(one.size(), 0.0f);
+            double os = 0.0;
+            for (std::size_t i = 0; i < one.size(); i++) {
+                oldP[i] = 0.1f + 0.05f * (float)i;
+                os += (double)oldP[i];
+            }
+            for (std::size_t i = 0; i < one.size(); i++) { oldP[i] = (float)((double)oldP[i] / os); }
+            std::vector<float> tgtOne(one.size(), 0.0f);
+            tgtOne[0] = 0.5f;
+            tgtOne[3] = 0.5f;
+            /* 用当前网算"新策略" */
+            hier.sharedTrunk()->forwardTrunk(st);
+            std::vector<float> pOne;
+            const bool okOne = hier.sharedTrunk()->policyProbs(one, pOne);
+            std::vector<float> dlogitH, dFromH;
+            std::vector<int> fromIdxH;
+            const float eps = 0.2f;
+            hier.sharedTrunk()->hierGradients(one, pOne, tgtOne, oldP, eps,
+                                             dlogitH, fromIdxH, dFromH);
+            /* 扁平口径的同一份 dlogit (关掉熵项, 否则两者不可比) */
+            const float savedEntropy = flat.entropyCoef;
+            flat.entropyCoef = 0.0f;
+            std::vector<float> dlogitFlat;
+            flat.policyDlogit(pOne, tgtOne, oldP, false, dlogitFlat);
+            flat.entropyCoef = savedEntropy;
+
+            bool sameAll = (okOne && dlogitH.size() == dlogitFlat.size());
+            double maxDiff = 0.0;
+            for (std::size_t i = 0; i < dlogitH.size() && sameAll; i++) {
+                maxDiff = std::max(maxDiff, std::fabs((double)dlogitH[i] - (double)dlogitFlat[i]));
+            }
+            double fromAbs = 0.0;
+            for (float v : dFromH) { fromAbs += std::fabs((double)v); }
+            std::printf("     单块退化: |分层 − 扁平|max = %.3e, |dL/du|sum = %.3e\n",
+                        maxDiff, fromAbs);
+            CHECK(sameAll, "单 from 块时两个口径的 dlogit 长度一致");
+            CHECK(maxDiff < 1e-6,
+                  "单块时分层裁剪梯度 == 扁平裁剪梯度 (两套公式在退化处重合)");
+            CHECK(fromAbs < 1e-6, "单块时 dL/du 恰为 0 (from 头不该被推)");
+            /* 反向也要真的把它用上: 有 oldProb 时走的是裁剪分支 (k 可能被裁成 0) */
+            CHECK(!dlogitH.empty(), "裁剪分支产出了梯度 (非空)");
+        }
     }
 
     /* ================================================================

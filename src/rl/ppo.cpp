@@ -694,8 +694,50 @@ std::vector<RL::iLayer *> RL::PPO::criticSideTokenMoes()
     return tokenMoeLayers(critic);
 }
 
-void RL::PPO::resetMoeBatchStats()
+/*
+ * ==================================================================
+ *  [2026-11] resetNonParamState —— 把**非参数状态**复位到"刚建出来"的样子
+ * ==================================================================
+ *  为什么必须有这个入口 (本轮修 `test_match` 那 3 条红时挖出来的):
+ *
+ *  PPO 的 MoE 有两类 **loss-free 均衡偏置** (棋盘级 biasGate 与 token 级 bias),
+ *  它们**故意**不进权重文件、也不被 `copyTo` / `Net` 拷贝复制 —— 代码里写得很清楚
+ *  ("它是控制回路的状态, 不是学出来的参数", 见 sparse_moe.hpp 第 939/982 行)。
+ *  这个口径本身是对的, 但它有一个**副作用**没人付过账:
+ *
+ *      **"载入同一份权重" 并不等于 "回到同一个模型"。**
+ *
+ *  偏置还在, 于是同一个局面会得到不同的先验/价值 —— 表现是"同一份权重、同一个
+ *  开局、只换对手, 第一次训练损失就不一样"(这正是 `test_match` 实验 3 的红项),
+ *  以及"后台训练同步回主 agent 之后读数对不上"。这类不一致**不会报任何错**。
+ *
+ *  ⇒ A/B 必须先复位它。本函数把两套偏置与批统计一起清零; 生产路径**不调用它**
+ *    (那会改变训练行为), 只有"从同一出发点跑两条臂"的测试/bench 调。
+ */
+void RL::PPO::resetNonParamState()
 {
+    std::vector<ISparseMoE *> am = actorSideMoes();
+    for (std::size_t i = 0; i < am.size(); i++) {
+        am[i]->resetLossFreeBias();
+        am[i]->resetUsage();
+    }
+    std::vector<ISparseMoE *> cm = criticSideMoes();
+    for (std::size_t i = 0; i < cm.size(); i++) {
+        cm[i]->resetLossFreeBias();
+        cm[i]->resetUsage();
+    }
+    std::vector<iLayer *> at = actorSideTokenMoes();
+    for (std::size_t i = 0; i < at.size(); i++) {
+        at[i]->tokenMoeResetBias();
+    }
+    std::vector<iLayer *> ct = criticSideTokenMoes();
+    for (std::size_t i = 0; i < ct.size(); i++) {
+        ct[i]->tokenMoeResetBias();
+    }
+    resetMoeBatchStats();
+}
+
+void RL::PPO::resetMoeBatchStats(){
     /*
        [2026-10 第五轮] token 级 MoE 的批统计**无条件**复位: 它的偏置回路与辅助损失
        都依赖"本批统计从零开始", 与棋盘级 MoE 的 moeAuxCoef 是两套独立开关。
@@ -1369,9 +1411,16 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
                     ceH -= (double)tgtH[i] * std::log((double)probsH[i] + 1e-8);
                 }
             }
-            std::vector<float> dlogitH, fromIdxF, dFromH;
-            sharedTrunk_->hierGradients(legalIdx, probsH, tgtH, dlogitH, fromIdxF, dFromH);
-            std::vector<int> fromIdxI(fromIdxF.begin(), fromIdxF.end());
+            /*
+               [2026-11 C4+clip] 把信任域也交给分层口径: `oldProb` 就是入库时存下来的
+               π_old(a) (合法集上), 它的按 from 分块求和就是 π_f_old —— 所以"ρ 是哪一级"
+               这个问题的答案不需要任何新字段 (推导见 shared_trunk.hpp 的 hierGradients)。
+               `entropyCoef` 在分层口径下**不参与** (见那里的说明与 test 断言)。
+            */
+            std::vector<float> dlogitH, dFromH;
+            std::vector<int> fromIdxI;
+            sharedTrunk_->hierGradients(legalIdx, probsH, tgtH, oldProb, clipEps,
+                                        dlogitH, fromIdxI, dFromH);
 
             /* 价值头**必须先前向** (反向会清输出), 数值也要在反向之前读 */
             const double vtH = (clampValue > 0.0f)

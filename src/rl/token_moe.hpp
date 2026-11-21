@@ -340,6 +340,17 @@ public:
         biasRate = (rate > 0.0f) ? rate : 0.0f;
     }
 
+    /*
+       [2026-11] 把**非参数**的 loss-free 偏置与批统计复位成初值
+       (见 `iLayer::tokenMoeResetBias` 的说明: 它是控制回路状态, 不进权重文件,
+        也不被 copyTo 复制 ⇒ 载入同一份权重并不保证同一个行为)。
+    */
+    void resetLossFreeBias()
+    {
+        bias.assign((std::size_t)E, 0.0f);
+        usageBatch.assign((std::size_t)E, 0LL);
+    }
+
     /* ============================================================
      *  前向: h (T×D) -> F (T×D)
      * ============================================================ */
