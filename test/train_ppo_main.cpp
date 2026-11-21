@@ -157,6 +157,10 @@ struct Cfg {
     */
     int seqTok = 0;
     bool seqAdapt = true;
+    /* [2026-11 C4/C5] 只对 tok-moe-shared 生效 (见构造处那段说明) */
+    bool hierPolicy = false;
+    bool thinkingHead = false;
+    bool fuseLeaf = false;
     /*
        [2026-10 第五轮] 只对 `--backbone=tok-moe` 生效 (见 rl/ppo.h):
          --token-e=N / --token-k=N / --token-blocks=last|all / --token-aux=X。
@@ -283,6 +287,9 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--dropout") { g_cfg.dropoutP = (float)std::atof(v.c_str()); }
         else if (k == "--seq-tok") { g_cfg.seqTok = std::atoi(v.c_str()); }
         else if (k == "--seq-adapt") { g_cfg.seqAdapt = (std::atoi(v.c_str()) != 0); }
+    else if (k == "--hier")  { g_cfg.hierPolicy   = (std::atoi(v.c_str()) != 0); }
+    else if (k == "--think") { g_cfg.thinkingHead = (std::atoi(v.c_str()) != 0); }
+    else if (k == "--fuse")  { g_cfg.fuseLeaf     = (std::atoi(v.c_str()) != 0); }
     else if (k == "--token-e")     { g_cfg.tokenE = std::atoi(v.c_str()); g_cfg.tokenGiven = true; }
     else if (k == "--token-k")     { g_cfg.tokenK = std::atoi(v.c_str()); g_cfg.tokenGiven = true; }
     else if (k == "--token-blocks") {
@@ -465,9 +472,28 @@ int main(int argc, char **argv)
                     RL::PPO::backboneName(bb));
         return 2;
     }
+    /*
+       [2026-11 C4/C5] 分层动作分解 / 思考头 —— **只对 tok-moe-shared 生效**,
+       而且它们改变参数与权重布局 ⇒ 打开之后必须重训 (存量权重会被结构指纹拒绝)。
+       传错骨干就响亮失败, 不要静默变成 no-op。
+    */
+    const bool isSharedBb = (bb == RL::PPO::Backbone::SeqTokenMoeShared);
+    if ((g_cfg.hierPolicy || g_cfg.thinkingHead || g_cfg.fuseLeaf) && !isSharedBb) {
+        std::printf("[错误] --hier/--think/--fuse 只对 --backbone=tok-moe-shared 生效 "
+                    "(当前 %s)\n", RL::PPO::backboneName(bb));
+        return 2;
+    }
     PPOMCTSAgent ag(board, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f, true, bb,
                     0, true, g_cfg.seqTok, g_cfg.seqAdapt,
-                    g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly, g_cfg.tokenAux);
+                    g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly, g_cfg.tokenAux,
+                    /*hierPolicy=*/isSharedBb && g_cfg.hierPolicy,
+                    /*thinkingHead=*/isSharedBb && g_cfg.thinkingHead);
+    ag.fuseLeafEval = (isSharedBb && g_cfg.fuseLeaf);
+    if (g_cfg.hierPolicy || g_cfg.thinkingHead || g_cfg.fuseLeaf) {
+        std::printf("  [C4/C5] hier=%d think=%d fuse=%d | 参数量 %lld\n",
+                    (int)g_cfg.hierPolicy, (int)g_cfg.thinkingHead, (int)g_cfg.fuseLeaf,
+                    (long long)ag.ppo.paramCount());
+    }
     /*
        [2026-10] 序列专家的两个旋钮: **构造之后、载入权重之前** (与 bench_agent_arena
        同一个顺序纪律 —— 位置编码模式是权重文件自描述的一部分, 换模式必须重训/换权重)。

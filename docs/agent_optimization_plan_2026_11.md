@@ -645,6 +645,34 @@
 > 要在 CI 里用它，得先把 `value ok` 那条断言按"已知不稳"处理（或加 `-L slow` + 白名单），
 > 否则每次都会红 —— 这也是它至今没进 ctest 的原因。
 
+### C4/C5 开 vs 关（**必须各自重训**）2026-11-21
+
+`hierPolicy` / `thinkingHead` 改变参数与权重布局（多 from 头 / 思考头），所以两侧
+**不能共用权重**。`train_ppo` 也加了 `--hier/--think/--fuse`（同样只对
+`tok-moe-shared` 生效、传错边响亮失败），两臂按同一协议各训 10 局 × 48 手 × 48 模拟
+（同 seed、replay=16 ⇒ 各 10 次优化器更新）：
+
+```
+train_ppo --backbone=tok-moe-shared                     ... --save=weights/_ab_shr   (已有)
+train_ppo --backbone=tok-moe-shared --hier=1 --think=1  ... --save=weights/_ab_hier
+    [C4/C5] hier=1 think=1 fuse=0 | 参数量 808536     (actor 4,313,181 B vs 4,281,208 B)
+bench_agent_arena --backbone-ppo-a/-b=tok-moe-shared
+                  --load-a=weights/_ab_shr --load-b=weights/_ab_hier
+                  --hier-ppo-b=1 --think-ppo-b=1 --sims=200 --games=16 --plies=60
+                  --paired-openings --seed=20260101
+```
+
+| 读数 | A（C4/C5 关） | B（C4/C5 开） | 判读 |
+|---|---|---|---|
+| 比分 | 0 / 0 / 16 和 | — | — |
+| 得分率 | **50.0%**，95% Wilson **[28.0%, 72.0%]** | — | **inconclusive** |
+| 材料差 | 平均 **+0.1**，95% CI **[−0.01, +0.15]** | — | 分不出差别 |
+| 搜索节点 | 34,000 | **34,200** | 略有不同 ⇒ 行为确实变了（不是没生效） |
+| 思考时间 | 491.0 ms/步 | 497.7 ms/步 | 1.01x（分层多一次 90 维 from 头前向，可忽略） |
+
+**这个读数能说明什么、不能说明什么**：能说明 **C4/C5 确实改变了行为**（搜索节点不同、
+策略分布不同），且在这个训练规模下**没有可测的棋力差**。不能说明"分层无用"——
+10 次优化更新远不足以让 from 头学出东西，样本量 16 局也远低于判据的 200 局。
 ### ★ 融合开 vs 关（同一份权重，**不需要重训**）2026-11-21
 
 给 `bench_agent_arena` 加了 `--fuse-ppo-a/-b` / `--hier-ppo-a/-b` / `--think-ppo-a/-b`
