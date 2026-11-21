@@ -261,7 +261,8 @@ cd build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-on-failure
 | **PPO+MCTS (稀疏MoE+MLP专家)** | **同一套实现**，骨干换成 `MlpExpert`（E=8 top-2）：便宜 ~17×/模拟、容量小，于是同样 1600 次模拟只要 0.23~0.39 s（**预算已与上面那一支对齐**，于是"哪个骨干更强"在界面口径下可以回答） | 1600 次模拟，约 0.23~0.39 s |
 | **PPO+MCTS (卷积残差)** `[2026-10 第三轮]` | **同一套实现**，骨干换成 **conv2d + ResNet 专家**（`ConvExperts`，E=4 top-1）：把状态当 **19 通道 × 10 行 × 9 列**的棋盘图像（另加 4 个坐标/区域通道），`3×3 卷积 + 4 个残差块 + 1×1 输出投影`。每专家 **44,275** 参数（seq 是 91,731）、actor **819,948**；实测 **0.123 ns/MAC**、**2.51 ms/模拟**（比 seq 便宜 1.48×）⇒ 同样预算能多搜约 48%。**对 MCTS 实测 61.0%（Wilson [51.2, 70.0]，100 局 / 50 个配对开局，本工程目前最高的一支）**，与界面现役 seq+2d 的头对头 60.0%（分出胜负的 22 局 17:5）—— 见 `docs/conv_resnet_agent_2026_10.md` | 1600 次模拟，约 **4.0 s** |
 | **PPO+MCTS (seq提特征+摘要适配+MLP专家)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer 提特征 → 全局摘要适配（`SeqSummaryAdapter`：逐平面均值/最大值 38 维 → 逐平面偏置，FiLM 式广播回每个格子）→ 稀疏 MoE(MLP 专家，E=8 top-2)**。要点：① seq trunk 只做特征提取（token 宽度 `seqTokDim`，默认 64）；② router 与 MLP 专家都吃到"token 特征 + 少量全局摘要"；③ 适配层只有 **741 参数/网**（19×38+19），算力 O(1710)；④ MLP 专家宽度与 trunk token 宽度**解耦**（`--seq-tok` / `--expert`）；⑤ 权重前缀独立 `weights/ppomcts_seqmlp_agent.dat_actor/_critic`。每模拟与 seq 同档（约 3.7-4.0 ms，**估算**），预算同为 1600；**棋力读数尚未测**（先做工具层 A/B，见 `docs/seqmlp_agent_2026_10.md`） | 1600 次模拟，约 **6 s**（估算） |
-| **PPO+MCTS (seq+token级MoE)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer，但每个 block 里共享的 FFN（`D→dff→D`）换成"每个 token 各自 top-k 路由"的 E 个小 FFN**（`rl/token_moe.hpp`，见 `docs/token_moe_design.md`）。要点：① 路由粒度是**每格**（90 个 token/局面各自选），而不是每局面选一次；② 用 `g+bias` 选 top-k、`g` 加权输出（`bias` = 无辅助损失均衡，不参与反向）；③ 默认 **E=4 / K=1 / 只换最后一层 block**（算力 ≈ 共享 FFN，参数 ×E），`--token-e/--token-k/--token-blocks=last|all` 可调；④ loss-free 偏置默认开、Switch 辅助损失默认关（`--token-aux`）；⑤ 权重文件带 `#TOKMOE:E:K:D:dff:mask` 自描述标记 + 参数量双守卫 ⇒ 与 seq / seqmlp 互不通用；前缀 `weights/ppomcts_tokmoe_agent.dat_actor/_critic`。`test_token_moe` **98 项检查 0 失败**（top-k 不变量 / 全参数 FD / 均衡两条路 / withGrad=false / 往返与三种结构错配拒绝 / PPO 骨干级梯度可达 / **[9] 批量 GEMM == axpy**（前向 6e-8、反向 5e-8）/ **[10] 路由诊断读数**）。**实测**：BC6k-2d 留出 CE **2.7005** / top-1 **34.39%**（对照 `seq` 骨干同口径 2.4686 / 34.89% ⇒ **略差**）；**对 MCTS-800 基线 62.5%**（20 局配对，[40.9, 80.0]）；**"与 MCTS 对弈"的五档微调 + 深 teacher BC 全部没有超过基线**：旧内核四档 40.0/42.5%（策略被拉平，熵 1.96→3.10），修好内核后 800 模拟的 rl5 门禁**首次通过**（留出 CE 2.6945 / top-1 34.56% / 熵 2.05）但棋力 **25.0%（decisive 退化）**，混搭消融显示 actor 与 critic **双双变差**（40.0% / 47.5%）⇒ **BC 保真度 ≠ 棋力**；depth-4 teacher 的 BC 52.5%（teacher 更强但更难模仿）。结论：在此规模下 BC6k（AB depth 3）仍最优，生产权重保持它；全部读数、根因与命令见 `docs/token_moe_agent_2026_10.md` §6.0；每模拟代价 **2.39 ms vs seq 2.07 ms（1.15×）** —— 一次模拟要跑两遍网络（actor trunk + critic 整网），而 FFN 从"逐 token axpy"换成**按专家 gather + 批量 GEMM** 之后每前向由 1.50× 降到 **0.95×**（权重只读一遍 + 批量乘加吃满 AVX2；改之前每前向 +1.61 → +0.97 → 现在打平），`test_token_moe --bench` 可复现；界面预算按墙钟对齐给到 **1400** 模拟（细节见同文档 §5.3） | 1400 次模拟，约 **6 s** |
+| **PPO+MCTS (seq+token级MoE)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer，但每个 block 里共享的 FFN（`D→dff→D`）换成"每个 token 各自 top-k 路由"的 E 个小 FFN**（`rl/token_moe.hpp`，见 `docs/token_moe_design.md`）。要点：① 路由粒度是**每格**（90 个 token/局面各自选），而不是每局面选一次；② 用 `g+bias` 选 top-k、`g` 加权输出（`bias` = 无辅助损失均衡，不参与反向）；③ 默认 **E=4 / K=1 / 只换最后一层 block**（算力 ≈ 共享 FFN，参数 ×E），`--token-e/--token-k/--token-blocks=last|all` 可调；④ loss-free 偏置默认开、Switch 辅助损失默认关（`--token-aux`）；⑤ 权重文件带 `#TOKMOE:E:K:D:dff:mask` 自描述标记 + 参数量双守卫 ⇒ 与 seq / seqmlp 互不通用；前缀 `weights/ppomcts_tokmoe_agent.dat_actor/_critic`。`test_token_moe` **98 项检查 0 失败**（top-k 不变量 / 全参数 FD / 均衡两条路 / withGrad=false / 往返与三种结构错配拒绝 / PPO 骨干级梯度可达 / **[9] 批量 GEMM == axpy**（前向 6e-8、反向 5e-8）/ **[10] 路由诊断读数**）。**实测**：BC6k-2d 留出 CE **2.7005** / top-1 **34.39%**（对照 `seq` 骨干同口径 2.4686 / 34.89% ⇒ **略差**）；**对 MCTS-800 基线 62.5%**（20 局配对，[40.9, 80.0]）；**"与 MCTS 对弈"的五档微调 + 深 teacher BC 全部没有超过基线**：旧内核四档 40.0/42.5%（策略被拉平，熵 1.96→3.10），修好内核后 800 模拟的 rl5 门禁**首次通过**（留出 CE 2.6945 / top-1 34.56% / 熵 2.05）但棋力 **25.0%（decisive 退化）**，混搭消融显示 actor 与 critic **双双变差**（40.0% / 47.5%）⇒ **BC 保真度 ≠ 棋力**；depth-4 teacher 的 BC 52.5%（teacher 更强但更难模仿）。结论：在此规模下 BC6k（AB depth 3）仍最优，生产权重保持它；全部读数、根因与命令见 `docs/token_moe_agent_2026_10.md` §6.0；每模拟代价 **2.39 ms vs seq 2.07 ms（1.15×）** —— 一次模拟要跑两遍网络（actor trunk + critic 整网），而 FFN 从"逐 token axpy"换成**按专家 gather + 批量 GEMM** 之后每前向由 1.50× 降到 **0.95×**（权重只读一遍 + 批量乘加吃满 AVX2；改之前每前向 +1.61 → +0.97 → 现在打平），`test_token_moe --bench` 可复现；界面预算按墙钟对齐给到 **1400** 模拟（细节见同文档 §5.3）；**[2026-11] 完整思维链档位默认只对这一支开启** —— PV 抽取 + 定招后复核（`verifyPass`）+ 候选带宽 4 + 决策说明第 ⑤ 节读数（`ChessBoard::setCotEnabled(false)` 即回到逐位不变的基线，运行期即生效；其余四支 PPO 骨干**不受影响**）。**代价**：一次决策 = 175 warm-up + 1400 主搜索 + 350 复核 ≈ **1925 次模拟（+37.5%）**，按 2.39 ms/模拟算术折算是 ≈6 s → 8.3 s（**未单独卡表**）⇒ 要拿它与别的骨干**等预算**比棋力，必须关掉这一档、或把 `PPO_TOKMOE_SIMS` 降到约 1020。细节见 [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) §4 的 C7 | 1400 次模拟，约 **6 s**（**开思维链档位后**一次决策 ≈ 1925 次 / 约 8.3 s，见上一列） |
+| **PPO+MCTS (token级MoE/共享trunk)** `[2026-11 O17]` | **同一套实现 + 同一个 token-MoE 骨干，唯一差别是 actor 与 critic 共用一份 trunk**（新类 `RL::SharedTrunkNet`，`src/rl/shared_trunk.hpp`）：① 骨干**前向一次**同时喂策略头与价值头（搜索叶子估值 `evalLeaf`、训练 `backwardDual`）；② 两份损失（策略的裁剪项 + 价值的 MSE）在骨干上**相加后只反向一次**；③ 优化器对骨干**只更新一次**（分离口径下是两条独立的网各学各的，共享口径下更新两次 = 学习率乘 2）；④ 权重仍是两个文件，但 `_critic` 里**只有价值头**（不再复制一份骨干）。**实测**（`test_shared_trunk`，40 断言 0 失败）：参数量（头小到可忽略时）**0.5054x**、头占主导时"分离−共享 == 恰好一份骨干"精确对账；`evalLeaf` 一次调用 = **1** 次骨干前向（不是 2）；**共享 Tanh 的梯度 == 两条链各自反向的梯度相加**（`1.9e-06`）、两个头的梯度**逐位相同**；权重往返逐位一致、跨口径双向拒绝。**每模拟骨干前向 2 → 1** 由计数器读出（`test_ppomcts` 测试 19）。默认**只对这一支**开完整思维链档位（C1/C2/C3/C6，与 tok-moe 同一口径）。**棋力未测**（这一支与 tok-moe 是不同的模型，"逐位相同"不是判据） | 2000 次模拟（每模拟只跑一次骨干 ⇒ 同墙钟能搜更多；要**等预算**对照就显式传 1400），约 **6~7 s（推算，未卡表）** |
 | **PPO+MCTS (seq主干/无路由)** `[2026-10 第五轮 · 对照臂]` | **同一套实现**，骨干 = **单 trunk 序列 Transformer + 共享 FFN**（`Backbone::SeqPlain`，`src/rl/ppo.h`）—— **没有棋盘级、也没有每格路由**。它进界面不是为了"更强"，而是**"路由 vs 不路由"的唯一干净对照**：与上一行 `tok-moe` 的差别只有 FFN（算力相同、参数 1 份 vs E 份），与 `seq` 的差别只有"没有棋盘级 MoE"（参数 ×1 vs 整网 ×4）。actor **727,735** 参数；权重前缀独立 `weights/ppomcts_seqplain_agent.dat_actor/_critic`（与 seq 1,009,772 / tok-moe 802,491 都不同 ⇒ 交叉载入会被结构指纹拒）。界面预算 `PPO_SIMS = 1600`（每模拟 ≈ 2.1 ms，与 seq 同档）。**读数**（`docs/token_moe_agent_2026_10.md` §6.5）：BC6k-2d 留出 CE **2.6826** vs tok-moe 2.6512 ⇒ **路由只值 0.031 nats、却要 4 倍 FFN 参数**；E8/K2（2.7092）与 all-blocks（2.7204）都**更差**；200 局配对头对头 **52.8%**（26-15-159，Wilson [45.8, 59.6]，inconclusive）+ **材料差 95% CI [−0.14, +0.08] ⇒ 材料上分不出差别**；每步耗时是 tok-moe 的 **1.01×**（算力确实相同）。`test_ppo_backbone` [3b] 钉住它的参数量/权重守卫/位置编码口径 | 1600 次模拟，约 **6 s** |
 | **DQN+MCTS** | 用 Q 值做叶子估值 + 树搜索 | 200 次迭代 |
 | **DQN+MCTS (稀疏MoE+TB专家)** | 同一算法的另一个骨干（独立类 `DQNMCTSMOETbAgent`）：稀疏 MoE + TB 专家、规范视角 1263 维、PUCT + negamax 符号、Double DQN + clampTarget/Huber。权重独立（`weights/dqnmcts_moe_agent_*`） | 40 次模拟，约 175 ms |
@@ -337,12 +338,26 @@ cd build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-on-failure
 
 ## 测试与验证
 
-### `ctest`（**20 个套件**，以 `ctest -N` 的实测数为准）
+### `ctest`（以 `ctest -N` 的实测数为准：**32 个注册套件 = 27 个默认 + 5 个 `slow`**）
 
 ```bat
 ctest --output-on-failure
 ctest -N                      :: 只列清单: 本仓库的套件数是**实测**出来的, 不靠这份表格记账
+ctest -LE slow                :: 默认套件 (= 排除 slow), 与裸 ctest 跑的是同一批
+ctest -L slow                 :: 5 个重型套件 (分钟级, [2026-11 O23] 起注册但默认不跑)
 ```
+
+> **[2026-11 O23] 5 个重型套件进了 ctest, 但默认不跑。**
+> `test_pg` / `test_dqn` / `test_ppomcts` / `test_dqnmcts` / `test_evab` 原来**完全不注册**
+> （理由成立：它们跑几分钟，进默认套件只会产生一堆看起来像失败的 Timeout）。
+> 但完全不注册还有相反的代价 —— "改完记得手跑那 4 个"只存在于文档里，那就等于没做。
+> 现在它们带 `EXCLUDE_FROM_ALL` + `LABELS slow`：**裸 `ctest` 一个都不跑**（默认套件
+> 仍是 27 条），而 `ctest -L slow` / `ctest -R test_ppomcts` 能直接点到，`ctest -N` 里也看得见。
+> TIMEOUT 按实测给（`test_ppomcts` 带 seq/TB 专家后约 1500 s ⇒ 2700）。
+>
+> **[2026-11 O19] 新增 `bench_uci_anchor_selftest`（0.02 s）进默认套件**：
+> 它钉的是 UCI 坐标换算（**全部 8100 个 (起点,终点) 组合往返**）、`bestmove` 的三种形态
+> 与开局集可复现 —— 这三条一旦漂，外部引擎的对局读数会静默变成垃圾。
 
 | 套件 | 盯什么 |
 |------|--------|
@@ -730,6 +745,38 @@ build\...\bench_anchor.exe --a=weights/run_10k --ab-depth=4 --budget=100 --openi
 | `train_bc` 的两个**变体**目标（2026-10） | `train_bc_sacaz_seq`（`--agent=sac-moe --shared=1`：SAC 支的**序列专家**那一档，宏见 CMakeLists）与 `train_bc_dqn`（`--agent=dqnab \| dqnmcts-moe`：两个 **Q 类 agent**，本轮新加的 BC 胶水 `src/bcdqnagent.hpp`）。**两支都必须自己编 agent 源文件并带宏**（专家类型与 `STATE_DIM` 是编译期量），不能链 `CHESS_CORE` |
 | `tools/sweep_expert_width.ps1` | **宽度扫描驱动**：给 `-Hidden/-Expert` 两个列表就按网格并发跑出几十个臂，每个臂留完整日志、汇总成 CSV；`-Tag/-Seed/-Positions` 保证同批读数同协议。用它扫出了"`hiddenDim` 的最优值 ≈ 24、`tokDim` 保持 64"，见 [`docs/expert_width_search_2026_10.md`](docs/expert_width_search_2026_10.md) |
 
+### 外部引擎锚点 `bench_uci_anchor`（2026-11 O19）—— **绝对**强度
+
+上面所有"Elo"都是**自己人打自己人**的相对值（`bench_anchor` 也是）：它回答"A 比 B 强多少"，
+回答不了"我们离能下棋还有多远"。这个工具用一个**外部 UCI 引擎**（Pikafish / EleEye 一族）
+当绝对锚点。
+
+```bat
+:: 离线自检 (秒级, **不需要引擎**) —— 已进默认 ctest
+build\...\bench_uci_anchor.exe --self-test
+
+:: 接上新引擎时**先跑这个**: 对开局问一手, 并当场判定它在我方棋盘上合不合法
+build\...\bench_uci_anchor.exe --probe --engine=C:\path\to\pikafish.exe
+
+:: 对局: 固定开局集 (与 bench_anchor 同源) + 成对换先 + 得分率/Elo/95% 区间
+build\...\bench_uci_anchor.exe --engine=C:\path\to\pikafish.exe ^
+    --agent=ab:4 --openings=20 --plies=8 --movetime=100
+```
+
+| 读数 | 说明 |
+|---|---|
+| 得分率 + Elo 差 + Wilson 95% 区间 | 与 `bench_anchor` 同一套换算（`eloFromScore`） |
+| **`非法/解析失败` 计数** | 引擎的着法在我方棋盘上不合法 ⇒ **坐标口径写错了**（这是唯一能当场报警的判据） |
+| **`引擎无响应` 计数** | 没等到 `bestmove`（超时不能被当成和棋） |
+| 退出码 **3** | 上面任一计数非零 —— 让"跑完了但数据不可信"能被脚本抓住 |
+
+* `--agent` 只支持"构造即用"的三支：`ab:<depth>` / `mcts` / `evab:<depth>:<ms>`
+  （它们不依赖 GUI 的实例管理与权重路径，所以这个工具能完全脱离 `chessboard.cpp`）。
+* 坐标口径：`file = 'a' + y`、`rank = '0' + (9 - x)`，着法写成 `from+to`。
+  **本机没有引擎二进制 ⇒ 对局模式未实测**；第一次接引擎请先 `--probe`，
+  它会直接告诉你这套映射对不对。细节与验收见
+  [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) 的 O19。
+
 **它们第一次运行就报出了最重要的一件事**：60 ply 手数上限下，训练里的"和棋"几乎全是
 **台架截断**（`截断 1.000`），而规则里的 60 回合自然限着需要 120 半回合 —— 在 GUI 的训练
 配置下**根本不可达**。也就是说"和棋率高"在这套台架里首先是**手数上限**问题，不是规则问题、
@@ -821,12 +868,14 @@ chess/
 │       ├── bc.h bc.cpp                             # 行为克隆的口径层 (BCSample / 掩码 CE 与它的解析梯度)
 │       ├── diag.h                                  # 诊断指标核心 (熵/CE/KL/EV/校准 + 和棋原因分桶 + CSV)
 │       └── dqn.cpp dpg.cpp ppo.cpp sac.cpp ...     # RL 算法
-├── test/                   # 14 个 ctest 套件 + 多个手动基准（含 bench_diag 诊断仪表盘）
+├── test/                   # 32 个注册 ctest 套件 (27 默认 + 5 个 -L slow) + 手动基准
 │                           #   (bench_moe / bench_ppo_vs_ab / bench_ppo_mt /
 │                           #    bench_policy_agreement / bench_ppo_sims / bench_diag /
-│                           #    train_ppo / train_bc / bench_anchor / probe_dqnmcts_aliasing)
-│                           #   注意: test_dqnmcts 有断言 (16 条) 且按失败数返回退出码,
-│                           #   但因为它要跑 ~340 s, 刻意不注册进 ctest
+│                           #    train_ppo / train_bc / bench_anchor / probe_dqnmcts_aliasing
+│                           #    / **bench_uci_anchor**)
+│                           #   `bench_uci_anchor` 用**外部 UCI 引擎**当绝对强度锚点
+│                           #   (`--self-test` 秒级且不需要引擎, 已进默认 ctest;
+│                           #    对局模式要引擎二进制 —— 本机没有 ⇒ 未实测, 见 docs 的 O19)
 ├── tools/                  # 界面验证脚本 + 图标生成
 └── docs/                   # 设计/审查/同步/理论分析 (见下)
 ```
@@ -854,6 +903,8 @@ chess/
 | [`docs/mixed_opponent_training_2026_10.md`](docs/mixed_opponent_training_2026_10.md) | **混合对手池：训练侧陪练 + 对局侧 B 方混合 agent**（用户口径："实现 mcts, abagent-1,2,3,4 混合对局 …" 与 "增加 B 方混合 agent"）：每局抽一个对手的两条边界（**对手的手不进学习方样本** / 每局换先手）、44 条断言与 200 局直方图、为什么池子的构造单独一个 TU、"新增 .cpp 要加到每个直接列源文件的目标"这个 CMake 坑（本轮又踩一次）、代价（MCTS 800 次迭代 ≈ 1.0 s/手 ⇒ 每轮多 ~30 s）、界面勾选框"混合对手池"与每轮一行 qInfo 读数（实测界面路径 17 s → 50 s）、**§9 对局侧的 `AGENT_MIXED_POOL`**（每局抽一个真 agent 下完整局 / 两边都选池子时各自独立抽样 / 胜负按对手分组记进报告 / 池子每场重算而不是 `static` 缓存）与 **§9.3 那处真实事故**（`AGENT_AB_L1 + (深度-1)` 把"AB-L4"映射成 `AGENT_SACAZ_MOE_MLP`，靠奖励口径变成"学习口径"才暴露；现在由 `RL::MixedPool::matchAbLevelOfDepth()` 显式列出并进断言） || [`docs/conv_resnet_moe_analysis.md`](docs/conv_resnet_moe_analysis.md) | **conv + ResNet + MoE 作为主干的理论分析**（2026-10；§0 已按实测回填）：为什么"conv 是修一个建模错误"、ResNet 为什么是 conv 的必要条件、`LayerNorm`/`BatchNorm` 为什么都不能用、MoE 在 conv 之后是否还值得（**该判断本轮仍未证实/证伪**） |家）：全景数据流与形状表（T=90 每格一个 token / featDim=19 / tokDim=64 / Heads=4 / dk=16 / Blocks=2 / 注意力矩阵 90×90）· 单层内部与公式（**按 key 轴逐行** softmax，输出量级与 T/dk 无关 —— 与旧实现 `1/d_k` 衰减的对照）· 反向的逐步推导与代码函数逐一对应（含按行 softmax 的雅可比）· 参数清单逐项对账（**91,731**/专家；注意力 33,280 / FFN+嵌入 57,939 / LN 512）与初始化口径 · 乘加分解表（**9.67 M**，FFN 占 45.8%）与缓存表（≈1.1 MB/专家）· **12 条设计决策与各自的被否决备选**（D1 为什么新写类而不是改旧的 / D2 为什么按格切 token / D3 为什么逐格投影输出 / D8 为什么要重跑前向才能复用 `Layer<>` 的反向 / D10 为什么主体用裸 `float` 数组 / D11 为什么不整除就 abort …）· 与旧 `TransformerBlock` 的逐项对照 · 验证清单（**33 条断言**：21 组有限差分、输入梯度取 `\|ei\|` 最大坐标、置换等变、常量 token、往返、参考审计、**`SeqLayerNorm` 单独验证**）· **§8.1/§8.2**：两个 LayerNorm 抽成 `SeqLayerNorm` 类（10 处接线 → 一行循环）之后的**逐字符等价证据**（FNV-1a 权重指纹 `9a5483d39a42a333` 与 21 组 FD 读数全同）＋ 抽类时抓到的**一处真实数值差别**（旧 `lnFwd` 的 `(float)((x−m)/s)` 是 double 除法，改成 float 就会动数值）· 代码地图与**必须守住的不变量表** · **§8.4 计时口径**（同机同二进制也会漂 5~6 倍 ⇒ 只比"同一进程同一轮"的成对比值 + 对照通道；含 `start /affinity … /wait` 的假读数坑）· **§9.2 代价分解**（反向 = 前向的 7.4~8.1 倍；其中 84% 是 14 次 `fcBwd`、而 `fcBwd` 的 ~85% 是 `MM::ikjk` 的标量分支 —— 实测比手写慢 **12~25×**，两种写法逐位等价）· 已知限制与提速路线（按实测收益重排：先修 `ikjk`，整批 FC 只值 1.00~1.13×）· **§9.4~§9.6 补的三项未做结构项**：**位置编码三种模式**（`SeqPosEnc`：可学 1D=默认逐位不变 / **可学 2D 行列** / **RoPE**（无参数、相对位置），权重文件**自描述**、模式不匹配就 abort）· **dropout**（注意力概率 + 两条残差支路，默认 0 = 不消耗随机数；反向用**同一张** mask，`dV` 必须用乘过 mask 的 P —— 漏掉时冻 mask 的有限差分给出 wq 偏大 15.6%/embed 偏大 24.6%）· **未接线死代码守卫**（`requireWired`：默认禁止 `Attention<N>`/`PositionalEncoder`/`Dropout<Fn>`，并删掉 `net.hpp` 一条与 `else` 一字不差的空分支）⇒ 断言数 33 → **72**|
 | [`docs/rl_sync.md`](docs/rl_sync.md) | 与上游 snakeAI `rl/` 的同步、chess 侧的差异、SIMD 之后梯度是否仍正确 |
 | [`docs/xiangqi_capacity.md`](docs/xiangqi_capacity.md) | "多少参数量才能覆盖象棋求解空间"（~10⁴⁰ 参数 → 物理上不可能） |
+| [`docs/agent_review_2026_11.md`](docs/agent_review_2026_11.md) | **2026-11 的 agent 层代码审查**（agent / RL 内核 / 界面装配三条线）：七条"当场的错"（冻结对手 `shared` 口径、判和局双提交、截断 Φ 双减、top-k 越界、`posOf` 下标、决策锁里读权重…）+ 三个天花板（对象模型 / 评测方法学 / 只做一半的优化）+ 每条都带 `文件:行` |
+| [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) | **上文的可执行计划与执行台账**（30 项：O1–O26 工程项 + C1–C7 思维链项；C7 = 把整套思维链接进 PPO+token-MoE）：每项六个字段（现象 / 证据 / 改法 / **默认口径** / 验收 / 状态）；含逐项编译与套件读数、**O25 的 critic 步长定位**、O19 外部锚点的用法、O17/O18 为何仍挂着 |
 | [`docs/analysis.md`](docs/analysis.md) | 文件树与模块分析 |
 | [`docs/rl_plan_optimized.md`](docs/rl_plan_optimized.md) | **三轮讨论收敛出的可执行方案**（过强对手/信心崩塌、和棋率、更新器与回放容量）：逐条"原建议 → 优化后"、数字按本机吞吐重算、明确不做清单、验收标准；**Part 6 是 P0 实施记录**（改了什么 / 怎么跑 / 实测数字 / 下一步） |
 | [`docs/tensor_optimization_plan.md`](docs/tensor_optimization_plan.md) | **`Tensor` 优化方案（2026-10，待执行）**：把四轮讨论（对齐后要不要换 `std::vector` / 自建内存池能否提速 / 重新设计该加什么删什么 / 参考 Caffe-PyTorch 有没有更好的办法）合并成 P0–P6 可执行阶段，每条带落点 `文件:行`、依据、代价、风险与**验收标准**，Part 6 是执行台账（没实测数字不算完成）。要点：**内存池上限仅 0.04%**、【实测】构造一次 `Tensor` 恰好 **3 次堆分配**（(19,1) 947~1036 ns）、move 没标 `noexcept` ⇒ `std::vector<Tensor>` 增长 **3.08×**（增长部分 16×）、`embedding` 拷 4 个 float 要 **457~489 ns**（memcpy 的 270~440×）；而**最大的机会不在 `Tensor` 类里** —— seq 骨干 forward 有 **76% 不在 GEMM 上**（注意力 39% + 逐 token 搬运 37%），正好是 Caffe 的 `im2col→GEMM` 与 PyTorch 的 `strides` 视图从架构上就不产生的部分 |
@@ -924,6 +975,17 @@ chess/
    `~6 x d_model²`（qkv 的权重梯度 + 对输入的梯度）与头数无关，所以"头数口径"这条修复
    在前向上拿到 3.07x、在反向+前向上只有 2.15x。这是下一轮最大的单点收益，见
    `docs/dev_sacmoetb_2026_09.md` §7。
+9. **critic 的"每步位移"与信号大小无关**（2026-11 定位，`docs/agent_optimization_plan_2026_11.md` O25）：
+   `Optimize::RMSProp` 是 `w -= lr·dw/(sqrt(v)+1e-9)`，逐坐标归一之后**每个参数的步长恒等于 `lr`**。
+   实测（`test_ppomcts` 的回放池一节，256 条样本价值目标全是 0.75）：`lr=0.005` 时 V 从
+   −0.105 一路冲到 **+2.23** 再振荡回 −0.70（**方向对、幅度失控**）；同一份样本把 `lr`
+   降到 0.0005 ⇒ **V = 0.683**（目标 0.75，误差 0.07）。
+   ⇒ 工程里记过的那些 critic 症状（"|Q| 趴在 0.035 的常数" / "V 无区分度、EV<0" /
+   "α·H ≈ 1.9 是整个游戏值域的两倍"）与"逐坐标步长恒定"是同一根因的两个侧面：
+   信号小到 1e-2 时，`lr=1e-3` 的固定位移照样把它淹掉。
+   出路（**都没做**）：① critic 的 lr 按信号量级缩放；② 换 Adam（一阶矩让持续同向的坐标
+   走得更快、噪声方向互相抵消）。**不要**再试"换裁剪口径" —— `optimize.h` 已实测证明对
+   RMSProp 无效。
 
 ---
 

@@ -78,7 +78,9 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
                            int tokenMoeE_,
                            int tokenMoeK_,
                            bool tokenMoeLastOnly_,
-                           float tokenMoeAuxCoef_)
+                           float tokenMoeAuxCoef_,
+                           bool hierPolicy_,
+                           bool thinkingHead_)
     : AgentBase(),
       chess(chess_),
       ppo(STATE_DIM, hiddenDim, ACTION_DIM,
@@ -93,7 +95,9 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
           tokenMoeE_,
           tokenMoeK_,
           tokenMoeLastOnly_,
-          tokenMoeAuxCoef_),
+          tokenMoeAuxCoef_,
+          hierPolicy_,
+          thinkingHead_),
       gamma(gamma_),
       learningRate(lr),
       c_puct(cpuct),
@@ -309,14 +313,32 @@ void PPOMCTSAgent::getLegalActions(int color,
                                    RL::Tensor &actionMask)
 {
     actionMask.zero();
+    getLegalActionsBare(color, steps, actionIndices);
+    for (std::size_t i = 0; i < actionIndices.size(); i++) {
+        actionMask[actionIndices[i]] = 1.0f;
+    }
+}
+
+/*
+ *  [2026-11 O21] `getLegalActions` 的**不带掩码**版本。
+ *
+ *  为什么要它: 搜索里三处"展开一个孩子"只需要"合法走法 + 动作下标" ——
+ *  那份 8100 维掩码在那条路径上**从不被读**(它服务的是 rollout 与训练侧的稀疏口径)。
+ *  而原写法是: 每次展开 `RL::Tensor mask(8100,1)` (分配) + `zero()` (清零) +
+ *  函数内再 `zero()` 一次 + 填 ~40 个 1 + 随后丢进垃圾桶。1600 模拟 ⇒
+ *  3 200 次堆分配 + ~200 MB 纯 memset, 全是没有读者的写。
+ *  本函数只做"生成合法走法 + 算动作下标", 语义与带掩码版**在 steps/indices 上逐位相同**
+ *  (掩码只是 indices 的一个副产物), 所以替换后搜索行为不变。
+ */
+void PPOMCTSAgent::getLegalActionsBare(int color,
+                                       std::vector<Step*> &steps,
+                                       std::vector<int> &actionIndices)
+{
     chess.sample(color, steps);
     actionIndices.clear();
     actionIndices.reserve(steps.size());
-
     for (Step *s : steps) {
-        int aidx = stepToActionIdx(*s, color);
-        actionIndices.push_back(aidx);
-        actionMask[aidx] = 1.0f;
+        actionIndices.push_back(stepToActionIdx(*s, color));
     }
 }
 
@@ -804,6 +826,94 @@ int PPOMCTSAgent::pickRootChildByVisits(int rootID, float temp)
  *  (当前骨干约 8 ms/模拟) 可以忽略; 小网络下它是可观的一小块, 但正确性优先 ——
  *  "搜索看不见将杀"是不可接受的。
  * ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------
+ *  evaluateLeafAtNode —— [2026-11 O22] 叶子估值的**免走法生成**版本
+ *
+ *  为什么需要它 (纯性能, 判定口径与 evaluateLeaf 完全一致):
+ *
+ *  `evaluateLeaf` 每个模拟都调一次 `chess.getResult()`, 而它的实现是
+ *      isGameOver()  →  isDraw()  →  **hasLegalMoves(colorToMove)**
+ *  最后那一步是一次**完整的走法生成 + 逐着合法性过滤** (≈40 次 make/unmake/isInCheck),
+ *  只为了回答一个问题:"轮到走的这一方还有没有棋"。而这个问题**在节点被创建时就已经
+ *  回答过了**: 展开这个叶子时 `getLegalActionsBare()` 刚刚生成了它的完整合法集, 全部
+ *  存进 `untriedActionIndices`, 之后每展开一个就从里面搬走一个变成孩子 ——
+ *  所以
+ *      `untriedActionIndices.empty() && childIDs.empty()`  ⇔  该局面**没有任何合法走法**
+ *  (前者空 = 全展开完或原本就空; 后者空 = 一个都没展开过 ⇒ 原本就空)。
+ *  中国象棋里困毙同样判负, 所以"无棋可走"一律是**轮走方输**。
+ *
+ *  第二个省下来的是 `isDraw()` 里的 `refreshHash()`: 它每次全量重算 32 子的 Zobrist。
+ *  `isDraw()` 仍然是必要的一次调用 (重复局面/60 回合要看历史), 但它是 O(1)+窗口扫描,
+ *  比一次走法生成便宜一个量级; 而且它自带"halfMoveClock < 4 直接 false"的前置判据。
+ *
+ *  三条判定的**顺序必须与 getResult 一致**, 否则会改变终局语义:
+ *     ① 将帅是否还在 (isGameOver, 两次 bool 比较)
+ *     ② 判和 (isDraw: 重复 / 60 回合无吃子)
+ *     ③ 无棋可走 (用节点信息代替走法生成)
+ *  ②在③之前: getResult 也是这个顺序, 所以"既是判和又无棋可走"的局面两边都记和棋。
+ * ------------------------------------------------------------------ */
+double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch)
+{
+    const int leafColor = chess.sideToMove;      /* 叶子的走棋方 (视角基准) */
+    /* ① 将帅被吃: 与 getResult 的第一步同口径 (isGameOver 只读两个 alive 标志) */
+    const int over = chess.isGameOver();
+    if (over != Stone::COLOR_NONE) {
+        return (over == leafColor) ? 1.0 : -1.0;
+    }
+    /* ② 规则和棋 (重复 / 60 回合无吃子) */
+    if (chess.isDraw()) {
+        return 0.0;
+    }
+    /* ③ 无棋可走 = 将杀 / 困毙 ⇒ 轮走方输 (信息来自节点, 不再生成一遍走法) */
+    if (nodeID >= 0 && (std::size_t)nodeID < nodes.size()) {
+        const AZNode &n = nodes[(std::size_t)nodeID];
+        if (n.untriedActionIndices.empty() && n.childIDs.empty()) {
+            return -1.0;
+        }
+    }
+    encodeState(leafStateScratch);
+    /*
+       ================================================================
+        [2026-11 O17] ★Z2: 融合"叶子价值"与"该节点的策略先验" —— **一次骨干前向**
+       ================================================================
+       走到这里说明这个叶子**不是终局** (上面三条判定都没命中), 所以价值必须问网络。
+       而此刻 `nodeID` 恰好就是"这一模拟刚建出来的孩子": 它的完整合法集在创建时
+       就已经在 `untriedActionIndices` 里 (一个孩子都还没展开), 而 Z1 的缓存里
+       还没有它 —— 也就是说, **它的策略先验迟早要算, 而且算的就是这个局面**。
+
+       分离骨干下这两件事必须各跑一次骨干 (策略与价值是两张网);
+       共享 trunk 下它们是**同一次前向的两个头** ⇒ 合并成一次 (`PPO::evalLeafShared`)。
+
+       三条不满足就退回原来的两次调用 (一个字节都不变):
+         ① 不是共享口径 (`hasSharedTrunk()` 假) 或开关没开;
+         ② 该节点的先验已经缓存过 (没有可省的);
+         ③ 该节点已经没有未展开着法 (合法集不完整, 算出来的先验与 Z1 的口径不同)。
+       ================================================================
+    */
+    if (fuseLeafEval && azPriorCache && ppo.hasSharedTrunk() &&
+        nodeID >= 0 && (std::size_t)nodeID < nodes.size()) {
+        AZNode &n = nodes[(std::size_t)nodeID];
+        if (!n.priorCached && !n.untriedActionIndices.empty()) {
+            std::vector<float> probs;
+            float v = 0.0f;
+            if (ppo.evalLeafShared(leafStateScratch, n.untriedActionIndices, probs, v)) {
+                /*
+                   写进 Z1 的缓存。**顺序必须用 `untriedActionIndices` 的原顺序** ——
+                   那正是 Z1 在"首次展开"时构造 legalIdx 的顺序 (此时孩子一个都没有),
+                   所以这份缓存与"不融合时首次展开算出来的那一份"逐位相同
+                   (同一局面、同一集合、同一求和顺序)。
+                */
+                n.priorActionIndices = n.untriedActionIndices;
+                n.priorValues        = probs;
+                n.priorCached        = true;
+                m_fusedLeafEvals++;
+                return (double)v;
+            }
+        }
+    }
+    return (double)ppo.value(leafStateScratch);
+}
+
 double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
 {
     const int leafResult = chess.getResult(chess.sideToMove);
@@ -1012,6 +1122,191 @@ bool PPOMCTSAgent::rootDiag(RL::Diag::RootDiag &out) const
  *    * K>1 时每格一帧有 K 票, 份额按列归一后同义; `.` 的门槛 = 基线 + 10 个百分点。
  *  只读: 一次 vector 拷贝 (T*E 个 long long = 90*4), 不起搜索、不改任何成员。
  * ------------------------------------------------------------------ */
+/* ==================================================================
+ *  [2026-11 C1] extractBestLine —— 把"最佳变化线"从树里抽出来
+ * ==================================================================
+ *  做法: 从当前根出发, 每一步挑"访问数最大的**已展开**孩子", 走到底 (上限 maxPlies)。
+ *  为什么按访问数而不是按 Q: 与 `pickRootChildByVisits` 的评测口径同源 —— 访问数是
+ *  "这条线被多少条模拟验证过", 而单次 Q 是 O(1) 个样本的估值 (critic 未训好时更不可信)。
+ *  什么时候会"断": 孩子一个都没展开 (模拟数少于分支数时必然发生) ⇒ 停在那一层,
+ *  这不是错, 面板会印出"到第 k 手为止 (该处的孩子尚未展开)"。
+ *
+ *  只读: 只走 nodes 的下标。**不动棋盘** —— 所以它可以在 selectMove 收尾、棋盘已
+ *  恢复成根局面之后调用, 也可以在自检面板里读上一次的快照。
+ * ================================================================== */
+void PPOMCTSAgent::extractBestLine(int maxPlies)
+{
+    bestLine.clear();
+    if (m_rootID < 0 || (std::size_t)m_rootID >= nodes.size()) {
+        return;
+    }
+    int cur = m_rootID;
+    for (int ply = 0; ply < maxPlies; ply++) {
+        const AZNode &node = nodes[(std::size_t)cur];
+        if (node.childIDs.empty()) {
+            break;                      /* 这一层还没展开过孩子 */
+        }
+        int bestID = -1;
+        int bestVisits = -1;
+        for (int cid : node.childIDs) {
+            if (cid < 0 || (std::size_t)cid >= nodes.size()) {
+                continue;
+            }
+            const int v = nodes[(std::size_t)cid].visitCount;
+            if (v > bestVisits) {
+                bestVisits = v;
+                bestID = cid;
+            }
+        }
+        if (bestID < 0 || bestVisits <= 0) {
+            break;                      /* 孩子都零访问: 没有可报告的线 */
+        }
+        const AZNode &child = nodes[(std::size_t)bestID];
+        PvEntry e;
+        e.step = child.step;
+        e.visits = child.visitCount;
+        e.q = child.getQ();             /* 该节点**自己**走棋方视角 */
+        e.prior = (float)child.prior;
+        bestLine.push_back(e);
+        cur = bestID;
+    }
+}
+
+/* ------------------------------------------------------------------
+ *  bestLineReport —— PV 的文本形态 (自检面板 / C6 的"思考说明"基础)
+ *
+ *  每一行都必须能指回一个下标里的量 (N / Q / P), 不许有"生成出来的解释":
+ *  这个面板的读者拿它跟 `rootDiag` 的横截面对账, 两边对不上就说明有 bug。
+ * ------------------------------------------------------------------ */
+std::string PPOMCTSAgent::bestLineReport() const
+{
+    if (bestLine.empty()) {
+        return std::string("最佳变化: (无 —— 上一次搜索没有展开出可报告的线; "
+                           "模拟数少于根的分支数时必然如此)\n");
+    }
+    std::string out;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "最佳变化 (按访问数选线, 共 %d 手):\n",
+                  (int)bestLine.size());
+    out += buf;
+    for (std::size_t i = 0; i < bestLine.size(); i++) {
+        const PvEntry &e = bestLine[i];
+        /* 第 0 手是根走棋方视角; 之后逐层换边 —— 面板把两个视角都标出来, 免得读反 */
+        const char *side = ((i % 2) == 0) ? "根方" : "对方";
+        std::snprintf(buf, sizeof(buf),
+                      "  %2d. (%d,%d)->(%d,%d)  N=%-5d Q=%+.3f (%s视角)  P=%.3f%s\n",
+                      (int)i + 1, e.step.pos.x, e.step.pos.y,
+                      e.step.nextPos.x, e.step.nextPos.y,
+                      e.visits, e.q, side,
+                      (double)e.prior,
+                      (e.step.nextId != Stone::ID_NONE) ? "  (吃子)" : "");
+        out += buf;
+    }
+    return out;
+}
+
+/* ==================================================================
+ *  [2026-11 C6] decisionNarrative —— 把"为什么走这一手"写成读数
+ * ==================================================================
+ *  这不是"让模型解释自己"(那需要一个语言模型), 而是把**已经存在的数字**
+ *  组织成一句人话: 每一行都必须能在 `rootDiag()` / `bestLine` 里找到同名量。
+ *  纪律 (与自检面板其余部分一致): **不许有生成出来的解释** —— 一旦某句话指不回
+ *  一个读数, 这句话就会在下次改动后悄悄变成错的。
+ *
+ *  它回答的问题 (也是读曲线的人最常问的三个):
+ *    ① 这一手是"算出来的"还是"网络本来就想走"的?   → N 占比 + KL(访问‖先验)
+ *    ② 搜索有没有真的深挖, 还是只把根铺开了一层?     → 展开覆盖率 + 访问熵 + 首选份额
+ *    ③ 它敢不敢吃子 (本工程记录过的老毛病) ?         → 吃子份额 + Q(吃子) vs Q(退让)
+ * ================================================================== */
+std::string PPOMCTSAgent::decisionNarrative() const
+{
+    std::string out;
+    char buf[512];
+
+    if (bestLine.empty()) {
+        return std::string("决策说明: (无 —— 上一次搜索没有留下可读的根统计)\n");
+    }
+    RL::Diag::RootDiag rd;
+    const bool haveDiag = rootDiag(rd);
+
+    /* ---- ① 这一手: 访问/价值/先验 ---- */
+    const PvEntry &e0 = bestLine[0];
+    const double shareOfRoot = (haveDiag && rd.totalVisits > 0)
+                                   ? (double)e0.visits / (double)rd.totalVisits
+                                   : 0.0;
+    std::snprintf(buf, sizeof(buf),
+                  "决策说明 (数字均来自 rootDiag / bestLine, 不含任何生成式解释):\n"
+                  "  * 走这一手 (%d,%d)->(%d,%d): 访问 N=%d (占根总计 %.1f%%), "
+                  "Q=%+.3f (根方视角), 先验 P=%.3f%s\n",
+                  e0.step.pos.x, e0.step.pos.y, e0.step.nextPos.x, e0.step.nextPos.y,
+                  e0.visits, shareOfRoot * 100.0,
+                  /* bestLine 里第 0 项的 q 是**该节点自己**(=根走棋方)视角 */
+                  e0.q, (double)e0.prior,
+                  (e0.step.nextId != Stone::ID_NONE) ? "  [吃子]" : "");
+    out += buf;
+
+    /* ---- 对手最强应手 (PV 第 2 项; 没有就明说"还没搜到那么深") ---- */
+    if (bestLine.size() >= 2) {
+        const PvEntry &e1 = bestLine[1];
+        std::snprintf(buf, sizeof(buf),
+                      "  * 对手最强应手: (%d,%d)->(%d,%d)  该子节点被访问 %d 次, "
+                      "Q=%+.3f (对方视角)\n",
+                      e1.step.pos.x, e1.step.pos.y, e1.step.nextPos.x, e1.step.nextPos.y,
+                      e1.visits, e1.q);
+        out += buf;
+    } else {
+        out += "  * 对手最强应手: 尚不可知 —— 选中的那个孩子在**下一层还没展开**"
+               " (模拟数不足以把线往下推一层)\n";
+    }
+
+    if (!haveDiag) {
+        out += "  * 搜索形状/KL/吃子口径: 无 (根的统计还没建立)\n";
+        return out;
+    }
+
+    /* ---- ② 搜索形状: 是深挖还是只铺开一层 ---- */
+    std::snprintf(buf, sizeof(buf),
+                  "  * 搜索形状: 展开覆盖 %d/%d 个合法着法 (%.1f%%), 访问熵 %.3f nats, "
+                  "首选份额 %.2f\n"
+                  "    判读: 覆盖率低 + 首选份额高 = 只铺开一层并早早锁定; "
+                  "覆盖率接近 1 且熵高 = 铺得很平、没深挖 (见 BG_TRAIN_SIMS 的说明)\n",
+                  rd.children, rd.legalCount, rd.expandCoverage * 100.0,
+                  rd.visitEntropy, rd.topShare);
+    out += buf;
+
+    /* ---- ③ 搜索纠正网络的程度 ---- */
+    std::snprintf(buf, sizeof(buf),
+                  "  * 搜索对网络先验的纠正: KL(访问‖先验) = %.3f nats "
+                  "(先验熵 %.3f) —— 接近 0 表示搜索几乎原样照抄网络\n",
+                  rd.priorKl, rd.priorEntropy);
+    out += buf;
+
+    /* ---- ④ 吃子口径 (工程里记录过的"胆小不吃子") ---- */
+    std::snprintf(buf, sizeof(buf),
+                  "  * 吃子口径: 已展开吃子 %d 个, 拿到 %.1f%% 的访问; "
+                  "Q(吃子)最好 %+.3f vs Q(退让)最好 %+.3f; 访问最多的那一手%s吃子\n",
+                  rd.captureCount, rd.captureVisitShare * 100.0,
+                  rd.qCaptureMax, rd.qQuietMax,
+                  rd.bestIsCapture ? "是" : "**不是**");
+    out += buf;
+
+    /* ---- ⑤ [2026-11 C7] 思维链档位: "它开着"必须是可见的 ---- */
+    /*
+       这三项 (复核 / 候选带 / PV) 都会改变决策, 所以"开着还是关着"必须印出来 ——
+       否则"这一手为什么和上一手不一样"就无从归因。计数来自 verifyRuns/verifySwaps,
+       带宽来自 lastCandidateBand() (搜完 m_band 就清空, 快照是唯一还读得到的地方)。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "  * 思维链档位: 复核=%s (跑 %lld 次 / 改判 %lld 次, margin=%g); "
+                  "候选带宽=%d (最近一次带内 %d 个); PV=%d 手\n",
+                  verifyPass ? "开" : "关",
+                  verifyRuns, verifySwaps, (double)verifyMargin,
+                  candidateBand, (int)lastCandidateBand().size(),
+                  (int)bestLine.size());
+    out += buf;
+    return out;
+}
+
 void PPOMCTSAgent::cellHeatmapReport(std::string &out) const
 {
     const int rows = 10;
@@ -1082,6 +1377,54 @@ std::string PPOMCTSAgent::selfCheckReport() const
     char buf[512];
     std::string out;
 
+    /*
+       ================= [2026-11 C1] 最佳变化线 (PV) =================
+       为什么放在**最前面**: 这一节是这台 agent 唯一一处"它想了什么"的直接读数,
+       而下面所有读数 (骨干/覆盖率/路由) 都是横截面。先给人一条线, 再给一堆表。
+
+       口径 (三条, 面板上要能自己检查):
+         * 第 0 手就是上一次 `selectMove` 真正走出的那一手 (按访问数选线);
+         * `N` 是那一手自己被模拟的次数, `Q` 是**该步走棋方**视角;
+         * 线在第 k 手断掉 = 那一层的孩子还没被展开 (模拟数少于分支数时必然发生),
+           不是"搜索失败"。
+       ⚠ 它记的是"**做出这一手时**所依据的搜索": 之后若 `learnFromSearch` 触发了
+       一次更新, 网络权重已变, 而这条线仍是旧权重下的结论 —— 这是正确口径, 别去
+       "顺手刷新"它。
+    */
+    out += bestLineReport();
+    out += "\n";
+    /*
+       [2026-11 C6] "为什么走这一手" —— 与上面的 PV 同一份快照, 只是把读数组装成句子。
+       放在最前面的理由与 PV 相同: 下面所有读数都是**横截面**(骨干/覆盖率/路由), 而这两节
+       是这台 agent 唯一"它在想什么"的直接证据。每句都必须能指回一个数字 —— 一旦某句
+       指不回去, 那句话就会在下次改动后悄悄变成错的 (本工程把这种文字叫"假状态文字")。
+    */
+    out += decisionNarrative();
+    out += "\n";
+
+    /*
+       [2026-11 O5] 回合提交读数: `commitEpisode` 调用次数 / 自对弈局数。
+       自对弈里**每局恰好提交一次** ⇒ 比值应当 ≈ 1.00; 明显 >1 就是又有一局被提交了两次
+       (判和局双提交那笔事故的三条后果 —— 样本重复入池、Φ 叠两层、胜率分母虚高 ——
+        一条都不会报错, 只有这个比值能看出来)。
+       分母为 0 时只印分子 (还没跑过自对弈)。
+    */
+    {
+        const long long commits = commitCalls();
+        const int eps = getTotalEpisodes();
+        if (eps > 0) {
+            std::snprintf(buf, sizeof(buf),
+                          "回合提交: commitEpisode %lld 次 / 自对弈 %d 局 = %.2f 次/局 "
+                          "(应当 ≈ 1.00; >1 说明有局被提交两次)\n",
+                          commits, eps, (double)commits / (double)eps);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "回合提交: commitEpisode %lld 次 / 自对弈 0 局 (还没跑过自对弈)\n",
+                          commits);
+        }
+        out += buf;
+    }
+
     /* ================= 1. 表示层 (本 agent 是完备 MDP 的那一个) ============ */
     /*
        ---- 先报骨干 (2026-09) ----
@@ -1099,6 +1442,21 @@ std::string PPOMCTSAgent::selfCheckReport() const
         std::snprintf(buf, sizeof(buf),
                       "骨干: %s | token 级专家 E=%d top-%d (每格各自路由) | 隐层 %d\n",
                       backboneName(backbone), tokenMoeE, tokenMoeK, expertHidden);
+    } else if (backbone == Backbone::SeqTokenMoeShared) {
+        /*
+           [2026-11 O17] 共享 trunk 那一支: 骨干与上面**同一套**, 差别是头怎么接。
+           这一行必须把"共享"与两个结构性数字一起印出来 (参数量 / 骨干前向次数) ——
+           否则"它到底省了什么"在面板上一个读数也看不到。
+        */
+        std::snprintf(buf, sizeof(buf),
+                      "骨干: %s | token 级专家 E=%d top-%d (每格各自路由) | 隐层 %d | "
+                      "**共享 trunk**: 参数 %lld (分离口径 %lld, 约 1/%.2f)\n",
+                      backboneName(backbone), tokenMoeE, tokenMoeK, expertHidden,
+                      (long long)ppo.paramCount(),
+                      (long long)(ppo.sharedTrunk() ? ppo.sharedTrunk()->separateParamCount() : 0),
+                      (ppo.sharedTrunk() && ppo.paramCount() > 0)
+                          ? (double)ppo.sharedTrunk()->separateParamCount() / (double)ppo.paramCount()
+                          : 0.0);
     } else if (backbone == Backbone::SeqPlain) {
         /* [2026-10 第五轮 · 下一步实验] 单 trunk + 共享 FFN: **没有**专家/门控,
            `moeExpertCount()` 恒为 0 —— 打成"专家 0 个"会被读成故障, 所以单列一行。 */
@@ -1635,6 +1993,29 @@ std::string PPOMCTSAgent::selfCheckReport() const
     }
 
     /*
+       ---- ★Z2 (2026-11 O17): 叶子估值与前向融合 (只有共享 trunk 才有意义) ----
+       这一节是"每模拟骨干前向 2 -> 1"的**唯一**读数来源: 它必须与 Z1 的命中率
+       一起看 —— Z1 省的是"同一个节点的重复前向", Z2 省的是"叶子价值与叶子的策略
+       本来可以合并成一次"。两者叠加后稳态下是 **1 次骨干前向/模拟**。
+    */
+    if (ppo.hasSharedTrunk()) {
+        const long long tf = ppo.sharedTrunk() ? ppo.sharedTrunk()->trunkForwards : 0;
+        const long long tb = ppo.sharedTrunk() ? ppo.sharedTrunk()->trunkBackwards : 0;
+        std::snprintf(buf, sizeof(buf),
+                      "共享 trunk (O17/★Z2): %s | 骨干前向 %lld 次 / 反向 %lld 次 | "
+                      "融合估值 %lld 次\n",
+                      fuseLeafEval ? "开" : "关", tf, tb, m_fusedLeafEvals);
+        out += buf;
+        if (!fuseLeafEval) {
+            out += "  判读: 融合关 -> 叶子价值与叶子的策略各跑一次骨干 (2 次/模拟, "
+                   "这是 A/B 的对照臂)\n";
+        } else {
+            out += "  判读: 融合开 -> 叶子的价值与策略**共用同一次骨干前向**; "
+                   "配合 Z1 的缓存, 稳态应 ≈ 1 次/模拟\n";
+        }
+    }
+
+    /*
        ---- R-5: critic 目标的夹断读数 (2026-10 第五轮) ----
        为什么必须印出来: 势能塑形把单步上界从 0.35 抬到 ~2.34, 而 `clampValue` 默认 2.0
        ⇒ 目标完全可能被夹成常数 (被夹的样本 = 该样本的价值目标不再是真实回报)。
@@ -1923,11 +2304,30 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                                  float finalOutcome,
                                  const std::vector<std::vector<int>> *legalPerStep,
                                  float searchValueRoot,
-                                 bool searchValueValid)
+                                 bool searchValueValid,
+                                 bool outcomeAlreadyShaped)
 {
     if (trajectory.empty()) {
         return;
     }
+    m_commitCalls++;      /* [2026-11 O5] 读数: 与 totalEpisodes 的比值应当 ≈ 1.00 */
+    /*
+       ================================================================
+        ⚠ [2026-11 O5] **本函数只能对同一条 `trajectory` 调用一次**
+       ================================================================
+       理由 (两条, 都会静默发生):
+         1. 下面的 `applyPotentialShaping(trajectory)` 是**原地累加** —— 调两次就是
+            2×Φ 的 reward, 而 PBRS 的"不改变最优策略"只在**一次**平移下成立;
+         2. 每次调用都会把整条轨迹的每条样本再 `addReplay` 一遍 ⇒ 回放池里一半是重复样本。
+       事故形态 (已修): `trainSelfPlay` / `warmupFromCurrent` 的局内终止分支
+       (将杀 / 困毙 / **判和**走同一条路) 自己提交一次后 `break`, 而循环结束后的
+       收尾块又用 `getResult()` 重判一次、且条件里带着 `RESULT_DRAW` —— 判和局于是
+       被提交两次。按本工程的实测口径判和是训练局的大头 (rl/ppo.h 记 87%),
+       所以那条错误覆盖了绝大多数局, 而它三条后果 (重复样本 / 2×Φ / 胜率分母虚高)
+       一个都不会报错。
+       收尾块的条件已改为只看 `RESULT_ONGOING`; 谁以后要加新的提交点, 请回头读这一段。
+       ================================================================
+    */
 
     /*
        ---- 势能塑形: r'_i = r_i + Φ(s_i) + γ·Φ(s_{i+1}) ----
@@ -1946,7 +2346,24 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        -V'(s_end+1) = -V(s_end+1) - Φ(s_end+1) = finalOutcome - Φ(s_end+1),
        而 Φ(s_end+1) 正是最后一步记下的 trajectory.back().potential。
     */
-    const float shiftedOutcome = finalOutcome - finalPhiScaled(trajectory);
+    /*
+       [2026-11 O6] `finalOutcome` 的**口径**现在显式了 (参数 `outcomeAlreadyShaped`)。
+
+       这个洞是这样来的: 本函数假设传进来的 `finalOutcome` 是**未塑形**的
+       `-V(s_end+1)`, 于是统一减掉边界项 Φ(s_end+1)。但截断局的自举
+       `bootstrapOutcome()` 返回的是 `-(float)ppo.value(...)` —— critic 学的目标
+       本来就是塑形后的 V′ = V + αΦ, 所以它已经是**塑形口径**了。于是 Φ 被减了**两次**,
+       目标多出 `-γ·α·Φ(s_end+1)`（|·| ≤ 0.99), 并经 `r_i - γ r_{i+1}` 以 `(-γ)^k`
+       交替铺到整条轨迹上 —— 交替符号这件事让它看起来像"价值头没学会", 而不像
+       "公式错了"。
+
+       同一个文件里的另一条自举路径 (`exploreAndTrain` / `endOnline`) 一直是对的:
+       那边明确写着"**不需要再做势能平移**"并直接调 `learnSelfPlay`。
+       于是三条路径、两套口径, 肉眼看不出 —— 现在由调用方说清楚自己是哪一种。
+    */
+    const float shiftedOutcome = outcomeAlreadyShaped
+                                     ? finalOutcome
+                                     : (finalOutcome - finalPhiScaled(trajectory));
     /*
        ---- [2026-10 第六轮] 价值目标混合 (默认关: β = 0 ⇒ 与改动前逐位相同) ----
        终局结果是所有学习信号里最依赖"跟谁下"的那一个: 打弱对手多半是"赢",
@@ -2116,6 +2533,17 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
 void PPOMCTSAgent::resetSearchTree()
 {
     nodes.clear();
+    /*
+       [2026-11 O26] 预留一小段容量: 树在自对弈里会一路长到 treeNodeCap, 而 `nodes`
+       从不 reserve ⇒ 增长时要把**每个节点里 3 个 vector** 连同先验缓存整体搬迁多次。
+       这里刻意只预留 4096 个 (不是 treeNodeCap=50000): 预留 50k 会一次性占掉 ~10 MB,
+       而绝大多数决策只用到几百个节点 —— 4096 覆盖"常见局"的绝大多数增长, 再往后
+       的扩容代价被均摊到很长的生命周期里。
+       `reserve` 只增不减, 所以它是**跨决策复用**的 (不会每次 reset 都花一次分配)。
+    */
+    if (nodes.capacity() < 4096) {
+        nodes.reserve(4096);
+    }
     m_tt.clear();
     m_rootID = -1;
     m_reuseHits = 0;
@@ -2215,9 +2643,23 @@ int PPOMCTSAgent::acquireRoot(int color, bool withRootNoise)
         }
     }
 
-    if (reused < 0 && nodes.size() >= treeNodeCap) {
-        /* 内存兜底: 整棵重来 (置换表与计数器一并清掉) */
+    /*
+       [2026-11 O7] **内存兜底必须在"复用成功"时也生效**。
+
+       原来是 `if (reused < 0 && nodes.size() >= treeNodeCap)` —— 而纯自对弈里
+       "落子到达的局面 = 上一棵树的孩子", 复用几乎 100% 命中 ⇒ 这个 if **永远不执行**,
+       可每 ply 仍然新增 `simulations` 个节点。60 ply × 1600 模拟 → 10⁵ 量级节点,
+       每个节点还带 ~40 条 `untriedSteps` 副本 (≈1.9 KB) ⇒ 数百 MB, 而且 `nodes`
+       从不 reserve (增长时每个节点的 3~5 个 vector 全要搬迁)。
+       也就是说: cap 恰恰在**最需要它的那条路径上**失效了。
+
+       现在无条件检查; 清树之后 `reused` 的下标作废, 必须显式置 -1 让下面走"新建根"
+       (否则会用旧下标去索引已经清空的 nodes —— 那是越界)。
+       `key` 仍在作用域内, 所以新根照样会登记进 m_tt。
+    */
+    if (nodes.size() >= treeNodeCap) {
         resetSearchTree();
+        reused = -1;
     }
 
     if (reused >= 0) {
@@ -2256,7 +2698,7 @@ int PPOMCTSAgent::acquireRoot(int color, bool withRootNoise)
     }
     Steps::instance().put(rootSteps);
 
-    nodes.push_back(rootNode);
+    nodes.push_back(std::move(rootNode));   /* [2026-11 O26] 同 runOneSimulation 的说明 */
     const int id = (int)nodes.size() - 1;
     m_nodesCreated++;
     if (treeReuse && ttMaxDepth >= 0) {
@@ -2522,6 +2964,318 @@ bool PPOMCTSAgent::lastDecisionSample(float &reward, bool &done) const
  *  3. Return the move at the root with highest visit count
  *     (or sample from visit distribution if temp > 0)
  * ------------------------------------------------------------------ */
+/* ==================================================================
+ *  [2026-11 O12] runOneSimulation —— 一次 MCTS 模拟的**唯一实现**
+ * ==================================================================
+ *  原来 selectMove / trainSelfPlay / warmupFromCurrent 各自抄了一份 100~160 行的
+ *  同构循环体 (选择 / 展开 / 叶子估值 / 备份 / 回退), 三份的注释已经开始各自漂移
+ *  (只有 selectMove 那一份写全了 "先验为什么必须来自父节点" 这类理由)。
+ *  合并之后:
+ *    * 改一次搜索 = 改一处 (本工程历史上"同一处口径在三份里漂开"发生过多次);
+ *    * 缓冲统一在 SimScratch 里 (两个 STATE_DIM 张量 + 三个 vector), 循环只剩一行;
+ *    * 返回**叶子节点下标** —— C2 的"定招后复核"要在"一次模拟"这个粒度上做,
+ *      有了这个入口才可能在同一原语上加深, 而不必再抄第四份循环。
+ *  语义与合并前**逐位相同**: 函数体是从 selectMove 那一份逐行搬过来的
+ *  (只把局部变量换成 `sc.*`), 一个判断都没改。
+ * ================================================================== */
+int PPOMCTSAgent::runOneSimulation(int rootID, SimScratch &sc)
+{
+    sc.path.clear();
+    sc.path.push_back(rootID);
+    int nodeID = rootID;
+
+    /* ====== Phase 1: SELECTION ======
+     *
+     * Traverse the tree using PUCT until we reach a node
+     * that still has untried actions or is a leaf.
+     *
+     * We need to execute moves on the actual board to
+     * keep it in sync with tree traversal.
+     */
+
+    /* We need to replay moves from root to current node */
+    /* Build a sequence of steps from root to current node */
+    sc.stepsToExecute.clear();     /* [O21] 复用 (见循环外的说明) */
+
+    while (nodes[nodeID].untriedActionIndices.empty()
+           && !nodes[nodeID].childIDs.empty()) {
+
+        int parentVisits = nodes[nodeID].visitCount;
+        int bestChild = -1;
+        double bestPUCT = -std::numeric_limits<double>::max();
+
+        /*
+           [2026-11 C3] **只在根上**启用候选带宽: 带外的根孩子不参与 PUCT 选择。
+           为什么只限根: 带宽回答的是"这一手在几个方案里比", 深层节点上再收窄
+           等于人为截断变化 —— 那是另一件事 (且没法用当前读数验收)。
+           什么时候是空的: candidateBand=0 (默认) ⇒ m_band 恒空 ⇒ 这一行一个字节都不执行,
+           与改动前**逐位相同**。复核 (C2) 以候选孩子为临时根跑时, `nodeID == rootID`
+           仍然成立但 m_band 已被外层清空 (见 selectMove 的收尾), 所以不会被误用。
+        */
+        const bool useBand = (nodeID == rootID) && !m_band.empty();
+
+        for (int childID : nodes[nodeID].childIDs) {
+            if (useBand && !inCandidateBand(childID)) { continue; }
+            double puct = getPUCT(childID, parentVisits);
+            if (puct > bestPUCT) {
+                bestPUCT = puct;
+                bestChild = childID;
+            }
+        }
+
+        if (bestChild < 0) break;
+
+        /* Record the step to execute later */
+        sc.stepsToExecute.push_back(nodes[bestChild].step);
+
+        nodeID = bestChild;
+        sc.path.push_back(nodeID);
+    }
+
+    /* Execute all steps along the path */
+    double dummyReward = 0.0;
+    for (const Step &s : sc.stepsToExecute) {
+        chess.moveForward(&s, dummyReward);
+    }
+
+    /* ====== Phase 2: EXPANSION ====== */
+    if (!nodes[nodeID].untriedActionIndices.empty()) {
+        /*
+           Phase 4.1 + R1: 先求**父节点**的策略 (稀疏: 只算合法列), 再按先验挑
+           未展开着法。
+
+           边 (parent -> child) 的先验是 P(s_parent, a) = pi_theta(s_parent)[a],
+           必须用父节点的网络输出, 而且必须与动作下标处在同一个规范视角。原来的
+           代码拿的是子节点的策略 (`childPolicy[chosenAction]`): 那既用错了网络
+           (子节点的策略描述的是下一手走棋方的选择), 也用错了视角 —— 换成规范视角
+           后两个帧会直接错开, 先验会变成完全无关的数。此刻棋子还没落, 棋盘正是
+           父节点局面。
+
+           挑法也从 `std::rand() % size` (随机) 改成**按先验最大**: 随机挑等于让
+           先验完全不参与"展开哪个孩子", 而中局约 40 个合法着法、一次决策只有 80
+           次模拟, 于是前 ~40 次模拟全花在随机铺开 40 个孩子上。
+
+           R1 (2026-09): `ppo.action(sc.parentState)` (全量 8100 列, 2.07 MB 权重流量)
+           换成 `ppo.actionMasked` (只算合法列, ~10 KB) —— 两者在合法集上的相对
+           大小完全一致, 所以展开顺序不变 (见 pickUntriedByPrior 的说明)。
+        */
+        encodeState(sc.parentState);
+        const int moveIdx = pickUntriedByPrior(nodeID, sc.parentState,
+                                               sc.legalIdx, sc.probs,
+                                               sc.prior);
+        int chosenAction = nodes[nodeID].untriedActionIndices[moveIdx];
+        Step chosenStep = nodes[nodeID].untriedSteps[moveIdx];
+        float prior = sc.prior;
+        if (prior < 1e-9f) prior = 1e-9f; /* avoid zero prior */
+
+        /* Remove from untried list */
+        nodes[nodeID].untriedActionIndices.erase(
+            nodes[nodeID].untriedActionIndices.begin() + moveIdx);
+        nodes[nodeID].untriedSteps.erase(
+            nodes[nodeID].untriedSteps.begin() + moveIdx);
+
+        /* Execute the move */
+        chess.moveForward(&chosenStep, dummyReward);
+
+        /* Create child node */
+        int nextColor = (nodes[nodeID].currentColor == Stone::COLOR_RED)
+                            ? Stone::COLOR_BLACK
+                            : Stone::COLOR_RED;
+
+        AZNode newNode(nodeID, chosenAction, chosenStep, prior, nextColor);
+
+        /*
+           B-5: 记下这个子局面 (棋子位置 + 走棋方) 的置换表键并登记进去 ——
+           下一步真的落子走到这里时, 整棵子树连同访问计数/Q 会被直接复用
+           (自对弈里必然命中: 那边两边都是同一个 agent)。键必须现在算: 棋盘刚走完
+           chosenStep, 正停在这个子局面上。
+        */
+        newNode.hash = chess.computeHash();
+        newNode.depth = nodes[nodeID].depth + 1;
+        if (treeReuse && newNode.depth <= ttMaxDepth) {
+            m_tt[newNode.hash] = (int)nodes.size();   /* push_back 之后就是它的下标 */
+        }
+        m_nodesCreated++;
+
+        /* Pre-compute legal moves for the child */
+        std::vector<Step*> childSteps;
+        std::vector<int> childActionIndices;
+        /* [O21] 展开路径不需要 8100 维掩码 (那里没有读者), 见 getLegalActionsBare */
+        getLegalActionsBare(nextColor, childSteps, childActionIndices);
+
+        for (std::size_t i = 0; i < childActionIndices.size(); i++) {
+            newNode.untriedActionIndices.push_back(childActionIndices[i]);
+            newNode.untriedSteps.push_back(*childSteps[i]);
+        }
+        Steps::instance().put(childSteps);
+
+        /*
+           [2026-11 O26] `std::move` 而不是逐字拷贝: AZNode 里有 **3 个 vector**
+           (untriedActionIndices / untriedSteps / childIDs) 加两枚先验缓存数组。
+           按值 push_back 会把它们逐个深拷贝一遍 —— 每个模拟一次, 1600 模拟就是 1600 组
+           分配; 而 `newNode` 在下面一行之后就再也不用了 (后面只用它的下标)。
+           移动是**零语义变化**的 (只把指针搬过去)。
+        */
+        nodes.push_back(std::move(newNode));
+        int newNodeID = (int)nodes.size() - 1;
+        nodes[nodeID].childIDs.push_back(newNodeID);
+
+        nodeID = newNodeID;
+        sc.path.push_back(nodeID);
+    }
+
+    /* ====== Phase 3: EVALUATION ======
+     *
+     * Instead of random rollouts, use the PPO critic value
+     * estimate V(s) as the leaf evaluation.
+     *
+     * 这里只要**价值**: 叶子自己的策略先验会在它被展开的那次模拟里用到 (那时它
+     * 扮演的是"父节点"), 所以不必现在再算一遍。原来的代码每个模拟把同一个局面
+     * 算了两遍 (子节点策略 + 叶子估值), 其中策略那一次还是被用错帧的。
+     */
+    /*
+       叶子估值统一走 evaluateLeaf(): **终局叶子给真实 ±1** (而不是交给 critic 猜),
+       非终局才用 ppo.value。这一步是诊断仪表盘抓出来的 —— 不做它, 搜索看不见
+       一步杀 (bench_diag 实测命中率 0/20)。详见 evaluateLeaf 的注释。
+    */
+    double reward = evaluateLeafAtNode(nodeID, sc.leafState);   /* [O22] 用节点信息判终局, 免一次走法生成 */
+
+    /* ====== Phase 4: BACKPROPAGATION ====== */
+    for (int i = (int)sc.path.size() - 1; i >= 0; i--) {
+        nodes[sc.path[i]].visitCount++;
+        nodes[sc.path[i]].totalValue += reward;
+        reward = -reward;       /* flip perspective */
+    }
+
+    /* Undo all moves played during this iteration */
+    /* We need to undo in reverse order */
+    for (int i = (int)sc.path.size() - 1; i > 0; i--) {
+        const Step &s = nodes[sc.path[i]].step;
+        chess.moveBack(&s, dummyReward);
+    }
+    return nodeID;
+}
+
+/* ==================================================================
+ *  [2026-11 C2] verifyDecision —— 定招后的"复核"
+ * ==================================================================
+ *  返回**复核之后的定招** (通常就是传进来的 chosenID)。
+ *
+ *  口径 (三条, 都是为了让这条路径可归因):
+ *   1. 候选只取两个: 定招 + 根上 Q 最高的另一个已访问孩子。取更多会摊薄预算,
+ *      而复核要回答的是"这一手是不是明显比别的差", 不是重排整棵树;
+ *   2. **加深用的是同一个原语** (runOneSimulation): 把候选孩子当临时根再跑几轮,
+ *      于是展开顺序/先验/叶子估值/备份口径与主搜索**完全一致** —— 复核不是另一套搜索;
+ *   3. 换手需要**超出 margin 的优势** (Q 是 O(N) 个样本的估计, 平手时不换):
+ *      否则复核会变成"用更多噪声替换原决定", 那是负收益。
+ *
+ *  只读补充: 复核会真的加深候选子树 (访问数/Q 会变) —— 那正是它的作用:
+ *  把预算花在"已经选中或几乎选中"的那条线上。计数 (verifyRuns/verifySwaps)
+ *  在调用方维护。
+ * ================================================================== */
+int PPOMCTSAgent::verifyDecision(int rootID, int chosenID, int simulations)
+
+{
+    const AZNode &root = nodes[(std::size_t)rootID];
+    if (root.childIDs.size() < 2) {
+        return chosenID;                     /* 只有一个孩子: 没有可复核的对手 */
+    }
+    /* ---- 1) 候选: 定招 + Q 最高的另一个 ---- */
+    int bestOther = -1;
+    double bestOtherQ = -std::numeric_limits<double>::max();
+    for (int cid : root.childIDs) {
+        if (cid < 0 || (std::size_t)cid >= nodes.size()) { continue; }
+        if (cid == chosenID) { continue; }
+        if (nodes[(std::size_t)cid].visitCount <= 0) { continue; }   /* 没访问过就没有 Q 可比 */
+        const double qRoot = -nodes[(std::size_t)cid].getQ();        /* 换到根走棋方视角 */
+        if (qRoot > bestOtherQ) { bestOtherQ = qRoot; bestOther = cid; }
+    }
+    if (bestOther < 0) {
+        return chosenID;
+    }
+    /* ---- 2) 预算: 默认 simulations/8, 夹在 [8, 256] ---- */
+    int sims = verifySims;
+    if (sims <= 0) {
+        sims = simulations / 8;
+        if (sims < 8) { sims = 8; }
+        if (sims > 256) { sims = 256; }
+    }
+    /* ---- 3) 对两个候选各自加深, 再按 Q 比较 ---- */
+    int cand[2] = { chosenID, bestOther };
+    double qAfter[2] = { 0.0, 0.0 };
+    const int savedRoot = m_rootID;
+    SimScratch sc;    /* 两个候选复用一个缓冲 (与 O21 同一条纪律: 决策路径零分配) */
+    for (int k = 0; k < 2; k++) {
+        const int cid = cand[k];
+        double dummy = 0.0;
+        /* 棋盘要真的停在这个候选的局面上, 否则"以它为根"的模拟是错的 */
+        chess.moveForward(&nodes[(std::size_t)cid].step, dummy);
+        m_rootID = cid;
+        for (int s = 0; s < sims; s++) {
+            runOneSimulation(cid, sc);
+        }
+        chess.moveBack(&nodes[(std::size_t)cid].step, dummy);
+        qAfter[k] = -nodes[(std::size_t)cid].getQ();
+    }
+    m_rootID = savedRoot;
+    /* ---- 4) 只有明显更好才换 (margin 是"平手不换"的那条线) ---- */
+    if (!std::isfinite(qAfter[0]) || !std::isfinite(qAfter[1])) {
+        return chosenID;
+    }
+    if (qAfter[1] > qAfter[0] + (double)verifyMargin) {
+        return bestOther;
+    }
+    return chosenID;
+}
+
+
+/* ==================================================================
+ *  [2026-11 C3] 候选带宽: 构建与查询
+ * ==================================================================
+ *  `buildCandidateBand` 取根上"访问数前 k"的孩子作为候选带 (平手时按先验降序,
+ *  再平手按节点下标升序 —— **必须有确定的次序**, 否则"同一 seed 选出同一手"
+ *  这条断言在带宽开着时会随机飘)。
+ *  `inCandidateBand` 是带内查询: 带最多 32 项, 线性扫描比任何哈希都便宜。
+ *
+ *  ⚠ 带宽只服务**当前这一次搜索**: 调用方 (selectMove) 必须在搜完立刻 `m_band.clear()`
+ *   —— 否则 C2 的复核 (以候选孩子为临时根) 会误用它。
+ * ================================================================== */
+void PPOMCTSAgent::buildCandidateBand(int rootID, int k)
+{
+    m_band.clear();
+    if (rootID < 0 || (std::size_t)rootID >= nodes.size() || k <= 0) {
+        return;
+    }
+    const AZNode &root = nodes[(std::size_t)rootID];
+    if ((int)root.childIDs.size() <= k) {
+        m_band = root.childIDs;          /* 全部进带 (没有可筛的) */
+        m_lastBand = m_band;
+        return;
+    }
+    /* (visits, prior, id) 三元组排序: 先访问数降序, 再先验降序, 最后下标升序 */
+    std::vector<int> ids = root.childIDs;
+    std::stable_sort(ids.begin(), ids.end(), [this](int a, int b) {
+        const int va = nodes[(std::size_t)a].visitCount;
+        const int vb = nodes[(std::size_t)b].visitCount;
+        if (va != vb) { return va > vb; }
+        const double pa = nodes[(std::size_t)a].prior;
+        const double pb = nodes[(std::size_t)b].prior;
+        if (pa != pb) { return pa > pb; }
+        return a < b;
+    });
+    m_band.assign(ids.begin(), ids.begin() + k);
+    m_lastBand = m_band;      /* 只读快照 (见头文件 lastCandidateBand 的说明) */
+}
+
+bool PPOMCTSAgent::inCandidateBand(int id) const
+{
+    for (std::size_t i = 0; i < m_band.size(); i++) {
+        if (m_band[i] == id) { return true; }
+    }
+    return false;
+}
+
+
 Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
 {
     /*
@@ -2555,173 +3309,92 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
     const int savedSideToMove = chess.sideToMove;
     chess.sideToMove = color;
 
-    /* 每模拟复用同一对缓存, 避免在循环里反复分配 (STATE_DIM 已经上千维) */
-    RL::Tensor parentState(STATE_DIM, 1);
-    RL::Tensor leafState(STATE_DIM, 1);
-    /* R1: 稀疏先验的三个复用缓冲 (合法动作集 / 概率 / 选中动作的先验) */
-    std::vector<int> legalIdxScratch;
-    std::vector<float> probsScratch;
-    float priorScratch = 0.0f;
 
-    /* ---- Main MCTS loop ---- */
-    for (int sim = 0; sim < simulations; sim++) {
-        std::vector<int> path;
-        path.push_back(rootID);
-        int nodeID = rootID;
+    /*
+       [2026-11 O12] 三段搜索循环的模拟体已合并到 runOneSimulation();
+       缓冲 (父/叶张量 + 三个 vector + path/stepsToExecute) 统一在 SimScratch 里。
 
-        /* ====== Phase 1: SELECTION ======
-         *
-         * Traverse the tree using PUCT until we reach a node
-         * that still has untried actions or is a leaf.
-         *
-         * We need to execute moves on the actual board to
-         * keep it in sync with tree traversal.
-         */
+       [2026-11 C3] **候选带宽** (两阶段: 先想 k 个方案, 再在 k 个里论证):
+         ① 先在**不设带宽**的情况下跑 `warm` 次模拟 (默认 max(2k, simulations/8)),
+            让根上铺开、拿到统计;
+         ② 按访问数取前 k 个孩子作为**候选带**, 之后所有模拟的根层选择只在带内进行;
+         ③ 搜完立刻清空带 (m_band), 免得被 C2 的复核或下一次决策复用。
+       为什么这能提高"有效深度": 1600 次模拟摊到 40+ 个孩子 ≈ 每个 40 次, 摊薄得厉害;
+       把后 7/8 的预算集中到 k 个候选上, 同样的墙钟时间能把线推深一层。
+       代价: 带外的着法再也拿不到访问 (这是刻意的取舍) —— 所以**默认关**
+       (candidateBand=0), 且必须用对局读数验证是否值得 (本工具有 bench_agent_arena)。
+       可断言的强不变量: 带开着时,**被选中的那一手必定在带内** (带外没有访问)。
+    */
+    SimScratch simScratch;
+    if (candidateBand > 0) {
+        int bandK = candidateBand;
+        if (bandK > 32) { bandK = 32; }
+        /*
+           ================================================================
+            [2026-11 C5] **思考头驱动候选带宽度** (开关 `thinkControl`, 默认关)
+           ================================================================
+            为什么让搜索参数随局面变: 固定的 k 是"所有局面都值得看同样多的候选"的
+            假设, 而实战里"这一手有多难(xiǎn)"差别很大 —— 尖锐局面 (少数几手决定胜负)
+            该看少一点、深一点, 平坦局面该多铺开。思考头输出的 `sharpness ∈ (0,1)`
+            正是"搜索目标有多尖"的自监督预测量 (见 shared_trunk.hpp 的 C5 一节)。
 
-        /* We need to replay moves from root to current node */
-        /* Build a sequence of steps from root to current node */
-        std::vector<Step> stepsToExecute;
-
-        while (nodes[nodeID].untriedActionIndices.empty()
-               && !nodes[nodeID].childIDs.empty()) {
-
-            int parentVisits = nodes[nodeID].visitCount;
-            int bestChild = -1;
-            double bestPUCT = -std::numeric_limits<double>::max();
-
-            for (int childID : nodes[nodeID].childIDs) {
-                double puct = getPUCT(childID, parentVisits);
-                if (puct > bestPUCT) {
-                    bestPUCT = puct;
-                    bestChild = childID;
+            控制律 (刻意简单、可读、可断言):
+                k' = clamp(round(k · (0.5 + sharpness)), 1, 2k)
+              sharpness→0 (平坦) ⇒ k' ≈ k/2 → 更窄更深; →1 (尖锐) ⇒ k' ≈ 1.5k → 更宽。
+              **只在 [1, 2k] 内变** —— 上界就是 `candidateBand` 的两倍, 免得一个训练
+              早期乱跳的头把带宽放大到"等于没有带"。
+            代价: 根上一次额外的骨干前向 (只为拿思考信号), 相对整次决策可忽略。
+            ⚠ 关掉 `thinkControl` 时这一整段**一行都不执行** ⇒ 与 C7 的口径逐位相同。
+           ================================================================
+        */
+        if (thinkControl && ppo.hasSharedTrunk() && ppo.thinkingHeadEnabled()) {
+            RL::Tensor rootState(STATE_DIM, 1);
+            encodeState(rootState);
+            std::vector<int> rootLegal;
+            rootLegal.reserve(nodes[(std::size_t)rootID].childIDs.size());
+            {
+                /* 根的完整合法集 = 已展开孩子 ∪ 未展开 (与 Z1 的不变式同一条) */
+                const AZNode &r = nodes[(std::size_t)rootID];
+                rootLegal = r.untriedActionIndices;
+                for (std::size_t i = 0; i < r.childIDs.size(); i++) {
+                    rootLegal.push_back(nodes[(std::size_t)r.childIDs[i]].parentAction);
                 }
             }
-
-            if (bestChild < 0) break;
-
-            /* Record the step to execute later */
-            stepsToExecute.push_back(nodes[bestChild].step);
-
-            nodeID = bestChild;
-            path.push_back(nodeID);
-        }
-
-        /* Execute all steps along the path */
-        double dummyReward = 0.0;
-        for (const Step &s : stepsToExecute) {
-            chess.moveForward(&s, dummyReward);
-        }
-
-        /* ====== Phase 2: EXPANSION ====== */
-        if (!nodes[nodeID].untriedActionIndices.empty()) {
-            /*
-               Phase 4.1 + R1: 先求**父节点**的策略 (稀疏: 只算合法列), 再按先验挑
-               未展开着法。
-
-               边 (parent -> child) 的先验是 P(s_parent, a) = pi_theta(s_parent)[a],
-               必须用父节点的网络输出, 而且必须与动作下标处在同一个规范视角。原来的
-               代码拿的是子节点的策略 (`childPolicy[chosenAction]`): 那既用错了网络
-               (子节点的策略描述的是下一手走棋方的选择), 也用错了视角 —— 换成规范视角
-               后两个帧会直接错开, 先验会变成完全无关的数。此刻棋子还没落, 棋盘正是
-               父节点局面。
-
-               挑法也从 `std::rand() % size` (随机) 改成**按先验最大**: 随机挑等于让
-               先验完全不参与"展开哪个孩子", 而中局约 40 个合法着法、一次决策只有 80
-               次模拟, 于是前 ~40 次模拟全花在随机铺开 40 个孩子上。
-
-               R1 (2026-09): `ppo.action(parentState)` (全量 8100 列, 2.07 MB 权重流量)
-               换成 `ppo.actionMasked` (只算合法列, ~10 KB) —— 两者在合法集上的相对
-               大小完全一致, 所以展开顺序不变 (见 pickUntriedByPrior 的说明)。
-            */
-            encodeState(parentState);
-            const int moveIdx = pickUntriedByPrior(nodeID, parentState,
-                                                   legalIdxScratch, probsScratch,
-                                                   priorScratch);
-            int chosenAction = nodes[nodeID].untriedActionIndices[moveIdx];
-            Step chosenStep = nodes[nodeID].untriedSteps[moveIdx];
-            float prior = priorScratch;
-            if (prior < 1e-9f) prior = 1e-9f; /* avoid zero prior */
-
-            /* Remove from untried list */
-            nodes[nodeID].untriedActionIndices.erase(
-                nodes[nodeID].untriedActionIndices.begin() + moveIdx);
-            nodes[nodeID].untriedSteps.erase(
-                nodes[nodeID].untriedSteps.begin() + moveIdx);
-
-            /* Execute the move */
-            chess.moveForward(&chosenStep, dummyReward);
-
-            /* Create child node */
-            int nextColor = (nodes[nodeID].currentColor == Stone::COLOR_RED)
-                                ? Stone::COLOR_BLACK
-                                : Stone::COLOR_RED;
-
-            AZNode newNode(nodeID, chosenAction, chosenStep, prior, nextColor);
-
-            /*
-               B-5: 记下这个子局面 (棋子位置 + 走棋方) 的置换表键并登记进去 ——
-               下一步真的落子走到这里时, 整棵子树连同访问计数/Q 会被直接复用
-               (自对弈里必然命中: 那边两边都是同一个 agent)。键必须现在算: 棋盘刚走完
-               chosenStep, 正停在这个子局面上。
-            */
-            newNode.hash = chess.computeHash();
-            newNode.depth = nodes[nodeID].depth + 1;
-            if (treeReuse && newNode.depth <= ttMaxDepth) {
-                m_tt[newNode.hash] = (int)nodes.size();   /* push_back 之后就是它的下标 */
+            std::vector<float> thinkProbs;
+            float thinkValue = 0.0f;
+            if (!rootLegal.empty() &&
+                ppo.evalLeafShared(rootState, rootLegal, thinkProbs, thinkValue)) {
+                const std::vector<float> &sig = ppo.lastThinkSignals();
+                if (sig.size() >= 2) {
+                    m_lastSharpness = sig[0];
+                    m_lastDecisive  = sig[1];
+                    double kd = (double)candidateBand * (0.5 + (double)sig[0]);
+                    int k2 = (int)(kd + 0.5);
+                    if (k2 < 1) { k2 = 1; }
+                    if (k2 > 2 * candidateBand) { k2 = 2 * candidateBand; }
+                    bandK = k2;
+                    m_lastBandByThink = bandK;
+                    m_thinkControls++;
+                }
             }
-            m_nodesCreated++;
-
-            /* Pre-compute legal moves for the child */
-            std::vector<Step*> childSteps;
-            std::vector<int> childActionIndices;
-            RL::Tensor childActionMask(ACTION_DIM, 1);
-            childActionMask.zero();
-            getLegalActions(nextColor, childSteps,
-                            childActionIndices, childActionMask);
-
-            for (std::size_t i = 0; i < childActionIndices.size(); i++) {
-                newNode.untriedActionIndices.push_back(childActionIndices[i]);
-                newNode.untriedSteps.push_back(*childSteps[i]);
-            }
-            Steps::instance().put(childSteps);
-
-            /* Register child in tree */
-            nodes.push_back(newNode);
-            int newNodeID = (int)nodes.size() - 1;
-            nodes[nodeID].childIDs.push_back(newNodeID);
-
-            nodeID = newNodeID;
-            path.push_back(nodeID);
         }
-
-        /* ====== Phase 3: EVALUATION ======
-         *
-         * Instead of random rollouts, use the PPO critic value
-         * estimate V(s) as the leaf evaluation.
-         *
-         * 这里只要**价值**: 叶子自己的策略先验会在它被展开的那次模拟里用到 (那时它
-         * 扮演的是"父节点"), 所以不必现在再算一遍。原来的代码每个模拟把同一个局面
-         * 算了两遍 (子节点策略 + 叶子估值), 其中策略那一次还是被用错帧的。
-         */
-        /*
-           叶子估值统一走 evaluateLeaf(): **终局叶子给真实 ±1** (而不是交给 critic 猜),
-           非终局才用 ppo.value。这一步是诊断仪表盘抓出来的 —— 不做它, 搜索看不见
-           一步杀 (bench_diag 实测命中率 0/20)。详见 evaluateLeaf 的注释。
-        */
-        double reward = evaluateLeaf(leafState);
-
-        /* ====== Phase 4: BACKPROPAGATION ====== */
-        for (int i = (int)path.size() - 1; i >= 0; i--) {
-            nodes[path[i]].visitCount++;
-            nodes[path[i]].totalValue += reward;
-            reward = -reward;       /* flip perspective */
+        int warm = bandWarmupSims;
+        if (warm <= 0) {
+            warm = bandK * 2;
+            if (warm < simulations / 8) { warm = simulations / 8; }
+            if (warm > simulations) { warm = simulations; }
         }
-
-        /* Undo all moves played during this iteration */
-        /* We need to undo in reverse order */
-        for (int i = (int)path.size() - 1; i > 0; i--) {
-            const Step &s = nodes[path[i]].step;
-            chess.moveBack(&s, dummyReward);
+        for (int sim = 0; sim < warm; sim++) {
+            runOneSimulation(rootID, simScratch);
+        }
+        buildCandidateBand(rootID, bandK);
+        for (int sim = warm; sim < simulations; sim++) {
+            runOneSimulation(rootID, simScratch);
+        }
+        m_band.clear();          /* 带宽只服务这一次搜索 (C2 的复核会以孩子为临时根) */
+    } else {
+        for (int sim = 0; sim < simulations; sim++) {
+            runOneSimulation(rootID, simScratch);
         }
     }
 
@@ -2736,7 +3409,44 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
     */
     chess.sideToMove = savedSideToMove;   /* 恢复调用方的棋盘视角 (见本函数开头的说明) */
 
-    const int chosenID = pickRootChildByVisits(rootID, temp);
+    int chosenID = pickRootChildByVisits(rootID, temp);
+    /*
+       ================================================================
+        [2026-11 C2] 定招后复核 (propose → verify), **默认关**
+       ================================================================
+       动机: 本工程量过两个"敢不敢做正确事"的病灶 —— 一步杀命中率 0/20、
+       白吃子命中率 10%。它们都不是"评估差一点", 而是**没有一道专门检查
+       "这手会不会挨打"**。复核是最接近"多想一步"的确定形式:
+         1. 取候选: 定招 + 根上 Q 最高的另一个孩子 (最多两个);
+         2. 对每个候选**单独加深**: 把它当临时根再跑 `verifySims` 次模拟
+            (用唯一的模拟原语 runOneSimulation ⇒ 口径与主搜索完全一致);
+         3. 只有某个候选的 Q 比定招高出 `verifyMargin` 才换手 —— 复核只负责
+            "发现明显更差的那一手", 不负责重排整棵树。
+       代价: ≤ 2 × verifySims 次模拟 (verifySims=0 时自动取 simulations/8, 上限 256)。
+       默认 `verifyPass=false` ⇒ 一行都不执行, 与改动前**逐位相同**。
+       打开后 `verifyRuns / verifySwaps` 是它唯一的读数 (自检面板会印)。
+       ================================================================
+    */
+    if (verifyPass && chosenID >= 0) {
+        const int picked = verifyDecision(rootID, chosenID, simulations);
+        verifyRuns++;
+        if (picked != chosenID) {
+            verifySwaps++;
+            ppoTrainTrace("[verify] 复核改判: %d -> %d\n", chosenID, picked);
+        }
+        chosenID = picked;
+    }
+    /*
+       [2026-11 C1] 把这一手的"最佳变化线"抽出来存成只读快照。
+       位置: 棋盘已经恢复成根局面 (上一行), 树仍然是刚搜完的那棵 ⇒ 抽出来的
+       N/Q/P 与"选招所依据的那棵树"逐项一致。
+       代价: O(深度); 不动棋盘、不改任何统计 (extractBestLine 只读 nodes)。
+       ⚠ 必须在 `learnFromSearchStep` **之前**抽: 那条路径会触发一次优化器更新,
+       而训练更新会改变网络权重 —— 之后树里的先验就属于旧网络了 (见 3C.6)。
+       也就是说这条 PV 记的是"**做出这一手时**它所依据的搜索", 这是它作为
+       解释/监督信号唯一有意义的口径。
+    */
+    extractBestLine();
     if (chosenID >= 0) {
         /*
            [2026-10] 从**自己的搜索**学一次 (见头文件 learnFromSearch 的说明)。
@@ -3107,7 +3817,22 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                 op.unmatched++;   /* 问不到/非法 ⇒ 回退给学习方走这一手 */
             }
             /* 势能塑形 (Phase 2): 首手之前那个局面的势能, 是第 0 步的 Φ_before */
-            m_phiInit = potentialOf(currentColor);
+            /*
+               [2026-11 O8] `m_phiInit` = **第一条样本之前**那个局面的势能 (PBRS 的 Φ(s_0))。
+
+               原来这行在**每一 ply** 都无条件执行, 而 `commitEpisode` 只在局末读它一次
+               (用它算 trajectory[0] 的 Φ_before) ⇒ 拿到的其实是"最后一手之前"的势能。
+               后果: 首样本的塑形项错 O(1), 而单步奖励的量级只有 1e-3~1e-1 ——
+               "首样本被一条错误的势能项主导"; 更要紧的是 PBRS 的
+               `Σ塑形 = Φ(s_0) − Φ(s_end)` 这条不变量在首样本上不成立,
+               而它正是"势能塑形不改变最优策略"的全部依据。
+               用 `trajectory.empty()` 当判据而不是 `moveNum == 0`: 混合对手局里
+               前几手可能是**对手**走的 (那几手不进 trajectory), Φ(s_0) 必须取
+               "学习方第一条转移之前"的那个局面, 不是"第 0 手之前"。
+            */
+            if (trajectory.empty()) {
+                m_phiInit = potentialOf(currentColor);
+            }
             ppoTrainTrace("[ppo] ep=%d move=%d phi 完成\n", ep, moveNum);
 
             /* Encode current state */
@@ -3185,128 +3910,10 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
             legalIndicesOf(rootID, legalScratch);
             legalPerStep.push_back(legalScratch);
 
-            /* 每个模拟复用同一对缓存, 避免在循环里反复分配 (STATE_DIM 已经上千维) */
-            RL::Tensor parentState(STATE_DIM, 1);
-            RL::Tensor leafState(STATE_DIM, 1);
-            /* R1: 稀疏先验的三个复用缓冲 (合法动作集 / 概率 / 选中动作的先验) */
-            std::vector<int> legalIdxScratch;
-            std::vector<float> probsScratch;
-            float priorScratch = 0.0f;
-
-            /* MCTS simulations */
+            /* [2026-11 O12] 模拟体已合并到 runOneSimulation() (见该函数的说明) */
+            SimScratch simScratch;
             for (int sim = 0; sim < simulations; sim++) {
-                /* --- Selection + Expansion --- */
-                std::vector<int> path;
-                path.push_back(rootID);
-                int nodeID = rootID;
-
-                std::vector<Step> stepsToExecute;
-
-                while (nodes[nodeID].untriedActionIndices.empty()
-                       && !nodes[nodeID].childIDs.empty()) {
-
-                    int parentVisits = nodes[nodeID].visitCount;
-                    int bestChild = -1;
-                    double bestPUCT = -std::numeric_limits<double>::max();
-
-                    for (int childID : nodes[nodeID].childIDs) {
-                        double puct = getPUCT(childID, parentVisits);
-                        if (puct > bestPUCT) {
-                            bestPUCT = puct;
-                            bestChild = childID;
-                        }
-                    }
-                    if (bestChild < 0) break;
-
-                    stepsToExecute.push_back(nodes[bestChild].step);
-                    nodeID = bestChild;
-                    path.push_back(nodeID);
-                }
-
-                double dummyReward = 0.0;
-                for (const Step &s : stepsToExecute) {
-                    chess.moveForward(&s, dummyReward);
-                }
-
-                if (!nodes[nodeID].untriedActionIndices.empty()) {
-                    /* Phase 4.1 + R1: 先求父节点策略 (稀疏: 只算合法列), 再**按先验**
-                       挑未展开着法 (原来这里是 std::rand() 随机挑, 先验没参与展开)。 */
-                    encodeState(parentState);
-                    const int moveIdx = pickUntriedByPrior(nodeID, parentState,
-                                                           legalIdxScratch, probsScratch,
-                                                           priorScratch);
-                    int chosenAction = nodes[nodeID].untriedActionIndices[moveIdx];
-                    Step chosenStep = nodes[nodeID].untriedSteps[moveIdx];
-                    float prior = priorScratch;
-                    if (prior < 1e-9f) prior = 1e-9f;
-
-                    nodes[nodeID].untriedActionIndices.erase(
-                        nodes[nodeID].untriedActionIndices.begin() + moveIdx);
-                    nodes[nodeID].untriedSteps.erase(
-                        nodes[nodeID].untriedSteps.begin() + moveIdx);
-
-                    /* 边的先验来自**父节点**的策略, 且必须与动作下标处在同一个
-                       规范视角 —— 详细理由见 selectMove 里同一处的长注释。 */
-
-                    chess.moveForward(&chosenStep, dummyReward);
-
-                    int nextColor = (nodes[nodeID].currentColor == Stone::COLOR_RED)
-                                        ? Stone::COLOR_BLACK
-                                        : Stone::COLOR_RED;
-
-                    AZNode newNode(nodeID, chosenAction, chosenStep, prior, nextColor);
-
-            /*
-               B-5: 记下这个子局面 (棋子位置 + 走棋方) 的置换表键并登记进去 ——
-               下一步真的落子走到这里时, 整棵子树连同访问计数/Q 会被直接复用
-               (自对弈里必然命中: 那边两边都是同一个 agent)。键必须现在算: 棋盘刚走完
-               chosenStep, 正停在这个子局面上。
-            */
-            newNode.hash = chess.computeHash();
-            newNode.depth = nodes[nodeID].depth + 1;
-            if (treeReuse && newNode.depth <= ttMaxDepth) {
-                m_tt[newNode.hash] = (int)nodes.size();   /* push_back 之后就是它的下标 */
-            }
-            m_nodesCreated++;
-
-                    std::vector<Step*> childSteps;
-                    std::vector<int> childActionIndices;
-                    RL::Tensor childActionMask(ACTION_DIM, 1);
-                    childActionMask.zero();
-                    getLegalActions(nextColor, childSteps,
-                                    childActionIndices, childActionMask);
-                    for (std::size_t i = 0; i < childActionIndices.size(); i++) {
-                        newNode.untriedActionIndices.push_back(childActionIndices[i]);
-                        newNode.untriedSteps.push_back(*childSteps[i]);
-                    }
-                    Steps::instance().put(childSteps);
-
-                    nodes.push_back(newNode);
-                    int newNodeID = (int)nodes.size() - 1;
-                    nodes[nodeID].childIDs.push_back(newNodeID);
-                    nodeID = newNodeID;
-                    path.push_back(nodeID);
-                }
-
-                /* Evaluation with PPO value head */
-                /* 这里只要**价值**: 叶子自己的策略先验会在它被展开的那次模拟里用到
-                   (那时它扮演"父节点"), 所以不必现在再算一遍 —— 原来的代码把同一个
-                   局面算了两遍, 其中策略那一次还是被用错帧的。 */
-                /* 叶子估值统一走 evaluateLeaf (终局给真实 ±1, 见那个函数的注释) */
-                double reward = evaluateLeaf(leafState);
-
-                /* Backpropagation */
-                for (int i = (int)path.size() - 1; i >= 0; i--) {
-                    nodes[path[i]].visitCount++;
-                    nodes[path[i]].totalValue += reward;
-                    reward = -reward;
-                }
-
-                /* Undo moves */
-                for (int i = (int)path.size() - 1; i > 0; i--) {
-                    const Step &s = nodes[path[i]].step;
-                    chess.moveBack(&s, dummyReward);
-                }
+                runOneSimulation(rootID, simScratch);
             }
 
             /* --- Select move from MCTS visit distribution --- */
@@ -3497,7 +4104,7 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
        计一次局数。改用 getResult() 判断是否已分胜负。
     */
         const int finalResult = chess.getResult(chess.sideToMove);
-        if (finalResult == Chess::RESULT_ONGOING || finalResult == Chess::RESULT_DRAW) {
+        if (finalResult == Chess::RESULT_ONGOING) {   /* [2026-11 O5] 判和已在局内提交过, 见 commitEpisode 顶部的长注释 */
             if (!trajectory.empty()) {
                 /*
                    ---- 截断局的自举 (2026-09) ----
@@ -3512,7 +4119,15 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                 /* [2026-10 第六轮] 截断局**不做**价值混合: 这里的终局项已经是
                    critic 自举值 (与对手强弱无关), 再混一个根 Q 等于把同一份估计
                    加两次。β 关着时这条分支与改动前逐位相同。 */
-                commitEpisode(trajectory, bootOutcome, &legalPerStep);
+                /*
+                   [2026-11 O6] 第 6 个参数 = "这个 finalOutcome 已经是塑形口径"。
+                   它**就等于 `truncationBootstrap`**: 开着时 bootOutcome 来自 critic
+                   (= -V′, 已含 αΦ, 所以不能再减一次边界项); 关着时它是由上面的
+                   0.0f 兜底出来的"未塑形常量", 按 PBRS 就该照常减 Φ(s_end+1)。
+                   特意不做成常量 true —— 那样会把 A/B 的另一臂也一起改掉。
+                */
+                commitEpisode(trajectory, bootOutcome, &legalPerStep,
+                              0.0f, false, /*outcomeAlreadyShaped=*/truncationBootstrap);
             }
             /* [2026-10 第六轮] 截断/规则判和: 学习方视角算和 (得分 ×2 = 1) */
             finishEpisodePfsp(1);
@@ -3661,7 +4276,22 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                从 BLACK 开始走 —— 不对齐的话第一步会用**对手**的视角编码 (同 trainSelfPlay) */
             chess.sideToMove = currentColor;
             /* 势能塑形 (Phase 2): 首手之前那个局面的势能, 是第 0 步的 Φ_before */
-            m_phiInit = potentialOf(currentColor);
+            /*
+               [2026-11 O8] `m_phiInit` = **第一条样本之前**那个局面的势能 (PBRS 的 Φ(s_0))。
+
+               原来这行在**每一 ply** 都无条件执行, 而 `commitEpisode` 只在局末读它一次
+               (用它算 trajectory[0] 的 Φ_before) ⇒ 拿到的其实是"最后一手之前"的势能。
+               后果: 首样本的塑形项错 O(1), 而单步奖励的量级只有 1e-3~1e-1 ——
+               "首样本被一条错误的势能项主导"; 更要紧的是 PBRS 的
+               `Σ塑形 = Φ(s_0) − Φ(s_end)` 这条不变量在首样本上不成立,
+               而它正是"势能塑形不改变最优策略"的全部依据。
+               用 `trajectory.empty()` 当判据而不是 `moveNum == 0`: 混合对手局里
+               前几手可能是**对手**走的 (那几手不进 trajectory), Φ(s_0) 必须取
+               "学习方第一条转移之前"的那个局面, 不是"第 0 手之前"。
+            */
+            if (trajectory.empty()) {
+                m_phiInit = potentialOf(currentColor);
+            }
 
             RL::Tensor state(STATE_DIM, 1);
             encodeState(state);
@@ -3690,116 +4320,10 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
             legalIndicesOf(rootID, legalScratch);
             legalPerStep.push_back(legalScratch);
 
-            /* 每个模拟复用同一对缓存, 避免在循环里反复分配 (STATE_DIM 已经上千维) */
-            RL::Tensor parentState(STATE_DIM, 1);
-            RL::Tensor leafState(STATE_DIM, 1);
-            /* R1: 稀疏先验的三个复用缓冲 (合法动作集 / 概率 / 选中动作的先验) */
-            std::vector<int> legalIdxScratch;
-            std::vector<float> probsScratch;
-            float priorScratch = 0.0f;
-
-            /* MCTS simulations */
+            /* [2026-11 O12] 模拟体已合并到 runOneSimulation() (见该函数的说明) */
+            SimScratch simScratch;
             for (int sim = 0; sim < simulations; sim++) {
-                std::vector<int> path;
-                path.push_back(rootID);
-                int nodeID = rootID;
-                std::vector<Step> stepsToExecute;
-
-                while (nodes[nodeID].untriedActionIndices.empty()
-                       && !nodes[nodeID].childIDs.empty()) {
-                    int parentVisits = nodes[nodeID].visitCount;
-                    int bestChild = -1;
-                    double bestPUCT = -std::numeric_limits<double>::max();
-                    for (int childID : nodes[nodeID].childIDs) {
-                        double puct = getPUCT(childID, parentVisits);
-                        if (puct > bestPUCT) {
-                            bestPUCT = puct;
-                            bestChild = childID;
-                        }
-                    }
-                    if (bestChild < 0) break;
-                    stepsToExecute.push_back(nodes[bestChild].step);
-                    nodeID = bestChild;
-                    path.push_back(nodeID);
-                }
-
-                double dummyReward = 0.0;
-                for (const Step &s : stepsToExecute) {
-                    chess.moveForward(&s, dummyReward);
-                }
-
-                if (!nodes[nodeID].untriedActionIndices.empty()) {
-                    /* Phase 4.1 + R1: 先求父节点策略 (稀疏: 只算合法列), 再**按先验**
-                       挑未展开着法 (原来这里是 std::rand() 随机挑, 先验没参与展开)。 */
-                    encodeState(parentState);
-                    const int moveIdx = pickUntriedByPrior(nodeID, parentState,
-                                                           legalIdxScratch, probsScratch,
-                                                           priorScratch);
-                    int chosenAction = nodes[nodeID].untriedActionIndices[moveIdx];
-                    Step chosenStep = nodes[nodeID].untriedSteps[moveIdx];
-                    float prior = priorScratch;
-                    if (prior < 1e-9f) prior = 1e-9f;
-
-                    nodes[nodeID].untriedActionIndices.erase(
-                        nodes[nodeID].untriedActionIndices.begin() + moveIdx);
-                    nodes[nodeID].untriedSteps.erase(
-                        nodes[nodeID].untriedSteps.begin() + moveIdx);
-
-                    /* 边的先验来自**父节点**的策略, 同一规范视角 (理由见 selectMove) */
-
-                    chess.moveForward(&chosenStep, dummyReward);
-
-                    int nextColor = (nodes[nodeID].currentColor == Stone::COLOR_RED)
-                                        ? Stone::COLOR_BLACK : Stone::COLOR_RED;
-
-                    AZNode newNode(nodeID, chosenAction, chosenStep, prior, nextColor);
-
-            /*
-               B-5: 记下这个子局面 (棋子位置 + 走棋方) 的置换表键并登记进去 ——
-               下一步真的落子走到这里时, 整棵子树连同访问计数/Q 会被直接复用
-               (自对弈里必然命中: 那边两边都是同一个 agent)。键必须现在算: 棋盘刚走完
-               chosenStep, 正停在这个子局面上。
-            */
-            newNode.hash = chess.computeHash();
-            newNode.depth = nodes[nodeID].depth + 1;
-            if (treeReuse && newNode.depth <= ttMaxDepth) {
-                m_tt[newNode.hash] = (int)nodes.size();   /* push_back 之后就是它的下标 */
-            }
-            m_nodesCreated++;
-
-                    std::vector<Step*> childSteps;
-                    std::vector<int> childActionIndices;
-                    RL::Tensor childActionMask(ACTION_DIM, 1);
-                    childActionMask.zero();
-                    getLegalActions(nextColor, childSteps,
-                                    childActionIndices, childActionMask);
-                    for (std::size_t i = 0; i < childActionIndices.size(); i++) {
-                        newNode.untriedActionIndices.push_back(childActionIndices[i]);
-                        newNode.untriedSteps.push_back(*childSteps[i]);
-                    }
-                    Steps::instance().put(childSteps);
-
-                    nodes.push_back(newNode);
-                    int newNodeID = (int)nodes.size() - 1;
-                    nodes[nodeID].childIDs.push_back(newNodeID);
-                    nodeID = newNodeID;
-                    path.push_back(nodeID);
-                }
-
-                /* 只要价值: 叶子的策略先验在它被展开那次模拟里才用到 (同 trainSelfPlay) */
-                /* 叶子估值统一走 evaluateLeaf (终局给真实 ±1, 见那个函数的注释) */
-                double reward = evaluateLeaf(leafState);
-
-                for (int i = (int)path.size() - 1; i >= 0; i--) {
-                    nodes[path[i]].visitCount++;
-                    nodes[path[i]].totalValue += reward;
-                    reward = -reward;
-                }
-
-                for (int i = (int)path.size() - 1; i > 0; i--) {
-                    const Step &s = nodes[path[i]].step;
-                    chess.moveBack(&s, dummyReward);
-                }
+                runOneSimulation(rootID, simScratch);
             }
 
             /* Select move from MCTS visit distribution */
@@ -3888,7 +4412,7 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
        计一次局数。改用 getResult() 判断是否已分胜负。
     */
         const int finalResult = chess.getResult(chess.sideToMove);
-        if (finalResult == Chess::RESULT_ONGOING || finalResult == Chess::RESULT_DRAW) {
+        if (finalResult == Chess::RESULT_ONGOING) {   /* [2026-11 O5] 判和已在局内提交过, 见 commitEpisode 顶部的长注释 */
             if (!trajectory.empty()) {
                 /*
                    ---- 截断局的自举 (2026-09) ----
@@ -3900,7 +4424,15 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                    truncationBootstrap=false 可切回旧口径做 A/B。
                 */
                 const float bootOutcome = truncationBootstrap ? bootstrapOutcome() : 0.0f;
-                commitEpisode(trajectory, bootOutcome, &legalPerStep);
+                /*
+                   [2026-11 O6] 第 6 个参数 = "这个 finalOutcome 已经是塑形口径"。
+                   它**就等于 `truncationBootstrap`**: 开着时 bootOutcome 来自 critic
+                   (= -V′, 已含 αΦ, 所以不能再减一次边界项); 关着时它是由上面的
+                   0.0f 兜底出来的"未塑形常量", 按 PBRS 就该照常减 Φ(s_end+1)。
+                   特意不做成常量 true —— 那样会把 A/B 的另一臂也一起改掉。
+                */
+                commitEpisode(trajectory, bootOutcome, &legalPerStep,
+                              0.0f, false, /*outcomeAlreadyShaped=*/truncationBootstrap);
             }
             totalEpisodes++;
         }

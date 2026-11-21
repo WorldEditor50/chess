@@ -647,6 +647,37 @@ if(CHESS_BUILD_TESTS)
         # 0 = 全过。若要注册, 请先把上面那张耗时表更新到实测值。
         # 另: 表示能力探针是独立目标 probe_dqnmcts_aliasing (秒级, 见文件末尾),
         # 需要"不改代码就能复现结构结论"时用它, 不必跑这个 340 s 的基准。
+        #
+        # ============================================================================
+        # [2026-11 O23] **注册进 ctest, 但默认不跑**
+        # ============================================================================
+        # 上面那段"刻意不注册"的理由**依然成立** (它们跑几分钟, 放进默认套件只会产生
+        # 一堆看起来像失败的 Timeout)。但完全不注册还有一个相反的代价:
+        # "改完记得手跑那 4 个"只存在于文档里 —— 那就等于没做 (issues_review P2 #13
+        # 就是这么记的)。折中:
+        #   * `EXCLUDE_FROM_ALL` ⇒ **默认 `ctest` 一个都不跑**, 行为与改动前逐字相同;
+        #   * `ctest -L slow` / `ctest -R test_ppomcts` 又能直接点到它们, 并且在
+        #     `ctest -N` 里看得见 (此前它们在清单里根本不存在)。
+        # TIMEOUT 按**实测**给: test_ppomcts 现在带 seq/TB 专家, 本机 ~1500 s
+        # (旧的 233 s 是 MLP 专家时代的读数, 已过期) ⇒ 2700 (与 test_match 同档)。
+        if(t STREQUAL "test_ppomcts")
+            set(_tmo 2700)
+        elseif(t STREQUAL "test_dqn")
+            set(_tmo 1200)
+        elseif(t STREQUAL "test_dqnmcts")
+            set(_tmo 1200)
+        else()
+            set(_tmo 600)          # test_pg: 实测 26 s, 给足余量
+        endif()
+        set(_qt_bin_dir_slow "${Qt6_DIR}/../../../bin")
+        cmake_path(NORMAL_PATH _qt_bin_dir_slow)
+        add_test(NAME ${t} COMMAND ${t})
+        set_tests_properties(${t} PROPERTIES
+            LABELS slow
+            EXCLUDE_FROM_ALL TRUE
+            TIMEOUT ${_tmo}
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir_slow}")
     endforeach()
 
     # ------------------------------------------------------------------ EVAB test
@@ -678,6 +709,20 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(test_evab)
 
+    # [2026-11 O23] 与 test_pg/test_dqn/test_ppomcts/test_dqnmcts 同一口径:
+    # 注册进 ctest 但**默认不跑** (EXCLUDE_FROM_ALL + LABELS slow)。
+    # 实测本机 680 s (Release/AVX2) ⇒ TIMEOUT 1800 留 2.6x 余量。
+    # (它不在上面那个 foreach 里, 所以单独注册一次。)
+    set(_qt_bin_dir_evab "${Qt6_DIR}/../../../bin")
+    cmake_path(NORMAL_PATH _qt_bin_dir_evab)
+    add_test(NAME test_evab COMMAND test_evab)
+    set_tests_properties(test_evab PROPERTIES
+        LABELS slow
+        EXCLUDE_FROM_ALL TRUE
+        TIMEOUT 1800
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir_evab}")
+
     # ------------------------------------------------- EVAB arena (等时锚点对局)
     # 为什么单独一个目标而不是进 test_evab: 它的用途是"这一轮改动变强了吗",
     # 需要**等时 + 配对开局 + Wilson 区间**, 而且要能只跑一种配置 (分钟级),
@@ -702,6 +747,40 @@ if(CHESS_BUILD_TESTS)
         AUTOUIC OFF
         AUTORCC OFF)
     chess_add_header_deps(bench_evab_arena)
+
+    # --------------------------------------- UCI 外部锚点 (绝对强度, 2026-11 O19)
+    # 用**外部引擎**(Pikafish / EleEye 一类) 当绝对强度锚点 —— 现有的全部 Elo
+    # 都是"自己人打自己人"的相对值, 回答不了"离能下棋还有多远"。
+    # `--self-test` 只跑离线断言 (坐标换算 + 协议解析 + 开局集可复现), **不需要引擎**,
+    # 所以它可以在没有引擎的机器上跑; 真正的对局需要一个 UCI 引擎二进制。
+    add_executable(bench_uci_anchor
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_uci_anchor_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/evagent.cpp
+        ${SRC_DIR}/abagent.cpp
+        ${SRC_DIR}/mcts.cpp)
+    target_include_directories(bench_uci_anchor PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_uci_anchor PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core)
+    target_compile_options(bench_uci_anchor PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_uci_anchor PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(bench_uci_anchor)
+    # `--self-test` 是**秒级且不需要引擎**的: 它钉的是坐标换算(双射)、bestmove 解析
+    # (三种形态) 与开局集可复现。这三条一旦漂, 对局读数会静默变成垃圾
+    # ("引擎的着法在我方棋盘上不合法" 或 "超时被当成和棋"), 所以进**默认** ctest。
+    # 真正的对局模式不进 (要引擎二进制 + 分钟级), 见上面的说明。
+    add_test(NAME bench_uci_anchor_selftest COMMAND bench_uci_anchor --self-test)
+    set_tests_properties(bench_uci_anchor_selftest PROPERTIES
+        TIMEOUT 120
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir_evab}")
 
     # ------------------------------------------------- 走子前探索+预训练 的验证
     # 盯住"探索不能改动真棋局"这条性质 (象棋没法像贪吃蛇那样在局部坐标上模拟,
@@ -2050,6 +2129,24 @@ if(CHESS_BUILD_TESTS)
     chess_add_header_deps(test_ppo_backbone)
     add_test(NAME test_ppo_backbone COMMAND test_ppo_backbone)
     set_tests_properties(test_ppo_backbone PROPERTIES TIMEOUT 300)
+
+    # ------------------- [2026-11 O17] actor/critic 共享 trunk (进 ctest; 秒级)
+    #   只建 RL::PPO 与 RL::SharedTrunkNet, 不碰棋盘 ⇒ 秒级。
+    #   盯的是"两份损失在骨干上的梯度相加"这种**不会报错、只会悄悄训偏**的事, 以及
+    #   "每模拟骨干前向 2 -> 1"的计数器判据 (计划 §5 O17 的判据 ②)。
+    add_executable(test_shared_trunk
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_shared_trunk_main.cpp)
+    target_include_directories(test_shared_trunk PRIVATE ${SRC_DIR})
+    target_link_libraries(test_shared_trunk PRIVATE
+        RL_CORE)
+    target_compile_options(test_shared_trunk PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_shared_trunk PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_shared_trunk)
+    add_test(NAME test_shared_trunk COMMAND test_shared_trunk)
+    set_tests_properties(test_shared_trunk PROPERTIES TIMEOUT 300)
 
     # ------------------- Transformer 这条线的断言测试 (进 ctest; 秒级)
     # [2026-10] 盯四类事 (每一类都对应审计出来的一个真问题):

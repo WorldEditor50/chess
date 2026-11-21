@@ -341,11 +341,20 @@ static void part4()
 
     /*
        (g) **层类型完全相同、只是维度不同** (本轮新增的"维度守卫")
-       这是最阴的一种失效: v2 的结构指纹只哈希层的**类型序列**, 1440 维与 1710 维的
+       这是最阴的一种失效: v2 的结构指纹原来只哈希层的**类型序列**, 1440 维与 1710 维的
        同一套网络指纹**一模一样**, 载入会被放行 —— 而 `Layer::read` 是整块替换
        (`w = Tensor::fromString(...)`), 于是网络的张量被静默换成文件里的形状, 直到
        某次前向才崩, 或者更糟: 不崩但输出全是垃圾。
        触发场景就是本轮做的事: 给状态编码加平面之后, 旧权重文件必须被**明确拒绝**。
+
+       **[2026-11 O9a] 现在有两个指纹**: `structureFingerprint()` = v1 (层类型序列,
+       与改动前逐位相同), `structureFingerprintV2()` = 再混入每层参数量与权重形状。
+       文件头里**两个都写**, 但 v2 是可选字段 ⇒ 存量权重文件照旧能读
+       (本工程在 C14 吃过"一次改动让所有权重集体失效"的亏, 不再重演)。
+       本节的断言因此分成两组:
+         * v1 仍然"拦不住" —— 这几条**保留**, 它们是"为什么需要 v2"的证据;
+         * v2 拦得住 (1440 vs 1710 不同; 两个隐层宽度互换也不同, 且那一对连
+           元素总数都相同 —— 旧实现两道全过)。
     */
     {
         Net dim1440(Layer<Tanh>::_(1440, 64, true, false),
@@ -355,14 +364,46 @@ static void part4()
                     Layer<Tanh>::_(64, 64, true, false),
                     Layer<Linear>::_(64, 8, true, false));
         CHECK(dim1440.structureFingerprint() == dim1710.structureFingerprint(),
-              "同一套层结构、不同输入维度 -> 结构指纹**相同** (所以光靠指纹拦不住)");
+              "v1 指纹: 同一套层结构、不同输入维度 -> **相同** (光靠 v1 拦不住)");
+        CHECK(dim1440.structureFingerprintV2() != dim1710.structureFingerprintV2(),
+              "[O9a] v2 指纹: 同一套层结构、不同输入维度 -> **不同** (形状已进哈希)");
         CHECK(dim1440.paramCount() != dim1710.paramCount(),
-              "但参数总量不同 (维度守卫的判据)");
+              "参数总量也不同 (元素数守卫仍然成立, 三道都不缺)");
+        /*
+           [O9a] v1 与元素数守卫**同时**拦不住的那一类: 把两个隐层宽度互换。
+           构造条件是"第一层输入 == 最后一层输出" (in == out), 因为
+           `paramCount` 含偏置, 三层网总数 = in·H1+H1 + H1·H2+H2 + H2·out+out,
+           交换 H1/H2 的差值是 (H1−H2)(in−out) —— 只有 in == out 时才是 0。
+        */
+        Net swap64x128(Layer<Tanh>::_(24, 64, true, false),
+                       Layer<Tanh>::_(64, 128, true, false),
+                       Layer<Linear>::_(128, 24, true, false));
+        Net swap128x64(Layer<Tanh>::_(24, 128, true, false),
+                       Layer<Tanh>::_(128, 64, true, false),
+                       Layer<Linear>::_(64, 24, true, false));
+        std::printf("    交换隐层宽度: paramCount %lld vs %lld\n",
+                    swap64x128.paramCount(), swap128x64.paramCount());
+        CHECK(swap64x128.paramCount() == swap128x64.paramCount(),
+              "[O9a] in == out 时交换两个隐层宽度, **元素总数相同** (元素数守卫拦不住)");
+        CHECK(swap64x128.structureFingerprint() == swap128x64.structureFingerprint(),
+              "[O9a] 而且 v1 指纹也相同 (类型序列没变) —— 旧实现两道全过");
+        CHECK(swap64x128.structureFingerprintV2() != swap128x64.structureFingerprintV2(),
+              "[O9a] v2 指纹不同 => 这一对现在会被拒绝");
         const std::string pd = "test_weights_dim.wgt";
         CHECK(dim1440.save(pd) == 0, "存一个 1440 维的权重文件");
         const int rc = dim1710.load(pd);
         std::printf("    1440 维文件载入 1710 维网络 -> load 返回 %d\n", rc);
         CHECK(rc != 0, "维度不同必须被拒绝 (不会把张量静默换成文件里的形状)");
+        /*
+           [O9a] 核心收益的证据: "元素数相同、形状不同" 的那一对 —— 旧实现会**载入成功**
+           并把张量换成文件里的形状; 现在 v2 指纹当场拒绝。
+        */
+        const std::string ps = "test_weights_swap.wgt";
+        CHECK(swap64x128.save(ps) == 0, "存一个 (24→64→128→24) 的权重文件");
+        const int rcSwap = swap128x64.load(ps);
+        std::printf("    形状互换的文件载入另一张同元素数的网络 -> load 返回 %d\n", rcSwap);
+        CHECK(rcSwap != 0, "[O9a] 元素数相同、形状不同 -> 必须被 v2 拒绝");
+        std::remove(ps.c_str());
         /* 正对照: 同一个文件载入**同维度**的网络必须成功 */
         Net same(Layer<Tanh>::_(1440, 64, true, false),
                  Layer<Tanh>::_(64, 64, true, false),

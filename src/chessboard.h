@@ -367,7 +367,36 @@ public:
            不同(727,735 vs 802,491 vs 1,009,772), 交叉载入会被 `Net::load` 明确拒绝。
            **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
         */
-        AGENT_PPOMCTS_SEQPLAIN
+        AGENT_PPOMCTS_SEQPLAIN,
+        /*
+           ================================================================
+           [2026-11 O17 用户口径] **PPO+MCTS 的第九种骨干 / actor-critic 共享 trunk**:
+           与 `AGENT_PPOMCTS_TOKMOE` **同一个骨干** (token 级 MoE), 唯一差别是
+           "头怎么接" —— 它把 actor 与 critic 的骨干**合并成一份**
+           (`Backbone::SeqTokenMoeShared`, 实现是新类 `RL::SharedTrunkNet`)。
+           ================================================================
+           用户: "使用新的 c++ 类实现 PPO actor/critic 共享 trunk, 然后接入完整的思维链"。
+
+           为什么值得单独占一个枚举 (而不是"改一行常量"):
+             * 它对**四件事**同时改了口径 —— 每模拟的骨干前向次数 (2 -> 1)、参数量
+               (约 1/2)、优化器的更新次数 (骨干只更新一次)、权重文件布局
+               (`_critic` 里不再有骨干)。任何一条都不是"改一个数";
+             * 与 tok-moe 构成**单变量对照**: 同一骨干、同一搜索、同一预算, 只换"共享
+               与否"。要回答的问题很具体 —— 那份共享的 trunk 到底是"省一半算力"还是
+               "把两种目标搅在一起"。
+
+           权重前缀独立 (`weights/ppomcts_tokmoe_shared_agent.dat`): 参数量比 tok-moe
+           少一份骨干、`_critic` 文件里只有价值头, 所以两边交叉载入都会被
+           `Net::load` 明确拒绝 (参数量/形状指纹守卫)。
+
+           思维链: 这一支**默认开着完整思维链档位** (C1 PV / C2 复核 / C3 候选带宽 /
+           C6 决策说明), 与 tok-moe 同一条口径 —— 见 `applyCotProfile`。
+           而且因为它"一次前向同时给出策略与价值", 档位与"单次前向"不冲突
+           (搜索的 `fuseLeafEval` 复用同一个 h)。
+
+           **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_TOKMOE_SHARED
     };
 
 public:
@@ -1118,6 +1147,16 @@ private:
      * switch 的每个 return 上套一层的话, 以后新增 agent 分支时必然漏掉几个。
      */
     Step aiThinkRaw(int color);
+    /*
+       [2026-11 O11] `aiThinkRaw` 的**决策体** (契约: 调用方已持有 m_agentMutex,
+       且 env 已经是当前局面)。拆分理由与 `decideOnEnvRawLocked` 相同 —— 让
+       "复制 env" 与 "整段决策" 落在**同一个锁区间**里, 消除原来的无锁窗口
+       (见 .cpp 里 aiThinkRaw 的长注释)。
+       它仍然保留自己那份 switch (与 decideOnEnvRawLocked 内容相近但**不完全相同**:
+       这里的分支是"建实例时顺便读权重"的老口径, 而 decideOnEnvRawLocked 走
+       decisionInstance / 冻结快照)。两份 switch 合一属于 O12/O13 的范围, 不在这次改。
+    */
+    Step aiThinkRawLocked(int color);
     Step aiThinkForAgentRaw(int color, AgentType agentType);
     /*
      * ----------------------------------------------------------------
@@ -1221,6 +1260,12 @@ private:
        单 trunk + 共享 FFN、无任何路由的**对照臂**。同一个类, 不同骨干。
     */
     static PPOMCTSAgent *m_sfPPOMCTSSeqPlain;
+    /*
+       [2026-11 O17] PPO+MCTS 的**第九种骨干** (AGENT_PPOMCTS_TOKMOE_SHARED):
+       与第七种**同一个骨干**, 但 actor/critic **共享 trunk** (新类 `RL::SharedTrunkNet`)。
+       同一个 agent 类, 不同骨干枚举 —— 所以搜索/训练/存盘全部复用同一份实现。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSTokMoeShared;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
     static DQNMCTSAgent *m_sfDQNMCTS;
@@ -2031,6 +2076,94 @@ public:
      * 老读数/老脚本可比性不能被这次新增改动破坏。
      */
     static int abDepthOf(AgentType type);
+
+    /* ================================================================
+     *  [2026-11 O13·第一步] agent 显示名的**可检视入口**
+     * ================================================================
+     *  显示名原来只活在 `chessboard.cpp` 的匿名命名空间里 (一个 17 分支的 switch,
+     *  带 4 处 `#if` 骨干分叉), 于是**没有任何测试能断言它**。而"两支 agent 同名"
+     *  正是本工程反复记过的事故形式 —— 代码里有五处注释写着同一句话:
+     *  "两者在日志/奖励曲线/比分表上不能同名 (同名 = 读数没法归因)"。
+     *  把名字暴露成一个静态入口之后, `test_gui_seq_wiring` 就能把那条不变量
+     *  钉成断言 (名字唯一 + 不落回兜底名)。真正把 33 个 switch 变成查表是 O13
+     *  的后续步, 见 docs/agent_optimization_plan_2026_11.md。
+     * ================================================================ */
+    static QString agentDisplayNameOf(AgentType type);
+
+    /* ================================================================
+     *  [2026-11 O13②·预算列] "这一支每步给多少模拟"
+     * ================================================================
+     *  原来这条知识**内联在两个决策 switch 的 31 处参数里**
+     *  (`selectMove(color, PPO_SIMS, 0.0f)` 之类), 于是
+     *    * 改一支的预算要改两处 (aiThinkRawLocked 与 decideOnEnvRawLocked 各一份),
+     *      而这两份**已经开始漂**: 同一个家族的两个分支曾经写过不同的常量;
+     *    * 没有任何测试能断言"界面给这一支多少" —— 面板上印的与真正传下去的可能不同。
+     *  现在只有这一处知道答案; 两个 switch 一律写 `agentSimsOf(<本 case 的类型>)`。
+     *  返回 0 = 这一支**不使用模拟预算** (AB 各档 / PG / DQN / EVAB / 混合池),
+     *  调用方据此不该传这个参数 (它们走的不是 selectMove(color, sims, temp))。
+     *  ⚠ 数值本身仍然来自 `src/agentbudget.h` 与 chessboard.cpp 的 file-static
+     *    (后者现在一律指向前者), 所以"预算"只有两级: 常量定义 → 这张表。
+     * ================================================================ */
+    static int agentSimsOf(AgentType type);
+
+    /* ================================================================
+     *  [2026-11 O13③] "这一支实现了 exploreAndTrain 吗" 的可检视入口
+     * ================================================================
+     *  这条事实决定状态条上写"① 探索"还是"① 搜索", 原来只活在 chessboard.cpp
+     *  的匿名命名空间里 (一个 17 分支的 switch), **没有任何测试能断言它**。
+     *  于是"某支 agent 明明实现了 exploreAndTrain, 状态条却写着搜索"这类错位
+     *  只能靠人眼看出来 (而本工程记过好几起"界面说 A、实际跑 B")。
+     *  纯搜索的三支 (AB 各档 / MCTS / 混合池) 是**唯一**必须为 false 的:
+     *  它们没有可训练参数, 连"探索"这个概念都不成立。
+     * ================================================================ */
+    static bool agentCanExploreOf(AgentType type);
+
+    /* ================================================================
+     *  [2026-11 O13③] 权重文件清单 (改名/换前缀时唯一的对账面)
+     * ================================================================
+     *  `weightFilesOf` 原来是 chessboard.cpp 里的 file-static, 只有在同一个 TU 里
+     *  才看得见 —— 于是"启动扫描探测的名字"与"saveModel 写出的名字"是否一致,
+     *  没有任何测试能在**两个文件都编好之后**对一次账。
+     *  暴露成静态入口之后, `test_gui_seq_wiring` 可以断言:
+     *    * 每个有前缀的类型, 文件清单非空;
+     *    * 清单里每一项都以该类型的前缀开头 (不会串到别的 agent);
+     *    * 纯搜索 agent 的清单为空 (AB 各档 / MCTS / 混合池);
+     *    * 同一批 PPO 骨干的文件个数相同 (它们共用同一套 _actor/_critic 命名)。
+     * ================================================================ */
+    static std::vector<std::string> agentWeightFilesOf(AgentType type);
+
+    /* ================================================================
+     *  [2026-11 C7] "完整思维链"档位 —— 接线到 **token-MoE** 那一支
+     * ================================================================
+     *  背景: C1(PV) / C2(定招后复核) / C3(候选带宽) / C6(结构化决策说明) 四项都实现在
+     *  `PPOMCTSAgent` 里, 所以**每个 PPO 骨干都继承它们** —— 但 `verifyPass` 与
+     *  `candidateBand` 的默认值是关的, 而界面从来没有地方设置它们 ⇒ 这四项在
+     *  token-MoE 上实际**一次都没生效过** (只活在测试里)。这一节把它们接上。
+     *
+     *  口径 (三条, 都必须能读出来/能关掉):
+     *    1. **只对 token-MoE 默认开** (`AGENT_PPOMCTS_TOKMOE`), 其余 PPO 骨干保持关
+     *       —— token-MoE 是"做路由对照实验"的那一支, 也是本工程里最需要"看清它为什么
+     *       走这一手"的一支 (它的路由/专家分工已经很难从读数里读懂);
+     *    2. **只影响决策** (`selectMove`): 复核与带宽都只在"真正出招"那条路上生效,
+     *       自对弈/训练三条路径一行都不碰 (带宽需要 `m_band`, 它只在 selectMove 里建,
+     *       所以训练路径天然不受影响);
+     *    3. `setCotEnabled(false)` ⇒ 与改动前**逐位相同** (A/B 开关, 也是回归判据)。
+     *       装配点有两类, 调的是同一个 `applyCotProfile`: (a) `makePpomctsTokMoeAgent()`
+     *       —— token-MoE 的唯一构造点; (b) 两个决策入口在 `selectMove` 之前再写一次 ⇒
+     *       **开关运行期即生效**, 不必重启。
+     *
+     *  ⚠ 为什么不是"全局默认开": C2 每次决策多花 ≤ 2×sims/8 次模拟, C3 会收窄根上的
+     *    探索面。这两件事都会改变读数, 而"等预算对弈"是本工程比较各骨干的前提 ——
+     *    所以默认只开在这一支上, 并且面板里印出档位与计数 (`verifyRuns/verifySwaps`、
+     *    候选带大小), 让"它开着"是可见的。
+     * ================================================================ */
+    static void setCotEnabled(bool on);
+    static bool cotEnabled();
+    /* 这一支会不会拿到"完整思维链"档位 (纯元数据: 不需要实例, 测试可直接断言) */
+    static bool cotProfileAppliesTo(AgentType type);
+
+    /* 该类型的权重前缀 (空 = 没有可训练权重)。与 defaultWeightPath 同口径。 */
+    static std::string agentWeightPrefixOf(AgentType type);
     /*
      * 奖励曲线的口径标签 (界面用, 挂在曲线名后面):
      *   有学习口径 -> "学习口径(材质x0.1+每步代价+终局±1)"

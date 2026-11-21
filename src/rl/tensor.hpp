@@ -450,6 +450,17 @@ public:
             std::fflush(stderr);
             std::abort();
         }
+        /*
+           [2026-11 O4] **先把整块填 0, 再写 [0, rank)**。
+           原来只写 [0, rank), 尾部是栈上残留值; 而 `posOf` 是按"**实参个数**"去读
+           `strides[]` 的, 一旦实参个数 > 秩 就拿到栈垃圾当初值（静默任意下标）。
+           现在 posOf 侧也加了守卫, 这里再填 0 是第二道保险: 未用部分从此是**确定值**,
+           即使将来有人在别处按 RL_SHAPE_MAX 读整块, 也不会拿到垃圾。
+           代价: 8 个 int 的写, 与 O(rank) 同量级。
+        */
+        for (std::size_t i = 0; i < (std::size_t)RL_SHAPE_MAX; i++) {
+            out[i] = 0;
+        }
         int s = 1;
         for (std::size_t i = r; i-- > 0; ) {
             out[i] = s;
@@ -465,6 +476,28 @@ public:
             s *= shape[k];
         }
         return s;
+    }
+
+    /*
+       [2026-11 O4] 下标契约失败 —— **响亮 abort**, 与 MM 的 `contractFail` 同一纪律。
+
+       为什么单列一个而不是复用 MM 的那个: 两者的失败原因完全不同, 报错文本要能
+       直接指路 (MM 那条讲形状乘法, 这条讲"下标个数/数组长度与秩不符")。
+       它挡的是两个真洞:
+         (a) `posOf(Index...)` 的实参个数 > 秩 ⇒ 读未初始化的步长栈值;
+         (b) `posOf(vector)` 的数组长度 < 秩 ⇒ 越界读 std::vector。
+       两者都不会崩, 只会让 `val[pos]` 落到一个"看起来合理"的位置。
+    */
+    [[noreturn]] static void contractIndexFail(const char *what)
+    {
+        std::fprintf(stderr,
+                     "[Tensor] 下标契约失守: %s\n"
+                     "  ⇒ 位置由 `stride[i] * index[i]` 累加得到, 下标个数/长度与秩不符时\n"
+                     "     会读到未初始化的步长栈值或越界读下标数组 (2026-11 O4)。\n"
+                     "     请检查调用点的 `operator()` / `indexOf()` 参数个数。\n",
+                     what);
+        std::fflush(stderr);
+        std::abort();
     }
 
     /*
@@ -762,6 +795,18 @@ public:
         const int indexs[] = {static_cast<int>(index)...};
         std::size_t pos = 0;
         const std::size_t N = sizeof... (Index);
+        /*
+           [2026-11 O4] **下标个数守卫**: 下面的循环次数是 N (实参个数), 而
+           `stridesInto` 只写 [0, rank)。`N > rank` 时 `strides[i]` 读到的是
+           栈上残留值 —— 于是 pos 变成任意数, `val[pos]` 是一次"看起来合理"的
+           越界读/写（`Tensor t(90); t(3,7)` 就能触发）。
+           这是本工程最怕的那类缺陷: 不崩、不报、只是数据错。
+           `N < rank` 保留既有语义 = "末尾下标取 0 的部分索引"（行首定位），
+           它在数学上成立，所以只挡 N > rank 这一侧。
+        */
+        if (N > shape.size()) {
+            contractIndexFail("posOf: 下标个数多于秩 (首层会读到未初始化的步长)");
+        }
         /* [2026-10 P3 / A10] 步长**按需**算进栈数组（原来读成员 `sizes[i]`）。
            算一次是 O(rank)，和原来"读成员 + 两次乘加"同量级；乘加保持在 `int` 里
            （见上面那段：提到 64 位实测慢 34%）。 */
@@ -776,6 +821,14 @@ public:
     inline std::size_t posOf(const std::vector<int> &indexs) const
     {
         std::size_t pos = 0;
+        /*
+           [2026-11 O4] 长度守卫: 循环次数是 `shape.size()`(秩), 而读的是 `indexs[i]`
+           —— 下标数组偏短时那是**越界读 std::vector**（不是读到垃圾, 是 UB）。
+           所有现有调用点 (indexOf / embedding) 都按秩填满, 所以这条只挡"将来写错"。
+        */
+        if (indexs.size() != shape.size()) {
+            contractIndexFail("posOf(vector): 下标数组长度 != 秩");
+        }
         /* 与上面同一个理由: 32 位乘加 + 显式扩宽 (原实现是 int*int 隐式转 size_t) */
         int strides[RL_SHAPE_MAX];
         stridesInto(strides);

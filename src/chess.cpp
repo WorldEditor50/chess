@@ -1065,6 +1065,21 @@ bool Chess::isRepetition()
 {
     /* O(1) 的增量键 (见 chess.h 里 hashCached 的注释); 窗口扫描保持不变 */
     unsigned long long h = hashCached();
+    /*
+       [2026-11 O16] 零成本前置判据: **`halfMoveClock < 4` 时不可能重复**。
+
+       一个局面要"再次出现", 至少要走满 2 个整回合 (4 个半回合) 才可能回到同一个
+       着法/走子方组合; 而窗口正是从"上一次吃子/走兵"那一刻开始计数的
+       (半回合钟归零)。所以钟 < 4 的节点上, 窗口里根本装不下两次重复 ⇒ 直接返回
+       false, 连循环都不进。
+       为什么值得: 本函数在 EVAB 的 `negamax` 与 `quiescence` 里**每个节点各调一次**
+       (depth 5 的 11 万节点 ⇒ 数十万次), 而绝大多数节点落在开局/中局的安静区间
+       (窗口 0~3), 也就是绝大多数调用现在变成常数时间。
+       语义不变: 返回 false 的那些局面本来也走不到下面的 `count >= 3`。
+    */
+    if (halfMoveClock < 4) {
+        return false;
+    }
     int count = 0;
     /*
        只需要看最近 halfMoveClock 步: 局面只有在"这段没有吃子、没有走兵"的可逆

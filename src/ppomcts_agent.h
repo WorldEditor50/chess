@@ -532,6 +532,11 @@ public:
                          std::vector<Step*> &steps,
                          std::vector<int> &actionIndices,
                          RL::Tensor &actionMask);
+    /* [2026-11 O21] 同上但**不产出 8100 维掩码** —— 搜索展开路径专用 (掩码在那里没有读者),
+       省掉每次展开一次的分配 + 两遍清零 + 填 1 (1600 模拟 ≈ 200 MB 纯 memset)。 */
+    void getLegalActionsBare(int color,
+                             std::vector<Step*> &steps,
+                             std::vector<int> &actionIndices);
     /*
        Step -> 动作索引 (双射, 无碰撞; 必须在 color 的规范视角下算)。
 
@@ -803,6 +808,11 @@ public:
      *  非终局才走 encodeState + ppo.value。
      * ---------------------------------------------------------------- */
     double evaluateLeaf(RL::Tensor &leafStateScratch);
+    /*
+       [2026-11 O22] 同上, 但用**节点信息**代替"生成一遍走法"来判断将杀/困毙
+       (三个搜索循环的 Phase 3 用这个; 判定口径与 evaluateLeaf 逐条一致)。
+    */
+    double evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch);
 
     /* ----------------------------------------------------------------
      *  ---- 价值探针 (2026-10): 给界面的"价值评估"曲线用 ----
@@ -841,6 +851,101 @@ public:
      *  返回 false 表示"没有可诊断的根" (无树 / 零访问)。
      * ---------------------------------------------------------------- */
     bool rootDiag(RL::Diag::RootDiag &out) const;
+
+    /* ================================================================
+     *  [2026-11 C1] 最佳变化线 (principal variation)
+     * ================================================================
+     *  背景 (docs/agent_optimization_plan_2026_11.md C1): 搜索树里本来就有
+     *  一整条"推理链" —— 每一步的 N / Q / P 都在 `nodes` 里 —— 但选完招就丢了。
+     *  于是三件事同时做不到:
+     *    ① 人看不到"它到底想了什么" (面板只有根的横截面);
+     *    ② 那条链没法当**监督信号** (PV 上每个局面的搜索值都能当 critic 的 TD 目标);
+     *    ③ "定招之后的复核" (C2) 没有地方挂 —— 它需要"当前这条线"的第二个方案。
+     *
+     *  口径 (三条都要守住, 否则这条读数会说谎):
+     *    * `step` 是**从父局面走出的一手**, 所以第 0 项就是根选出的那一手;
+     *    * `visits` 是该孩子自己的访问数 N (不是"根分摊"、不是累计到根的);
+     *    * `q` 是**该孩子自己走棋方视角**的 Q (与 getPUCT 里 `-child.getQ()` 同一份;
+     *      要换到根走棋方视角就取负), 面板里两个视角都印出来, 免得读反。
+     *  只读: 只走 `nodes` 的下标, 不碰棋盘、不改任何统计。深度上限默认 16 手
+     *  (够看清一条战术线; 再长也只是把"模拟少的深层节点"印出来)。
+     */
+    struct PvEntry {
+        Step   step;
+        int    visits = 0;
+        double q      = 0.0;   /* 该节点走棋方视角 */
+        float  prior  = 0.0f;
+    };
+    std::vector<PvEntry> bestLine;          /* 最近一次 selectMove 的 PV (只读快照) */
+    void extractBestLine(int maxPlies = 16);
+    /* PV 的文本形态 (自检面板 / "思考说明"的原料): 每行都印 N / Q / P, 可对账 */
+    std::string bestLineReport() const;
+    /* [2026-11 C6] 把"为什么走这一手"写成读数 (每行都能指回 rootDiag/bestLine) */
+    std::string decisionNarrative() const;
+
+    /* ================================================================
+     *  [2026-11 O12] 一次 MCTS 模拟的复用缓冲 + 唯一实现
+     * ================================================================
+     *  三段搜索循环 (selectMove / trainSelfPlay / warmupFromCurrent) 原来各自声明
+     *  一份同名的局部缓冲, 并各抄一份 100~160 行的模拟体。现在缓冲在这里, 循环只留
+     *  一行 `runOneSimulation(rootID, scratch)`。
+     *  两个张量在构造时按 STATE_DIM 分配 (循环里反复 new 上千维张量是这套代码早先
+     *  的最大分配热点, 见 selectMove 里 O21 的说明)。
+     * ================================================================ */
+    struct SimScratch {
+        std::vector<int>   path;              /* 根 → 叶子的节点下标链 */
+        std::vector<Step>  stepsToExecute;    /* 沿链要落的子 (回溯时按反序撤销) */
+        std::vector<int>   legalIdx;          /* 稀疏先验: 合法动作下标 */
+        std::vector<float> probs;             /* 稀疏先验: 对应的概率 */
+        float              prior = 0.0f;      /* 本次展开选中的那一手的先验 */
+        RL::Tensor         parentState;       /* 展开时编码的父局面 */
+        RL::Tensor         leafState;         /* 叶子估值编码的局面 */
+        SimScratch() : parentState(STATE_DIM, 1), leafState(STATE_DIM, 1) {}
+    };
+    /* 跑一次模拟; 返回本次落到的**叶子节点下标** (供诊断/复核使用) */
+    int runOneSimulation(int rootID, SimScratch &sc);
+
+    /* ================================================================
+     *  [2026-11 C2] 定招后的"复核" (propose → verify)
+     * ================================================================
+     *  动机: 本工程量过两个"敢不敢做正确事"的病灶 (一步杀命中 0/20、白吃子命中 10%),
+     *  它们不是"评估差一点", 而是**没有一道专门检查"这手会不会挨打"**。
+     *  做法: 取"定招"与"根上 Q 最高的另一手", 各自再加深 verifySims 次模拟,
+     *  只有后者比前者高出 verifyMargin 才换手 (平手不换 —— Q 是 O(N) 个样本的估计)。
+     *  **默认关** (verifyPass=false) ⇒ 一行都不执行, 与改动前**逐位相同**。
+     *  读数: verifyRuns / verifySwaps (面板会印) —— "复核有没有起作用"只能靠这两个数
+     *  回答, 棋力读数太滞后 (见 docs/agent_optimization_plan_2026_11.md 的 C2)。
+     * ================================================================ */
+    bool      verifyPass = false;
+    int       verifySims = 0;        /* 0 = 自动: simulations/8, 夹在 [8,256] */
+    float     verifyMargin = 0.02f;  /* Q 差超过它才换手 (分数在 (-1,1) 空间) */
+    long long verifyRuns = 0;
+    long long verifySwaps = 0;
+    /* 返回复核之后的定招 (通常就是传进来的 chosenID) */
+    int verifyDecision(int rootID, int chosenID, int simulations);
+
+    /* ================================================================
+     *  [2026-11 C3] 候选带宽 (两阶段: 先想 k 个方案, 再在 k 个里论证)
+     * ================================================================
+     *  动机 (见 docs/agent_optimization_plan_2026_11.md C3): 1600 次模拟摊到 40+ 个
+     *  根孩子 ≈ 每个 40 次, 深度上不去。做法: 先跑 `bandWarmupSims` 次不设带宽的模拟,
+     *  再按访问数取前 k 个孩子作为**候选带**, 之后根层选择只在带内进行。
+     *  **默认关** (candidateBand=0) ⇒ m_band 恒空 ⇒ 与改动前逐位相同。
+     *  强不变量: 带开着时**被选中的那一手必定在带内** (带外没有访问)。
+     *  ⚠ 带宽只服务当前这一次搜索: selectMove 搜完立刻 `m_band.clear()`。
+     * ================================================================ */
+    int candidateBand = 0;        /* 0 = 关; k = 带大小 (夹到 32) */
+    int bandWarmupSims = 0;       /* 0 = 自动: max(2k, simulations/8) */
+    std::vector<int> m_band;      /* 当前这一次搜索的候选带 (空 = 未启用) */
+    void buildCandidateBand(int rootID, int k);
+    /*
+       [C3] 上一次建好的候选带 (只读快照, 供测试/面板断言用)。
+       为什么留着它: `m_band` 在搜索结束时就被清空 (它不能跨搜索存在), 而"选中的那一手
+       到底在不在带内"是这条机制**唯一**可断言的强不变量 —— 没有快照就只能靠肉眼。
+    */
+    std::vector<int> m_lastBand;
+    const std::vector<int> &lastCandidateBand() const { return m_lastBand; }
+    bool inCandidateBand(int id) const;
 
     /*
      *  调试钩子: 把根的已展开着法按访问数排序打印 (P/Q/N 三列 + 是否吃子)。
@@ -956,6 +1061,66 @@ public:
     long long m_priorCacheMisses = 0;
     void setAzPriorCache(bool on) { azPriorCache = on; }
     bool azPriorCacheEnabled() const { return azPriorCache; }
+
+    /*
+       ================================================================
+        [2026-11 O17] ★Z2: **叶子估值与前向融合** (共享 trunk 专用, 默认关)
+       ================================================================
+        背景: Z1 之后, 一次模拟的前向次数是 `2N -> N + D`, 但那 `N + D` 里仍有
+        一件结构性浪费 —— 新建的孩子**既要价值**(这一次模拟)... 其实不需要:
+        它的价值要马上用, 而它的**策略先验要等它自己被展开时才会被用到**, 那可能是
+        几十次模拟之后。分离骨干下这两件事必须各跑一次骨干 (两个不同的局面, 无法合并);
+        而**共享 trunk 下它们本来就是同一次前向的两个输出** (策略头 + 价值头)。
+
+        做法 (`evaluateLeafAtNode` 里): 共享口径且本开关打开时, 对刚建出来的孩子
+        调一次 `PPO::evalLeafShared()` —— **一次骨干前向**同时拿到
+           * 叶子价值 (这一模拟要用),
+           * 该节点完整合法集上的策略先验 (顺手写进 Z1 的缓存, 之后不再重算)。
+        于是每模拟的骨干前向从 `N + D + N` (策略 N 次 + 价值 N 次, 减掉缓存命中)
+        降到稳态下的 **1 次/模拟**。
+
+        为什么默认关: 分离骨干上它没有任何作用 (`hasSharedTrunk()` 为假 ⇒ 一行不执行),
+        而共享口径下它**会改变"先验是在哪一模拟算出来的"**, 从而改变浮点求和顺序
+        (合法集的顺序在创建时与首次展开时相同 ⇒ 数值应当逐位一致, 这一点由
+        `test_ppomcts` 的 C8 节断言)。别为了让读数好看而默认打开 —— 先量。
+
+        读数: `fusedLeafEvals()` (真的融合了多少次) 与
+        `ppo.sharedTrunk()->trunkForwards` (骨干前向总数) 一起看:
+        关 -> 约 2N; 开 -> 约 N。
+       ================================================================
+    */
+    bool fuseLeafEval = false;
+    long long m_fusedLeafEvals = 0;
+    long long fusedLeafEvals() const { return m_fusedLeafEvals; }
+    void resetFusedLeafEvals() { m_fusedLeafEvals = 0; }
+
+    /*
+       ================================================================
+        [2026-11 C5] **思考头驱动搜索控制** (默认关; 只有共享 trunk + 思考头才有意义)
+       ================================================================
+        计划 §4 C5 的口径: 同一次前向里的小头, 输出用于 (a) 将军延伸的触发、
+        (b) 搜索的豁免/收紧、(c) 候选带过滤; **不作为主损失的目标**。
+        本轮落地的是 (c) 里的**候选带宽度**这一条 (控制律写在 selectMove 那一段),
+        因为它是这套搜索里代价最直接、又能被断言的一个旋钮:
+            k' = clamp(round(k·(0.5 + sharpness)), 1, 2k)
+        思考头的训练是**自监督**的 —— 目标来自搜索本身已有的两个量 (训练目标的归一化
+        熵 / |价值目标|), 不需要新标签, 也不向策略与价值目标注入任何梯度
+        (见 `shared_trunk.hpp` 的 C5 一节, 那里写明了"完全不训练的随机头 = 纯噪声"
+        这条判断)。
+
+        读数: `m_thinkControls` (真的按思考信号改了带宽的次数) 与
+        `m_lastSharpness / m_lastDecisive` (最近一次的思考信号)。
+        关掉时一行都不执行 ⇒ 与 C7 的口径逐位相同。
+       ================================================================
+    */
+    bool thinkControl = false;
+    long long m_thinkControls = 0;
+    float m_lastSharpness = 0.5f;   /* 0 = 搜索目标平坦, 1 = 一手独大 */
+    float m_lastDecisive = 0.5f;    /* 0 = 和棋倾向, 1 = 决胜 */
+    int m_lastBandByThink = 0;      /* 最近一次被思考信号改成的带宽 (0 = 没改过) */
+    long long thinkControls() const { return m_thinkControls; }
+    float lastThinkSharpness() const { return m_lastSharpness; }
+    float lastThinkDecisive() const { return m_lastDecisive; }
     /* 命中 = 复用了缓存 (省下一次前向); 未命中 = 真的做了前向 (≈ 被展开过的节点数) */
     long long azPriorCacheHits() const { return m_priorCacheHits; }
     long long azPriorCacheMisses() const { return m_priorCacheMisses; }
@@ -986,7 +1151,20 @@ public:
     void commitEpisode(std::vector<RL::Step> &trajectory, float finalOutcome,
                        const std::vector<std::vector<int>> *legalPerStep = nullptr,
                        float searchValueRoot = 0.0f,
-                       bool searchValueValid = false);
+                       bool searchValueValid = false,
+                       /*
+                          [2026-11 O6] `finalOutcome` 的**口径开关**:
+                          true  = 它已经是"塑形后"的值 (critic 的 -V′, 已含 αΦ)
+                                  ⇒ 不再减边界项 Φ(s_end+1);
+                          false = 它是未塑形的 -V(s_end+1) ⇒ 照常减 (默认)。
+                          为什么需要它: 截断自举 `bootstrapOutcome()` 返回的正是 -V′,
+                          而本函数原来**无条件**减 Φ ⇒ 那条路把 Φ 减了两次, 价值目标
+                          多出 -γ·α·Φ(s_end+1), 再以 (-γ)^k 沿轨迹交替传播 (看起来像
+                          "价值头没学会", 实际是公式错)。
+                          默认 false ⇒ 其余调用点逐位不变 (只有自举那两处传 true,
+                          且传的是 `truncationBootstrap`, A/B 的另一臂也不动)。
+                       */
+                       bool outcomeAlreadyShaped = false);
 
     /*
        ---- 截断局的自举 (2026-09) ----
@@ -1193,7 +1371,15 @@ public:
                  int tokenMoeE_ = 4,
                  int tokenMoeK_ = 1,
                  bool tokenMoeLastOnly_ = true,
-                 float tokenMoeAuxCoef_ = 0.0f);
+                 float tokenMoeAuxCoef_ = 0.0f,
+                 /*
+                    [2026-11 C4/C5] 两个**只对共享 trunk 口径生效**的构造期开关
+                    (转交给 `RL::PPO`; 默认都关 ⇒ 既有骨干与只做 O17 时的网逐位相同):
+                      hierPolicy_   : 增一个 from 头, 策略概率走 π(from)·π(to|from);
+                      thinkingHead_ : 增一个思考头, 输出两个 (0,1) 控制信号。
+                 */
+                 bool hierPolicy_ = false,
+                 bool thinkingHead_ = false);
 
     ~PPOMCTSAgent() = default;
 
@@ -1315,6 +1501,20 @@ public:
 
     /* Statistics */
     int getTotalEpisodes() const { return totalEpisodes; }
+    /*
+       [2026-11 O5] **提交次数 / 局数** 读数。
+
+       为什么需要它: O5 修的是"判和局被 commitEpisode 提交两次"（样本重复入池、
+       势能塑形叠两层、胜率分母虚高）, 而这三条后果**一条都不会报错**。
+       修法与断言只在条件那一行 (收尾块只看 RESULT_ONGOING), 谁也保证不了
+       以后不会有人加出第二个提交点。所以这里留一个比值:
+            commitCalls / totalEpisodes  ⇒  应当 ≈ 1.00
+       自对弈里每局恰好提交一次; 明显 >1 就说明又有一局被提交了两次
+       (面板与 `selfCheckReport` 都会印这一行)。
+       `notifyGameResult / learnFromSearchStep` 不经过 commitEpisode, 所以不受影响。
+    */
+    long long commitCalls() const { return m_commitCalls; }
+    long long m_commitCalls = 0;
     /*
      * 最近一次 trainStep 的 critic 价值 MSE (界面"训练损失曲线"用):
      *   loss = (V(s) - 目标回报)²  —— 与 DQN 报的"平均平方 TD 误差"同类可比。

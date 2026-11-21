@@ -1,4 +1,5 @@
 #include "mcts.h"
+#include "agentbudget.h"
 #include <cmath>
 #include <cstdio>   /* selfCheckReport 的 snprintf */
 #include <cstdlib>
@@ -72,7 +73,8 @@ MCTS::MCTS(Chess &chess_, double explorationConstant)
 /* AgentBase interface */
 Step MCTS::getBestMove(int color)
 {
-    return findBestMove(color, 800);
+    /* [2026-11 O14] 预算的单一来源: 不要在实现里写字面量 (它与界面常量会漂) */
+    return findBestMove(color, AgentBudget::kMctsSims);
 }
 
 std::string MCTS::getName() const
@@ -574,15 +576,23 @@ std::string MCTS::selfCheckReport() const
             out += buf;
         }
 
-        /* ---- 4. 分支因子 + 界面预算摊薄 (800 是 chessboard.cpp 的 MCTS_SIMS 字面量) ---- */
+        /*
+           ---- 4. 分支因子 + 界面预算摊薄 ----
+           [2026-11 O14] 预算数**从单一来源读** (`AgentBudget::kMctsSims`), 不再把 "800"
+           抄进字符串。原来那句是手抄的字面量 —— 界面把预算改成 1200 之后, 面板会继续
+           印 "800", 而"摊薄比"按 800 算 (本工程把这类现象叫"假状态文字", 已在 AB 面板
+           上修过一次: 选 L2 却印 "深度 4")。
+        */
         std::snprintf(buf, sizeof(buf),
                       "标准开局(红先): 合法走法 %d 个 (分支因子)\n",
                       legalCount);
         out += buf;
         std::snprintf(buf, sizeof(buf),
-                      "界面模拟预算: MCTS_SIMS = 800 次模拟 (chessboard.cpp) -> "
+                      "界面模拟预算: MCTS_SIMS = %d 次模拟 (AgentBudget::kMctsSims) -> "
                       "每个根走法平均 %.1f 次\n",
-                      legalCount > 0 ? 800.0 / (double)legalCount : 0.0);
+                      AgentBudget::kMctsSims,
+                      legalCount > 0 ? (double)AgentBudget::kMctsSims / (double)legalCount
+                                     : 0.0);
         out += buf;
 
         /* 用完必须还回对象池, 否则池会碎片化 (sample 每次都从这里取) */

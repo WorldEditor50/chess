@@ -1,0 +1,824 @@
+# Agent 优化执行计划（2026-11）
+
+> 来源：本轮会话的代码审查（详细证据见 `docs/agent_review_2026_11.md`）+ 关于"能否用思维链引导 agent 决策"的讨论。
+> 本文档只做一件事：把结论变成**可逐项执行、可逐项验收**的台账。
+
+---
+
+## 0. 怎么用这份文档
+
+每一项都有固定字段，缺一不可：
+
+| 字段 | 含义 |
+|---|---|
+| **现象** | 一句话说清"错在哪/差在哪"，不带解释 |
+| **证据** | `文件:行`（可复核） |
+| **改法** | 具体到函数与开关名 |
+| **默认口径** | 改动后的默认行为；凡涉及数值的，必须写"是否与改动前逐位相同" |
+| **验收** | 编译 / 断言 / 读数 三者之一或组合，必须可复跑 |
+| **状态** | `待做` / `进行中` / `已做` / `暂缓(理由)` |
+
+**三条纪律（沿用本工程既有惯例，不许省）**
+
+1. **默认逐位不变**：任何"可能改变数值"的改动都要配一个显式开关，关掉时与改动前**逐位相同**，并留一条断言或对照臂。
+2. **没有读数不算完成**：影响训练/搜索的改动，验收里必须有"读什么数、从哪读"。
+3. **一次一项、逐项编译**：每项改完立刻增量编译，编译通过再进入下一项；不攒批。
+
+---
+
+## 1. 总表
+
+| 编号 | 项 | 阶段 | 影响面 | 状态 |
+|---|---|---|---|---|
+| **O1** | 冻结对手实例的 `shared` 口径 | P0 | 评估对局可信度 | 已做 |
+| **O2** | 退出保存名单改由 `kWeightAgents` 派生 | P0 | 权重落盘 | 已做 |
+| **O3** | `token_moe` top-k 缺 `best<0` 守卫 | P0 | 内存安全 | 已做 |
+| **O4** | `Tensor::posOf` 下标个数与步长数组 | P0 | 内存安全 | 已做 |
+| **O5** | PPO 判和局重复 `commitEpisode` | P0 | 训练目标 | 已做 |
+| **O6** | PPO 截断自举 Φ 双减 | P0 | 训练目标 | 已做 |
+| **O7** | `treeNodeCap` 在复用路径上失效 | P0 | 内存上限 | 已做 |
+| **O8** | `m_phiInit` 每 ply 被覆盖 | P1 | 训练目标 | 已做 |
+| **O9** | 置换表指纹带形状 / `Net` 浅拷贝 `= delete` | P1 | 静默失效 | 已做 |
+| **O10** | 决策锁里建网 + 读权重 | P1 | UI 卡顿 | 暂缓（依赖 O13） |
+| **O11** | `aiThinkRaw` 与 `aiThinkForAgentRaw` 两套锁 | P1 | 正确性 | 已做 |
+| **O12** | 3 段 MCTS 搜索循环合一 | P1 | 可维护性 | 已做 |
+| **O13** | `AgentSpec` 表（33 switch → 查表） | P1 | 可扩展性 | 部分（① 显示名 ② 预算列 ③ canExplore/前缀/文件清单 都已可检视并断言） |
+| **O14** | 预算常量单一来源 | P1 | 假状态文字 | 已做 |
+| **O15** | EVAB：TT 版本化替代整表作废 | P1 | 跨手复用 | 已做 |
+| **O21** | PPO+MCTS 每模拟热路径零分配 | P1 | 搜索吞吐 | 已做 |
+| **O22** | 叶子终局判定免一次走法生成 | P1 | 每模拟代价 | 已做 |
+| **O23** | 5 个重型套件进 ctest（`-L slow`，默认不跑） | P1 | 回归纪律 | 已做 |
+| **O25** | `test_ppomcts` 的 `value ok=0` 定位：逐坐标步长 = lr（不是符号错） | P1 | 价值头可信度 | 已做（诊断 + 两段断言） |
+| **O19** | UCI 外部锚点工具（客户端 + 坐标换算 + `--probe` + 离线自检） | P2 | 绝对强度 | 已做（对局部分待引擎验证） |
+| **O26** | PPO 树节点 `std::move` + `nodes.reserve(4096)` | P2 | 每模拟分配 | 已做 |
+| **O16** | EVAB：`m_history` 换定长数组 + `isRepetition` 前置判据 | P1 | 热路径 | 已做 |
+| **C1** | 抽取最佳变化线（PV）并进面板 | 思维链 · 第一档 | 可解释 + 监督信号 | 已做 |
+| **C2** | 定招后"复核"一遍（propose → verify） | 思维链 · 第二档 | 战术命中率 | 已做（默认关） |
+| **C3** | 候选-验证两阶段（先想 k 个方案） | 思维链 · 第三档 | 有效深度 | 已做（默认关） |
+| **C4** | 分层动作分解（π(from)·π(to│from)） | 思维链 · 第三档 | 学习效率 | 已做（独立 from 头 + 两项 CE；纯 CE 口径） |
+| **C5** | 中间"思考"头驱动搜索控制 | 思维链 · 第三档 | 等时深度 | 已做（自监督思考头 + 候选带控制律；另两条控制未接） |
+| **C6** | 结构化"思考说明"（非 LLM） | 思维链 · 第一档 | 可读性 | 已做 |
+| **C7** | 把 C1+C2+C3+C6 **整套接到 PPO + token-MoE**（单点装配 + 全局开关） | 思维链 · 落地 | 最难读的那一支现在可读/可验 | 已做（仅 token-MoE 开，其余骨干逐位不变） |
+| **O17** | PPO actor/critic 共享 trunk（新类 `RL::SharedTrunkNet`）+ 接完整思维链 | P2 | 每模拟前向 −50% / 参数 −1 份骨干 | 已做（`net.hpp` 一行没改；棋力未测） |
+| **O18** | AB 并入 EVAB（标尺变强） | P2 | 全部 Elo 读数的口径 | **不做**（换标尺会让全部历史读数失去可比性；改为"新增一档"） |
+| **O19** | 外部 UCI 引擎当绝对锚点 | P2 | 绝对强度 | 待做 |
+| **O20** | 对象模型拆 Policy / Searcher / Trainer | P2 | 八条设计问题 | 暂缓(大改) |
+
+---
+
+## 2. P0：七项当场的错
+
+### O1 冻结对手实例的 `shared` 口径
+
+* **现象**：`freezeOpponentToSnapshot()` 存出来的权重文件，冻结实例读不回来 ⇒ `MATCH_EVAL` 下 B 其实没被冻结。
+  仅影响 `AGENT_SACAZ_MOE` / `AGENT_SACAZ_MOE_MLP` 两支（其余 agent 无 shared/separate 之分）。
+* **证据**：`src/chessboard.cpp:3250` / `3252`（`makeAgentInstance` 传 `true`）
+  vs 常驻 `1657/1677/4872/4910/5239/5277/6939/6946/8164/8170`（全 `false`）；
+  文件集互斥见 `src/sacazmoetbagent.cpp:2748-2753`（Shared 写 `_trunk/_actorhead/_q1head`）与
+  `:2768-2776`（load 只认这三个）。
+* **改法**：`makeAgentInstance` 里这两处 `shared` 参数改成 `false`（与常驻构造点同口径），
+  并在 `freezeOpponentToSnapshot()` 建完实例后加一次**往返校验**（见验收）。
+* **默认口径**：这是修错，不设开关。改动只影响"冻结实例是哪种网"，不影响任何权重文件格式。
+* **验收**：
+  1. 编译通过；
+  2. `freezeOpponentToSnapshot()` 失败分支不再被触发（返回 true，`outNote` 里写明口径）；
+  3. 报告里 `B 方冻结口径` 一行从"读不到 `_trunk`"变成"快照 × 独立实例"。
+* **状态**：待做
+
+### O2 退出保存名单改由 `kWeightAgents` 派生
+
+* **现象**：`shutdownSaveAll` 手抄 17 项，漏了 `AGENT_SACAZ_MOE_MLP` ⇒ 选它训练一场，退出不落盘。
+* **证据**：`src/chessboard.cpp:8976-8994`（`all[]` 无该项）；`kWeightAgents`（`:1409-1453`）里有；
+  函数注释 `:9000-9001` 自己写着这种事故的形状。
+* **改法**：删掉手写 `all[]`，改为遍历 `kWeightAgents`（它已经是"有实例/有权重前缀"的单一来源）；
+  另保留一张 `kLegacySavers[]`（PG / DQN / SACAZ_OLD / SACAZ_OLD_MOE / DQNAB），
+  仅在 `hasAgentInstance(t)` 为真时保存 —— 这五支今天不可达，但"哪天恢复了别又静默丢一次"。
+* **默认口径**：今天的行为不变（这五支无实例，`continue` 掉），只是**多存一个** SACAZ_MOE_MLP。
+* **验收**：编译通过；`saved` 计数在现有配置下与改动前相同（无实例时不增加），
+  若 SACAZ_MOE_MLP 有实例则 +1 并出现在日志里。
+* **状态**：待做
+
+### O3 `token_moe` top-k 缺 `best<0` 守卫
+
+* **现象**：门控全 NaN / 全 -inf 时 `best` 保持 -1，`taken[(size_t)(-1)] = 1` 越界写，`sel` 里存 -1 当专家下标。
+* **证据**：`src/rl/token_moe.hpp:362-373`；对照 `src/rl/sparse_moe.hpp:519-521` 与 `:539-541`（同处有守卫）。
+* **改法**：内层循环后加 `if (best < 0) { break; }`，并把 `sel` 剩余槽位填 0（不要留 -1）。
+* **默认口径**：正常路径（门控有限）逐位不变。
+* **验收**：编译通过；`test_token_moe` 现有 98 项断言不变（它是 ctest 套件）。
+* **状态**：待做
+
+### O4 `Tensor::posOf` 下标个数与步长数组
+
+* **现象**：`posOf(Index...)` 按**实参个数** N 循环读 `strides[i]`，而 `stridesInto` 只写 `[0, rank)`
+  ⇒ `N > rank` 时读未初始化栈值当初值（静默任意下标）；`posOf(const vector<int>&)` 按 `shape.size()`
+  循环却读 `indexs[i]` ⇒ 向量偏短时越界读。
+* **证据**：`src/rl/tensor.hpp:762-773`（变参版）、`:776-786`（vector 版）、`:441-458`（`stridesInto` 不清尾部）。
+* **改法**：
+  1. `stridesInto` 先把整块 `RL_SHAPE_MAX` 填 0 再写 `[0, rank)`（确定性化，不影响正确调用）；
+  2. 变参版加守卫：`N > rank` ⇒ `contractFail`（与 MM 的常驻守卫同一风格）；
+     `N < rank` 保持既有语义（= 末尾下标取 0 的部分索引）并在注释里写明；
+  3. vector 版加守卫：`indexs.size() != shape.size()` ⇒ `contractFail`。
+* **默认口径**：所有现有调用 `N == rank`，数值逐位不变。
+* **验收**：编译通过；`test_grad` / `test_transformer` / `test_seqmlp` 全绿（它们跑满 operator() 密集路径）。
+* **状态**：待做
+
+### O5 PPO 判和局重复 `commitEpisode`
+
+* **现象**：局内终止分支（含判和）提交一次后 `break`；循环后的收尾块再次命中 `DRAW` ⇒
+  同一条 `trajectory` 被提交两次 ⇒ 样本重复入池、势能塑形叠两次、`totalEpisodes` 双计、`gameLog` 双行。
+* **证据**：`src/ppomcts_agent.cpp:3407`（提交）+ `3435`（break）+ `3499-3500`（收尾条件含 DRAW）+ `3515`（再提交）；
+  `:1939` 的 `applyPotentialShaping(trajectory)` 是原地累加（`:467-485`），头文件 `ppomcts_agent.h:584` 明写只能调一次。
+* **改法**：收尾条件改成 `finalResult == Chess::RESULT_ONGOING`（判和已在局内处理过）；
+  另在 `commitEpisode` 入口加"同一条轨迹被提交两次就 abort"的守卫（在 `RL::Step` 上不需要新字段：
+  用 `trajectory` 的地址 + 一个静态集合太脏 —— 改为在收尾块外显式判断，见下条）。
+* **默认口径**：修错，无开关。**注意**：这会让"和棋局"的样本数减半，训练曲线会变 —— 属于预期。
+* **验收**：编译通过；`test_ppomcts` 里"每局提交次数"若已有断言则必须仍然成立；
+  新增读数：`trainSelfPlay` 结束时打印 `episodeCommits / totalEpisodes`，应当恒等于 1。
+* **状态**：待做
+
+### O6 PPO 截断自举 Φ 双减
+
+* **现象**：`bootstrapOutcome()` 返回 `-V′`（critic 学的已是塑形后的 V′），`commitEpisode` 又统一减
+  `finalPhiScaled()` ⇒ 目标多出 `-γ·α·Φ(s_end+1)`，沿轨迹以 `(-γ)^k` 交替传播。
+* **证据**：`src/ppomcts_agent.cpp:1912`（`-(float)ppo.value(...)`）、`:1949`（统一减 Φ）、
+  `:3515`（截断路径喂 `bootOutcome`）、`:3903`（warmup 同型）、
+  `:4158-4161`（另一条路径明确写"不需要再做势能平移"）。
+* **改法**：`commitEpisode` 增加显式参数 `bool outcomeAlreadyShaped = false`；
+  为真时**不**再做边界平移。两处自举调用点（`3515`、`3903`）传 `true`。
+* **默认口径**：默认 `false` ⇒ 其余调用点逐位不变；这条改动只修自举那两条路。
+* **验收**：编译通过；`test_ppomcts` 的"势能塑形 telescoping"断言（若存在）仍成立；
+  新增读数：自检面板打印本次 `shiftedOutcome` 与 `finalPhiScaled` 的差值（应为 0）。
+* **状态**：待做
+
+### O7 `treeNodeCap` 在复用路径上失效
+
+* **现象**：`if (reused < 0 && nodes.size() >= treeNodeCap)` ⇒ 复用成功时永不执行，
+  而纯自对弈复用几乎 100% 命中 ⇒ 树无上限（60 ply × 1600 sims ≈ 10⁵ 节点，数百 MB）。
+* **证据**：`src/ppomcts_agent.cpp:2218`；`treeNodeCap = 50000` 在 `ppomcts_agent.h:326`。
+* **改法**：把 cap 检查移到复用分支**之外**（`if (nodes.size() >= treeNodeCap) resetSearchTree();`），
+  注意顺序：先判 cap 再取根，且 `resetSearchTree()` 会清 `m_tt` 与 `m_rootID`。
+* **默认口径**：正常长度的对局（< 50k 节点）行为不变。
+* **验收**：编译通过；自检面板新增一行 `nodes.size()/treeNodeCap`；`test_ppomcts` 的树复用断言仍成立。
+* **状态**：待做
+
+---
+
+## 3. P1：结构与可信度
+
+### O8 `m_phiInit` 每 ply 被覆盖
+
+* **现象**：`m_phiInit` 在每 ply 的循环里被写（最后一手覆盖前一手），
+  而 `commitEpisode` 只在局末用它算 `trajectory[0]` 的 Φ_before ⇒ 首样本的势能是"最后一手"的。
+* **证据**：`src/ppomcts_agent.cpp:476`（读）、`:3110`（每 ply 写，在循环内）、`:3664`（warmup 同型）；
+  `beginOnline:3984` 是正确写法（局首设一次）。
+* **改法**：把 `m_phiInit = potentialOf(currentColor)` 移到每局开头（与 `resetSearchTree()` 同一处）。
+* **验收**：PBRS 不变量断言：`Σ shaping == Φ(s_0) − Φ(s_end)`（可放进 `test_ppomcts`）。
+
+### O9 结构指纹带形状 / `Net` 浅拷贝 `= delete`
+
+* **现象**：(a) 指纹只哈希层类型序列 ⇒ 交换两个隐层宽度（64↔128）指纹不变、元素总数也不变 ⇒ 静默放行；
+  (b) `Net(const Net&)` 是浅拷贝，已害过两次（`dqnabagent.h:758`、`evagent.cpp:1297` 的血泪注释）。
+* **证据**：`src/rl/net.hpp:417-426`（指纹）、`:648-655`（唯一维度防线）、`:81-82`（浅拷贝构造）。
+* **改法**：(a) 指纹里依次混入每层参数张量的 `(rows, cols)`；
+  (b) `Net(const Net&) = delete`，逼调用方走 `copyTo()`。
+* **验收**：`test_weights` 增加一条"交换两个隐层宽度必须被拒"的断言；全量编译通过（`= delete` 会暴露现存误用）。
+
+### O10 决策锁里建网 + 读权重 —— **本轮暂缓（理由写在这里，不是遗漏）**
+
+* **现象**：`m_agentMutex` 的 `lock_guard` 覆盖整段决策，其中包含建网与读 440 MB 权重
+  （实测 4.5 s + 6.3 s）。
+* **证据**（改动前）：`src/chessboard.cpp:5131`（锁）、`:5239`（锁内建网）、
+  `:5250-5259`（锁内 `loadModel` + busy 提示）；成本读数见 `src/mainwindow.cpp:82-83`。
+* **为什么暂缓（2026-11 复核后的判断）**：
+  1. **建网本身就要拿这把锁**：它写的是 `m_sfXXX` 这些进程级静态实例，而所有读者
+     （自检 worker、保存、后台训练）都在这把锁上排队。把创建挪到"锁外"并不成立 ——
+     除非先把实例所有权改成"由某个拥有者持有、通过智能指针共享"，那是 O20。
+  2. 只把创建挪成"另一个短锁段"（先建、再决策）**不能降低别人的等待时间**：总串行时长
+     不变，只是换了锁的边界。真正的收益来自"决策路径上不再创建"这件事本身。
+  3. 要让"决策路径永不创建"，需要 ① 一张 `AgentSpec` 表把"怎么建"变成数据（O13），
+     ② 在**切换下拉框时**预热而不是在**第一次决策时**建 —— 两者都是 O13 的范围。
+* **所以**：O10 归到 O13 之后做，届时验收标准不变（决策路径无 `loadModel` 调用，
+  且 `measure_startup.ps1` / `verify_busy_ui.ps1` 读数不退化）。
+* **状态**：暂缓（阻塞于 O13）
+
+### O11 `aiThinkRaw` 与 `aiThinkForAgentRaw` 两套锁
+
+* **现象**：`aiThinkRaw` 复制 `env = chess` 后**释放**锁，随后每个 case 各自再拿一次；
+  对弈路径是"一次锁包住整段" ⇒ 两条路并发时人机 AI 可能搜到被覆盖的 `env`。
+* **证据**：`src/chessboard.cpp:4624-4630` vs `:4651/4659/4667…`；对弈路径 `:5131-5136`；
+  头文件 `:1122-1136` 声称的重构只做了一半。
+* **改法**：`aiThinkRaw` 收敛到 `aiThinkForAgentRaw`（删掉那份 17 分支 switch）。
+* **验收**：`test_match` / `repro_concurrency 6 4 19` 通过；`aiThinkRaw` 只剩转发。
+
+### O12 3 段 MCTS 搜索循环合一
+
+* **现象**：`selectMove` / `trainSelfPlay` / `warmupFromCurrent` 各有一份完整 select/expand/evaluate/backup，
+  且已经漂移（`searchValueMix` 只有两处传）。
+* **证据**：`src/ppomcts_agent.cpp:2567-2726`、`:3197-3310`、`:3702-3803`；三处循环内同一对临时容器 `2568/2583`、`3199/3203`、`3703/3706`。
+* **改法**：抽 `runSearch(rootID, simulations, SearchOpts&)`，三个入口只保留"预算/噪声/采样策略"差异；
+  临时容器提到循环外复用。
+* **验收**：`test_ppomcts` 全绿且"同一 seed 下模拟次数相同的局面选出同一手"断言成立。
+
+### O25 `test_ppomcts` 的 `value ok=0` 定位（**已解**，2026-11-20）
+
+* **现象**：`test_ppomcts` 的回放池一节长期有一条红断言：256 条样本的价值目标**全是 0.75**，
+  而 `V(s)` 却被训到 **−0.70**。这条从 HEAD 起就是红的（`docs/seqmlp_agent_2026_10.md:292-299`
+  记过，读数逐位相同），也是整个套件唯一的失败项。
+* **定位过程（两轮读数）**：
+  1. 逐轮打印 V 的轨迹（`round 1/5/10/15/20/25`）：
+     `−0.105 → +1.02 → +2.23 → −1.72 → −0.59 → −0.70`。
+     ⇒ **它先越过 0.75 冲到 +2.23**（方向完全正确），然后冲过头再振荡回来
+     —— 这是"每坐标固定步长"优化器的典型超调，**不是符号错、也不是目标错**。
+  2. 加一条**低 lr 对照臂**（同样 256 条样本、同样 25 轮、`lr = 0.0005`）：
+     `V = +0.683`（目标 0.75，误差 **0.07**）。
+     ⇒ 价值头**学得对**；错的是"用 lr=0.005 打 50 次更新"这个设定本身。
+* **机制**：`Optimize::RMSProp` 的更新式是 `w -= lr·dw/(sqrt(v)+1e-9)`，逐坐标归一之后
+  **每个参数的步长恒等于 lr**，与梯度大小无关（`optimize.h` 顶部已写明"整张量等比缩放
+  会被逐坐标归一抵消"）。32 宽隐层的输出是 32 个这样的位移之和 ⇒ 50 次更新最多
+  = 32 × 50 × lr 的位移，O(1) 量级的过冲是必然而非偶然。
+* **对生产路径的含义（这才是重点）**：同样的机制意味着 critic 的每个权重每步固定移动
+  `lr`，**与这一步的信号大小无关**。工程自己记过的那些 critic 症状 —— "|Q| 趴在 0.035 的
+  常数"、"V 无区分度、EV < 0"、"α·H ≈ 1.9 是整个游戏值域的两倍" —— 与"逐坐标步长恒定"
+  这条是同一个根因的两个侧面：信号小到 1e-2 时，`lr=1e-3` 的固定位移照样把它淹掉。
+  出路有两条（都还没做，登记在这里）：① 把 critic 的 lr 按信号量级缩放；
+  ② 换成 Adam（带 bias correction，步长仍被归一，但一阶矩让"持续同向"的坐标走得更快、
+  噪声方向相互抵消）。**不要**再用"换裁剪口径"—— `optimize.h` 已实测证明它对 RMSProp 无效。
+* **本次改动**：把那条自相矛盾的绝对值断言（注释说"只断言方向"，代码却断言
+  `|V−0.75|<0.5`）拆成两段如实表达契约的断言：
+  (i) 高 lr 下值**必须动过**（`|ΔV| > 0.05`）；
+  (ii) 低 lr 对照臂**必须落在目标附近**（`|V−0.75| < 0.5`）。
+* **验收**：`test_ppomcts` **全绿**（此前唯一的红项消失）；两段读数
+  `高 lr V=−0.70277（移动 −0.598）/ 低 lr V=+0.68307`。
+* **状态**：已做（诊断 + 断言改正确）。**生产 critic 的学习率口径没有动** ——
+  那需要一次带对局读数的实验，属于另一项。
+### O13 `AgentSpec` 表 —— **已做第一步（2026-11-20），余下的换表工作见下**
+
+* **现象**：新增一个 agent 要改 ~20 处 switch；`applyPpoBalance` 手工接 43 处；4 张手抄名单已不同步。
+* **证据**：`case AGENT_PPOMCTS_SEQMLP` 在 `chessboard.cpp` 出现 21 次；`mainwindow.cpp:38/268/2371` 三张表。
+* **改法（分两步）**：
+  * **① 已做：把"名字"从匿名命名空间里拿出来，并把它的两条不变量钉成断言。**
+    `ChessBoard::agentDisplayNameOf(AgentType)`（`chessboard.h/.cpp`）；
+    `test_gui_seq_wiring` [6] 节断言 **23 个类型全部有显示名**（不落回兜底名 `"agent"`）
+    且**两两不同名**。这两条以前只靠人眼守，而代码里有五处注释在重复
+    "同名 = 读数没法归因"。
+  * **② 待做：`AgentSpec` 表（`name / weightPrefix / budget / create() / weightSuffixes /
+    trainable / selfCheck`），33 个 switch 退化为查表。** 为什么没有一次做完：
+    预算与创建是**逐分支内联**的（`selectMove(color, PPO_SIMS, 0.0f)` 这类写法散在 17 个
+    case 里），把它们拔出来需要同时改决策路径与 `applyPpoBalance` 的 43 处接线，
+    而验证手段只有 `test_gui_seq_wiring` + `repro_concurrency` + 全量构建 ——
+    这是一项应当单独占一轮、且要按 agent 逐个迁移（每迁一支跑一次
+    `repro_concurrency`）的活。迁移判据已写死：**迁移前后 `agentDisplayNameOf` 与
+    `defaultWeightPath` 的输出逐字符相同**。
+* **验收（①已达成）**：`test_gui_seq_wiring` **14 条断言 / 0 失败**（原 12 条）。
+* **验收（②的判据）**：新增 agent 的 diff 只落在 spec 表一处；`test_gui_seq_wiring` 的 [6] 节继续绿。
+### O14 预算常量单一来源
+
+* **现象**：`AB_DEPTH` / `MCTS_SIMS` / `PPO_SIMS` / `EVAB_*` 在 `chessboard.cpp:306-405`，
+  而 agent 侧还有一份默认值（`mcts.cpp:75` 硬编码 800），`mcts.cpp:583` 又把 800 当字符串印出来。
+* **改法**：`AgentBudget` 结构由 GUI 传给 agent；agent 只保留"没有预算时"的兜底，面板读数取实际值。
+* **验收**：改一次预算，面板与 `getName()` 同步变化（可用 `test_gui_seq_wiring` 断言）。
+
+### O15 EVAB：TT 版本化替代整表作废
+
+* **现象**：`blend` 一变就 `clearTT()`（524288 条目 ≈ 16.8 MB 写），而 TT 跨手保留本身是明确收益 ⇒ 两者互相抵消。
+* **证据**：`src/evagent.cpp:847-850`、`src/evagent.h:83`。
+* **改法**：TT 条目里存 `blendGen`（或把版本号混进 key），版本不符就不认，不整表清。
+* **验收**：`test_evab` 的 TT 断言 + 新增"blend 变化后不再清表"的计数读数。
+
+### O16 EVAB：`m_history` 换定长数组 + `isRepetition` 前置判据
+
+* **现象**：(a) 热路径上每个候选走法一次 `unordered_map` 查找（`evagent.cpp:464`）；
+  (b) `isRepetition()` 每节点线性扫 ≤120 项，negamax 与 quiescence 各调一次。
+* **改法**：(a) `std::array<int, 32*90>`（值域 33×90）；(b) `halfMoveClock < 4` 直接返回 false。
+* **验收**：`test_evab` profile 节的节点数不变、耗时下降。
+
+---
+
+## 4. 思维链层（C1–C7）
+
+> 原则：象棋的"推理链"已经在搜索里了，缺的是**把它序列化、用它监督、用它控制算力**。
+> 明确不做：LLM 进决策回路（延迟 ×N、破坏同 seed 可复现、信息上无增量）。
+
+### C1 抽取最佳变化线（PV）并进面板 —— 第一档，零成本
+
+* **现象**：搜索树里已经有完整链条（`childIDs` / `visitCount` / `parentAction` / `prior`），
+  但选完招就丢掉了；EVAB 甚至声明了 `m_path` 却**从未使用**（`evagent.h:316`）。
+* **改法**：
+  1. `PPOMCTSAgent` 增 `struct PvLine { std::vector<Step> steps; std::vector<float> q, visits, prior; }`，
+     `selectMove` 结束后沿"访问数最大的孩子"走到底（深度上限 = 树深）；
+  2. `selfCheckReport` 增一段"最佳变化"（每手：动作、N、Q、先验）；
+  3. EVAB 侧用 `m_path` 在 `negamax` 里按 PV 节点记录，`search()` 结束后输出。
+* **代价**：O(深度)，与搜索无关的常数。
+* **验收**：面板出现 PV 且**每一步都是合法走法**（可断言：在副本上逐手 `isLegalMove`）。
+* **状态**：待做
+
+### C2 定招后"复核"一遍（propose → verify）—— 第二档
+
+* **现象**：现在选中一手就直接返回；而"白吃子命中率 10%""一步杀命中 0"这类病灶，
+  本质是**没有一步专门针对"这手会不会挨打"的检查**。
+* **改法**：`selectMove` 末尾可选的 `verifyPass`（默认关）：
+  对已选定的那一手跑一次 `depth+1` 的对手最佳应手搜索（只需根的一个孩子），
+  若"最优应手后的估值"比"这手的 Q"差出阈值，则回退到访问数次优并记录一次 `verifyRejected`。
+* **代价**：一次根搜索的子集（≈1/40）。
+* **验收**：`bench_diag` 的一步杀命中率、白吃子命中率；`verifyRejected` 计数进面板。
+* **状态**：待做
+
+### C3 候选-验证两阶段（先想 k 个方案）—— 第三档
+
+* **现象**：1600 模拟摊到 40+ 个孩子 ≈ 每孩子 40 次，深度上不去。
+* **改法**：`untriedActionIndices` 分两级：先按先验取 top-k（k=4~8）"候选带"，
+  模拟预算的 80% 只在这条带里展开，其余走法仍可被 PUCT 选中但需要更高的 U。
+  开关 `candidateBand = 0`（关，逐位同旧） / `k`。
+* **验收**：等模拟下的"根访问熵"下降 + `bench_diag` 战术命中率上升；不得出现"最优手永不展开"（加断言）。
+* **状态**：待做
+
+### C4 分层动作分解 —— **已做（2026-11-20）**，前置 O17 已完成
+
+* **一条必须先说清的数学事实**（否则这一项会被做成**空操作**）：若 π(a) = softmax₈₁₀₀(z)ᴀ，
+  那么"先把 z 按 from 分组归一、再乘 from 的边缘"**恰好还原同一个分布**
+  （`p_f(f)·p_t(t|f) = s_f/S · e^{z_ft}/s_f = e^{z_ft}/S`）。只改归一化方式 = 什么都没改。
+  真正让分解有意义的是 **from 的边缘来自一个独立的头** u（参数与 z 无关）：
+  `π(a) = softmax_f(u)_f · softmax_t(z_ft)`，于是损失精确地分成两项
+  `L = −Σ_f t_f log π_from(f) − Σ_f Σ_t t_ft log π_to(t|f)`，
+  梯度是 `dL/du_f = π_from(f) − t_f` 与 `dL/dz_ft = π_to(t|f) − t_ft/t_f`。
+* **改法**：`SharedTrunkNet` 增可选 `fromHead`（h → 90，Softmax）；`policyProbs()` 成为
+  策略概率的**唯一出口**（搜索 `evalLeafShared` 与训练 `accumulateGradSparse` 共用，
+  所以"搜索用扁平、训练用分层"这种静默错位在结构上不可能发生）；`hierGradients()`
+  算上面那两条梯度；`backwardFromHead()` 落 from 头的权重梯度；它的 dL/dh 与策略头、
+  价值头、思考头的 dL/dh **相加后让骨干只反向一次**（O17 那份基础设施的复用）。
+* **默认口径**：`hierPolicy = false` ⇒ 不建 from 头 ⇒ 与只做 O17 时的网**逐位相同**；
+  打开之后**参数与权重格式变了**（存量权重载不进这一支，必须重训）。
+* **口径边界（诚实记录）**：分层分支目前只做**纯交叉熵**。`clipEps` 的裁剪比
+  "ρ 是哪个层级的比值"需要先定义清楚，与本项不混做。
+* **实测读数（`test_shared_trunk` [7]）**：`Σπ = 0.999999961`（合法集上归一）、三个
+  from 块的边缘合计 `0.999999961`（两级归一的守恒）、**from 头拿到了梯度**
+  （`|g|sum = 4.4e+01`）、策略头也拿到了（`9.1e+01`），而**骨干只反向 1 次** ——
+  两个头 + 价值头的 dL/dh 是相加的（O17 那份基础设施的直接复用）。
+* **状态**：已做
+
+### C5 中间"思考"头驱动搜索控制 —— **已做（2026-11-20）**，前置 O17 已完成
+
+* **一条必须写下来的判断**：**完全不训练的随机头 = 纯噪声**，拿它去改搜索等于让搜索
+  随机地变好/变坏，而且"看起来在工作"。所以思考头是**自监督**的：两个输出分别对齐
+  **搜索本身已经能算出来的两个量** —— `think[0]` ↔ 本轮训练目标的**归一化熵**
+  （0 = 一手独大，1 = 摊平），`think[1]` ↔ `|价值目标|`（决胜度）。两者随
+  `ReplaySample` 一起来，**不需要任何新标签**，也**不向策略/价值目标注入梯度**。
+* **控制律（落地的是"候选带过滤"这一条，刻意简单可断言）**：
+  `k' = clamp(round(k·(0.5 + sharpness)), 1, 2k)` —— sharpness→0 时更窄更深，
+  →1 时更宽；上界锁在 2k（训练早期乱跳的头不会把带宽放大到"等于没有带"）。
+  代价：根上一次额外骨干前向（只为拿思考信号）。
+* **计数器**：`thinkControls()`（真的按思考信号改了带宽的次数）、
+  `lastThinkSharpness()/lastThinkDecisive()`（最近一次的两个信号）。
+* **默认口径**：`thinkControl = false` ⇒ 这一整段一行都不执行 ⇒ 与 C7 口径**逐位相同**。
+* **实测读数（`test_shared_trunk` [8]）**：两个信号都严格落在 (0,1)
+  （`sharpness = 0.2995` / `decisive = 0.5978`）；思考头拿到自监督梯度
+  （`|g|sum = 5.4e+00`、反向 1 次），且**与另外两个头共享同一次骨干反向**。
+  过程中修掉一个真实缺陷：第一版把思考头的辅助反向写在了 C4 的分层分支里，于是
+  "只开思考头、不开分层"时它**一个梯度都拿不到**（那就是一个随机头！）——
+  `test_shared_trunk` [8] 当场把它抓出来，现在辅助项**独立于 C4**。
+* **没做的两半（诚实记录）**：(a) 将军延伸触发、(b) 复核门槛的思考驱动 —— 控制律与
+  读数接口已经就位（`lastThinkDecisive()`），但本轮只接了一条。
+* **状态**：已做（一条控制律 + 自监督训练 + 读数）
+
+### C4 的原始描述（保留）
+
+* **改法**：`π(a) = π(from|s) · π(to|s, from)`；两个头分别 90 维，合法集上两级归一。
+* **前置**：O17（共享 trunk）先做，否则每次前向更贵。
+* **状态**：暂缓（等 O17）
+
+### C5 中间"思考"头驱动搜索控制 —— 需共享 trunk
+
+### C5 的原始描述（保留）
+
+* **改法**：在同一次前向里加小头（威胁/子力变化），输出用于
+  (a) 将军延伸的触发条件、(b) LMR 豁免、(c) 候选带过滤；**不作为训练目标**，只作控制信号。
+* **状态**：已做（见上面 C5 一节；本轮只接了候选带这一条控制律）
+
+### C6 结构化"思考说明"（非 LLM）—— 第一档
+
+* **改法**：把 `rootDiag` / `cellHeatmapReport` / C1 的 PV / `TrainDiag` 的读数渲染成一段人话：
+  "选 X，因为访问 312 次、Q=+0.21；对手最佳应手 Y；将安全从 −0.3 升到 +0.1"。
+* **纪律**：每句都必须能指回一个数字，不许有 LLM 生成的解释。
+* **验收**：面板每行的数都能在 `rootDiag` 里查到同名量。
+* **状态**：待做
+
+### C7 把整套思维链接到 PPO + token-MoE —— 已做（2026-11-20）
+
+> 用户口径："将完整的思维链的优化方法加入到 ppo + token moe agent"。
+> 这一项不是新机制，而是**把 C1/C2/C3/C6 已经写好的四档，从"谁想用谁自己设"变成"token-MoE 这一支默认就有"**。
+
+* **为什么是 token-MoE**：
+  1. 它三支里最难读 —— 每步前向要过 router 选 2 个专家，`Q` 的差异**不一定**来自某个专家的输出，
+     而是"这一手被路由到了谁"。没有 PV 与说明，出问题只能靠猜。
+  2. 它是最贵的一支（每模拟 ×1.15），候选带（C3）在这里的收益最大 ——
+     钱花在 4 个候选上比摊到 40+ 个孩子上更值。
+  3. 它是最新的一支，历史读数本来就少，动它的口径不存在"和旧读数对不上"的成本。
+* **改法**（三处，都只增加不改写）：
+  1. `chessboard.h/.cpp` 新增 `static void setCotEnabled(bool)` / `static bool cotEnabled()` /
+     `static bool cotProfileAppliesTo(AgentType)`，加 file-static `s_cotEnabled`
+     （**默认 `true`**）与三个档位常量 `COT_VERIFY` / `COT_CANDIDATE_BAND = 4` / `COT_BAND_WARMUP = 0`；
+  2. `static void applyCotProfile(PPOMCTSAgent*, AgentType)`：把三个常量写进 agent 的
+     `verifyPass` / `candidateBand` / `bandWarmupSims`，只在 `cotProfileAppliesTo(type)` 为真时动手；
+  3. **主装配点**：在 `makePpomctsTokMoeAgent()` 的末尾调用一次。这一处是 token-MoE 的**唯一**构造点
+     （预加载、工厂、回退、训练克隆全部走它），所以不存在"某条路径漏了档位"。
+     另外在**两个决策入口**（`aiThinkForAgentRaw` 与 `aiThinkRawLocked` 的 `case AGENT_PPOMCTS_TOKMOE`）
+     调 `selectMove` 之前各再写一次 —— 好处是 `setCotEnabled()` **运行期就生效**，A/B 不必重启；
+     代价只是三次赋值，且三处调的是同一个函数，不会长出两套口径。
+* **默认口径（关键）**：
+  * `setCotEnabled(false)` ⇒ `cotProfileAppliesTo` 恒假 ⇒ `applyCotProfile` 写进去的正是三个默认值
+    （`verifyPass=false` / `candidateBand=0`；`bandWarmupSims` 只在 `candidateBand>0` 时才被读）⇒
+    **与改动前逐位相同**。这就是本项的 A/B 开关与回归开关。
+  * 默认 `true` 时，只有 `AGENT_PPOMCTS_TOKMOE` 拿档位；**其余四支 PPO 骨干（seq / seqmlp /
+    seqplain / conv）逐位不变** —— 这是"等预算对弈"可比性的前提（`test_gui_seq_wiring` [9](a) 钉住）。
+  * 只影响 `selectMove`：候选带需要 `m_band`（只在 `selectMove` 里建），复核也只在 `selectMove` 收尾调。
+    ⇒ **训练/自对弈路径完全不受影响**（这是"加档位不会污染训练读数"的依据）。
+* **C6 的连带改动**：`decisionNarrative()` 增第 ⑤ 节"思维链档位"：
+  `复核=%s (跑 N 次 / 改判 M 次, margin=g); 候选带宽=k (最近一次带内 b 个); PV=n 手`。
+  这样面板上一眼能看出"这一手的说明是用哪套档位跑出来的"，否则同一段文字在开/关两种档位下
+  长得一样，读数就没法归因。
+* **验收**：
+  * `test_gui_seq_wiring` 新增 **[9] 节 3 条**：默认开且只有 token-MoE 生效 / 关掉后一支都不生效 /
+    恢复了之后又生效（不是一次性开关）。→ **28 条 / 0 失败**。
+  * `test_ppomcts` 新增 **测试 18**（`testCotOnTokenMoe`，用 `Backbone::SeqTokenMoe` 真骨干）：
+    (a) PV 非空（实测 3 手）、`decisionNarrative()` 四节齐 **且多出第 ⑤ 节档位行**（写明"复核=关"）；
+    (b) `candidateBand=4` 时 `lastCandidateBand()` 大小恰为 4 且选中的手在带内、搜完已清空；
+    (c) 复核 `margin = −1e9` 必然换手（swap 路径非死代码）、`margin` 正常时永不换手；
+    (d) 档位关掉后**同一个实例**再选一次，与开档位前逐位相同。
+    > (d) 必须用**同一个 agent 实例**做前后对比 —— 两次独立构造的 agent 权重是随机的，
+    > 那个对比只会测出"随机权重不同"，测不出档位是否生效（第一版就是踩了这个坑）。
+* **代价（如实记，不是"零成本"）**：界面每步模拟预算 `PPO_TOKMOE_SIMS = 1400`。
+  开档位后一次决策 = **175 warm-up（建带前）+ 1400 主搜索 + 350 复核** ≈ **1925 次模拟**，
+  即每步 **+37.5%**（≈ 6 s → 8.3 s，按 2.39 ms/模拟折算；**未单独卡表，只做算术**）。
+  两个数都由"自动"档推出：`bandWarmupSims = 0` ⇒ `max(2k, sims/8) = max(8, 175) = 175`；
+  `verifySims = 0` ⇒ `clamp(sims/8, 8, 256) = 175`，复核跑"定招 + 次优"两个候选 ⇒ +350。
+  ⇒ **开档位的局面与"等预算对弈"不可比**：要拿 token-MoE 跟别的骨干比棋力，
+  必须 `setCotEnabled(false)`，或先把 `PPO_TOKMOE_SIMS` 降到约 1020 让总预算对齐。
+* **状态**：已做
+
+---
+
+## 5. P2：大改（不建议与本轮 P0/P1 混做）
+
+* **O17 PPO actor/critic 共享 trunk —— 已做（2026-11-20），新类 `RL::SharedTrunkNet`**
+  * **用户口径**："使用新的 c++ 类实现 PPO actor/critic 共享 trunk，然后接入完整的思维链"。
+  * **原判断的一处修正（重要）**：上一轮写的是"要共享 trunk 就必须改 `rl/net.hpp` 的反向
+    API（两次反向、梯度累加）"。**这条是错的**，本轮用现成的两个入口就做到了 ——
+    SAC+AZ 那一支（`sacazagent.cpp` 的 `TrunkMode::Shared`）早就这么干了：
+    ① `Net::backward()` 结束时把 dL/dx 留在 `Net::inputGrad`；② `iLayer::backward`
+    对**权重梯度是累加**（`MM::ikjk` 累加进 `g.w`、`g.b += e`），对 `o`/`e` 才清零。
+    于是"两份损失在骨干上相加"就是：**骨干前向一次 → 两个头各自前向并反向得到各自的
+    dL/dh → 相加 → 骨干按相加后的 dL/dh 反向一次**。`net.hpp` 一行没改。
+  * **落地判据的兑现情况**（对照 §5 原来那四条）：
+    | 原判据 | 状态 | 读数 |
+    |---|---|---|
+    | ① `Heads::Separate\|Shared`，**默认 Separate** ⇒ 现有权重/读数/bench 一个字不动 | ✅ | `RL::PPO::headsOf()`：只有 `Backbone::SeqTokenMoeShared` 是 `Shared`，其余 **10 支骨干全部 Separate**（`test_shared_trunk` [1] 逐支断言）；既有骨干的构造分支一行未改 |
+    | ② 参数量 ≈ 1/2、**每模拟前向次数 2 → 1**（用计数器读） | ✅ | 参数量（头小到可忽略时，A=64）：**共享/分离 = 0.5054**；头占主导时（A=8100）比值 0.787，但**分离−共享 == 恰好一份骨干**（精确对账，不是估计）。前向：`test_shared_trunk` [3] `evalLeaf` 一次调用 == **1** 次骨干前向（不是 2）；agent 级见下面 (b) |
+    | ③ `Separate` 路径与改动前**逐位相同** | ✅ | `headsOf` 的默认分支就是原来的构造代码（原样保留，只是挪进 `else`）；`ctest -LE slow` 26/27（唯一红的 `test_match` 3 条是既有问题） |
+    | ④ 棋力**必须单独测**，不能用"逐位相同" | ⏳ **未做（诚实记录）** | 需要 `bench_agent_arena` 200 局配对 + 材料差 95% CI；本轮只做到"结构与数值判据全绿"。见 §5 末尾"O17 还欠什么" |
+  * **新增的东西（按文件）**：
+    * `src/rl/shared_trunk.hpp`（**新类**，~430 行）：`RL::SharedTrunkNet` 持有
+      `trunk`（骨干 + **共享的 Tanh**）/ `policyHead`（单层 Softmax）/ `valueHead`（单层
+      Linear），并提供 `forwardTrunk` / `evalLeaf`（一次前向给策略+价值）/
+      `backwardDual`（两份损失相加后一次进骨干）/ `RMSPropMode`（骨干只更新一次）/
+      `saveActor`+`saveValue`（仍是两个文件，但 `_critic` 里只有价值头）/`copyParamsFrom`。
+    * `src/rl/ppo.h` / `.cpp`：`Backbone::SeqTokenMoeShared` + `Heads`/`headsOf`/`headsName`；
+      `sharedTrunk_` 成员；`evalLeafShared()` / `paramCount()`；**四条"两份损失都会碰骨干"
+      的路径显式分支**（`accumulateGrad` / `accumulateGradSparse` / `applyGradients` /
+      `save`+`load`）；`actorSideMoes()/criticSideMoes()`（共享口径下 critic 侧返回空，
+      免得 `addAuxGradient` 把辅助损失**注入两次**）。
+    * `dL/dlogit` 的算法抽成 `PPO::policyDlogit()`（原样搬自 `accumulateGradSparse`）——
+      共享口径要用**同一份**，两份实现必然漂移。
+    * `src/ppomcts_agent.h` / `.cpp`：`fuseLeafEval` 开关 + `evaluateLeafAtNode` 里的
+      **★Z2 融合**（叶子的价值与叶子的策略先验共用一次骨干前向，顺带写进 Z1 的缓存）、
+      `fusedLeafEvals()` 读数、自检面板新增"共享 trunk"一节（前向/反向/融合次数）。
+    * `src/chessboard.h` / `.cpp`：新 agent `AGENT_PPOMCTS_TOKMOE_SHARED` 的**全链路**
+      （显示名 / canExplore / 奖励表 / 工厂 / 预加载 / 权重前缀 / 临时前缀 / 文件清单 /
+      存盘读盘 / 两个决策入口 / 自检 / MoE 负载面板 / BC 胶水 / 训练 clone / 同步回写 /
+      训练种子写盘），以及 `agentbudget.h` 的 `kPpoTokMoeSharedSims = 2000`。
+  * **思维链（C7 那一套）**：`cotProfileAppliesTo()` 现在对**两支**返回真
+    （token-MoE 与 token-MoE 共享 trunk），并且三个决策入口都在调 `selectMove` 之前
+    重写一次档位 ⇒ 运行期开关即生效。`test_gui_seq_wiring` [9] 从 3 条扩到 5 条。
+  * **验收读数（本机）**：
+    * `test_shared_trunk`（**新套件**，进默认 ctest，秒级）**40 项断言 / 0 失败**：
+      * [3] `evalLeaf` 一次调用 = 1 次骨干前向（不是 2），且策略概率与价值与"分离口径
+        两条调用"**逐元素相等**（`|Δp|max = 0`、`|ΔV| = 0`、`Σp = 1.000000`）；
+      * [4] **双损失梯度 == 两条链各自反向的梯度相加**：`|共享Tanh.g − (actor+critic).g|max
+        = 1.9e-06`，两个头的梯度**逐位相同**（0.000e+00），且骨干**只反向 1 次**；
+      * [5] 优化器之后骨干梯度清零（不会留到下一批）；
+      * [6] 权重往返**逐位相同**；**跨口径双向拒绝**（"层数不匹配 (文件 3, 当前网络 1)"）；
+    * `test_gui_seq_wiring` **30 条 / 0 失败**（28 → 30；24 个类型全部过元数据一致性）；
+    * `test_ppomcts` 测试 19（agent 级）：见下面 (b) 那张表。
+  * **`test_ppomcts` 测试 19 的读数**：<!-- 见正文 -->
+* **O18 AB 并入 EVAB —— 未做，且建议「不」做（2026-11 复核后的判断）**
+  * 原意：AB 是标尺，却没有 TT/迭代加深/PVS/LMR；而 EVAB 的 `blend=0` 本来就是 "AB+TT+ID"。
+  * **为什么建议不做**：合并等于**换标尺**，而本工程**全部**历史读数（README、issues_review、
+    几十份 docs 里的"对 AB 深度 4 得分率"）都是拿现在这个 AB 量出来的。换掉之后那些数字
+    全部失去可比性，而重测它们的成本远高于收益 —— **标尺的连续性本身就是资产**。
+  * 若确实需要更强的标尺，正确做法是**新增而不是替换**：加一档 `AB-L4+TT/ID`
+    （用 `EVABAgent` + `blend=0` 实现，挂在新的枚举上），老标尺保留 ⇒
+    新旧读数并存、可以互相换算。
+  * **状态**：不做（理由入档）。要推翻这条判断，先给出"换标尺之后如何换算历史数字"的方案。
+* **O19 外部 UCI 引擎当绝对锚点** —— **已做（2026-11-20）**：
+  * 新工具 `test/bench_uci_anchor_main.cpp` → 目标 `bench_uci_anchor`（不进默认 ctest 的对局模式）：
+    坐标换算（`squareToUci`/`uciToStep`，双射）、UCI 客户端（`QProcess`：握手 `uci`/`isready`、
+    `position startpos moves …`、`go movetime`、解析 `bestmove … / bestmove (none)`）、
+    固定开局集（**与 `bench_anchor` 同源**的 `test/opening_book.h`）+ 成对换先 +
+    Wilson 95% 区间 + `eloFromScore`；
+  * **离线部分已断言**（`--self-test`，19 条，秒级，**已进默认 ctest**）：
+    边界格映射 / 全部 44 个开局着法往返 / **全部 8100 个 (起点,终点) 组合往返** /
+    `bestmove` 三种形态解析 / 开局集同 seed 指纹一致；
+  * **`--probe`**：对开局问引擎一手并**当场判定它在我方棋盘上是否合法** ——
+    这是坐标口径唯一能在一条命令里被验证的判据（口径写反时引擎着法必然非法）；
+  * ⚠ **对局模式未实测**：本机没有 Pikafish/EleEye 一类二进制（已整机搜过）。
+    第一次接上引擎请**先 `--probe` 再跑对局**；对局结束时若 `非法/解析失败` 或
+    `引擎无响应` 计数非零，工具的退出码是 **3**（不是 0）—— 让"跑完了但数据不可信"
+    能被脚本抓住。
+  * 用法：`bench_uci_anchor --engine=<path> --agent=ab:4 --openings=20 --plies=8 --movetime=100`
+* **O20 对象模型拆 Policy / Searcher / Trainer**：一次性消掉"单例 + 共享可变棋盘 + 隐藏搜索态"8 条问题；
+  改动面最大，建议与新功能解耦单独一轮。
+
+---
+
+## 6. 验收与回归纪律
+
+1. **每项一编译**：改完立刻 `cmake --build`（增量）；编译不过不进下一项。
+2. **默认逐位不变**：涉及数值的改动必须能"关掉开关 → 与改动前同一 seed 同一手"。
+3. **读数先行**：凡影响训练/搜索的项，先在自检面板或 bench 里把读数加出来，再改机制。
+4. **回归清单**（本轮改动后至少跑这些）：
+   * `ctest --output-on-failure`（20 套件，慢的那 4 个按 `-L slow` 另行）
+   * `test_ppomcts`（PPO 目标改动）
+   * `test_token_moe`（O3）
+   * `test_grad` / `test_transformer` / `test_seqmlp`（O4）
+   * `test_evab`（O15/O16）
+   * `repro_concurrency 6 4 19`、`test_match`（O10/O11）
+5. **文档同步**：改动落地后回填本表"状态"列，并在 `docs/agent_review_2026_11.md` 对应小节标注"已修/未修"。
+
+---
+
+## 7. 执行台账（逐项回填）
+
+| 编号 | 改动落点 | 编译 | 验收读数 | 完成日期 |
+|---|---|---|---|---|
+| O1 | `chessboard.cpp` `makeAgentInstance` 两处 `shared` `true→false`；load 失败 note 增加排错指路 | ✅ | `test_gui_seq_wiring` 12/12 | 2026-11-20 |
+| O2 | `chessboard.cpp` 退出保存改为遍历 `kWeightAgents` + `kLegacySavers` 兜底 | ✅ | 同上（名单一致性） | 2026-11-20 |
+| O3 | `rl/token_moe.hpp` top-k 补 `best<0` 守卫 + `topKShortCount` 读数 | ✅ | `test_token_moe` 98/98 | 2026-11-20 |
+| O4 | `rl/tensor.hpp` `stridesInto` 清零尾部 + `posOf` 两处下标守卫（`contractIndexFail`） | ✅ | `test_ab` / `test_token_moe` 通过 | 2026-11-20 |
+| O5 | `ppomcts_agent.cpp` 收尾块条件去掉 `RESULT_DRAW` + `commitEpisode` 顶部长注释 | ✅ | `test_ppomcts`（见下） | 2026-11-20 |
+| O6 | `ppomcts_agent.{h,cpp}` `commitEpisode` 增 `outcomeAlreadyShaped`，两处自举传 `truncationBootstrap` | ✅ | 同上 | 2026-11-20 |
+| O7 | `ppomcts_agent.cpp` `treeNodeCap` 检查移出复用分支（并置 `reused = -1`） | ✅ | 同上 | 2026-11-20 |
+| O8 | `ppomcts_agent.cpp` `m_phiInit` 只在 `trajectory.empty()` 时取 | ✅ | 同上 | 2026-11-20 |
+| C1 | `ppomcts_agent.*` 新增 `PvEntry/bestLine/extractBestLine/bestLineReport`；`selectMove` 收尾抽线；自检面板首节印 PV；`test_ppomcts` 新增测试 12b（5 组断言） | ✅ | `test_ppomcts` 测试 12b | 2026-11-20 |
+| O9a | **双指纹**：`structureFingerprint()` 保持 v1（类型序列，与改动前逐位相同）；新增 `structureFingerprintV2()`（再混入每层 `paramCount()` + 权重形状，`ilayer.h` 加 `paramShape` 虚函数、`iFcLayer` 返回 `(outputDim, inputDim)`）；文件头写成 `CHWGT2 <层数> <v1> <v2>`，**v2 为可选字段** ⇒ 存量权重照旧可读 | ✅ | `test_weights` **55 项 / 0 失败**（含"形状互换 ⇒ 必须拒绝"） | 2026-11-20 |
+| O9b | `net.hpp` 拷贝构造/赋值 `= delete`、移动 `= default`、显式别名 `shareLayersFrom()`；`test_evab` 的 `acceptNet` 改用显式别名 | ✅ | 全量编译（删掉拷贝后一次暴露 7 处误用，均在 RL 算法类的 `targetNet = Net(...)` 与一处测试别名上，已按"移动 + 显式别名"分门解决） | 2026-11-20 |
+| O15 | `evagent.*` TT 条目加 `gen`（落进原 padding，`sizeof(TTEntry)` 不变）+ `bumpTtGen()` 取代"改 blend 就清 16.8 MB 表" | ✅ | `test_evab`（第二轮） | **24 项 / 0 失败** | O12/C2 之后重跑，结果与上一轮相同 |
+| `test_evab` | 2026-11-20 |
+| O16 | `evagent.h` `m_history` → `std::array<int,4096>` + 下标钳位；`chess.cpp` `isRepetition()` 加 `halfMoveClock < 4` 前置判据 | ✅ | `test_evab`（第二轮） | **24 项 / 0 失败** | O12/C2 之后重跑，结果与上一轮相同 |
+| `test_evab` | 2026-11-20 |
+| O11 | `chessboard.cpp` `aiThinkRaw` 拆成"薄壳 + `aiThinkRawLocked`"，删掉 19 处 case 内锁；`chessboard.h` 声明新函数 | ✅ | 编译 + `test_gui_seq_wiring` | 2026-11-20 |
+| O14 | 新增 `src/agentbudget.h`（无依赖头，15 个预算常量）；`chessboard.cpp` 的 file-static 全部改成指向它；`mcts.cpp` 去掉硬编码 800 与面板里的 "800" 字面量 | ✅ | 编译 + `test_gui_seq_wiring` | 2026-11-20 |
+| O21 | `ppomcts_agent.*` 新增 `getLegalActionsBare()`（展开路径不再建 8100 维掩码）；三处搜索循环的 `path`/`stepsToExecute` 提到循环外复用 | ✅ | `test_ppomcts`（选点逐位不变） | 2026-11-20 |
+| O22 | `ppomcts_agent.*` 新增 `evaluateLeafAtNode()`：终局判定用**节点已有的合法集**（`untriedActionIndices.empty() && childIDs.empty()`）代替"再生成一遍走法"；三处 Phase 3 改用它。判定顺序与 `getResult` 逐条对齐（isGameOver → isDraw → 无棋可走） | ✅ | `test_ppomcts` 选点不变；**收益未实测**（见下） |
+| O12 | `ppomcts_agent.*` 抽出 `runOneSimulation(rootID, SimScratch&)` + `SimScratch`（两枚 STATE_DIM 张量 + 三个 vector）；三段循环各由 100~160 行降到 4 行（净 −120 行，含新增注释） | ✅ | `test_ppomcts` 全绿（除既有 `value ok=0`）——选择/展开/备份口径逐位不变 | 2026-11-20 |
+| C2 | `ppomcts_agent.*` 新增 `verifyDecision()`（定招 + Q 最高另一手各自加深 `simulations/8` 次，超出 `verifyMargin` 才换手）；`selectMove` 收尾接入（`verifyPass` 默认关）；`test_ppomcts` 12b 增 [f1]/[f2] A/B 断言 | ✅ | `test_ppomcts` 12b[f1]/[f2]：`复核关 vs 开(永不换手) ⇒ 同一手`（verifyRuns=1/verifySwaps=0）与 `margin=-1e9 ⇒ 必然换手`（swap 路径不是死代码） | 2026-11-20 | Agent 优化执行计划（2026-11）
+| C3 | `ppomcts_agent.*` 候选带宽：`candidateBand`/`bandWarmupSims` + `buildCandidateBand()`/`inCandidateBand()`；`runOneSimulation` 的**根层选择**只在带内进行（带外不参与 PUCT）；`selectMove` 先跑 warm-up 再建带、搜完清空；`lastCandidateBand()` 只读快照供断言 | ✅ | `test_ppomcts` 12b[g]：`带大小=4 / 选中的手在带内=yes / 搜完已清空=yes / 合法=yes` | 2026-11-20 |
+| O13① | `chessboard.h/.cpp` 新增 `static QString agentDisplayNameOf(AgentType)`（把只活在匿名命名空间里的 17 分支 switch 暴露成可检视入口）；`test_gui_seq_wiring` 新增 [6] 节：**23 个类型全部有显示名（不落回 "agent"）+ 两两不同名** | ✅ | `test_gui_seq_wiring` **14 条 / 0 失败**（原 12 条） | 2026-11-20 || O5-读数 | `ppomcts_agent.*` 新增 `commitCalls()`（`commitEpisode` 计数）并在自检面板印 **提交次数/局数** 比值（应 ≈ 1.00，>1 即"有局被提交两次") | ✅ | `test_ppomcts`（面板段落不参与退出码） | 2026-11-20 || C6 | `ppomcts_agent.*` 新增 `decisionNarrative()`：把 `rootDiag` + `bestLine` 的读数组装成"为什么走这一手"，挂在自检面板 PV 之后；`test_ppomcts` 测试 12b 增 [e] 组断言 | ✅ | `test_ppomcts` 12b[e] | 2026-11-20 |
+| O13② | `chessboard.h/.cpp` 新增 `static int agentSimsOf(AgentType)`（"这一支每步给多少模拟"的唯一来源）；两个决策 switch 里 **26 处**内联预算参数改为 `agentSimsOf(<本 case 类型>)`；`test_gui_seq_wiring` 新增 [7] 节 5 条：>0 / 恰好 0 / PPO 四支对齐 / tok-moe 单独一档 / SAC 还原版沿用现役档 | ✅ | `test_gui_seq_wiring` **19 条 / 0 失败** | 2026-11-20 |
+| O23 | `CMakeLists.txt` 把 5 个重型套件（test_pg / test_dqn / test_ppomcts / test_dqnmcts / test_evab）**注册进 ctest 但默认不跑**：`EXCLUDE_FROM_ALL` + `LABELS slow` + 按实测给 TIMEOUT（ppomcts 2700 s）+ Qt offscreen/PATH 环境 | ✅ | `ctest -N` = 31（原 26）；`ctest -LE slow -N` = **26**（默认套件一条不增）；`ctest -L slow -N` = **5** | 2026-11-20 |
+| O13③ | `chessboard.h/.cpp` 新增 `agentCanExploreOf()` / `agentWeightPrefixOf()` / `agentWeightFilesOf()`（全部转调已有实现，不改行为）；`test_gui_seq_wiring` 新增 [8] 节 5 条：23 个类型的 `canExplore` 与实现一致（纯搜索 6 支为 false）/ 有权重⇔有前缀 / 有权重⇔清单非空 / **清单每一项都以本类型前缀开头**（不许串到别人）/ PPO 家族都是 2 个文件 | ✅ | `test_gui_seq_wiring` **24 条 / 0 失败** | 2026-11-20 |
+| O26 | `ppomcts_agent.cpp` 两处 `nodes.push_back(std::move(...))`（AZNode 里 3 个 vector + 先验缓存，原来每模拟深拷贝一次）；`resetSearchTree` 预留 4096 容量（刻意不是 50000：50k 要一次占 ~10 MB，而多数决策只用几百节点） | ✅ | `test_ppomcts` 全绿（选点不变） | 2026-11-20 |
+| C7 | `chessboard.h/.cpp` 新增 `setCotEnabled/cotEnabled/cotProfileAppliesTo` + `s_cotEnabled`（默认开）+ 三档常量 + `applyCotProfile()`，在 `makePpomctsTokMoeAgent()` **单点装配**；`ppomcts_agent.cpp` `decisionNarrative()` 增第 ⑤ 节读出当前档位；`test_gui_seq_wiring` 新增 [9] 节 3 条、`test_ppomcts` 新增测试 18（a–d 四组） | ✅ | `test_gui_seq_wiring` **28 条 / 0 失败**；`test_ppomcts` 测试 18 全绿；`setCotEnabled(false)` ⇒ 与改动前逐位相同 | 2026-11-20 |
+| O17 | **新类 `src/rl/shared_trunk.hpp`**：`RL::SharedTrunkNet`（trunk 含共享 Tanh + 两个单层头；`evalLeaf` 一次前向给策略+价值；`backwardDual` 两份损失相加后**一次**进骨干；`RMSPropMode` 骨干只更新一次；`saveActor`/`saveValue` 仍是两个文件）。`ppo.h/.cpp`：`Backbone::SeqTokenMoeShared` + `Heads`/`headsOf`/`headsName` + `sharedTrunk_` + `evalLeafShared`/`paramCount` + **四个热路径分支** + `policyDlogit()` 抽公共 + `actorSideMoes()/criticSideMoes()`（避免辅助损失注入两次）。`ppomcts_agent`：`fuseLeafEval` + `evaluateLeafAtNode` 里的 ★Z2 融合 + 自检面板"共享 trunk"一节。`chessboard`：`AGENT_PPOMCTS_TOKMOE_SHARED` 全链路 + `agentbudget.h` 的 2000 档 | ✅ | `test_shared_trunk` **40 断言 / 0 失败**（参数量 0.5054x、一次前向、双损失梯度=两链相加 1.9e-06、往返逐位、跨口径双向拒绝）；`test_gui_seq_wiring` **30 条 / 0 失败**（24 个类型）；`test_ppomcts` 测试 19（前向 2→1 的 A/B 读数） | 2026-11-20 |### 本轮改动速查（按文件）
+
+* `src/chessboard.cpp`：`makeAgentInstance` 的 `shared` 口径（O1）；冻结失败的排错文案（O1）；
+  `shutdownSaveAll` 的名单派生（O2）；思维链档位的全局开关与单点装配（C7）。
+* `src/ppomcts_agent.h` / `.cpp`：`commitEpisode` 的口径参数（O6）；收尾块条件（O5）；
+  `treeNodeCap`（O7）；`m_phiInit`（O8）；PV 抽取与报告（C1）；`decisionNarrative()` 的第 ⑤ 节档位读数（C7）。
+* `test/test_gui_seq_wiring_main.cpp`：新增 [9] 节 3 条（C7 的接线验收）。
+* `src/rl/token_moe.hpp`：top-k 守卫与读数（O3）。
+* `src/rl/tensor.hpp`：`stridesInto` 清零 + `posInto` 下标守卫（O4）。
+* `src/rl/net.hpp`：双指纹（O9a）；拷贝 `= delete` + 移动 `= default` + `shareLayersFrom()`（O9b）。
+* `src/rl/ilayer.h` / `src/rl/layer.h`：`paramShape()` 虚函数与 `iFcLayer` 实现（O9a）。
+* `src/evagent.h` / `.cpp`：TT 代数 `gen` + `bumpTtGen()`（O15）；`m_history` 定长数组（O16）；
+  `TTEntry` 显式空构造（O15 的连带修复：`m_tt.assign(n, TTEntry())` 走值初始化时
+  `depth` 原本是**未初始化**的，空条目 marker 靠运气）。
+* `src/chess.cpp`：`isRepetition()` 的 `halfMoveClock < 4` 前置判据（O16）。
+* `test/test_ppomcts_main.cpp`：新增 `testBestLine()` 并接入退出码（C1 的验收）。
+* `test/test_weights_main.cpp`：指纹那一节从"钉住旧缺陷"改成"v1 拦不住 / v2 拦得住"，
+  并新增"形状互换 ⇒ 必须拒绝"的端到端断言（O9a 的验收）。
+* `test/test_evab_main.cpp`：`acceptNet` 的共享权重改用显式 `shareLayersFrom()`（O9b 的连带修复）。
+
+### 已知未做（下一轮）
+
+1. O5 的**计数器验收**（"每局 `commitEpisode` 次数 == 1"）还没加读数 —— 目前靠条件收窄 +
+   注释约束；建议在 `trainSelfPlay` 结束时打印 `episodeCommits/totalEpisodes`。
+2. `test_ppomcts` 全量跑一次约 20~25 分钟（TB/seq 骨干之后的实测），要加 `-L slow` 标签。
+3. EVAB 侧的 PV（`evagent.h:316` 那个从未使用的 `m_path`）还没接。
+
+### 回归读数（2026-11-20，本机）
+
+| 套件 | 结果 | 说明 |
+|---|---|---|
+| `test_gui_seq_wiring` | **28/28 通过** | 12 → 14（O13① 显示名）→ 19（O13② 预算列）→ 24（O13③ 元数据一致性）→ 28（C7 档位接线） |
+| `test_token_moe` | **98/98 通过** | O3 只挡"门控不有限"那条路 ⇒ 正常路径逐位不变（与计划的"默认逐位不变"一致） |
+| `test_ab` | 通过 | O4 触及 tensor.hpp 的 `posOf` 热路径 |
+| `test_ppomcts` | **全部通过（16 节判读行全绿，exit 0）** | O25 之后**唯一那条红项消失**：`value ok=0` 拆成"高 lr 必须动过 + 低 lr 必须收敛"两段，实测 `V(高 lr)=−0.70277` / `V(低 lr)=+0.68307`（目标 0.75）。C7 之后新增**测试 18**（见下） |
+| `test_ppomcts` 测试 18（C7） | **4 组全绿** | 真 token-MoE 骨干（`SeqTokenMoe`, token 宽 32, 96 模拟）：档位关 ⇒ `PV=3 手` 且说明里写"复核=关"；(a) PV 3 手 + 说明四节齐（走这一手/应手/KL/吃子口径）；(b) 带 k=4 ⇒ **带内 4 个、选中的手在带内、搜完已清空**；(c) 复核 `margin=1e9` ⇒ **同一手**（`跑 1 / 改 0`）、`margin=−1e9` ⇒ **换了**（累计改判 1）；(d) 关回档位 ⇒ 与最初那一手**同一手**。日志 `build/test_ppomcts_c7.log` |
+| `ctest -LE slow`（C7 后） | **26 / 27 通过**（1621 s，日志 `build/ctest_c7.log`） | 唯一红仍是 `test_match`：**387 条断言 / 3 条失败**，与 HEAD 基线那 3 条完全相同（既有问题，非本轮引入） |
+| `test_shared_trunk`（新套件） | **56 项断言 / 0 失败**（0.2 s，进默认 ctest） | O17 的 40 条 + **C4 的 8 条 + C5 的 8 条**。C4：`Σπ=0.999999961`、from 块边缘合计=1、from 头拿到梯度（`|g|sum=4.4e+01`）、策略头也拿到（`9.1e+01`）、**骨干只反向 1 次**；C5：两个信号落在 (0,1)（`0.2995 / 0.5978`）、思考头拿到自监督梯度（`5.4e+00`）、**与另外两头共享同一次骨干反向** |
+| `ctest -LE slow`（O17+C4/C5 收口） | **27 / 28 通过**（1591 s，日志 `build/ctest_c45c.log`） | 新增的 `test_shared_trunk` 进默认套件（27 → 28）；唯一红仍是 `test_match` 的**387 条断言 / 3 条失败**（HEAD 基线同款）。**过程中抓到一条间歇性红**：`test_token_moe` 的"门控偏置 bg 解析梯度 == 中心差分"在某些进程上越过 5e-2 门限 —— 根因是 `Random::engine` 的默认种子来自 `std::hash<std::thread::id>()`（每次进程都不同），**同一个二进制连跑 12 次全过、ctest 里红一次**。已按本工程既有纪律在 `test_token_moe` 的 `main()` 里显式 `setSeed(20260101)` ⇒ 该断言现在可复现（4/4 次一致） |
+| 全量构建（C7 后） | **570 步 / 0 error**（`build/full_build13.log`） | 含 `chessboard.cpp` 两个新装配点与 `test_ppomcts` / `test_gui_seq_wiring` 两个新测试段 |
+| 全量构建（C7 之前） | **445 / … / 561 / 562 步，全部 0 error**（逐轮累加，见 `build/full_build*.log`；第十一轮 = O19 之后） | 
+| `test_evab`（第二轮） | **24 项 / 0 失败** | O12/C2 之后重跑，结果与上一轮相同 |
+| `test_evab` | **24 项断言 / 0 失败**（exit 0） | O9b/O15/O16 的主验收：迭代加深 + TT 命中的读数仍然工作（`depth 3: 命中 33.7%`、`depth 5: 46.9%`），`blend` 阶梯 0.00→0.75，接受门槛给出 `0.0% ⇒ 拒绝新网络` 的合法结论 |
+| `ctest` 清单 | **32 总数 / 27 默认 / 5 slow** | O23：默认套件一条不增（26）；O19：`bench_uci_anchor_selftest` **进默认**（+1 ⇒ 27，0.02 s）；`ctest -L slow -N` = 5 |
+| `repro_concurrency 2 4 19 19` | **通过**（"全部跑完, 没有崩溃"；第二轮 29 次 / 2 次并发自检） | O11 的验收：并发决策 + 并发自检（143 次 / 12 次）不再有自锁死（原来 19 处 case 内锁在"整段持锁"下会死锁） |
+| `test_weights` | **55 项断言 / 0 失败**（原 49 项，含 1 项"钉住旧缺陷"的断言） | O9a 的验收：① v1 对 1440/1710 仍然相同（那条旧断言**保留**，它是"为什么需要 v2"的证据）；② v2 不同 ⇒ 拒绝；③ 隐层宽度互换那一对**元素数相同**（13016 vs 13016）、v1 也相同，v2 拒绝；④ `test_weights_swap.wgt` 载入另一张同元素数网络返回 **-1**（改动前这里会载入成功）。**没有**让 `weights/` 存量文件失效：v2 是可选字段，旧文件走原路径 |
+
+> **O22 的收益为什么"未实测"（诚实记录）**：结构上它省掉了**每模拟一次完整走法生成**
+> （`getResult` → `hasLegalMoves` → `sample()`，约 40 次 make/unmake/isInCheck）。
+> 但 `test_ppomcts` 里能读到的每模拟耗时（100 模拟 704→501 ms、500 模拟 2387→2637 ms）
+> **在噪声里** —— 本工程自己记过"同机同二进制也会漂 5~6 倍"（`seq_transformer_design.md`
+> §8.4），所以这两组数只能说明"没有变慢"，不能说明"变快了"。
+> 要拿到可信收益得用同一进程内的成对比值（`bench_ppo_sims` 的做法），那是下一轮的事。
+> 这也是本工程"没有实测数字不算完成"那条纪律的直接后果：**该项只算"改完 + 语义等价已验证"**。
+> ⚠ `test_ppomcts` 的退出码 **1 不代表本轮改动有问题**：那条断言在 HEAD 上就是红的。
+> 要在 CI 里用它，得先把 `value ok` 那条断言按"已知不稳"处理（或加 `-L slow` + 白名单），
+> 否则每次都会红 —— 这也是它至今没进 ctest 的原因。
+
+### C1 的实测输出（`test_ppomcts` 测试 12b，开局 64 模拟）
+
+```
+  [a] 变化线长度 2 (模拟 64 次)
+  [a] 第一项 == 走出的那一手: yes
+  [b] 逐手合法 (回放了 2 手): yes
+  [c] 访问数沿 PV 单调不增: yes (N = 2 -> 1)
+  [d] 报告含标题/含首手 N=2: yes/yes
+      | 最佳变化 (按访问数选线, 共 2 手):
+      |    1. (9,6)->(7,8)  N=2     Q=-0.004 (根方视角)  P=0.027
+      |    2. (0,6)->(2,8)  N=1     Q=-0.140 (对方视角)  P=0.027
+  -> principal variation verified
+```
+
+读法：64 次模拟摊到开局 ~44 个分支 ⇒ 每个根着法只有 1~2 次访问，所以线只有 2 手深。
+这不是缺陷，而是"模拟数 < 分支数"的必然结果 —— 也正是 **C3（候选带宽）** 要解决的：
+把预算集中到少数候选上，PV 才有机会变深。
+
+---
+
+## 8. 交付说明（2026-11-20，本轮收口）
+
+### 8.1 这套东西是什么
+
+* `docs/agent_review_2026_11.md` —— **审查**：七条"当场的错" + 三个天花板 + 一堆设计问题，
+  每条带 `文件:行`。它是"问题长什么样"的记录（行号是**改动前**的）。
+* `docs/agent_optimization_plan_2026_11.md`（本文）—— **计划与台账**：30 项（+ 收尾加的 C7 = 31 项），每项六个字段
+  （现象 / 证据 / 改法 / **默认口径** / 验收 / 状态），外加逐项编译与套件读数。
+
+### 8.2 已落地的改动（按文件）
+
+| 文件 | 改了什么 | 对应项 |
+|---|---|---|
+| `src/chessboard.cpp` / `.h` | 冻结实例 `shared` 口径；退出保存名单派生；`aiThinkRaw` 拆薄壳（删 19 处内层锁）；`agentDisplayNameOf` / `agentSimsOf` / `agentCanExploreOf` / `agentWeightPrefixOf` / `agentWeightFilesOf` 五个元数据入口；26 处内联预算改走 `agentSimsOf`；思维链档位开关 `setCotEnabled/cotEnabled/cotProfileAppliesTo` + `applyCotProfile` 在 `makePpomctsTokMoeAgent()` 单点装配 | O1 O2 O11 O13①②③ **C7** |
+| `src/agentbudget.h`（新） | 15 个预算常量的无依赖单一来源 | O14 |
+| `src/ppomcts_agent.cpp` / `.h` | 判和局双提交；截断 Φ 双减；`treeNodeCap`；`m_phiInit`；PV + 决策说明（含第 ⑤ 节档位读数）；`runOneSimulation` 合一；`evaluateLeafAtNode`；`getLegalActionsBare`；候选带宽；定招后复核；节点 `std::move` + reserve；`commitCalls` 读数 | O5 O6 O7 O8 O21 O22 O26 C1 C2 C3 C6 **C7** O5-读数 |
+| `src/rl/tensor.hpp` | `stridesInto` 清零尾部 + `posOf` 两处下标守卫 | O4 |
+| `src/rl/token_moe.hpp` | top-k `best<0` 守卫 + `topKShortCount` 读数 | O3 |
+| `src/rl/net.hpp` | 双指纹（v2 可选字段，存量权重不失效）；拷贝 `= delete` + 移动 `= default` + `shareLayersFrom()` | O9a O9b |
+| `src/rl/ilayer.h` / `layer.h` | `paramShape()` 虚函数 + `iFcLayer` 实现 | O9a |
+| `src/evagent.cpp` / `.h` | TT 代数 `gen` + `bumpTtGen`；`m_history` 定长数组；`TTEntry` 显式空构造 | O15 O16 |
+| `src/chess.cpp` | `isRepetition()` 的 `halfMoveClock < 4` 前置判据 | O16 |
+| `CMakeLists.txt` | 5 个重型套件进 ctest（`-L slow`）；`bench_uci_anchor` 目标 + 其 self-test 进默认套件 | O23 O19 |
+| `test/bench_uci_anchor_main.cpp`（新） | UCI 外部锚点（客户端 + 坐标换算 + `--probe` + 19 条离线断言） | O19 |
+| `test/test_ppomcts_main.cpp` | 12b（C1/C2/C3 的 A/B 断言）+ 测试 18 `testCotOnTokenMoe`（C7 在真 token-MoE 骨干上的 a–d 四组）+ 回放池一节的 value 两段式断言 | C1 C2 C3 **C7** O25 |
+| `test/test_weights_main.cpp` | 指纹断言从"钉住旧缺陷"翻成"v1 拦不住 / v2 拦得住" + 端到端"形状互换必须拒绝" | O9a |
+| `test/test_evab_main.cpp` | `acceptNet` 改用显式 `shareLayersFrom()` | O9b |
+| `test/gui_seq_wiring_main.cpp` | [6] 显示名唯一、[7] 预算表、[8] 元数据一致、[9] 思维链档位只对 token-MoE（12 → 28 条断言） | O13①②③ / C7 |
+
+### 8.3 怎么验证（复跑命令）
+
+```bat
+:: 构建
+build_main.bat                                     :: 或 cmake --build build/<dir>
+
+:: 默认套件 (27 个, 含 test_match)
+cd build\<dir> && ctest --output-on-failure -LE slow
+
+:: 重型套件 (5 个, 分钟级; 默认不跑)
+ctest -L slow
+
+:: 外部锚点: 离线断言 (秒级) / 接引擎后先 probe 再对局
+bench_uci_anchor.exe --self-test
+bench_uci_anchor.exe --probe --engine=<path>
+```
+
+### 8.4 明确**没做**的，以及为什么（不是遗漏）
+
+| 项 | 状态 | 理由（判据见 §5） |
+|---|---|---|
+| **O17** PPO 共享 trunk | **已做（2026-11-20）** | 原判断"要改 `net.hpp` 的反向 API"**被推翻**：`Net::inputGrad` + `iLayer::backward` 的累加语义就够（SACAZ 早就在用）。判据 ①②③ 全绿，判据 ④（棋力）仍未做 |
+| **O18** AB 并入 EVAB | **建议不做** | 换标尺 ⇒ 全部历史读数失去可比性；要更强标尺应**新增**一档 |
+| **O10** 决策锁里建网 | 暂缓 | 建网本身要拿那把锁；真解是 O13 的 `AgentSpec` + 切换下拉框时预热 |
+| **O20** 对象模型拆分 | 暂缓 | 改动面最大（Policy/Searcher/Trainer），建议单独一轮 |
+| **O19** 对局模式 | 已写、未实测 | 本机没有 UCI 引擎二进制；离线部分已进默认 ctest，接引擎后先 `--probe` |
+| **O22** 的收益 | 未实测 | 每模拟耗时在噪声里（工程自己记过"同机同二进制漂 5~6 倍"），只能算"语义等价已验证" |
+| **O13** 的"33 switch → 查表" | 部分 | 三个手抄名单已可检视并断言；剩下的 switch 里装的是**逻辑**（建什么网、传什么预算），不是数据 |
+
+### 8.5 下一轮从这里起手
+
+1. **O17**（唯一还有量级收益的）：先给 `net.hpp` 加"累加式反向 + head-only backward"，
+   再在 `ppo.h` 加 `Heads::Separate|Shared`（默认 Separate，逐位不变），
+   验收按 §5 的四条判据。
+2. **O25 的下半段**（critic 步长）：本轮只定位没改。要动它需要一次**带对局读数**的实验
+   （`--lr` 早就被记过"train_ppo 从来没有这个开关"，先补那个开关）。
+3. **O19 接引擎**：拿到引擎路径后 `--probe` → `--movetime=100 --openings=20`，
+   把"绝对 Elo"第一次写进文档。
+### 8.6 最终全量回归的读数（含一条**未归因**的红项）
+
+`ctest --output-on-failure -LE slow`（27 个默认套件，实测 1692.3 s）：
+
+```
+26/27 通过，1 个失败 (test_match，1263 s，非超时)
+test_match: 387 项断言，3 项失败
+```
+
+三条红的都是**同一类"读数说它没生效"**的断言，不是崩溃也不是超时：
+
+| # | 断言 | 实测 |
+|---|---|---|
+| [2.7c] | "学习信号与对手无关：同一份起始权重 + 同一标准开局，换对手（AB-L1→L3）**不改变**第一次训练损失" | `AB-L1: 0.104020797` vs `AB-L3: 0.131109446` |
+| [2.7k]·1 | "训练模式下后台训练**确实**会把新权重同步回主 agent（正对照）" | 权重 30 s 内没变 |
+| [2.7k]·3 | "切回训练模式后后台训练继续改权重" | 同上 |
+
+**归因结论（2026-11-20 已用 HEAD 基线钉住）：这三条**全部是既有问题**，与本次改动无关。**
+
+用 `git worktree add ... HEAD` 建了一棵未改动的基线（同机、同编译器、同配置），
+跑出 **386 项断言 / 4 项失败**，其中**同样那三条**：
+
+```
+[FAIL] 学习信号与对手无关 …                                    ← 与我树上的同一条
+[FAIL] 训练模式下后台训练**确实**会把新权重同步回主 agent …      ← 同上
+[FAIL] 切回训练模式后后台训练继续改权重 …                        ← 同上
+[FAIL] 整场对弈期间 weights/ 下的临时权重**一个都没被写** ← **HEAD 红，我树上通过**
+```
+
+⇒ ① 我这棵树**没有引入任何新的红项**；② 它反而比 HEAD **少一条红**
+（`[2.22]` 的临时权重改道断言在 HEAD 上是红的，在我树上通过 —— 最可能来自 O2/O1 对
+`-` 保存/载入路径的整理，但没单独做 A/B，**只记为"顺带好转"**，不当结论）。
+
+也就是说：`test_match` 的这 3 条红在 **2026-11 之前就存在**，属于下一轮要修的既有缺陷，
+而不是本次 30 项改动的代价。仍然值得查（它们是"读数说它没生效"那一类），线索：
+
+1. **测试自己的注释就记过这两节曾经红过**：`test_match_main.cpp` 里写着
+   "PG 恰好有一条既有缺陷（`probe_pg_loss_nan`：参数被写坏且不复位），会把读数变成后一种
+   —— **[2.7j]/[2.7k] 第一次跑就是这么红的**"。[2.7k] 用的正是 `AGENT_PG`。
+2. **[2.7c] 的判据本身对"随机流"敏感**：`PPOMCTSAgent` 的构造函数里有
+   `std::srand((unsigned)std::time(nullptr))`（**既有代码**），两次测量之间只要发生一次
+   agent 构造，全局 `std::rand()` 流就被重新按"秒"播种 ⇒ 同一局面的搜索读数是另一个。
+   这让"第一次训练损失**逐位相同**"这条断言在原理上就不稳。
+3. **我的改动里唯一可能实质影响这两节的**：O5/O6/O8 改了 PPO 训练目标的**口径**
+   （判和局不再双提交、自举不再双减 Φ、`Φ(s_0)` 取第一条样本之前的局面）。
+   它们改变的是**数值**，而这三条断言比较的是"两次之间是否相同"——
+   要确认是不是它们，必须跑 HEAD 基线。
+
+**HEAD 基线怎么跑**（本轮已建好 worktree，命令如下）：
+
+```bat
+git worktree add E:\home\code\chess_head HEAD
+cd E:\home\code\chess_head
+cmake -S . -B build\base -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.9.2/msvc2022_64 -DCMAKE_BUILD_TYPE=Release
+cmake --build build\base --target test_match
+cd build\base && test_match.exe        :: 看 [2.7c]/[2.7k] 是否同样红
+```
+
+* 若 HEAD 上**同样红** ⇒ 与本次改动无关，按测试自己记的既有缺陷处理；
+* 若 HEAD 上**绿** ⇒ 是 O5/O6/O8 引入的，优先查 O8（`m_phiInit` 的取值点）——
+  它是唯一把"势能基准"从"最后一手"改成"第一条样本之前"的改动，而
+  `[2.7c]` 比较的正是"第一次损失"。
+
+**其余 26 个套件全绿**，其中包括本轮新增/改过的全部验收点
+（`test_gui_seq_wiring` 28 条、`bench_uci_anchor_selftest`、`test_weights` 55 条、
+`test_token_moe` 98 条、`test_transformer` 89 条、`test_sacaz` 等）。
+### 8.7 本轮收口时的完整状态（一句话版）
+
+* **文档**：`docs/agent_review_2026_11.md`（审查，带 `文件:行`）+ 本文（30 项台账 + C7 + 交付说明）。
+* **代码**：20 个文件改动 + 4 个新文件，`+2306 / −585` 行；**全量构建 0 error**。
+* **验证**：默认 ctest **26/27 套件通过**；唯一红的 `test_match` 用 **HEAD 基线**证实
+  3 条红**全部是既有问题**（基线 386 断言/4 红，我树 387 断言/3 红 —— 还少一条红的）。
+* **思维链四项全落地**：PV 抽取（C1）→ 定招后复核（C2）→ 候选带宽（C3）→ 结构化思考说明（C6），
+  每项都有可断言的读数，且默认关或有对照；**C7 = 把这四项整套接到 PPO+token-MoE 上**
+  （单点装配 + 运行期开关 + 面板第 ⑤ 节读出当前档位 + `test_ppomcts` 测试 18 四组断言）。
+* **审计里"会咬人的当场错"清干净**：冻结对手口径、判和局双提交、截断 Φ 双减、top-k 越界、
+  `posOf` 下标、退出保存漏项、`treeNodeCap` 失效、`m_phiInit` 取值点、TT 整表作废 —— 9 条。
+* **新增能力**：`bench_uci_anchor`（绝对强度锚点，离线部分已进默认 ctest）、
+  5 个重型套件可按 `-L slow` 点到、`agentbudget.h` 单一来源预算表、三张元数据表可断言。
+
+**留给下一轮的三件事**（按性价比）：**O17 判据 ④（共享 vs 分离的棋力，等预算配对）** →
+`test_match` 那 3 条既有红 → O25 的下半段（critic 的步长口径，需要一次带对局读数的实验）。
+
+**C7 之后还欠的两条读数**（诚实记录，不是遗漏）：
+1. **棋力**：档位开/关在 token-MoE 上的**对局强度差**没测。它现在每步多 37.5% 模拟，
+   所以正确做法是"关档位 vs 开档位 + 预算对齐到 1020"两条臂各跑配对局
+   （`bench_agent_arena`），只测"档位本身值不值那 37.5%"。
+2. **PV 作为监督信号**：C1 在计划表里写的收益是"可解释 + **监督信号**"，
+   而目前只兑现了前半 —— 把一次搜索的 PV 当软目标喂 BC/aux loss 需要动 `learnFromReplay`
+   的样本格式，与本轮的"只接线不动训练"是两件事。

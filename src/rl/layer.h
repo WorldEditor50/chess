@@ -50,6 +50,18 @@ public:
         return (long long)w.size() + (long long)b.size();
     }
 
+    /*
+       [2026-11 O9a] 报告权重形状 (rows = outputDim, cols = inputDim)。
+       `Net::structureFingerprint()` 把它混进指纹 ⇒ "交换两个隐层宽度" 这类
+       **类型序列与元素总数都不变**的错配会被拒。见 ilayer.h 里这个接口的说明。
+    */
+    bool paramShape(int &rows, int &cols) const override
+    {
+        rows = (int)outputDim;
+        cols = (int)inputDim;
+        return true;
+    }
+
     /* R1: 全连接层的输出是逐行独立的, 所以"只算 idx 那几行"永远可行 */
     bool supportsSparseLogits() const override { return true; }
 

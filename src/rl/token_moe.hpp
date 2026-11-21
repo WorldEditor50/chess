@@ -172,6 +172,19 @@ public:
     std::vector<float>     xSum;        /* (D) 本批 token 输入和 (辅助损失的平均场) */
     long long batchForwardCount = 0;    /* 本批前向的 token 数 */
     /*
+       [2026-11 O3] **top-k 选不满的次数** (生命周期累计)。
+
+       为什么要有这个读数: top-k 的内层比较是 `v > bestV`, 在"门控全 NaN"或"全 -inf"
+       时一个都不成立, 于是 best 保持 -1。原实现随后直接 `taken[(size_t)best] = 1`
+       (下标 SIZE_MAX, 越界写) 与 `sel[...] = best` (把 -1 当专家下标去索引
+       W1T/W2T/b1/b2)。现在补了守卫 (留 0 号专家占位), 但"守卫生效"必须能被看见 ——
+       否则这条路径会变成另一种静默: 门控已经坏了, 而训练照样跑。
+       计数为 0 是正常状态; 一旦 > 0, 说明门控输入已经不有限 (NaN/inf), 应当立刻查上游。
+    */
+    long long topKShortCount = 0;
+    /* 只读访问器 (测试/面板用; 与其它诊断口径一致: 只读、不改数值) */
+    long long topKShort() const noexcept { return topKShortCount; }
+    /*
        [2026-10 第五轮] **界面呼吸灯的无锁探针** (与棋盘级 `SparseMoE` 共用同一份
        `rl/moe_route_probe.hpp`)。为什么它必须在**这里**而不是在上层: 路由发生在每个 token
        的 FFN 里, 只有本类知道"这一帧哪些专家被选中、各分到多少门控质量"。
@@ -367,6 +380,21 @@ public:
                     const float v = gate[(std::size_t)t * E + (std::size_t)i]
                                     + (biasEnabled ? bias[(std::size_t)i] : 0.0f);
                     if (v > bestV) { bestV = v; best = i; }
+                }
+                /*
+                   [2026-11 O3] `best < 0` 的守卫 —— 与 sparse_moe.hpp 同一条口径。
+                   `v > bestV` 在两种输入下会一个都不成立: ① 全 NaN (exp 溢出 / 上游
+                   梯度爆掉), ② 全 -inf (bias 被压到 -inf)。此时 best 保持 -1, 而下面
+                   两行会 `taken[(size_t)(-1)] = 1` (越界写, 下标是 SIZE_MAX) 和
+                   `sel[...] = -1` (之后被当成专家下标去索引 W1T/W2T/b1/b2 —— 又是一次
+                   越界)。原来的静默表现是"训练跑着跑着结果变成垃圾", 没有任何读数。
+                   现在: **不选** (留 0 号专家占位, 与本类的"未启用专家"约定一致),
+                   并通过 `topKShortCount` 计数暴露出来 —— 让"门控坏了"有读数, 而不是
+                   在数组越界里随机崩。
+                */
+                if (best < 0) {
+                    best = 0;
+                    topKShortCount++;
                 }
                 taken[(std::size_t)best] = 1;
                 sel[(std::size_t)t * K + (std::size_t)s] = best;

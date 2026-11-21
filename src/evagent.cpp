@@ -460,11 +460,8 @@ void EVABAgent::scoreMoves(std::vector<Step*> &steps, int ply, const Step *ttMov
                 sc += 40000;
             }
         }
-        /* 历史启发: 安静走法之间也要有顺序 */
-        std::unordered_map<int, int>::const_iterator it = m_history.find(historyIndex(*s));
-        if (it != m_history.end()) {
-            sc += it->second;
-        }
+        /* 历史启发: 安静走法之间也要有顺序 (O16: 数组直取, 不再哈希查找) */
+        sc += m_history[(std::size_t)historyIndex(*s)];
         score[i] = sc;
     }
     /* 选择排序: n 只有几十, 且要求稳定地只看前几个, 用简单选择排序即可 */
@@ -496,7 +493,30 @@ void EVABAgent::clearTT()
         m_tt[i].depth = -1;
         m_tt[i].flag = 0;
         m_tt[i].key = 0;
+        m_tt[i].gen = 0;        /* [2026-11 O15] 0 = 空条目 (任何代数都不认) */
     }
+    m_ttCount = 0;
+}
+
+/*
+ *  [2026-11 O15] bumpTtGen —— "评估口径变了"时的 O(1) 处理
+ *
+ *  比 clearTT() 便宜的地方: 不清表, 只让旧条目过期 (见 evagent.h 里 `m_ttGen` 的说明)。
+ *  `unsigned char` 用尽 (255 代) 时才真的清一次 —— 那次是必须的, 因为代数空间用完了;
+ *  代数 0 保留给空条目, 所以回卷后从 1 重新开始。
+ */
+void EVABAgent::bumpTtGen()
+{
+    if (m_ttGen == 255) {
+        clearTT();
+        m_ttGen = 1;
+        return;
+    }
+    m_ttGen++;
+    /*
+       记账: `m_ttCount` 是"当前代数下的有效条目数", 换代之后一个都不算 ⇒ 归零。
+       面板上读到的因此仍然是"这张表现在有多少可用的条目", 口径没变。
+    */
     m_ttCount = 0;
 }
 
@@ -507,7 +527,7 @@ void EVABAgent::clearSearchState()
        在下一手仍然有效, 而且条目里带完整 key, 不会因为换了局面而读错)。
        只有"评估口径变了"(blend 变了) 才整表作废, 见 search() 入口。
     */
-    m_history.clear();
+    std::fill(m_history.begin(), m_history.end(), 0);
     std::fill(m_killers.begin(), m_killers.end(), Step());
 }
 
@@ -648,13 +668,25 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
     const std::size_t slot = (std::size_t)(key & (unsigned long long)(TT_BUCKETS - 1)) * 2;
     TTEntry *b0 = &m_tt[slot];
     TTEntry *b1 = &m_tt[slot + 1];
+    /*
+       [2026-11 O15] "有效条目" = `depth >= 0` **且** 代数 == 当前代数。
+       代数 (`gen`) 是替换掉"改 blend 就 clearTT()"的那个机制: 条目不再整表作废,
+       只是**过期**, 于是
+         * 跨手复用 (本来是明确收益: "对手的应手正是我们上一手搜过的子树") 不会被
+           一次在线更新抹掉;
+         * 过期条目仍可被**覆盖**, 所以不等价于"永远不清表"(内存/信息都不会无限陈旧)。
+       见 evagent.h 里 `m_ttGen` 与 search() 入口处的说明。
+    */
+    auto live = [this](const TTEntry &e) {
+        return e.depth >= 0 && e.gen == m_ttGen;
+    };
     /* 两个槽都可能装着同一个 key (同一局面被存过两次) —— 取**更深**的那个,
        否则会拿一个浅条目的分数去做截断, 白白丢掉深信息 (实测这样写会多 17% 节点) */
     const TTEntry *te = nullptr;
-    if (b0->depth >= 0 && b0->key == key) {
+    if (live(*b0) && b0->key == key) {
         te = b0;
     }
-    if (b1->depth >= 0 && b1->key == key && (te == nullptr || b1->depth > te->depth)) {
+    if (live(*b1) && b1->key == key && (te == nullptr || b1->depth > te->depth)) {
         te = b1;
     }
     const Step *ttMove = nullptr;
@@ -755,11 +787,18 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
             /* 剪枝: 记录杀手 + 历史启发 */
             if (s->nextId == Stone::ID_NONE) {
                 recordKiller(ply, *s);
-                m_history[historyIndex(*s)] += depth*depth;
-                if (m_history[historyIndex(*s)] > 100000) {
-                    for (std::unordered_map<int, int>::iterator h = m_history.begin();
-                         h != m_history.end(); ++h) {
-                        h->second /= 2;
+                /*
+                   [2026-11 O16] 历史表是定长数组: 直取下标更新; 超过阈值就把**整张表**
+                   减半 (原来是遍历 unordered_map)。4000 个 int 的循环, 每个 search 至多
+                   几次, 比"每节点一次哈希查找"便宜得多, 也不再是满载时的 O(n) 抖动。
+                */
+                {
+                    const std::size_t hi = (std::size_t)historyIndex(*s);
+                    m_history[hi] += depth*depth;
+                    if (m_history[hi] > 100000) {
+                        for (std::size_t k = 0; k < m_history.size(); k++) {
+                            m_history[k] /= 2;
+                        }
                     }
                 }
             }
@@ -774,19 +813,20 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
        TT 里存的是**具体走法**, 使用时还要在合法走法列表里匹配上才采用,
        所以即使桶下标碰撞, 也只会损失一点排序质量, 不会走出非法棋。 */
     {
-        /* 两路桶的替换策略:
-           * 同 key 的槽优先 (原地更新, 免得同一个局面在桶里占两份);
-           * 否则用空槽;
-           * 都占着时换掉**更浅**的那个 —— 但如果新条目比两者都浅 2 层以上,
-           就干脆不存 (用浅值覆盖深值会真的丢信息, 而 TT 的作用正是存深值)。 */
+        /* 两路桶的替换策略 (O15 之后"空槽"= 从未写过 **或** 代数过期):
+           * 同 key 的**有效**槽优先 (原地更新, 免得同一个局面在桶里占两份);
+           * 否则用空槽 (含过期槽);
+           * 都占着且有效时换掉**更浅**的那个 —— 但如果新条目比两者都浅 2 层以上,
+           就干脆不存 (用浅值覆盖深值会真的丢信息, 而 TT 的作用正是存深值)。
+           过期槽可以直接覆盖: 它那套分数属于**另一个评估口径**, 留着只会占位。 */
         TTEntry *dst = nullptr;
-        if (b0->depth >= 0 && b0->key == key) {
+        if (live(*b0) && b0->key == key) {
             dst = b0;
-        } else if (b1->depth >= 0 && b1->key == key) {
+        } else if (live(*b1) && b1->key == key) {
             dst = b1;
-        } else if (b0->depth < 0) {
+        } else if (!live(*b0)) {
             dst = b0;
-        } else if (b1->depth < 0) {
+        } else if (!live(*b1)) {
             dst = b1;
         } else {
             const short shallower = (b1->depth < b0->depth) ? b1->depth : b0->depth;
@@ -798,9 +838,10 @@ double EVABAgent::negamax(int color, int depth, double alpha, double beta, int p
             Steps::instance().put(steps);
             return best;                    /* 太浅: 不覆盖深条目 */
         }
-        if (dst->depth < 0) {
-            m_ttCount++;
+        if (!live(*dst)) {
+            m_ttCount++;                    /* 记账口径: 当前代数下的有效条目数 */
         }
+        dst->gen = m_ttGen;
         dst->key = key;
         dst->depth = (short)((depth > 32000) ? 32000 : depth);
         double sc = best;
@@ -843,9 +884,18 @@ Step EVABAgent::search(int color, int depth, long long budgetMs)
     /*
        置换表的作废条件: 评估口径变了 (blend 被在线训练改过)。TT 里的分数是
        "以这套叶子评估搜出来的值", 口径一变它们就不再是同一个函数的输出。
+
+       [2026-11 O15] 处理方式从 `clearTT()` 换成 `bumpTtGen()`:
+         * 原来每次 blend 爬一步就要写 524288 个条目 (≈16.8 MB), 而**跨手复用**
+           (本类记过很多次的设计收益: "对手的应手正是我们上一手搜过的子树")
+           当场全部作废 —— 于是"保 TT"与"保口径"互相抵消, 谁也没得到好处;
+         * 现在只让旧条目**过期** (探测时不认, 但可被覆盖), 于是口径对了,
+           而同口径的深层子树照样跨手复用。
+       代价: 旧代数的条目会占用桶位直到被覆盖 —— 这是"用一点内存换跨手复用",
+       与 clearTTPerMove 那条对照臂无关 (那个仍然真的清表)。
     */
     if (std::fabs((double)blend - (double)m_ttBlend) > 1e-6) {
-        clearTT();
+        bumpTtGen();
         m_ttBlend = blend;
     }
     if (budgetMs > 0) {
@@ -1421,7 +1471,7 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
     }
     chess.sideToMove = savedSideToMove;
     chess.refreshHash();
-    m_history.clear();
+    std::fill(m_history.begin(), m_history.end(), 0);
 
     if (samples.empty()) {
         m_exploreInfo = "探索 0 步 (没有可用局面)";

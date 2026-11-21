@@ -42,6 +42,7 @@
 #include <string>
 
 #include "chess.h"
+#include "chessboard.h"          /* [2026-11 O13] 只为取 ChessBoard::agentDisplayNameOf() */
 #include "dqnabagent.h"
 #include "dqnmctsmoetbagent.h"
 #include "sacazmoetbagent.h"
@@ -192,6 +193,255 @@ int main()
                             DQNABAgent::MOE_SEQ_TOKDIM);
     check(dqnabDefault.trunkParamCount() == dqnabTrunk,
           "DQNAB: 不传 expertHidden == 传 MOE_SEQ_TOKDIM (结构逐位相同)");
+
+    /* ========================================================================
+     *  [6] [2026-11 O13·第一步] agent 显示名的两条不变量
+     * ========================================================================
+     *  (a) **不落回兜底名** "agent": 兜底名意味着"这个类型没有显示名分支" ——
+     *      下拉框/日志/比分表上会显示成 "agent", 而没有任何报错。
+     *  (b) **两两不同名**: 代码里有五处注释写着同一句话 —— "两者在日志/奖励曲线/
+     *      比分表上不能同名 (同名 = 读数没法归因)"。这条以前只靠人眼守, 现在钉成断言。
+     *  为什么放进这一套 (它本来是"专家接线"测试): 两者都是"界面上看到的东西
+     *  与真正跑的东西不一致"这一类事故, 而且都不需要跑搜索, 秒级。
+     * ======================================================================== */
+    std::printf("\n--- [6] agent 显示名: 不落兜底 + 两两不同 ---\n");
+    {
+        const ChessBoard::AgentType allTypes[] = {
+            ChessBoard::AGENT_ALPHABETA, ChessBoard::AGENT_MCTS, ChessBoard::AGENT_PG,
+            ChessBoard::AGENT_DQN, ChessBoard::AGENT_PPOMCTS, ChessBoard::AGENT_DQNMCTS,
+            ChessBoard::AGENT_EVAB, ChessBoard::AGENT_SACAZ, ChessBoard::AGENT_SACAZ_MOE,
+            ChessBoard::AGENT_DQNAB, ChessBoard::AGENT_PPOMCTS_MLP,
+            ChessBoard::AGENT_SACAZ_OLD, ChessBoard::AGENT_SACAZ_OLD_MOE,
+            ChessBoard::AGENT_AB_L1, ChessBoard::AGENT_AB_L2, ChessBoard::AGENT_AB_L3,
+            ChessBoard::AGENT_SACAZ_MOE_MLP, ChessBoard::AGENT_DQNMCTS_MOE,
+            ChessBoard::AGENT_PPOMCTS_CONV, ChessBoard::AGENT_MIXED_POOL,
+            ChessBoard::AGENT_PPOMCTS_SEQMLP, ChessBoard::AGENT_PPOMCTS_TOKMOE,
+            ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+            /* [2026-11 O17] actor/critic 共享 trunk —— 新类型必须进这张表, 否则
+               "它有显示名/有前缀/有文件清单" 这三条断言根本不会检查到它 */
+            ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED
+        };
+        int fallbackCnt = 0;
+        int dupCnt = 0;
+        for (const auto t : allTypes) {
+            const QString nm = ChessBoard::agentDisplayNameOf(t);
+            if (nm.isEmpty() || nm == QStringLiteral("agent")) {
+                std::printf("     **兜底名**: 类型 %d -> \"%s\"\n", (int)t,
+                            nm.toUtf8().constData());
+                fallbackCnt++;
+            }
+            for (const auto u : allTypes) {
+                if (u >= t) { break; }
+                if (ChessBoard::agentDisplayNameOf(u) == nm) {
+                    std::printf("     **重名**: 类型 %d 与 %d 都叫 \"%s\"\n",
+                                (int)u, (int)t, nm.toUtf8().constData());
+                    dupCnt++;
+                }
+            }
+        }
+        std::printf("     %d 个类型: 兜底名 %d 个, 重名 %d 对\n",
+                    (int)(sizeof(allTypes) / sizeof(allTypes[0])), fallbackCnt, dupCnt);
+        check(fallbackCnt == 0, "每个 AgentType 都有显示名 (不落回 \"agent\")");
+        check(dupCnt == 0, "显示名两两不同 (同名 = 读数没法归因)");
+    }
+
+    /* ========================================================================
+     *  [7] [2026-11 O13②] 预算列: agentSimsOf 是唯一来源
+     * ========================================================================
+     *  这条以前完全没有读数 —— 预算内联在两个决策 switch 的 31 处参数里,
+     *  面板印的与实际传下去的可以是两个数 (本工程记过的"假状态文字")。
+     *  这里钉住三件事:
+     *    (a) 用模拟预算的那几支都 > 0;
+     *    (b) 不用模拟预算的那几支 (AB 各档 / PG / DQN / EVAB / 混合池) **恰好是 0**
+     *        —— 0 是"这支不该被传 sims"的显式表达, 不是漏填;
+     *    (c) 家族内部的对齐关系: PPO 的四支 = PPO_SIMS、tok-moe 单独一档、
+     *        SAC 的还原版沿用现役两档 (这三条一旦漂开, "等预算对弈"就不是等预算了)。
+     * ======================================================================== */
+    std::printf("\n--- [7] agentSimsOf: 每步模拟预算的单一来源 ---\n");
+    {
+        using CB = ChessBoard;
+        const int ppoSeq    = CB::agentSimsOf(CB::AGENT_PPOMCTS);
+        const int ppoMlp    = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP);
+        const int ppoConv   = CB::agentSimsOf(CB::AGENT_PPOMCTS_CONV);
+        const int ppoSeqMlp = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQMLP);
+        const int ppoPlain  = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQPLAIN);
+        const int ppoTokMoe = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE);
+        /* [2026-11 O17] 共享 trunk: 每模拟只跑一次骨干 ⇒ 预算**刻意**比 tok-moe 多 */
+        const int ppoTokMoeShared = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
+        const int mcts      = CB::agentSimsOf(CB::AGENT_MCTS);
+        const int moe       = CB::agentSimsOf(CB::AGENT_SACAZ_MOE);
+        const int ab        = CB::agentSimsOf(CB::AGENT_ALPHABETA);
+        const int abL2      = CB::agentSimsOf(CB::AGENT_AB_L2);
+        const int evab      = CB::agentSimsOf(CB::AGENT_EVAB);
+        const int mixed     = CB::agentSimsOf(CB::AGENT_MIXED_POOL);
+        std::printf("     PPO: seq=%d mlp=%d conv=%d seqmlp=%d seqplain=%d tokmoe=%d | "
+                    "MCTS=%d SAC-MoE=%d\n",
+                    ppoSeq, ppoMlp, ppoConv, ppoSeqMlp, ppoPlain, ppoTokMoe, mcts, moe);
+        std::printf("     不用模拟预算的: AB=%d AB-L2=%d EVAB=%d 混合池=%d\n",
+                    ab, abL2, evab, mixed);
+        check(ppoSeq > 0 && ppoMlp > 0 && ppoConv > 0 && ppoSeqMlp > 0
+                  && ppoPlain > 0 && ppoTokMoe > 0 && mcts > 0 && moe > 0,
+              "(a) 用模拟预算的每支都 > 0");
+        check(ab == 0 && abL2 == 0 && evab == 0 && mixed == 0,
+              "(b) 不用模拟预算的每支恰好是 0 (显式, 不是漏填)");
+        check(ppoSeq == ppoMlp && ppoMlp == ppoConv && ppoConv == ppoSeqMlp
+                  && ppoSeqMlp == ppoPlain,
+              "(c) PPO 的四支骨干预算刻意对齐 (等预算对弈的前提)");
+        check(ppoTokMoe != ppoSeq,
+              "(c) tok-moe 单独一档 (它每模拟贵 1.15x, 预算不同是刻意的)");
+        /*
+           [2026-11 O17] 共享 trunk 的预算是**另一个方向**的不同: 它每模拟只跑一次
+           骨干 (tok-moe 跑两次), 所以同墙钟能搜更多 ⇒ 预算 > tok-moe 的预算。
+           这条断言钉住的是"这个方向" —— 若哪天有人把它改回 1400 (为了等预算对照),
+           这里会红, 提醒他"等预算"与"同墙钟"是两个不同的实验, 别悄悄换掉口径。
+        */
+        std::printf("     共享 trunk: %d (tok-moe %d 的 %.2fx, 每模拟少一半骨干前向)\n",
+                    ppoTokMoeShared, ppoTokMoe,
+                    (double)ppoTokMoeShared / (double)ppoTokMoe);
+        check(ppoTokMoeShared > 0 && ppoTokMoeShared > ppoTokMoe,
+              "(c) 共享 trunk 的模拟预算 > tok-moe (每模拟少一半骨干前向)");
+        check(CB::agentSimsOf(CB::AGENT_SACAZ_OLD) == CB::agentSimsOf(CB::AGENT_SACAZ)
+                  && CB::agentSimsOf(CB::AGENT_SACAZ_OLD_MOE)
+                         == CB::agentSimsOf(CB::AGENT_SACAZ_MOE),
+              "(c) SAC 还原版沿用现役两档 (与改动前一致)");
+    }
+
+    /* ========================================================================
+     *  [8] [2026-11 O13③] 元数据一致性: canExplore / 权重前缀 / 权重文件清单
+     * ========================================================================
+     *  这三条以前都只活在 chessboard.cpp 的匿名命名空间里, 没有任何测试能碰。
+     *  而它们各自对应一类"界面说 A、实际跑 B"的事故:
+     *    (a) canExplore=false 却实现了 exploreAndTrain ⇒ 状态条写着"搜索";
+     *    (b) 有前缀却没有文件清单 (或反之) ⇒ 启动扫描与 saveModel 对不上账
+     *        —— PPO+MCTS 当年 279 MB 权重从来没被载入过就是这个形状;
+     *    (c) 清单里出现**别人**的前缀 ⇒ 两个 agent 互相覆盖权重。
+     * ======================================================================== */
+    std::printf("\n--- [8] 元数据一致: canExplore / 权重前缀 / 文件清单 ---\n");
+    {
+        using CB = ChessBoard;
+        struct Row { CB::AgentType t; const char *nm; bool canExplore; bool hasWeights; };
+        /* 这张表就是"当前口径"的完整清单: 纯搜索的 canExplore=false 且无权得 */
+        const Row rows[] = {
+            { CB::AGENT_ALPHABETA,          "AB",               false, false },
+            { CB::AGENT_AB_L1,              "AB-L1",            false, false },
+            { CB::AGENT_AB_L2,              "AB-L2",            false, false },
+            { CB::AGENT_AB_L3,              "AB-L3",            false, false },
+            { CB::AGENT_MCTS,               "MCTS",             false, false },
+            { CB::AGENT_MIXED_POOL,         "MIXED",            false, false },
+            { CB::AGENT_PG,                 "PG",               true,  true  },
+            { CB::AGENT_DQN,                "DQN",              true,  true  },
+            { CB::AGENT_PPOMCTS,            "PPO-seq",          true,  true  },
+            { CB::AGENT_PPOMCTS_MLP,        "PPO-mlp",          true,  true  },
+            { CB::AGENT_PPOMCTS_CONV,       "PPO-conv",         true,  true  },
+            { CB::AGENT_PPOMCTS_SEQMLP,     "PPO-seqmlp",       true,  true  },
+            { CB::AGENT_PPOMCTS_TOKMOE,     "PPO-tokmoe",       true,  true  },
+            { CB::AGENT_PPOMCTS_SEQPLAIN,   "PPO-seqplain",     true,  true  },
+            /* [2026-11 O17] 共享 trunk: 有权重 (骨干只有一份) + 两个文件 */
+            { CB::AGENT_PPOMCTS_TOKMOE_SHARED, "PPO-tokmoe-shared", true, true },
+            { CB::AGENT_DQNMCTS,            "DQNMCTS",          true,  true  },
+            { CB::AGENT_DQNMCTS_MOE,        "DQNMCTS-moe",      true,  true  },
+            { CB::AGENT_EVAB,               "EVAB",             true,  true  },
+            { CB::AGENT_SACAZ,              "SACAZ",            true,  true  },
+            { CB::AGENT_SACAZ_MOE,          "SACAZ-moe",        true,  true  },
+            { CB::AGENT_SACAZ_MOE_MLP,      "SACAZ-moe-mlp",    true,  true  },
+            { CB::AGENT_SACAZ_OLD,          "SACAZ-old",        true,  true  },
+            { CB::AGENT_SACAZ_OLD_MOE,      "SACAZ-old-moe",    true,  true  },
+            { CB::AGENT_DQNAB,              "DQNAB",            true,  true  }
+        };
+        int badExplore = 0, badPrefix = 0, badFiles = 0, badStray = 0;
+        for (const Row &r : rows) {
+            const bool ce = CB::agentCanExploreOf(r.t);
+            const std::string pf = CB::agentWeightPrefixOf(r.t);
+            const std::vector<std::string> files = CB::agentWeightFilesOf(r.t);
+            if (ce != r.canExplore) {
+                std::printf("     **canExplore 不符**: %s => %d (期望 %d)\n",
+                            r.nm, (int)ce, (int)r.canExplore);
+                badExplore++;
+            }
+            const bool hasPf = !pf.empty();
+            if (hasPf != r.hasWeights) {
+                std::printf("     **前缀有无不符**: %s => \"%s\"\n", r.nm, pf.c_str());
+                badPrefix++;
+            }
+            if (r.hasWeights && files.empty()) {
+                std::printf("     **有权重却无文件清单**: %s\n", r.nm);
+                badFiles++;
+            }
+            if (!r.hasWeights && !files.empty()) {
+                std::printf("     **纯搜索 agent 却有文件清单**: %s (%d 个)\n",
+                            r.nm, (int)files.size());
+                badFiles++;
+            }
+            /* 清单里的每一项都必须以本类型的前缀开头 (不许串到别人身上) */
+            for (const std::string &f : files) {
+                if (f.compare(0, pf.size(), pf) != 0) {
+                    std::printf("     **越界前缀**: %s 的清单里出现 %s (前缀 %s)\n",
+                                r.nm, f.c_str(), pf.c_str());
+                    badStray++;
+                }
+            }
+        }
+        std::printf("     %d 个类型: canExplore 不符 %d, 前缀不符 %d, 文件清单不符 %d, "
+                    "越界前缀 %d\n",
+                    (int)(sizeof(rows) / sizeof(rows[0])),
+                    badExplore, badPrefix, badFiles, badStray);
+        check(badExplore == 0, "(a) canExplore 与实现一致 (纯搜索的 6 支为 false)");
+        check(badPrefix == 0, "(b) 有权重 => 有前缀, 无非空前缀的纯搜索 agent");
+        check(badFiles == 0, "(b) 有权重 => 文件清单非空; 纯搜索 => 清单为空");
+        check(badStray == 0, "(c) 文件清单每一项都以本类型前缀开头 (不会串到别的 agent)");
+
+        /* PPO 家族共用同一套 _actor/_critic 命名 ⇒ 文件个数必须相同 */
+        const int nSeq  = (int)CB::agentWeightFilesOf(CB::AGENT_PPOMCTS).size();
+        const int nMlp  = (int)CB::agentWeightFilesOf(CB::AGENT_PPOMCTS_MLP).size();
+        const int nConv = (int)CB::agentWeightFilesOf(CB::AGENT_PPOMCTS_CONV).size();
+        const int nTkm  = (int)CB::agentWeightFilesOf(CB::AGENT_PPOMCTS_TOKMOE).size();
+        std::printf("     PPO 家族文件数: seq=%d mlp=%d conv=%d tokmoe=%d\n",
+                    nSeq, nMlp, nConv, nTkm);
+        check(nSeq == 2 && nMlp == nSeq && nConv == nSeq && nTkm == nSeq,
+              "(c) PPO 家族都是 2 个文件 (_actor/_critic)");
+    }
+
+    /* ========================================================================
+     *  [9] [2026-11 C7] "完整思维链"档位的接线 (默认开, 只对 token-MoE)
+     * ========================================================================
+     *  四项机制 (C1 PV / C2 复核 / C3 候选带宽 / C6 决策说明) 都实现在
+     *  `PPOMCTSAgent` 里 ⇒ 每个 PPO 骨干都继承; 但 `verifyPass`/`candidateBand` 默认关,
+     *  而界面从来没有地方设置 ⇒ 它们在 token-MoE 上一次都没生效过。
+     *  这一节钉住接线本身的三条 (机制层面的验收在 `test_ppomcts` 的新 [h] 节):
+     *    (a) 默认**开**, 且**只**对 token-MoE 生效 (其余骨干保持逐位不变);
+     *    (b) 能关 (`setCotEnabled(false)` ⇒ 一支都不生效) —— 这是 A/B 与回归的前提;
+     *    (c) 关掉之后必须能恢复 (否则"关过一次就永久失效"是最难查的那种)。
+     * ======================================================================== */
+    std::printf("\n--- [9] 完整思维链档位: 默认开且只对 token-MoE ---\n");
+    {
+        using CB = ChessBoard;
+        const bool defaultOn = CB::cotEnabled();
+        const bool tokOn     = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE);
+        const bool sharedOn  = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
+        const bool seqOn     = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS);
+        const bool plainOn   = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_SEQPLAIN);
+        std::printf("     默认开=%d | token-MoE=%d, 共享trunk=%d, 其余 PPO (seq=%d, seqplain=%d)\n",
+                    (int)defaultOn, (int)tokOn, (int)sharedOn, (int)seqOn, (int)plainOn);
+        check(defaultOn && tokOn, "(a) 默认开, 且 token-MoE 拿到档位");
+        check(defaultOn && sharedOn,
+              "(a) [2026-11 O17] **共享 trunk** 那一支同样拿到档位 (最难读懂的一支)");
+        check(!seqOn && !plainOn, "(a) 其余 PPO 骨干**不**拿档位 (保持逐位不变)");
+
+        CB::setCotEnabled(false);
+        const bool offTok = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE);
+        const bool offShared = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
+        std::printf("     关掉之后: cotEnabled=%d, token-MoE=%d, 共享trunk=%d\n",
+                    (int)CB::cotEnabled(), (int)offTok, (int)offShared);
+        check(!CB::cotEnabled() && !offTok && !offShared,
+              "(b) 关掉 ⇒ 一支都不生效 (A/B 与回归的前提)");
+
+        CB::setCotEnabled(true);
+        const bool backTok = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE);
+        const bool backShared = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
+        std::printf("     恢复之后: cotEnabled=%d, token-MoE=%d, 共享trunk=%d\n",
+                    (int)CB::cotEnabled(), (int)backTok, (int)backShared);
+        check(backTok && backShared, "(c) 恢复是活的 (不是一次性开关)");
+    }
 
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
     if (g_fail != 0) {

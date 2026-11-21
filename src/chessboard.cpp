@@ -1,3 +1,4 @@
+#include "agentbudget.h"
 #include "chessboard.h"
 #include "bcagent.hpp"      /* 行为克隆的 agent 胶水层 (sampleFrom / update; 2026-10) */
 #include "rl/bc_auto.hpp"   /* 连败自动克隆的**纯判据** (2026-10-16; test_bc_auto 钉住) */
@@ -116,6 +117,13 @@ QString agentDisplayName(ChessBoard::AgentType type)
     */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
         return QStringLiteral("PPO+MCTS (seq主干/无路由)");
+    /*
+       [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (新类 SharedTrunkNet)。
+       名字里必须写"共享trunk" —— 它与 "seq+token级MoE" 是**同一个骨干只换头怎么接**,
+       两者若同名, 比分表上就完全没法归因 (这也正是它存在的意义)。
+    */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
+        return QStringLiteral("PPO+MCTS (token级MoE/共享trunk)");
     }
     return QStringLiteral("agent");
 }
@@ -146,6 +154,8 @@ bool agentCanExplore(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类, 同样实现了 exploreAndTrain */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-11 O17] 共享 trunk 那一支: 同一个类 (PPOMCTSAgent), 同样实现了 exploreAndTrain */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
         return true;
     default:
         return false;
@@ -178,6 +188,8 @@ bool agentHasLearningRewardTable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类, 奖励口径逐字相同 */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-11 O17] 共享 trunk: 同一个类, 奖励口径逐字相同 */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
     case ChessBoard::AGENT_DQNMCTS:
     case ChessBoard::AGENT_SACAZ:
     case ChessBoard::AGENT_SACAZ_MOE:
@@ -303,7 +315,7 @@ QString shortElapsed(long long ms){
  * ⚠ 这里是**既有对照组的基准深度, 不要改**: 三档弱等级 (AGENT_AB_L1/L2/L3) 是
  *   另外三个类型、另外三个数字 (见下面 AB_L2_DEPTH / AB_L3_DEPTH), 它们**不**动这一个。
  */
-static constexpr int AB_DEPTH = 4;            /* Alpha-Beta 搜索深度 */
+static constexpr int AB_DEPTH = AgentBudget::kAbDepth;            /* Alpha-Beta 搜索深度 */
 /*
  * ---- Alpha-Beta 三档弱等级的深度 (2026-09) ----
  * 深度 1 / 2 / 3。**只改这三个常量就能调等级**: 决策路径、状态条、自检都从
@@ -317,10 +329,10 @@ static constexpr int AB_DEPTH = 4;            /* Alpha-Beta 搜索深度 */
  * 结论: L1~L3 每步都是 0~34 ms 量级 —— 便宜到可以拿来当"每局都要打的陪练",
  * 而它们与 AGENT_ALPHABETA (深度 4, ~90 ms) 一起构成一条**不随训练漂移**的棋力阶梯。
  */
-static constexpr int AB_L1_DEPTH = 1;
-static constexpr int AB_L2_DEPTH = 2;
-static constexpr int AB_L3_DEPTH = 3;
-static constexpr int MCTS_SIMS = 800;         /* MCTS 模拟次数 */
+static constexpr int AB_L1_DEPTH = AgentBudget::kAbL1Depth;
+static constexpr int AB_L2_DEPTH = AgentBudget::kAbL2Depth;
+static constexpr int AB_L3_DEPTH = AgentBudget::kAbL3Depth;
+static constexpr int MCTS_SIMS = AgentBudget::kMctsSims;         /* MCTS 模拟次数 */
 /*
  * PPO+MCTS 每次决策的模拟次数。**必须远大于中局分支数 (~38.7)**, 理由见下面
  * BG_TRAIN_SIMS 的长注释: 少于分支数时搜索一次深挖都没有, 出招与策略目标都退化成
@@ -351,7 +363,7 @@ static constexpr int MCTS_SIMS = 800;         /* MCTS 模拟次数 */
  * 想改回去只动这一个数 (成本线性); 想"又快又深"就换 AGENT_PPOMCTS_MLP 那一支
  * (MLP 专家 ~0.22 ms/模拟, 同一预算约 0.35 s/步)。
  */
-static constexpr int PPO_SIMS = 1600;         /* PPO+MCTS 每次决策的模拟次数 */
+static constexpr int PPO_SIMS = AgentBudget::kPpoSims;         /* PPO+MCTS 每次决策的模拟次数 */
 /*
  * PPO+MCTS (MLP 专家骨干) 每次决策的模拟次数。
  *
@@ -380,8 +392,11 @@ static constexpr int PPO_MLP_SIMS = PPO_SIMS; /* = PPO_SIMS (两支刻意对齐)
  *  ⚠ 想按模拟数比较棋力时, 请用 bench_agent_arena 显式 `--sims=`, 不要把界面预算
  *    当成"同预算"证据 (界面上这几个骨干的模拟数本来就不同档, 见上面 MLP 那一条)。
  */
-static constexpr int PPO_TOKMOE_SIMS = 1400;
-static constexpr int DQNMCTS_ITERATIONS = 200;/* DQN+MCTS 每次决策的迭代次数 */
+static constexpr int PPO_TOKMOE_SIMS = AgentBudget::kPpoTokMoeSims;
+/* [2026-11 O17] actor/critic 共享 trunk 的 token-MoE: 每模拟只跑一次骨干 ⇒ 预算更多
+   (口径与理由写在 agentbudget.h 的那个常量处; 要等预算对照就显式传 1400) */
+static constexpr int PPO_TOKMOE_SHARED_SIMS = AgentBudget::kPpoTokMoeSharedSims;
+static constexpr int DQNMCTS_ITERATIONS = AgentBudget::kDqnmctsSims;/* DQN+MCTS 每次决策的迭代次数 */
 /*
  * SAC+AZ 每次决策的 MCTS 模拟次数。实测 (test_sacaz, 本机 AVX2): 64 次模拟约 3 ms,
  * 也就是 ~0.05 ms/模拟 —— 它的网络是 1260->64->64->128 的小 MLP, 比 EVAB 的
@@ -401,9 +416,9 @@ static constexpr int DQNMCTS_ITERATIONS = 200;/* DQN+MCTS 每次决策的迭代�
  * 的注释: blend>0 时每步要跑网络前向, 会贵 10 倍以上), 用迭代加深 + 时间上限就
  * 自动"贵了就搜浅一点", 不需要为两个模式各调一个深度。
  */
-static constexpr int EVAB_DEPTH = 6;
-static constexpr long long EVAB_BUDGET_MS = 800;
-static constexpr int SACAZ_SIMS = 256;
+static constexpr int EVAB_DEPTH = AgentBudget::kEvabDepth;
+static constexpr long long EVAB_BUDGET_MS = AgentBudget::kEvabBudgetMs;
+static constexpr int SACAZ_SIMS = AgentBudget::kSacazSims;
 static constexpr int SACAZ_HIDDEN = 64;       /* SAC+AZ 的网络隐层宽度 */
 /*
    稀疏 MoE (TB 专家) 骨干的那个变体。
@@ -419,7 +434,7 @@ static constexpr int SACAZ_HIDDEN = 64;       /* SAC+AZ 的网络隐层宽度 */
    为什么值得提: 16 < 分支数 (~39) 意味着**一次深挖都没有** —— π 目标退化成"把自己
    先验前 16 名抹平" (issues_review C16)。40 刚过分支数地板, 才开始有真正的深挖。
 */
-static constexpr int SACAZ_MOE_SIMS = 40;
+static constexpr int SACAZ_MOE_SIMS = AgentBudget::kSacazMoeSims;
 /*
    [2026-09 独立类 + 实测] MoE+MLP 专家那一支的界面模拟次数。
    原来照抄 TB 那一档 (40), 但**实测它根本不吃模拟预算** —— 本机 Release/AVX2,
@@ -442,7 +457,7 @@ static constexpr int SACAZ_MOE_SIMS = 40;
    而把 MoE 的模拟数也抬到 256 它回到 56.2% —— 差距跟着预算走, 不跟着骨干走,
    见 docs/sacmoetb_independent_classes_2026_09.md §8.4)。
 */
-static constexpr int SACAZ_MOE_MLP_SIMS = 256;
+static constexpr int SACAZ_MOE_MLP_SIMS = AgentBudget::kSacazMoeMlpSims;
 /*
  * 负载均衡辅助损失的系数。0.1 是实测选出来的 (bench_moe --cases=B --pretrain=3):
  *   aux=0     -> 8 个专家里有 3 个一次都没被选中 (路由塌了)
@@ -704,11 +719,66 @@ static PPOMCTSAgent *makePpomctsSeqMlpAgent(Chess &env)
  *    所以 PPO_SIMS 与 seq / seqmlp 同档 (1600)。
  * ================================================================
  */
+/* ==================================================================
+ *  [2026-11 C7] "完整思维链"档位: 状态 + 唯一写法
+ * ==================================================================
+ *  四项机制 (C1 PV / C2 复核 / C3 候选带宽 / C6 决策说明) 都在 `PPOMCTSAgent` 里,
+ *  所以每个 PPO 骨干都继承它们 —— 但 `verifyPass` / `candidateBand` 的默认值是关的,
+ *  而界面从来没有地方设置 ⇒ 它们在 token-MoE 上**一次都没生效过** (只活在测试里)。
+ *  这里把"档位"做成一个开关 + 一处写法, 理由见 chessboard.h 里那段说明。
+ *
+ *  ⚠ 只有 token-MoE 默认开: 它是对照实验那一支, 而且"它为什么走这一手"最难从读数里读懂。
+ *    `setCotEnabled(false)` ⇒ 与改动前**逐位相同** (回归判据用这个)。
+ * ================================================================== */
+static bool s_cotEnabled = true;          /* 默认开 (只对 token-MoE 生效) */
+static constexpr bool COT_VERIFY        = true;   /* C2: 定招后复核 */
+static constexpr int  COT_CANDIDATE_BAND = 4;     /* C3: 候选带宽 k */
+static constexpr int  COT_BAND_WARMUP    = 0;     /* 0 = 自动 (max(2k, sims/8)) */
+
+/* 把档位写进一个 PPO agent。**所有构造点都走这一处**, 免得某条路径忘了开/忘了关。 */
+bool ChessBoard::cotProfileAppliesTo(AgentType type)
+{
+    if (!s_cotEnabled) {
+        return false;
+    }
+    /*
+       [2026-11 O17] 拿到完整思维链档位的是**"最难读懂的那两支"**:
+         * token-MoE            —— 每格各自路由, Q 的差异可能只是"被路由到了谁";
+         * token-MoE 共享 trunk —— 再加上"策略与价值共用一份骨干", 出一手棋时
+           根本分不清是哪一头的贡献。
+       其余四支 PPO 骨干 (seq / seqmlp / seqplain / conv) 保持**关** —— 它们的口径
+       要与历史读数可比 ("等预算对弈"是本工程比较各骨干的前提)。
+    */
+    return (type == ChessBoard::AGENT_PPOMCTS_TOKMOE) ||
+           (type == ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED);
+}
+
+static void applyCotProfile(PPOMCTSAgent *ag, ChessBoard::AgentType type)
+{
+    if (ag == nullptr) { return; }
+    /* 只有 token-MoE 这一支获得档位; 其余骨干保持默认关 (逐位不变) */
+    const bool on = ChessBoard::cotProfileAppliesTo(type);
+    ag->verifyPass      = on && COT_VERIFY;
+    ag->candidateBand   = on ? COT_CANDIDATE_BAND : 0;
+    ag->bandWarmupSims  = COT_BAND_WARMUP;
+}
+
+void ChessBoard::setCotEnabled(bool on) { s_cotEnabled = on; }
+bool ChessBoard::cotEnabled() { return s_cotEnabled; }
+
+
 static PPOMCTSAgent *makePpomctsTokMoeAgent(Chess &env)
 {
     PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true,
                                         RL::PPO::Backbone::SeqTokenMoe);
     applyPpomctsPosMode(*ag);
+    /*
+       [2026-11 C7] **完整思维链档位** (C1 PV / C2 定招后复核 / C3 候选带宽 /
+       C6 结构化决策说明): 只有 token-MoE 这一支默认开, 见 `applyCotProfile`
+       与 chessboard.h 的说明。放在这里是因为本函数是 token-MoE 的**唯一构造点**
+       (预加载 / 工厂 / 兜底 / 训练 clone 全走它), 所以不存在"某条路径忘了开"。
+    */
+    applyCotProfile(ag, ChessBoard::AGENT_PPOMCTS_TOKMOE);
     return ag;
 }
 /*
@@ -732,13 +802,64 @@ static PPOMCTSAgent *makePpomctsSeqPlainAgent(Chess &env)
     return ag;
 }
 /*
+ * ================================================================
+ *  [2026-11 O17 用户口径] **AGENT_PPOMCTS_TOKMOE_SHARED 的构造点**
+ * ================================================================
+ *  用户: "使用新的 c++ 类实现 PPO actor/critic 共享 trunk, 然后接入完整的思维链"。
+ *
+ *  与 `makePpomctsTokMoeAgent` 的差别**只有一个构造参数** (骨干枚举):
+ *      SeqTokenMoe        -> 两张网各背一套骨干 (`actorP` / `critic`)
+ *      SeqTokenMoeShared  -> 一份骨干 + 两个头 (`RL::SharedTrunkNet`)
+ *  其余形状参数逐字相同 (hidden 64 / gamma 0.99 / lr 0.001 / c_puct 1.414 /
+ *  expertHidden 64 / aux 0.1), 位置编码同样是 **2d** —— 于是"共享 vs 分离"真的是
+ *  单变量对照, 权重前缀独立 (`weights/ppomcts_tokmoe_shared_agent.dat`)。
+ *
+ *  ⚠ 模拟预算**故意比 tok-moe 少**: 每模拟只跑一次骨干 ⇒ 同样的墙钟时间能多搜
+ *    ~1.7 倍模拟。预算由 `agentSimsOf` 给出 (见那里的实测/换算说明)。
+ * ================================================================
+ */
+static PPOMCTSAgent *makePpomctsTokMoeSharedAgent(Chess &env)
+{
+    /*
+       [2026-11 C4/C5] 这一支是"完整思维链"的落点, 所以那两个头也开在这里:
+         hierPolicy=true   : 策略概率走 π(from)·π(to|from) (独立的 from 头);
+         thinkingHead=true : 思考头 (自监督: 目标的归一化熵 / |价值目标|)。
+       ⚠ 与 tok-moe **不同**的不只是"骨干几份": 参数与权重格式也变了 (多了两个头),
+         所以两支的权重互不通用 (参数量守卫会拒) —— 这正是"单变量对照"之外必须
+         说清楚的一条 (对照的是"共享与否", 不是"有没有 C4/C5")。要严格单变量就把
+         这两个参数置 false, 会得到只有 O17 的那一版。
+    */
+    PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true,
+                                        RL::PPO::Backbone::SeqTokenMoeShared,
+                                        /*convBlocks=*/0, /*convCoordPlanes=*/true,
+                                        /*seqTokDim=*/0, /*seqAdaptive=*/true,
+                                        /*tokenMoeE=*/4, /*tokenMoeK=*/1,
+                                        /*tokenMoeLastOnly=*/true, /*tokenMoeAuxCoef=*/0.0f,
+                                        /*hierPolicy=*/true, /*thinkingHead=*/true);
+    applyPpomctsPosMode(*ag);
+    /* [2026-11 C5] 思考头驱动搜索控制 (候选带宽度随"目标有多尖"变) */
+    ag->thinkControl = true;
+    /*
+       [2026-11 O17 + C7] **完整思维链档位**接在这一支上 (与 tok-moe 同一条口径):
+       C1 PV / C2 定招后复核 / C3 候选带宽 / C6 决策说明。放在这里是本函数的唯一
+       构造点收口 —— 与 `makePpomctsTokMoeAgent` 同一写法, 见 `applyCotProfile`。
+    */
+    applyCotProfile(ag, ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED);
+    /*
+       [2026-11 O17] **叶子估值与前向融合**: 共享 trunk 的全部意义就在这一次前向里。
+       开关放在 agent 上 (默认关), 这里打开 ⇒ "每模拟骨干前向 2 -> 1"。
+    */
+    ag->fuseLeafEval = true;
+    return ag;
+}
+/*
  * DQN+AB (AB 当 DQN 的 planning head) 的一次决策预算。
  * 单位是**搜索节点数** (= 网络前向次数), 不是模拟次数: TB 骨干实测 ~3 ms/节点,
  * 所以 256 节点 ≈ 0.8 s/步、能搜到 2~3 层 (bench_dqnab_vs_ab 实测深度 2.5)。
  * 要更深的规划就把它调大 (线性变贵), 或者把骨干换成 MLP (同一套算法便宜两个数量级,
  * 同样预算能搜 4~6 层)。
  */
-static constexpr int DQNAB_NODES = 256;
+static constexpr int DQNAB_NODES = AgentBudget::kDqnabNodes;
 static constexpr int DQNAB_HIDDEN = 64;    /* DQN+AB 的头隐层宽度 */
 /*
    DQN+MCTS (稀疏MoE+TB专家) 每次决策的模拟次数。
@@ -757,7 +878,7 @@ static constexpr int DQNAB_HIDDEN = 64;    /* DQN+AB 的头隐层宽度 */
    旧类 DQNMCTS_ITERATIONS=200 不能照搬: 那是 d_model=90 的稠密 MoE 预算 (一次模拟便宜
    两个数量级), 搬过来就是 1.3 s/步。
 */
-static constexpr int DQNMCTS_MOE_SIMS = 120;
+static constexpr int DQNMCTS_MOE_SIMS = AgentBudget::kDqnmctsMoeSims;
 static constexpr int DQNMCTS_MOE_HIDDEN = 64;
 /* 单局手数上限已集中到 ChessBoard::DEFAULT_MAX_PLIES (界面上可用 setMaxPliesPerGame 调) */
 
@@ -884,6 +1005,15 @@ static const char *TMP_WEIGHTS_PPOMCTS_TOKMOE = "weights/_temp_train_ppomcts_tok
    共用前缀会让上一轮的残留被本轮读到 (结构指纹会拒, 但按纪律从命名上分开)。
 */
 static const char *TMP_WEIGHTS_PPOMCTS_SEQPLAIN = "weights/_temp_train_ppomcts_seqplain";
+/*
+   [2026-11 O17] actor/critic **共享 trunk** 那一支 (AGENT_PPOMCTS_TOKMOE_SHARED) 的临时前缀。
+   必须独立, 而且理由比上面几支更强: 它的权重**文件布局**就不同 ——
+   `_actor` = [骨干|策略头], `_critic` = **[价值头]** (不含骨干)。
+   与 tok-moe 的前缀共用会让"上一轮的残留被本轮读到", 而两边的元素总数不同,
+   载入会失败 (结构指纹会拒, 但按纪律从命名上就分开)。
+*/
+static const char *TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED =
+    "weights/_temp_train_ppomcts_tokmoe_shared";
 static const char *TMP_WEIGHTS_SACAZ = "weights/_temp_train_sacaz";
 /*
    [2026-09 dev-sacmoetb] AGENT_SACAZ_MOE 改成共享骨干口径 ⇒ 临时文件前缀也跟着换。
@@ -956,6 +1086,8 @@ static const char *tmpWeightsOf(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE: return TMP_WEIGHTS_PPOMCTS_TOKMOE;
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 自己的临时前缀 */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN: return TMP_WEIGHTS_PPOMCTS_SEQPLAIN;
+    /* [2026-11 O17] 共享 trunk: 自己的临时前缀 (权重布局与 tok-moe 不同, 见常量定义) */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED: return TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED;
     case ChessBoard::AGENT_SACAZ:     return TMP_WEIGHTS_SACAZ;
     case ChessBoard::AGENT_SACAZ_MOE: return TMP_WEIGHTS_SACAZ_MOE;
     /* [2026-09 独立类] MoE+MLP 专家那一支的临时前缀: 与另外三支**必须不同** (同一条纪律) */
@@ -1429,6 +1561,11 @@ static const ChessBoard::AgentType kWeightAgents[] = {
        参数 (actor) / 3.x MB —— 与 seq 那一支同量级, 放进"毫秒级读盘"这组。
     */
     ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+    /*
+       [2026-11 O17] 共享 trunk 的 token-MoE: 权重比 tok-moe **少一份骨干** (一次性省掉
+       一整张网), 所以也放进"毫秒级读盘"这组 —— 这是它相对 tok-moe 的直接好处之一。
+    */
+    ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
     ChessBoard::AGENT_DQNMCTS,
     ChessBoard::AGENT_PPOMCTS,
     ChessBoard::AGENT_SACAZ,
@@ -1480,6 +1617,14 @@ static std::vector<std::string> weightFilesOf(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同样是 <prefix>_actor / _critic */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+    /*
+       [2026-11 O17] 共享 trunk: **仍然是两个文件** (界面的元数据表与
+       `test_gui_seq_wiring` [8] 都钉住"PPO 家族 = 2 个文件"), 但布局不同:
+         `_actor`  = [骨干 | 策略头]     (骨干只此一份)
+         `_critic` = [价值头]            (不再有骨干)
+       两个文件都走 `Net` 的既有格式 ⇒ 损坏/截断/跨骨干载入的拒绝逻辑一行都不用重写。
+    */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
         return { p + "_actor", p + "_critic" };
     /* 一个模型三个文件: actor + 双 critic */
     case ChessBoard::AGENT_SACAZ:
@@ -1521,6 +1666,12 @@ PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqMlp = nullptr;
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSTokMoe = nullptr;
 /* [2026-10 第五轮 · 下一步实验] 无路由对照臂 (AGENT_PPOMCTS_SEQPLAIN): 同一个类, 不同 Backbone */
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqPlain = nullptr;
+/*
+   [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (AGENT_PPOMCTS_TOKMOE_SHARED):
+   同一个类 (PPOMCTSAgent), 不同 Backbone (SeqTokenMoeShared) —— 骨干只有一份,
+   所以它比 m_sfPPOMCTSTokMoe **省一整张网的内存**。
+*/
+PPOMCTSAgent *ChessBoard::m_sfPPOMCTSTokMoeShared = nullptr;
 DQNMCTSAgent *ChessBoard::m_sfDQNMCTS = nullptr;
 EVABAgent *ChessBoard::m_sfEVAB = nullptr;
 SACAZAgent *ChessBoard::m_sfSACAZ = nullptr;
@@ -1756,6 +1907,21 @@ void ChessBoard::startupLoad()
         }
         m_sfPPOMCTSTokMoe->loadModel(s_weightPaths[AGENT_PPOMCTS_TOKMOE]);
         logLoad("PPO+MCTS (seq+token级MoE)");
+    }
+    if (s_weightPaths.count(AGENT_PPOMCTS_TOKMOE_SHARED)) {
+        /*
+           [2026-11 O17] 共享 trunk 的预加载: 与上面那一块对称。
+           构造必须走 makePpomctsTokMoeSharedAgent —— 它给出 E/K + 2d 编码 + 思维链档位
+           + 叶子融合开关; 手抄一遍会让"权重布局 (骨干只有一份 / `_critic` 只有价值头)"
+           与网对不上, 每次载入都失败。
+        */
+        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (token级MoE/共享trunk) 权重…"));
+        if (m_sfPPOMCTSTokMoeShared == nullptr) {
+            m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
+        }
+        m_sfPPOMCTSTokMoeShared->loadModel(s_weightPaths[AGENT_PPOMCTS_TOKMOE_SHARED]);
+        logLoad("PPO+MCTS (token级MoE/共享trunk)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_SEQPLAIN)) {
         /*
@@ -3082,6 +3248,85 @@ QString ChessBoard::agentRewardCaliperLabel(AgentType type)
  * 而不是静默按某个深度下棋)。AGENT_ALPHABETA 保持在 AB_DEPTH(=4), 与新增的
  * 三档无关 —— 见 chessboard.h 里那个函数的注释。
  */
+/*
+ *  [2026-11 O13·第一步] 显示名的可检视入口 —— 实现就是那个匿名命名空间里的 switch。
+ *  为什么要绕一层: 显示名原本只活在本 TU 的匿名命名空间里, "两支同名"这条不变量
+ *  没有任何测试能断言 (而代码里有五处注释在重复它)。现在 test_gui_seq_wiring
+ *  会对全部 23 个类型取名字, 断言"不落回兜底名 + 两两不同"。
+ */
+/* ==================================================================
+ *  [2026-11 O13②·预算列] agentSimsOf —— "这一支每步给多少模拟"的唯一来源
+ * ==================================================================
+ *  见 chessboard.h 里同名函数的说明。要点:
+ *   * **未知/不使用模拟预算**的类型返回 0 (AB 各档 / PG / DQN / EVAB / 混合池);
+ *   * PPO 家族的四个分支里, tok-moe 单独一档 (1400, 它每模拟贵 1.15x);
+ *     其余四支都 = PPO_SIMS (刻意对齐, 见 PPO_SIMS/PPO_MLP_SIMS 的注释);
+ *   * SAC 的两支还原版沿用现役的两档 (SACAZ_SIMS / SACAZ_MOE_SIMS), 与改动前一致;
+ *   * 数值全部来自本文件的 file-static, 而那些 file-static 现在一律指向
+ *     `src/agentbudget.h` (O14) —— 所以"改预算"只有一处可改。
+ *  ⚠ 这个函数**只**回答"预算多少", 不回答"能不能训练/怎么建" (那是别的表的事)。
+ * ================================================================== */
+/* ==================================================================
+ *  [2026-11 O13③] 三个元数据入口: canExplore / 权重前缀 / 权重文件清单
+ * ==================================================================
+ *  实现全部**转调已有实现**, 不改任何行为 —— 这一步的目的是让"界面看到的事实"
+ *  从"只活在匿名命名空间里"变成"可以被测试断言" (见 chessboard.h 的说明)。
+ * ================================================================== */
+bool ChessBoard::agentCanExploreOf(AgentType type)
+{
+    return agentCanExplore(type);
+}
+
+std::string ChessBoard::agentWeightPrefixOf(AgentType type)
+{
+    return defaultWeightPath(type);
+}
+
+std::vector<std::string> ChessBoard::agentWeightFilesOf(AgentType type)
+{
+    return weightFilesOf(type);
+}
+
+
+int ChessBoard::agentSimsOf(AgentType type)
+{
+    switch (type) {
+    case AGENT_MCTS:                 return MCTS_SIMS;
+    case AGENT_PPOMCTS:              return PPO_SIMS;
+    case AGENT_PPOMCTS_MLP:          return PPO_MLP_SIMS;
+    case AGENT_PPOMCTS_CONV:         return PPO_SIMS;
+    case AGENT_PPOMCTS_SEQMLP:       return PPO_SIMS;
+    case AGENT_PPOMCTS_SEQPLAIN:     return PPO_SIMS;
+    case AGENT_PPOMCTS_TOKMOE:       return PPO_TOKMOE_SIMS;
+    /* [2026-11 O17] 共享 trunk: 每模拟只跑**一次**骨干 ⇒ 同墙钟能给更多模拟 (见常量) */
+    case AGENT_PPOMCTS_TOKMOE_SHARED: return PPO_TOKMOE_SHARED_SIMS;
+    case AGENT_DQNMCTS:              return DQNMCTS_ITERATIONS;
+    case AGENT_DQNMCTS_MOE:          return DQNMCTS_MOE_SIMS;
+    case AGENT_SACAZ:                return SACAZ_SIMS;
+    case AGENT_SACAZ_OLD:            return SACAZ_SIMS;
+    case AGENT_SACAZ_MOE:            return SACAZ_MOE_SIMS;
+    case AGENT_SACAZ_OLD_MOE:        return SACAZ_MOE_SIMS;
+    case AGENT_SACAZ_MOE_MLP:        return SACAZ_MOE_MLP_SIMS;
+    case AGENT_DQNAB:                return DQNAB_NODES;
+    /* 纯搜索 / 不用模拟预算的那几支: 明确的 0 (不是"忘了填") */
+    case AGENT_ALPHABETA:
+    case AGENT_AB_L1:
+    case AGENT_AB_L2:
+    case AGENT_AB_L3:
+    case AGENT_PG:
+    case AGENT_DQN:
+    case AGENT_EVAB:
+    case AGENT_MIXED_POOL:
+    default:                         return 0;
+    }
+}
+
+
+QString ChessBoard::agentDisplayNameOf(AgentType type)
+{
+    return agentDisplayName(type);
+}
+
 int ChessBoard::abDepthOf(AgentType type)
 {
     switch (type) {
@@ -3107,6 +3352,8 @@ AgentBase *ChessBoard::agentInstance(AgentType type) const
     case AGENT_PPOMCTS_SEQMLP: return m_sfPPOMCTSSeqMlp;
     /* [2026-10 第五轮] 同一个类的第五个骨干 (token 级 MoE) */
     case AGENT_PPOMCTS_TOKMOE: return m_sfPPOMCTSTokMoe;
+    /* [2026-11 O17] 同一个类的第七个骨干 (共享 trunk): 自己的常驻实例 */
+    case AGENT_PPOMCTS_TOKMOE_SHARED: return m_sfPPOMCTSTokMoeShared;
     /* [2026-10 第五轮 · 下一步实验] 同一个类的第六个骨干 (无路由对照臂) */
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain;
     case AGENT_DQNMCTS:     return m_sfDQNMCTS;
@@ -3140,6 +3387,17 @@ AgentBase *ChessBoard::agentInstance(AgentType type) const
  *  3. 冻结实例的类型分派与决策路径共用 makeAgentInstance: 构造参数写错的后果是
  *     save/load 结构指纹不匹配 (当场失败) 或**静默换骨干** (SAC 三支), 两种都不该
  *     靠"记得同步改两处"来避免。
+ *  4. **[2026-11 O1] 构造参数必须与常驻实例**逐字一致**, 尤其是 `shared` 口径**。
+ *     事故形态 (docs/agent_optimization_plan_2026_11.md O1): 常驻那 10 个构造点
+ *     全是 `shared=false` (Separate 口径), 而这里原来写的是 `true` (Shared 口径) ——
+ *     两种口径写出的文件集**互斥** (`_actor/_q1/_q2` vs `_trunk/_actorhead/_q1head`,
+ *     见 sacazmoetbagent.cpp 的 saveModel/loadModel), 于是
+ *       freeze: ①存常驻实例 (Separate) → `_actor...`
+ *               ②建冻结实例 (Shared)  → ③load 只找 `_trunk` → **读不到**
+ *     表现是"评估模式下 B 其实没被冻结": A 每学一次, B 用的那份权重当场就变,
+ *     而报告里那一行会写"冻结失败" —— 但胜负已经算完了。
+ *     所以这两处 `shared` 一律 `false`; 以后加新 agent 时, 这个参数必须从常驻构造点
+ *     抄, 不许在这里另写一个值。
  * ================================================================ */
 
 /*
@@ -3239,6 +3497,16 @@ AgentBase *ChessBoard::makeAgentInstance(AgentType type)
         applyPpoBalance(*ag);
         return ag;
     }
+    case AGENT_PPOMCTS_TOKMOE_SHARED: {
+        /*
+           [2026-11 O17] 共享 trunk: 参数 (含 E/K + 2d 位置编码 + 思维链档位 +
+           叶子融合开关) 只有 makePpomctsTokMoeSharedAgent 一处给全 —— 同一条纪律:
+           手抄参数就是"训练用的那支与决策用的那支"结构/档位对不上的老路。
+        */
+        PPOMCTSAgent *ag = makePpomctsTokMoeSharedAgent(env);
+        applyPpoBalance(*ag);
+        return ag;
+    }
     case AGENT_DQNMCTS:   return new DQNMCTSAgent(env, 128, 0.99f, 0.001f, 1.0f, 1.414f);
     case AGENT_EVAB:      return new EVABAgent(env, 48, EVAB_DEPTH, EVAB_BUDGET_MS);
     case AGENT_SACAZ:     return createSACAZAgent(env, AGENT_SACAZ, m_dynamicReward);
@@ -3247,9 +3515,9 @@ AgentBase *ChessBoard::makeAgentInstance(AgentType type)
        与 AGENT_SACAZ (纯 MLP 的 SACAZAgent) 已经不是同一个类了, 手写
        `new SACAZAgent(...)` 也建不出这支骨干 (它会静默变成纯 MLP)。
     */
-    case AGENT_SACAZ_MOE: return createSACAZMoETbAgent(env, true, m_dynamicReward);
+    case AGENT_SACAZ_MOE: return createSACAZMoETbAgent(env, false, m_dynamicReward);
     /* [2026-09 独立类] MoE+MLP 那一支: 同样走它自己的构造点 (手写 new SACAZAgent 建不出这个骨干) */
-    case AGENT_SACAZ_MOE_MLP: return createSACAZMoEMlpAgent(env, true, m_dynamicReward);
+    case AGENT_SACAZ_MOE_MLP: return createSACAZMoEMlpAgent(env, false, m_dynamicReward);
     /* 还原版是**独立类**: 必须走它自己那个构造点, 手写 new SACAZAgent 会静默换口径 */
     case AGENT_SACAZ_OLD:     return createSACAZLegacyAgent(env, AGENT_SACAZ_OLD);
     case AGENT_SACAZ_OLD_MOE: return createSACAZLegacyAgent(env, AGENT_SACAZ_OLD_MOE);
@@ -3302,6 +3570,9 @@ bool ChessBoard::saveWeightsOf(AgentBase *inst, AgentType type, const std::strin
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类的第六个 Backbone, 同样两个文件 */
     case AGENT_PPOMCTS_SEQPLAIN:
         return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
+    /* [2026-11 O17] 共享 trunk: 同样两个文件 (`_critic` 里只有价值头, 见 save 的说明) */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
+        return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
     case AGENT_DQNMCTS:     return static_cast<DQNMCTSAgent *>(inst)->saveModel(filepath);
     case AGENT_EVAB:        return static_cast<EVABAgent *>(inst)->saveModel(filepath);
     case AGENT_SACAZ:       return static_cast<SACAZAgent *>(inst)->saveModel(filepath);
@@ -3337,6 +3608,9 @@ bool ChessBoard::loadWeightsInto(AgentBase *inst, AgentType type, const std::str
     case AGENT_PPOMCTS_TOKMOE: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 读同样的 _actor/_critic */
     case AGENT_PPOMCTS_SEQPLAIN: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
+    /* [2026-11 O17] 共享 trunk: 读自己的 _actor (骨干+策略头) / _critic (价值头) */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
+        return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     case AGENT_DQNMCTS:     return static_cast<DQNMCTSAgent *>(inst)->loadModel(filepath);
     case AGENT_EVAB:        return static_cast<EVABAgent *>(inst)->loadModel(filepath);
     case AGENT_SACAZ:       return static_cast<SACAZAgent *>(inst)->loadModel(filepath);
@@ -3548,7 +3822,12 @@ bool ChessBoard::freezeOpponentToSnapshot(AgentType type, QString &outNote)
         std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (!loadWeightsInto(m_frozenOpponent, type, m_frozenSnapshotPath)) {
             outNote += QStringLiteral("!! 快照载入冻结实例失败 ⇒ 本场没有冻结到快照"
-                                      " (绝不能让它拿随机权重去下棋)");
+                                      " (绝不能让它拿随机权重去下棋)"
+                                      " 排错第一步: 比一下 makeAgentInstance 与常驻构造点的"
+                                      "**构造参数**是否逐字一致 —— SAC+AZ 的两支 MoE"
+                                      " 有 shared/separate 两种口径, 文件集互斥"
+                                      " (`_trunk` vs `_actor`), 参数不一致就会「存得下、读不回」"
+                                      " (2026-11 O1 就是这么坏的)");
             delete m_frozenOpponent;
             m_frozenOpponent = nullptr;
             QFile::remove(QString::fromStdString(m_frozenSnapshotPath));
@@ -3938,6 +4217,12 @@ std::string ChessBoard::getAgentSelfCheck(AgentType type) const
             return m_sfPPOMCTSSeqPlain->selfCheckReport();
         }
         break;
+    /* [2026-11 O17] 共享 trunk 的自检: 同一个类的 selfCheckReport (里面多一节"共享口径") */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
+        if (m_sfPPOMCTSTokMoeShared != nullptr) {
+            return m_sfPPOMCTSTokMoeShared->selfCheckReport();
+        }
+        break;
     /* AGENT_ALPHABETA / AGENT_MCTS 在函数开头就返回了 (它们不碰常驻 agent) */
     default:
         break;
@@ -4129,6 +4414,24 @@ bool ChessBoard::getMoeLoad(AgentType type, MoeLoadSnapshot &out) const
             out.applicable = (out.experts > 0);
             out.moeFree = !out.applicable;
             m_liveMoeProbe.store(m_sfPPOMCTSTokMoe->moeRouteProbe(), std::memory_order_release);
+        }
+        break;
+    /*
+       [2026-11 O17] 共享 trunk 那一支: **同一个 token-MoE 骨干** (E/K 相同), 所以负载
+       面板的读法与上面完全一致 —— 唯一不同的是骨干只有一份, 所以"容量/流量"读数
+       天然是 tok-moe 的一半 (那是结构, 不是缺陷; 见 `PPO::criticSideMoes` 的去重)。
+    */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
+        out.capable = true;
+        if (m_sfPPOMCTSTokMoeShared != nullptr) {
+            out.experts = m_sfPPOMCTSTokMoeShared->tokenMoeE;
+            out.topK = m_sfPPOMCTSTokMoeShared->tokenMoeK;
+            m_sfPPOMCTSTokMoeShared->ppo.tokenMoeUsage(out.total);
+            out.splitReady = false;
+            out.applicable = (out.experts > 0);
+            out.moeFree = !out.applicable;
+            m_liveMoeProbe.store(m_sfPPOMCTSTokMoeShared->moeRouteProbe(),
+                                 std::memory_order_release);
         }
         break;
     /*
@@ -4397,6 +4700,8 @@ ChessBoard::HumanEndChannel ChessBoard::humanEndChannel(AgentType type)
     case AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类, 终局回填通道逐字相同 */
     case AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-11 O17] 共享 trunk: 同一个类, 终局回填通道逐字相同 */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
         return HUMAN_END_REAL_SAMPLE;
     /* 显式列出而不是 default: 见上面的理由 (新增一支时编译器会提醒这里要想一次) */
     case AGENT_PG:
@@ -4496,6 +4801,8 @@ bool ChessBoard::notifyHumanGameEnd(int result)
         case AGENT_PPOMCTS_TOKMOE: agent = m_sfPPOMCTSTokMoe; break;
         /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同上 */
         case AGENT_PPOMCTS_SEQPLAIN: agent = m_sfPPOMCTSSeqPlain; break;
+        /* [2026-11 O17] 共享 trunk: 同上 */
+        case AGENT_PPOMCTS_TOKMOE_SHARED: agent = m_sfPPOMCTSTokMoeShared; break;
         default:                                             break;
         }
         instanceExists = (agent != nullptr);
@@ -4599,36 +4906,34 @@ Step ChessBoard::legalStepOrFallback(int color, const Step &step, const QString 
 Step ChessBoard::aiThinkRaw(int color)
 {
     /*
-       Copy current game state to env so agents can mutate env freely
-       during search (moveForward/moveBack) without touching the main board.
+       [2026-11 O11] **锁策略与 aiThinkForAgentRaw 收敛成同一套**:
+       一次 `m_agentMutex` 包住"复制 env + 整段决策"。
 
-       ================================================================
-        ---- env 归 `m_agentMutex` 管, 不是 `mutex` (2026-09, 崩溃修复) ----
-       ================================================================
-       `env` 是**所有 agent 共用的那张试走棋盘** (每个 agent 构造时都拿了它的引用),
-       而这一行是**写**它: `history` 会被整份替换掉。原来它写在锁外, 于是
-       "对弈线程在搜 (env.history 一路 push_back)" 与 "另一条线程在读 env" 可以同时发生
-       —— 后者包括: 界面自检 worker 的 `Chess probe(agent->chess)` (走 getAgentSelfCheck,
-       是**加锁**的)、AI 工作线程的决策、以及另一场对弈。
-       加锁的读者挡不住不加锁的写者: ASan 实测抓到的是
-         `Chess::Chess(const Chess&)` (chess.cpp:526 的 `history(other.history)`)
-         **堆越界写** —— 拷贝构造按撕裂的 size/capacity 分配, 再按另一个数字搬元素,
-         与 Windows 事件日志里的 0xC0000374 (堆损坏) 完全对应。
-       所以规则统一成一句: **凡是碰 `env` 的地方都拿 `m_agentMutex`**
-       (它同时也是"主 agent 的网络"那把锁, 见 chessboard.h 的成员注释)。
+       原来这里是"锁内复制 env, 锁在复制之后结束", 然后每个 case 各自再拿一次同一把锁
+       —— 中间留了一个**没有锁的窗口**。那个窗口不是理论问题: `env` 是所有 agent 共用的
+       试走棋盘, 两条决策路径 (人机 processThread 与对弈线程) 可以并发, 于是 A 复制完 env
+       之后、还没拿到 case 锁时, B 可以复制 env 并先在它上面搜一遍 ⇒ **A 拿着 B 的局面
+       做决策**。表现是"AI 在一个人机对局里走出对弈局的着法", 而两边都不报错。
 
-       锁的粒度: 这里只包住"复制"这一步; 紧接着的决策在各自的 case 里再拿同一把锁
-       (RL 分支本来就拿了, AB/MCTS 这两支以前**没拿** —— 它们也在 env 上搜索, 同样补上)。
-       中途不会有人插进来改 env: 所有 env 的写者都在这把锁上排队。
+       现在与 `aiThinkForAgentRaw` 逐字同构: 本函数只做"拿锁 + 复制 + 转发", 真正的
+       switch 在 `aiThinkRawLocked()` 里 (契约: 调用方已持有 m_agentMutex)。
+       原来那 19 处 case 内的 `lock_guard` 随之删除 —— 它们在新结构下会**自锁死**
+       (std::mutex 非递归)。锁粒度只变大、不缩小: "决策全程串行"本来就是这套代码的口径
+       (见 aiThinkForAgentRaw 的同一段说明)。
     */
-    {
-        /* [诊断] 这一行下面就是"等 m_agentMutex" —— 卡住时这里会报出等了多久 */
-        const double tw = dbgNowMs();
-        std::lock_guard<std::mutex> envLock(m_agentMutex);
-        dbgWait(QStringLiteral("aiThinkRaw: 拿到 env 锁 (复制棋盘)"), dbgNowMs() - tw);
-        env = chess;
-    }
+    std::lock_guard<std::mutex> agentLock(m_agentMutex);
+    const double tw = dbgNowMs();
+    dbgWait(QStringLiteral("aiThinkRaw: 拿到 env 锁 (复制棋盘)"), dbgNowMs() - tw);
+    env = chess;
+    return aiThinkRawLocked(color);
+}
 
+Step ChessBoard::aiThinkRawLocked(int color)
+{
+    /*
+       契约 (与 decideOnEnvRawLocked 相同): **调用方已持有 `m_agentMutex`**,
+       且 `env` 已经是当前局面。本函数不再加任何锁。
+    */
     switch (m_agentType) {
     case AGENT_ALPHABETA:
     case AGENT_AB_L1:
@@ -4648,7 +4953,6 @@ Step ChessBoard::aiThinkRaw(int color)
            状态条上印的必须是**实际用于搜索的那个深度** —— 以前三处都写死 AB_DEPTH,
            于是选了别的等级时状态条会报一个假数字。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         const int depth = abDepthOf(m_agentType);
         emitStage(QStringLiteral("① 搜索 / 决策 (Alpha-Beta 深度 %1)").arg(depth));
         ABAgent abAI(env, depth);
@@ -4656,15 +4960,13 @@ Step ChessBoard::aiThinkRaw(int color)
     }
     case AGENT_MCTS: {
         /* 蒙特卡洛树搜索 (同样在共用的 env 上搜索, 见 AB 分支的说明) */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         emitStage(QStringLiteral("① 搜索 / 决策 (MCTS %1 次模拟)").arg(MCTS_SIMS));
         MCTS mctsAI(env, 1.414f);
-        return mctsAI.findBestMove(color, MCTS_SIMS);
+        return mctsAI.findBestMove(color, agentSimsOf(AGENT_MCTS));
     }
     case AGENT_PG: {
         /* Policy Gradient: 按概率分布采样 */
         /* 与后台训练线程互斥: 训练线程会在同一把锁内 loadPolicy() 改写网络权重 */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPG == nullptr) {
             m_sfPG = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
             auto it = s_weightPaths.find(AGENT_PG);
@@ -4676,7 +4978,6 @@ Step ChessBoard::aiThinkRaw(int color)
     }
     case AGENT_DQN: {
         /* Deep Q-Network: argmax Q-value */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfDQN == nullptr) {
             m_sfDQN = new DQNAgent(env, 64, 0.99f, 0.001f, 1.0f);
             auto it = s_weightPaths.find(AGENT_DQN);
@@ -4688,7 +4989,6 @@ Step ChessBoard::aiThinkRaw(int color)
     }
     case AGENT_PPOMCTS: {
         /* PPO + MCTS (AlphaZero风格): argmax */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPPOMCTS == nullptr) {
             m_sfPPOMCTS = makePpomctsAgent(env);   /* 骨干 + 位置编码一处给全, 见 makePpomctsAgent */
             applyPpoBalance(*m_sfPPOMCTS);
@@ -4701,12 +5001,11 @@ Step ChessBoard::aiThinkRaw(int color)
            (π_MCTS 软目标) + 损失上报; 勾选框开着时由 above 的 rollout 那条路径学。
            见 chessboard.h 的 finishDecisionSearchPPO 说明。 */
         return finishDecisionSearchPPO(m_sfPPOMCTS, [&] {
-            return m_sfPPOMCTS->selectMove(color, PPO_SIMS, 0.0f);
+            return m_sfPPOMCTS->selectMove(color, agentSimsOf(AGENT_PPOMCTS), 0.0f);
         });
     }
     case AGENT_PPOMCTS_MLP: {
         /* 同一个算法, 骨干 = 稀疏 MoE + MLP 专家 (E=8 top-2); 见 aiThinkRaw 的同一支 */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPPOMCTSMLP == nullptr) {
             m_sfPPOMCTSMLP = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f,
                                               true, RL::PPO::Backbone::MlpExperts);
@@ -4717,7 +5016,7 @@ Step ChessBoard::aiThinkRaw(int color)
         }
         preTrainThenDecide(m_sfPPOMCTSMLP, color);
         return finishDecisionSearchPPO(m_sfPPOMCTSMLP, [&] {
-            return m_sfPPOMCTSMLP->selectMove(color, PPO_MLP_SIMS, 0.0f);
+            return m_sfPPOMCTSMLP->selectMove(color, agentSimsOf(AGENT_PPOMCTS_MLP), 0.0f);
         });
     }
     case AGENT_PPOMCTS_CONV: {
@@ -4727,7 +5026,6 @@ Step ChessBoard::aiThinkRaw(int color)
            与 seq 那一支同档 —— conv 专家实测 0.123 ns/MAC, 一次模拟与 seq 同量级,
            所以**不新增预算常量** (新增一个数就是给"两支到底谁强"再掺一个变量)。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPPOMCTSConv == nullptr) {
             m_sfPPOMCTSConv = makePpomctsConvAgent(env);
             applyPpoBalance(*m_sfPPOMCTSConv);
@@ -4737,7 +5035,7 @@ Step ChessBoard::aiThinkRaw(int color)
         }
         preTrainThenDecide(m_sfPPOMCTSConv, color);
         return finishDecisionSearchPPO(m_sfPPOMCTSConv, [&] {
-            return m_sfPPOMCTSConv->selectMove(color, PPO_SIMS, 0.0f);
+            return m_sfPPOMCTSConv->selectMove(color, agentSimsOf(AGENT_PPOMCTS_CONV), 0.0f);
         });
     }
     case AGENT_PPOMCTS_SEQMLP: {
@@ -4746,7 +5044,6 @@ Step ChessBoard::aiThinkRaw(int color)
            模拟预算 = PPO_SIMS: 每模拟代价与 seq 那一支同量级 (~3.7-4.0 ms), 与另外两支
            刻意对齐 —— "哪个骨干更强"在界面口径下才可回答 (而不是在比预算)。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPPOMCTSSeqMlp == nullptr) {
             m_sfPPOMCTSSeqMlp = makePpomctsSeqMlpAgent(env);
             applyPpoBalance(*m_sfPPOMCTSSeqMlp);
@@ -4756,7 +5053,7 @@ Step ChessBoard::aiThinkRaw(int color)
         }
         preTrainThenDecide(m_sfPPOMCTSSeqMlp, color);
         return finishDecisionSearchPPO(m_sfPPOMCTSSeqMlp, [&] {
-            return m_sfPPOMCTSSeqMlp->selectMove(color, PPO_SIMS, 0.0f);
+            return m_sfPPOMCTSSeqMlp->selectMove(color, agentSimsOf(AGENT_PPOMCTS_SEQMLP), 0.0f);
         });
     }
     case AGENT_PPOMCTS_TOKMOE: {
@@ -4765,7 +5062,6 @@ Step ChessBoard::aiThinkRaw(int color)
            trunk 算力没变 (注意力还是那两层), 只把 FFN 换成 k 个小专家 (k=1 时 ≈ 共享 FFN),
            所以"哪个骨干更强"仍是在同预算下比较。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPPOMCTSTokMoe == nullptr) {
             m_sfPPOMCTSTokMoe = makePpomctsTokMoeAgent(env);
             applyPpoBalance(*m_sfPPOMCTSTokMoe);
@@ -4774,8 +5070,14 @@ Step ChessBoard::aiThinkRaw(int color)
                 m_sfPPOMCTSTokMoe->loadModel(it->second);
         }
         preTrainThenDecide(m_sfPPOMCTSTokMoe, color);
+        /*
+           [2026-11 C7] 决策前**再写一次**思维链档位: 于是 `ChessBoard::setCotEnabled`
+           在运行期就生效 (A/B 不必重启), 而"构造时装配"与"决策时装配"调的是同一个函数,
+           不会长出两套口径。关档位时写进去的就是三个默认值 ⇒ 与改动前逐位相同。
+        */
+        applyCotProfile(m_sfPPOMCTSTokMoe, AGENT_PPOMCTS_TOKMOE);
         return finishDecisionSearchPPO(m_sfPPOMCTSTokMoe, [&] {
-            return m_sfPPOMCTSTokMoe->selectMove(color, PPO_TOKMOE_SIMS, 0.0f);
+            return m_sfPPOMCTSTokMoe->selectMove(color, agentSimsOf(AGENT_PPOMCTS_TOKMOE), 0.0f);
         });
     }
     case AGENT_PPOMCTS_SEQPLAIN: {
@@ -4784,7 +5086,6 @@ Step ChessBoard::aiThinkRaw(int color)
            它的每模拟代价实测与 seq 同档 (200 模拟/步 ⇒ 415 ms/步, 与 seq 的 415 相同),
            所以与 seq / seqmlp 在**同一预算**下比较 —— 这正是它进界面的用途。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfPPOMCTSSeqPlain == nullptr) {
             m_sfPPOMCTSSeqPlain = makePpomctsSeqPlainAgent(env);
             applyPpoBalance(*m_sfPPOMCTSSeqPlain);
@@ -4794,7 +5095,29 @@ Step ChessBoard::aiThinkRaw(int color)
         }
         preTrainThenDecide(m_sfPPOMCTSSeqPlain, color);
         return finishDecisionSearchPPO(m_sfPPOMCTSSeqPlain, [&] {
-            return m_sfPPOMCTSSeqPlain->selectMove(color, PPO_SIMS, 0.0f);
+            return m_sfPPOMCTSSeqPlain->selectMove(color, agentSimsOf(AGENT_PPOMCTS_SEQPLAIN), 0.0f);
+        });
+    }
+    case AGENT_PPOMCTS_TOKMOE_SHARED: {
+        /*
+           [2026-11 O17] actor/critic 共享 trunk 的 token-MoE。
+           构造走 makePpomctsTokMoeSharedAgent (含 E/K + 2d 编码 + 思维链档位 +
+           叶子融合开关), 模拟预算 = PPO_TOKMOE_SHARED_SIMS (每模拟只跑一次骨干,
+           所以比 tok-moe 多; 要等预算对照就把那个常量改成 1400)。
+        */
+        if (m_sfPPOMCTSTokMoeShared == nullptr) {
+            m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
+            auto it = s_weightPaths.find(AGENT_PPOMCTS_TOKMOE_SHARED);
+            if (it != s_weightPaths.end())
+                m_sfPPOMCTSTokMoeShared->loadModel(it->second);
+        }
+        preTrainThenDecide(m_sfPPOMCTSTokMoeShared, color);
+        /* [2026-11 C7] 决策前重写一次档位 ⇒ 开关运行期即生效 (与另外两个入口同一写法) */
+        applyCotProfile(m_sfPPOMCTSTokMoeShared, AGENT_PPOMCTS_TOKMOE_SHARED);
+        return finishDecisionSearchPPO(m_sfPPOMCTSTokMoeShared, [&] {
+            return m_sfPPOMCTSTokMoeShared->selectMove(
+                color, agentSimsOf(AGENT_PPOMCTS_TOKMOE_SHARED), 0.0f);
         });
     }
     case AGENT_DQNMCTS: {
@@ -4804,7 +5127,6 @@ Step ChessBoard::aiThinkRaw(int color)
            于是 selectMove 几乎必然在根节点挑一个**随机**子节点 —— 界面上的
            "DQN+MCTS" 实际上一直在随机走子。迭代数也从 6 提到 200。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfDQNMCTS == nullptr) {
             m_sfDQNMCTS = new DQNMCTSAgent(env, 128, 0.99f, 0.001f, 1.0f, 1.414f);
             auto it = s_weightPaths.find(AGENT_DQNMCTS);
@@ -4812,11 +5134,10 @@ Step ChessBoard::aiThinkRaw(int color)
                 m_sfDQNMCTS->loadModel(it->second);
         }
         preTrainThenDecide(m_sfDQNMCTS, color);
-        return m_sfDQNMCTS->selectMove(color, DQNMCTS_ITERATIONS, false);
+        return m_sfDQNMCTS->selectMove(color, agentSimsOf(AGENT_DQNMCTS), false);
     }
     case AGENT_EVAB: {
         /* EVAB: 学会评估的 Alpha-Beta (见 docs/agent_evab_design.md) */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfEVAB == nullptr) {
             m_sfEVAB = new EVABAgent(env, 48, EVAB_DEPTH, EVAB_BUDGET_MS);
             auto it = s_weightPaths.find(AGENT_EVAB);
@@ -4829,7 +5150,6 @@ Step ChessBoard::aiThinkRaw(int color)
     }
     case AGENT_SACAZ: {
         /* SAC + MCTS + AlphaZero: 最大熵 critic 给 PUCT 搜索提供叶子估值 */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfSACAZ == nullptr) {
             m_sfSACAZ = new SACAZAgent(env, SACAZ_HIDDEN, 0.99f, 0.001f, 1.5f);
             auto it = s_weightPaths.find(AGENT_SACAZ);
@@ -4851,7 +5171,7 @@ Step ChessBoard::aiThinkRaw(int color)
            实测 (test_match [2.7c]): 这条路径不受界面"探索+预训练"勾选框控制, 所以
            模式掩码只能在这里装。 */
         return finishDecisionSearch(m_sfSACAZ, [&] {
-            return m_sfSACAZ->selectMove(color, SACAZ_SIMS, 0.0f);
+            return m_sfSACAZ->selectMove(color, agentSimsOf(AGENT_SACAZ), 0.0f);
         });
     }
     case AGENT_SACAZ_MOE: {
@@ -4861,7 +5181,6 @@ Step ChessBoard::aiThinkRaw(int color)
            注意这 175 ms **只是搜索**: 每步还要跑一次在线 learnBatch, 界面上实测
            约 2.3 s/手 (见 docs/agents_design.md 13.6)。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfSACAZMoe == nullptr) {
             /*
                正常路径下这里**不会**是 nullptr —— startupLoad() 已经预加载过它了
@@ -4892,7 +5211,7 @@ Step ChessBoard::aiThinkRaw(int color)
 {
             /* 走 finishDecisionSearch: 上报那次 learnFromSearch 的损失 + 装对弈模式掩码 */
             return finishDecisionSearch(m_sfSACAZMoe, [&] {
-                return m_sfSACAZMoe->selectMove(color, SACAZ_MOE_SIMS, 0.0f);
+                return m_sfSACAZMoe->selectMove(color, agentSimsOf(AGENT_SACAZ_MOE), 0.0f);
             });
         }
     }
@@ -4904,7 +5223,6 @@ Step ChessBoard::aiThinkRaw(int color)
            (weights/sacaz_moe_mlp_shared_agent) —— 与 TB 那一支**不同前缀**。
     */
     case AGENT_SACAZ_MOE_MLP: {
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfSACAZMoeMlp == nullptr) {
             /* 兜底构造 (正常路径由 startupLoad() 预加载, 同上面那一支) */
             m_sfSACAZMoeMlp = createSACAZMoEMlpAgent(env, false, m_dynamicReward);
@@ -4924,7 +5242,7 @@ Step ChessBoard::aiThinkRaw(int color)
         }
         preTrainThenDecide(m_sfSACAZMoeMlp, color);
         return finishDecisionSearch(m_sfSACAZMoeMlp, [&] {
-            return m_sfSACAZMoeMlp->selectMove(color, SACAZ_MOE_MLP_SIMS, 0.0f);
+            return m_sfSACAZMoeMlp->selectMove(color, agentSimsOf(AGENT_SACAZ_MOE_MLP), 0.0f);
         });
     }
     case AGENT_SACAZ_OLD: {
@@ -4934,7 +5252,6 @@ Step ChessBoard::aiThinkRaw(int color)
            src/sacazlegacyagent.h。模拟次数与 AGENT_SACAZ 相同 (256): 两者是同一骨干、
            同一表示, 给的预算不同就没法把差别归给口径。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfSACAZOld == nullptr) {
             m_sfSACAZOld = createSACAZLegacyAgent(env, AGENT_SACAZ_OLD);
             auto it = s_weightPaths.find(AGENT_SACAZ_OLD);
@@ -4957,7 +5274,7 @@ Step ChessBoard::aiThinkRaw(int color)
                "决策 + 那次更新的损失上报", 不需要装掩码。
             */
             return finishDecision(m_sfSACAZOld, [&] {
-                return m_sfSACAZOld->selectMove(color, SACAZ_SIMS, 0.0f);
+                return m_sfSACAZOld->selectMove(color, agentSimsOf(AGENT_SACAZ_OLD), 0.0f);
             });
         }
     }
@@ -4969,7 +5286,6 @@ Step ChessBoard::aiThinkRaw(int color)
            给 256 次的话一步就是 2.8 s, 而且与 AGENT_SACAZ_MOE 的对照就不再是
            "同预算、不同口径"了。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfSACAZOldMoe == nullptr) {
             /* 兜底: 正常路径下 startupLoad() 已经预加载过它 */
             m_sfSACAZOldMoe = createSACAZLegacyAgent(env, AGENT_SACAZ_OLD_MOE);
@@ -4993,7 +5309,7 @@ Step ChessBoard::aiThinkRaw(int color)
         {
             /* 同上面两支: 还原版没有 learnFromSearch, 用普通收尾钩子即可 */
             return finishDecision(m_sfSACAZOldMoe, [&] {
-                return m_sfSACAZOldMoe->selectMove(color, SACAZ_MOE_SIMS, 0.0f);
+                return m_sfSACAZOldMoe->selectMove(color, agentSimsOf(AGENT_SACAZ_OLD_MOE), 0.0f);
             });
         }
     }
@@ -5006,7 +5322,6 @@ Step ChessBoard::aiThinkRaw(int color)
            这里给 256 (约 0.8 s/步) —— 与 SACAZ_MOE 的 175 ms 同一量级, 但那 175 ms
            是"16 次 MCTS 模拟", 这里是"256 个节点的 alpha-beta", 信息量不同。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfDQNAB == nullptr) {
             /* 正常路径下 startupLoad() 已经预加载过它; 这里只是兜底 */
             m_sfDQNAB = new DQNABAgent(env, DQNAB_HIDDEN, 0.99f, 0.001f,
@@ -5044,7 +5359,6 @@ Step ChessBoard::aiThinkRaw(int color)
            (隐层 64 / gamma 0.99 / lr 0.001 / eps 1.0 / c_puct 1.5, denseMoe 走默认 false),
            否则 save/load 的结构指纹对不上 (每一轮都载入失败)。
         */
-        std::lock_guard<std::mutex> agentLock(m_agentMutex);
         if (m_sfDQNMCTSMOE == nullptr) {
             /* 正常路径下 startupLoad() 已经预加载过它; 这里只是兜底 */
             m_sfDQNMCTSMOE = new DQNMCTSMOETbAgent(env, DQNMCTS_MOE_HIDDEN, 0.99f, 0.001f,
@@ -5159,7 +5473,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
     case AGENT_MCTS: {
         emitStage(QStringLiteral("① 搜索 / 决策 (MCTS %1 次模拟)").arg(MCTS_SIMS));
         MCTS mctsAI(env, 1.414f);
-        return mctsAI.findBestMove(color, MCTS_SIMS);
+        return mctsAI.findBestMove(color, agentSimsOf(AGENT_MCTS));
     }
     case AGENT_PG: {
         /*
@@ -5195,7 +5509,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         preTrainThenDecide(ag, color);
         /* [2026-10] 同 aiThinkRaw 那一支: 勾选框关着时每手从搜索学一次 (π_MCTS 软目标) */
         return finishDecisionSearchPPO(ag, [&] {
-            return ag->selectMove(color, PPO_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS), 0.0f);
         });
     }
     case AGENT_DQNMCTS: {
@@ -5206,7 +5520,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         }
         preTrainThenDecide(ag, color);
         /* self-play 走贪心 (training=false), 否则恒为 1.0 的探索率会让它随机走子 */
-        return ag->selectMove(color, DQNMCTS_ITERATIONS, false);
+        return ag->selectMove(color, agentSimsOf(AGENT_DQNMCTS), false);
     }
     case AGENT_EVAB: {
         EVABAgent *ag = decisionInstance(m_sfEVAB, AGENT_EVAB);
@@ -5229,7 +5543,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
              而**对弈走的是后者** —— 只改了前者的话, 评估模式下 SAC 照样每手更新,
              在读数上表现为"B 侧 20 次而不是 0 次", 极难归因 (见 [2.7d] 的注释)。 */
         return finishDecisionSearch(ag, [&] {
-            return ag->selectMove(color, SACAZ_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_SACAZ), 0.0f);
         });
     }
     case AGENT_SACAZ_MOE: {
@@ -5263,7 +5577,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
 {
             /* 走 finishDecisionSearch: 上报那次 learnFromSearch 的损失 + 装对弈模式掩码 */
             return finishDecisionSearch(ag, [&] {
-                return ag->selectMove(color, SACAZ_MOE_SIMS, 0.0f);
+                return ag->selectMove(color, agentSimsOf(AGENT_SACAZ_MOE), 0.0f);
             });
         }
     }
@@ -5292,7 +5606,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         }
         preTrainThenDecide(ag, color);
         return finishDecisionSearch(ag, [&] {
-            return ag->selectMove(color, SACAZ_MOE_MLP_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_SACAZ_MOE_MLP), 0.0f);
         });
     }
     case AGENT_SACAZ_OLD: {
@@ -5325,7 +5639,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
                "决策 + 那次更新的损失上报", 不需要装掩码。
             */
             return finishDecision(ag, [&] {
-                return ag->selectMove(color, SACAZ_SIMS, 0.0f);
+                return ag->selectMove(color, agentSimsOf(AGENT_SACAZ_OLD), 0.0f);
             });
         }
     }
@@ -5358,7 +5672,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         {
             /* 同上面两支: 还原版没有 learnFromSearch, 用普通收尾钩子即可 */
             return finishDecision(ag, [&] {
-                return ag->selectMove(color, SACAZ_MOE_SIMS, 0.0f);
+                return ag->selectMove(color, agentSimsOf(AGENT_SACAZ_OLD_MOE), 0.0f);
             });
         }
     }
@@ -5447,7 +5761,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         }
         preTrainThenDecide(ag, color);
         return finishDecisionSearchPPO(ag, [&] {
-            return ag->selectMove(color, PPO_MLP_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_MLP), 0.0f);
         });
     }
     case AGENT_PPOMCTS_CONV: {
@@ -5470,7 +5784,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         }
         preTrainThenDecide(ag, color);
         return finishDecisionSearchPPO(ag, [&] {
-            return ag->selectMove(color, PPO_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_CONV), 0.0f);
         });
     }
     case AGENT_PPOMCTS_TOKMOE: {
@@ -5491,8 +5805,10 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
             }
         }
         preTrainThenDecide(ag, color);
+        /* [2026-11 C7] 同上: 决策前重写一次档位 ⇒ 开关运行期即生效 (见另一处决策入口) */
+        applyCotProfile(ag, AGENT_PPOMCTS_TOKMOE);
         return finishDecisionSearchPPO(ag, [&] {
-            return ag->selectMove(color, PPO_TOKMOE_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_TOKMOE), 0.0f);
         });
     }
     case AGENT_PPOMCTS_SEQMLP: {
@@ -5513,7 +5829,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         }
         preTrainThenDecide(ag, color);
         return finishDecisionSearchPPO(ag, [&] {
-            return ag->selectMove(color, PPO_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_SEQMLP), 0.0f);
         });
     }
     case AGENT_PPOMCTS_SEQPLAIN: {
@@ -5534,7 +5850,32 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         }
         preTrainThenDecide(ag, color);
         return finishDecisionSearchPPO(ag, [&] {
-            return ag->selectMove(color, PPO_SIMS, 0.0f);
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_SEQPLAIN), 0.0f);
+        });
+    }
+    case AGENT_PPOMCTS_TOKMOE_SHARED: {
+        /*
+           [2026-11 O17] 共享 trunk 那一支: 与其余 PPO 共享同一份实现, 只有"骨干份数"
+           与"头怎么接"不同 (新类 RL::SharedTrunkNet)。模拟次数 =
+           PPO_TOKMOE_SHARED_SIMS (每模拟只跑一次骨干 ⇒ 比 tok-moe 多);
+           构造走 makePpomctsTokMoeSharedAgent (含 E/K + 2d 编码 + 档位 + 融合开关)。
+        */
+        PPOMCTSAgent *ag = decisionInstance(m_sfPPOMCTSTokMoeShared,
+                                           AGENT_PPOMCTS_TOKMOE_SHARED);
+        if (ag == nullptr) {
+            m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
+            ag = m_sfPPOMCTSTokMoeShared;
+            auto it = s_weightPaths.find(AGENT_PPOMCTS_TOKMOE_SHARED);
+            if (it != s_weightPaths.end()) {
+                ag->loadModel(it->second);
+            }
+        }
+        preTrainThenDecide(ag, color);
+        /* [2026-11 C7] 决策前重写一次档位 (运行期生效; 与另外两处决策入口同一写法) */
+        applyCotProfile(ag, AGENT_PPOMCTS_TOKMOE_SHARED);
+        return finishDecisionSearchPPO(ag, [&] {
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_TOKMOE_SHARED), 0.0f);
         });
     }
     default:
@@ -6665,6 +7006,12 @@ std::string ChessBoard::defaultWeightPath(AgentType agentType)
     */
     case AGENT_PPOMCTS_TOKMOE: return "weights/ppomcts_tokmoe_agent.dat";
     /*
+       [2026-11 O17] 共享 trunk 那一支的正式前缀。**必须单独一个名字**: 它的参数量
+       比 tok-moe 少一份骨干, 而且 `_critic` 文件里只有价值头 (没有骨干) ——
+       复用 tok-moe 的前缀会让载入变成"看起来像文件损坏"的结构不匹配失败。
+    */
+    case AGENT_PPOMCTS_TOKMOE_SHARED: return "weights/ppomcts_tokmoe_shared_agent.dat";
+    /*
        [2026-10 第五轮 · 下一步实验] 无路由对照臂的正式前缀。必须单独一个名字:
        它的参数量 (actor 727,735) 与 seq (1,009,772) / seqmlp / tok-moe (802,491) 都不同,
        复用任何既有前缀都会让"载入时结构不符"变成一次看起来像文件损坏的失败。
@@ -6763,6 +7110,8 @@ bool ChessBoard::hasAgentInstance(AgentType agentType) const
     case AGENT_PPOMCTS_SEQMLP: return m_sfPPOMCTSSeqMlp != nullptr;
     /* [2026-10 第五轮] token 级 MoE: 自己的常驻实例 */
     case AGENT_PPOMCTS_TOKMOE: return m_sfPPOMCTSTokMoe != nullptr;
+    /* [2026-11 O17] 共享 trunk: 自己的常驻实例 */
+    case AGENT_PPOMCTS_TOKMOE_SHARED: return m_sfPPOMCTSTokMoeShared != nullptr;
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 自己的常驻实例 */
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain != nullptr;
     default:              return false;
@@ -6914,6 +7263,15 @@ bool ChessBoard::loadAgentModel(AgentType agentType, const std::string &filepath
             applyPpoBalance(*m_sfPPOMCTSSeqPlain);
         }
         return m_sfPPOMCTSSeqPlain->loadModel(filepath);
+    }
+    case AGENT_PPOMCTS_TOKMOE_SHARED: {
+        /* [2026-11 O17] 共享 trunk: 参数 (含 E/K + 2d 编码 + 档位 + 融合开关) 只有
+           makePpomctsTokMoeSharedAgent 一处给全 */
+        if (m_sfPPOMCTSTokMoeShared == nullptr) {
+            m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
+        }
+        return m_sfPPOMCTSTokMoeShared->loadModel(filepath);
     }
     case AGENT_DQNMCTS: {
         if (m_sfDQNMCTS == nullptr) {
@@ -7101,6 +7459,8 @@ bool ChessBoard::bcSupported(AgentType type)
     case AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类 + 同一套胶水层 */
     case AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-11 O17] 共享 trunk: 同一个类 + 同一套胶水层 (BC 走 bcGradSparse 合法列口径) */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
     case AGENT_SACAZ:
     case AGENT_SACAZ_MOE:
     case AGENT_SACAZ_MOE_MLP:
@@ -7425,6 +7785,10 @@ void ChessBoard::bcOnStudentMove(AgentType studentType, const Chess &pos, int co
         break;
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类, 同一份采集 */
     case AGENT_PPOMCTS_SEQPLAIN:
+        bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
+        break;
+    /* [2026-11 O17] 共享 trunk: 同一个类, 同一份采集 */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
         bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
         break;
     case AGENT_SACAZ:
@@ -7835,6 +8199,8 @@ bool ChessBoard::valueProbeOf(AgentType type, Chess &pos, int color, double &out
     case AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂的 critic 也是标量 V(s) (同一个类) */
     case AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-11 O17] 共享 trunk 的 value 头也是标量 V(s) —— 值校准曲线同样成立 */
+    case AGENT_PPOMCTS_TOKMOE_SHARED:
         return static_cast<PPOMCTSAgent *>(base)->valueOfPosition(pos, color, out);
     default:
         return false;
@@ -8050,6 +8416,10 @@ void ChessBoard::backgroundTrainLoop()
         case AGENT_PPOMCTS_SEQPLAIN:
             trainable = true;
             break;
+        /* [2026-11 O17] 共享 trunk: 有可训练权重 (骨干只有一份), 四个 switch 都补了 case */
+        case AGENT_PPOMCTS_TOKMOE_SHARED:
+            trainable = true;
+            break;
         default:
             break;
         }
@@ -8135,6 +8505,14 @@ void ChessBoard::backgroundTrainLoop()
                 if (m_sfPPOMCTSSeqPlain == nullptr) {
                     m_sfPPOMCTSSeqPlain = makePpomctsSeqPlainAgent(env);
                     applyPpoBalance(*m_sfPPOMCTSSeqPlain);
+                }
+                break;
+            /* [2026-11 O17] 共享 trunk: 同样走 makePpomctsTokMoeSharedAgent (含 E/K + 档位
+               + 融合开关, 一处给全) —— 漏掉这里会让"训练 clone"与决策实例结构对不上 */
+            case AGENT_PPOMCTS_TOKMOE_SHARED:
+                if (m_sfPPOMCTSTokMoeShared == nullptr) {
+                    m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
+                    applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
                 }
                 break;
             case AGENT_DQNMCTS:
@@ -8252,6 +8630,10 @@ void ChessBoard::backgroundTrainLoop()
             /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 自己的临时前缀 */
             case AGENT_PPOMCTS_SEQPLAIN:
                 if (m_sfPPOMCTSSeqPlain) seeded = m_sfPPOMCTSSeqPlain->saveModel(tmpWeights);
+                break;
+            /* [2026-11 O17] 共享 trunk: 写自己的临时前缀 (TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED) */
+            case AGENT_PPOMCTS_TOKMOE_SHARED:
+                if (m_sfPPOMCTSTokMoeShared) seeded = m_sfPPOMCTSTokMoeShared->saveModel(tmpWeights);
                 break;
             case AGENT_DQNMCTS:
                 if (m_sfDQNMCTS) seeded = m_sfDQNMCTS->saveModel(tmpWeights);
@@ -8543,6 +8925,42 @@ void ChessBoard::backgroundTrainLoop()
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
                     qWarning() << "[train] PPO+MCTS (seq+token级MoE) 训练权重写回失败, 本轮丢弃";
+                    break;
+                }
+                roundApplied = true;
+                break;
+            }
+            case AGENT_PPOMCTS_TOKMOE_SHARED: {
+                /*
+                   [2026-11 O17] 共享 trunk 的同一套往返。
+                   clone 走 makePpomctsTokMoeSharedAgent (含 E/K + 2d 编码 + 档位 + 融合开关)
+                   —— 构造参数只有那一处; 手抄参数就是"clone 与主 agent 结构不一致"的老路
+                   (而这一支的权重布局与 tok-moe **不同**: `_critic` 里只有价值头,
+                    抄错一次就是每轮 load 都失败)。
+                   模拟预算 = BG_TRAIN_SIMS: 与 seq/seqmlp/conv/tok-moe 同档 ——
+                   刻意**不用界面那一档** (2000): 后台训练要的是"同协议可比", 不是"同墙钟"。
+                */
+                std::unique_ptr<PPOMCTSAgent> clone(makePpomctsTokMoeSharedAgent(trainChess));
+                applyPpoBalance(*clone);
+                if (isMixedOpponentTrainingEnabled()) {
+                    clone->enableMixedOpponentTraining(getMixedOpponentMctsShare(),
+                                                       getMixedOpponentMctsSims(),
+                                                       getMixedOpponentAbDepth());
+                }
+                if (!clone->loadModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (token级MoE/共享trunk) clone 载入种子权重失败,"
+                               << "本轮丢弃 (临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
+                    break;
+                }
+                {
+                    const QString line = mixedOpponentRoundLine(*clone);
+                    if (!line.isEmpty()) { qInfo().noquote() << line; }
+                }
+                clone->trainSelfPlay(roundEpisodes, BG_TRAIN_SIMS,
+                                     roundMaxMoves, false);
+                roundLoss = clone->getLastTrainLoss();
+                if (!clone->saveModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (token级MoE/共享trunk) 训练权重写回失败, 本轮丢弃";
                     break;
                 }
                 roundApplied = true;
@@ -8841,6 +9259,12 @@ void ChessBoard::backgroundTrainLoop()
                     qWarning() << "[train] PPO+MCTS (seq主干/无路由) 权重同步回主 agent 失败";
                 }
                 break;
+            /* [2026-11 O17] 共享 trunk: 从**自己的**临时前缀同步回**自己的**实例 */
+            case AGENT_PPOMCTS_TOKMOE_SHARED:
+                if (m_sfPPOMCTSTokMoeShared && !m_sfPPOMCTSTokMoeShared->loadModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (token级MoE/共享trunk) 权重同步回主 agent 失败";
+                }
+                break;
             case AGENT_DQNMCTS:
                 if (m_sfDQNMCTS && !m_sfDQNMCTS->loadModel(tmpWeights)) {
                     qWarning() << "[train] DQN+MCTS 权重同步回主 agent 失败";
@@ -8973,37 +9397,33 @@ int ChessBoard::saveAllInstantiatedAgentsOnExit()
         RL::WeightIO::setDivertEnabled(false);
     }
 
-    const AgentType all[] = { AGENT_PG, AGENT_DQN, AGENT_PPOMCTS, AGENT_DQNMCTS,
-                              AGENT_EVAB, AGENT_SACAZ, AGENT_SACAZ_MOE, AGENT_DQNAB,
-                              AGENT_PPOMCTS_MLP, AGENT_SACAZ_OLD, AGENT_SACAZ_OLD_MOE,
-                              /* [2026-09 dev-dqnmcts-moetb] 独立类, 正式前缀
-                                 weights/dqnmcts_moe_agent_* (与旧类的单文件不同) */
-                              AGENT_DQNMCTS_MOE,
-                              /* [2026-10-17 用户口径] conv 骨干那一支已换成**独立类**
-                                 (PPOMCTSConvAgent: 无 MoE 的深卷积主干), 正式前缀
-                                 weights/ppomcts_conv_dense_agent.dat_actor / _critic */
-                              AGENT_PPOMCTS_CONV,
-                              /* [2026-10 第五轮] 新骨干: 正式前缀
-                                 weights/ppomcts_seqmlp_agent.dat_actor / _critic (两文件) */
-                              AGENT_PPOMCTS_SEQMLP,
-                              /* [2026-10 第五轮] token 级 MoE: 正式前缀
-                                 weights/ppomcts_tokmoe_agent.dat_actor / _critic (两文件) */
-                              AGENT_PPOMCTS_TOKMOE,
-                              /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 正式前缀
-                                 weights/ppomcts_seqplain_agent.dat_actor / _critic (两文件) */
-                              AGENT_PPOMCTS_SEQPLAIN };
     /*
-       ⚠ [2026-10] 表里这四个 (PG / DQN / AGENT_SACAZ_OLD / AGENT_SACAZ_OLD_MOE)
-       现在是**不可达**的: 它们已从下拉框与启动预加载里移除 (见 kWeightAgents 注释),
-       所以 `hasAgentInstance()` 恒为假 ⇒ 下面直接 continue。留着它们是为了"哪天真要
-       恢复"时只需要改两处 (kAgents + kWeightAgents), 而不用再回来补这里 ——
-       但**列表本身仍然必须与"能实例化的 agent"一致**: 这里漏一个, 表现是
-       "界面上能选、能训练, 退出后权重从来没写过" (EVAB 当年就是这么漏的, 见上面那段)。
+       ================================================================
+        [2026-11 O2] 名单不再手抄: 直接遍历 `kWeightAgents`
+       ================================================================
+       事故形态 (docs/agent_optimization_plan_2026_11.md O2): 这里原来手抄 17 项,
+       漏了 `AGENT_SACAZ_MOE_MLP` —— 它在 kWeightAgents / hasAgentInstance /
+       下拉框里都有, 唯独这份保存名单没有。表现: 界面上能选、能训练, 退出后
+       "什么都没写", 而且日志上只是"N 个 agent 已写盘"少了一个数, 没有任何一行报错。
+       函数末尾原来那段注释自己写过这种事故的形状 ("EVAB 当年就是这么漏的"),
+       说明"再加一条注释"这条路已经用尽了。
+
+       现在改成**派生**: 保存名单 = kWeightAgents (README 说的"有实例/有权重前缀
+       那一批"的单一来源)。它们一一对应, 因为"没实例就没得存", 而 kWeightAgents
+       之外的 agent 根本不会被创建。
+
+       `kLegacySavers` 是唯一的例外, 刻意保留: 这五支已从下拉框与预加载移除
+       (见 kWeightAgents 的注释), 今天 `hasAgentInstance()` 恒为假 ⇒ 一行都不执行。
+       留着是为"哪天真要恢复"时不必再回来补这里 —— 但**兜底条件换成 `hasAgentInstance`**,
+       于是就算它们被恢复而忘了加进 kWeightAgents, 也不会又静默丢一次。
     */
+    static const AgentType kLegacySavers[] = {
+        AGENT_PG, AGENT_DQN, AGENT_SACAZ_OLD, AGENT_SACAZ_OLD_MOE, AGENT_DQNAB
+    };
     int saved = 0;
-    for (AgentType t : all) {
+    auto saveOne = [&](AgentType t) {
         if (!hasAgentInstance(t)) {
-            continue;
+            return;
         }
         const bool ok = saveCurrentAgentModel(t, defaultWeightPath(t));
         qInfo().noquote() << QStringLiteral("[weights] 退出保存 %1: %2")
@@ -9012,7 +9432,9 @@ int ChessBoard::saveAllInstantiatedAgentsOnExit()
         if (ok) {
             saved++;
         }
-    }
+    };
+    for (AgentType t : kWeightAgents) { saveOne(t); }
+    for (AgentType t : kLegacySavers) { saveOne(t); }
     return saved;
 }
 

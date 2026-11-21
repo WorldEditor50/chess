@@ -1018,7 +1018,14 @@ static bool acceptNet(Chess &chess, EVABAgent &trained, int games, int depth,
                       int maxMoves, int openingPlies)
 {
     EVABAgent baseline(chess, 48, depth, 0);
-    baseline.valueNet = trained.valueNet;      /* 同一份权重 */
+    /*
+       [2026-11 O9b] 原来是 `baseline.valueNet = trained.valueNet;` —— 那时 Net 的拷贝
+       赋值是**浅拷贝** (共用同一批层对象), 本函数的用途恰好需要这一点。现在浅拷贝
+       构造/赋值已 `= delete` (它害过两次: evagent 的回滚、dqnab 的备份都变成空操作),
+       所以改成**显式**别名 `shareLayersFrom()` —— 语义与改动前逐位相同 (同一份权重),
+       而"共用"这件事从"碰巧成立"变成"写在调用点上"。
+    */
+    baseline.valueNet.shareLayersFrom(trained.valueNet);      /* 同一份权重 */
     /*
        ⚠ 赋值网络之后必须刷新评估快路径: 快路径缓存的是**转置副本**, 它不会跟着
        valueNet 的赋值自己更新 (见 evagent.h 的 refreshEvalFastPath 注释)。

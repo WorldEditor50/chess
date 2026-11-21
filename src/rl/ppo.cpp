@@ -152,6 +152,8 @@ const char *RL::PPO::backboneName(Backbone b)
         return "序列Transformer(token级MoE: 每格各自路由专家)";
     case Backbone::SeqPlain:
         return "序列Transformer 主干 (单 trunk, 共享 FFN, 无路由)";
+    case Backbone::SeqTokenMoeShared:
+        return "序列Transformer(token级MoE) + **共享trunk**(actor/critic 一份骨干)";
     }
     return "?";
 }
@@ -170,6 +172,7 @@ const char *RL::PPO::backboneKey(Backbone b)
     case Backbone::SeqThenMlpExperts: return "seq-mlp";
     case Backbone::SeqTokenMoe:       return "tok-moe";
     case Backbone::SeqPlain:          return "seq-plain";
+    case Backbone::SeqTokenMoeShared: return "tok-moe-shared";
     }
     return "?";
 }
@@ -212,7 +215,27 @@ bool RL::PPO::parseBackbone(const char *s, Backbone &out)
     if (v == "seq-plain" || v == "seqplain" || v == "seq-plain-ffn" || v == "plain-seq") {
         out = Backbone::SeqPlain; return true;
     }
+    /* [2026-11 O17] token-MoE + **actor/critic 共享 trunk** (新类 SharedTrunkNet) */
+    if (v == "tok-moe-shared" || v == "tokmoeshared" || v == "token-moe-shared" ||
+        v == "shared" || v == "shared-trunk") {
+        out = Backbone::SeqTokenMoeShared; return true;
+    }
     return false;
+}
+
+/* [2026-11 O17] 头的接法: 目前只有 token-MoE 共享那一支是 Shared, 其余全部 Separate */
+RL::PPO::Heads RL::PPO::headsOf(Backbone b)
+{
+    return (b == Backbone::SeqTokenMoeShared) ? Heads::Shared : Heads::Separate;
+}
+
+const char *RL::PPO::headsName(Heads h)
+{
+    switch (h) {
+    case Heads::Separate: return "独立骨干+各自头 (Separate)";
+    case Heads::Shared:   return "共享骨干+两个头 (Shared)";
+    }
+    return "?";
 }
 
 RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
@@ -220,7 +243,8 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              Backbone backbone_, int convBlocks_, bool convCoordPlanes_,
              int seqTokDim_, bool seqAdaptive_,
              int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
-             float tokenMoeAuxCoef_)
+             float tokenMoeAuxCoef_,
+             bool hierPolicy__, bool thinkingHead__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -228,6 +252,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      seqTokDim(seqTokDim_), seqAdaptive(seqAdaptive_),
      tokenMoeE(tokenMoeE_), tokenMoeK(tokenMoeK_),
      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
+     hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -294,7 +319,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
                 stateDim, withGrad, expertHidden));
             return;
         }
-        if (backbone == Backbone::SeqTokenMoe) {
+        if (backbone == Backbone::SeqTokenMoe || backbone == Backbone::SeqTokenMoeShared) {
             /*
                [2026-10 第五轮] token 级 MoE 骨干 (`docs/token_moe_design.md`)。
                链里只有**一层**: seq trunk —— 但它的 FFN 已经被换成了"每个 token 各自
@@ -331,21 +356,110 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
                                  convBlocks, convCoordPlanes));
     };
 
-    Net::Layers actorLayers;
-    pushBackbone(actorLayers);
-    actorLayers.push_back(Layer<Tanh>::_(stateDim, hiddenDim, true, withGrad));
-    actorLayers.push_back(Layer<Softmax>::_(hiddenDim, actionDim, true, withGrad));
-    actorP = Net(actorLayers);
+    /*
+       ================================================================
+        [2026-11 O17] **共享 trunk** 的分支 (只有 SeqTokenMoeShared 走这里)
+       ================================================================
+       三段层怎么切 (与 `SharedTrunkNet` 文件头 §1 同一口径):
+          trunk       = [骨干层] + Tanh(hiddenDim)        ← 唯一的骨干
+          policyHead  = Softmax(hiddenDim -> actionDim)   ← 单层
+          valueHead   = Linear(hiddenDim -> 1)            ← 单层
+       分离口径的两条链**逐层相同**, 只是骨干被建了两份 —— 于是"共享 vs 分离"真的只差
+       "骨干有几份", 这正是这支对照臂要回答的问题。
 
-    /* Critic: 同样的骨干 + Linear(1) 标量价值头 */
-    Net::Layers criticLayers;
-    pushBackbone(criticLayers);
-    criticLayers.push_back(Layer<Tanh>::_(stateDim, hiddenDim, true, withGrad));
-    criticLayers.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
-    critic = Net(criticLayers);
+       视图 (actorP / critic) 在这里**必须**由同一批层对象拼出来 (`Net(Layers)` 是
+       共享 shared_ptr 的容器): 这样 `action()` / `actionMasked()` / `value()` /
+       BC 的 `actorP.backward()` 这些"只碰一张网"的路径一行都不用改。
+       反过来, 凡是**两份损失都会碰骨干**的路径 (accumulateGrad / accumulateGradSparse
+       / applyGradients / save+load) 都必须显式分支到 `sharedTrunk_` —— 否则骨干会被
+       反向/更新两次, 那等于把学习率乘 2 (不是"多算一次", 是**错**)。
 
-    scaleLayerInit(actorP);
-    scaleLayerInit(critic);
+       `scaleLayerInit` 三段各调一次: 分离口径下也是"每条链各调一次", 所以初始化口径
+       与逐层相同的两个头**完全一致** (同一套 Random 抽样顺序, 同一批层类型)。
+    */
+    if (headsOf(backbone) == Heads::Shared) {
+        Net::Layers backboneL;
+        pushBackbone(backboneL);
+
+        Net::Layers trunkL = backboneL;
+        trunkL.push_back(Layer<Tanh>::_(stateDim, hiddenDim, true, withGrad));
+
+        Net::Layers policyL;
+        policyL.push_back(Layer<Softmax>::_(hiddenDim, actionDim, true, withGrad));
+
+        Net::Layers valueL;
+        valueL.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
+
+        /*
+           [2026-11 C4/C5] 两个**可选**小头 (只有共享口径才建; 默认都不建 ⇒ 与
+           只做 O17 时的网逐位相同)。
+             from 头  : h -> 90 (from 方格的 softmax), 与策略头**并列** —— 它提供
+                        π(from) 那一级的参数与监督信号 (见 shared_trunk.hpp 的推导);
+             思考头   : h -> 2 (线性, 输出再夹到 (0,1)), 只当**搜索控制信号**。
+           两者的输入都是**同一个 h**, 所以它们的边际成本只是"两次小矩阵乘"。
+        */
+        Net::Layers fromL;
+        if (hierPolicy_ && headsOf(backbone) == Heads::Shared) {
+            /* from 方格的个数 = 动作空间的平方根 (90 x 90 = 8100)。
+               这里**响亮失败**而不是自动猜: 一旦动作空间不是完全平方数, "分层"就
+               没有定义, 猜一个数会得到静默错误的归一化。 */
+            int cells = 0;
+            for (int c = 1; c * c <= actionDim; c++) {
+                if (c * c == actionDim) { cells = c; }
+            }
+            if (cells <= 0) {
+                std::fprintf(stderr, "[PPO] hierPolicy 需要 actionDim 是完全平方数 "
+                                     "(from x to), 但 actionDim=%d\n", actionDim);
+                std::fflush(stderr);
+                std::abort();
+            }
+            fromL.push_back(Layer<Softmax>::_(hiddenDim, cells, true, withGrad));
+        }
+        Net::Layers thinkL;
+        if (thinkingHead_ && headsOf(backbone) == Heads::Shared) {
+            /* 2 个控制信号: [0] 尖锐度 (搜索目标的熵), [1] 决胜度 (|价值目标|) */
+            thinkL.push_back(Layer<Linear>::_(hiddenDim, 2, true, withGrad));
+        }
+
+        sharedTrunk_.reset(new SharedTrunkNet(trunkL, policyL, valueL, fromL, thinkL));
+        if (!sharedTrunk_->valid()) {
+            std::fprintf(stderr, "[PPO] 共享 trunk 的三段层有空段 (trunk=%d policy=%d "
+                                 "value=%d) —— 拒绝构造半成品\n",
+                         (int)trunkL.size(), (int)policyL.size(), (int)valueL.size());
+            std::fflush(stderr);
+            std::abort();
+        }
+        scaleLayerInit(sharedTrunk_->trunk);
+        scaleLayerInit(sharedTrunk_->policyHead);
+        scaleLayerInit(sharedTrunk_->valueHead);
+        if (sharedTrunk_->hierEnabled()) { scaleLayerInit(sharedTrunk_->fromHead); }
+        if (sharedTrunk_->thinkEnabled()) { scaleLayerInit(sharedTrunk_->thinkHead); }
+
+        /* 视图: 与 sharedTrunk_ 共用层对象 (见上面那段说明) */
+        Net::Layers actorView = trunkL;
+        actorView.push_back(policyL.back());
+        actorP = Net(actorView);
+
+        Net::Layers criticView = trunkL;
+        criticView.push_back(valueL.back());
+        critic = Net(criticView);
+    } else {
+        Net::Layers actorLayers;
+        pushBackbone(actorLayers);
+        actorLayers.push_back(Layer<Tanh>::_(stateDim, hiddenDim, true, withGrad));
+        actorLayers.push_back(Layer<Softmax>::_(hiddenDim, actionDim, true, withGrad));
+        actorP = Net(actorLayers);
+
+        /* Critic: 同样的骨干 + Linear(1) 标量价值头 */
+        Net::Layers criticLayers;
+        pushBackbone(criticLayers);
+        criticLayers.push_back(Layer<Tanh>::_(stateDim, hiddenDim, true, withGrad));
+        criticLayers.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
+        critic = Net(criticLayers);
+
+        scaleLayerInit(actorP);
+        scaleLayerInit(critic);
+    }
 
     /*
        [2026-10 第五轮] token 级 MoE 的均衡开关在这里落地一次 —— 网已经建好, 所以
@@ -356,6 +470,17 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
 
 RL::Tensor &RL::PPO::action(const Tensor &state)
 {
+    /*
+       [2026-11 O17] 共享口径走 `SharedTrunkNet`: 骨干前向那一步必须**经过那个类**,
+       否则 `trunkForwards` 这个计数器就只统计"融合路径"的调用, 拿不到"每模拟到底
+       跑了几次骨干"的真实读数 (第一版就是这样, `test_ppomcts` 测试 19 的 [b]
+       当场把它抓出来: 关掉融合之后计数恒为 0)。
+       分离口径一个字都没变。
+    */
+    if (sharedTrunk_) {
+        sharedTrunk_->forwardTrunk(state);
+        return sharedTrunk_->policyFromTrunk();
+    }
     return actorP.forward(state);
 }
 
@@ -409,9 +534,17 @@ bool RL::PPO::actionMasked(const Tensor &state,
     }
 
     /* ---- 稀疏路径: 骨干只跑到倒数第二层, 头只算 idx 那几行 ---- */
-    Tensor &h = actorP.forwardTrunk(state);
+    /*
+       [2026-11 O17] 共享口径: 骨干前向 + 稀疏列都经 `SharedTrunkNet` (h 是同一份
+       trunk 的输出, 策略头是单层)。这样 `trunkForwards` 才真正是"每模拟跑了几次骨干"
+       的读数 —— 分离口径走下面那两行, 一个字没变。
+    */
+    Tensor &h = sharedTrunk_ ? sharedTrunk_->forwardTrunk(state) : actorP.forwardTrunk(state);
     std::vector<float> logits;
-    if (!actorP.sparseLogits(h, idx, logits) || logits.size() != idx.size()) {
+    const bool spOk = sharedTrunk_
+                          ? sharedTrunk_->policySparseLogits(idx, logits)
+                          : actorP.sparseLogits(h, idx, logits);
+    if (!spOk || logits.size() != idx.size()) {
         return denseFallback();
     }
 
@@ -446,8 +579,119 @@ bool RL::PPO::actionMasked(const Tensor &state,
 
 float RL::PPO::value(const Tensor &state)
 {
+    /* [2026-11 O17] 共享口径: 骨干前向 + 价值头都经 `SharedTrunkNet` (计数器要如实) */
+    if (sharedTrunk_) {
+        sharedTrunk_->forwardTrunk(state);
+        return sharedTrunk_->valueFromTrunk();
+    }
     RL::Tensor &v = critic.forward(state);
     return v[0];
+}
+
+/*
+ * ==================================================================
+ *  [2026-11 O17] 共享 trunk 的公开入口 + "actor 侧/critic 侧" 的层清单
+ * ==================================================================
+ */
+
+/*
+   一次骨干前向同时给"合法集上的策略概率"与"价值"。
+
+   语义等价性 (这是它能替换"两次调用"的全部依据):
+     * 策略: 分离口径下 `actionMasked(state, legalIdx)` 内部就是
+       `forwardTrunk` -> 头只在 legalIdx 上算 logit -> **合法集上** softmax;
+       共享口径下 h 来自同一条骨干 (同一批权重) ⇒ 同一批 logit ⇒ 同一个分布;
+     * 价值: 分离口径下 `value(state)` = critic 的 Tanh(h) -> Linear;
+       共享口径下价值头吃的是**同一个** Tanh(h)。
+   ⇒ 唯一的差别是"骨干前向从 2 次降到 1 次", 数值口径一个字没改。
+
+   返回 false 的三种情形 (都必须由调用方回退, 不能当"0 概率"用):
+     ① 不是共享口径 (`hasSharedTrunk()` 为假);
+     ② 头不支持稀疏列 (`sparseLogits`);
+     ③ idx 越界 (与 `iFcLayer::sparseLogits` 同一条契约)。
+*/
+bool RL::PPO::evalLeafShared(const Tensor &state,
+                            const std::vector<int> &legalIdx,
+                            std::vector<float> &probs,
+                            float &valueOut)
+{
+    probs.clear();
+    valueOut = 0.0f;
+    if (!sharedTrunk_) {
+        return false;
+    }
+    sharedTrunk_->forwardTrunk(state);
+    /*
+       [2026-11 C4] 策略概率走**唯一出口** `policyProbs` —— 分层口径下它算的是
+       π(from)·π(to|from), 扁平口径下就是原来的子集 softmax。搜索与训练共用这一份,
+       所以"两边对同一局面给出不同 π"这种静默错位在结构上不可能发生。
+    */
+    if (!sharedTrunk_->policyProbs(legalIdx, probs) || probs.size() != legalIdx.size()) {
+        return false;
+    }
+    valueOut = sharedTrunk_->valueFromTrunk();
+    if (thinkingHead_) {
+        sharedTrunk_->thinkSignals(thinkSignals_);
+        thinkForwards_++;
+    }
+    return true;
+}
+
+/*
+   [2026-11 C5] 思考信号的公开入口: 用**当前 h** 取两个 (0,1) 的控制信号。
+   调用方必须已经跑过一次骨干前向 (搜索里就是 `evalLeafShared`), 它自己不会前向。
+*/
+bool RL::PPO::thinkSignals(std::vector<float> &out)
+{
+    out.clear();
+    if (!sharedTrunk_ || !thinkingHead_) {
+        return false;
+    }
+    return sharedTrunk_->thinkSignals(out);
+}
+
+/* 参数量: 共享口径 = 1 份骨干 + 2 个头 (分离口径 = actorP + critic) */
+long long RL::PPO::paramCount() const
+{
+    if (sharedTrunk_) {
+        return sharedTrunk_->paramCount();
+    }
+    return actorP.paramCount() + critic.paramCount();
+}
+
+/*
+   actor 侧 = 策略网那一侧。共享口径下**骨干在 actor 视图里**(actorP 就是
+   [骨干|策略头]), 所以 actor 侧照旧取 actorP —— 不需要特判。
+   critic 侧才是需要特判的那一半: 共享口径下 critic 视图与 actorP 共用同一批骨干层,
+   再取一次会把每个 MoE 层算两遍 (只读读数翻倍; `addAuxGradient` 更糟 —— 真的把
+   辅助损失的梯度注入两次, 那是会改训练结果的)。
+   ⇒ 共享口径下 critic 侧**只**返回价值头那一段 (它没有 MoE, 于是贡献为 0),
+     这正是要的口径: 骨干只有一份, 它的路由统计只该被数一次。
+*/
+std::vector<RL::ISparseMoE *> RL::PPO::actorSideMoes()
+{
+    return sparseMoeLayers(actorP);
+}
+
+std::vector<RL::ISparseMoE *> RL::PPO::criticSideMoes()
+{
+    if (sharedTrunk_) {
+        return std::vector<RL::ISparseMoE *>();     /* 价值头没有 MoE */
+    }
+    return sparseMoeLayers(critic);
+}
+
+std::vector<RL::iLayer *> RL::PPO::actorSideTokenMoes()
+{
+    return tokenMoeLayers(actorP);
+}
+
+std::vector<RL::iLayer *> RL::PPO::criticSideTokenMoes()
+{
+    if (sharedTrunk_) {
+        return std::vector<RL::iLayer *>();         /* 价值头没有 token 级路由 */
+    }
+    return tokenMoeLayers(critic);
 }
 
 void RL::PPO::resetMoeBatchStats()
@@ -461,7 +705,7 @@ void RL::PPO::resetMoeBatchStats()
     for (std::size_t i = 0; i < tokenActor.size(); i++) {
         tokenActor[i]->tokenMoeResetBatchStats();
     }
-    std::vector<iLayer*> tokenCritic = tokenMoeLayers(critic);
+    std::vector<iLayer*> tokenCritic = criticSideTokenMoes();
     for (std::size_t i = 0; i < tokenCritic.size(); i++) {
         tokenCritic[i]->tokenMoeResetBatchStats();
     }
@@ -472,7 +716,7 @@ void RL::PPO::resetMoeBatchStats()
     for (std::size_t i = 0; i < actorMoes.size(); i++) {
         actorMoes[i]->resetBatchStats();
     }
-    std::vector<ISparseMoE*> criticMoes = sparseMoeLayers(critic);
+    std::vector<ISparseMoE*> criticMoes = criticSideMoes();
     for (std::size_t i = 0; i < criticMoes.size(); i++) {
         criticMoes[i]->resetBatchStats();
     }
@@ -498,7 +742,7 @@ void RL::PPO::enableMlpGate(int hidden)
     for (std::size_t i = 0; i < actorMoes.size(); i++) {
         actorMoes[i]->enableMlpGate(hidden);
     }
-    std::vector<ISparseMoE*> criticMoes = sparseMoeLayers(critic);
+    std::vector<ISparseMoE*> criticMoes = criticSideMoes();
     for (std::size_t i = 0; i < criticMoes.size(); i++) {
         criticMoes[i]->enableMlpGate(hidden);
     }
@@ -514,7 +758,7 @@ void RL::PPO::applyMoeBiasUpdate()
         actorMoes[i]->setLossFreeBias(true, moeLossFreeBiasRate);
         actorMoes[i]->updateLossFreeBias();
     }
-    std::vector<ISparseMoE*> criticMoes = sparseMoeLayers(critic);
+    std::vector<ISparseMoE*> criticMoes = criticSideMoes();
     for (std::size_t i = 0; i < criticMoes.size(); i++) {
         criticMoes[i]->setLossFreeBias(true, moeLossFreeBiasRate);
         criticMoes[i]->updateLossFreeBias();
@@ -532,7 +776,7 @@ void RL::PPO::finalizeMoeBatch()
        于是"辅助损失到底拉不拉得动负载"这个问题**根本没法量** —— 而那正是本轮要回答的。
     */
     std::vector<ISparseMoE*> actorMoes = sparseMoeLayers(actorP);
-    std::vector<ISparseMoE*> criticMoes = sparseMoeLayers(critic);
+    std::vector<ISparseMoE*> criticMoes = criticSideMoes();
     for (std::size_t i = 0; i < actorMoes.size(); i++) {
         actorMoes[i]->accumulateTrainBatch();
     }
@@ -553,7 +797,7 @@ void RL::PPO::finalizeMoeBatch()
     for (std::size_t i = 0; i < tokenActor.size(); i++) {
         tokenActor[i]->tokenMoeFinalizeBatch();
     }
-    std::vector<iLayer*> tokenCritic = tokenMoeLayers(critic);
+    std::vector<iLayer*> tokenCritic = criticSideTokenMoes();
     for (std::size_t i = 0; i < tokenCritic.size(); i++) {
         tokenCritic[i]->tokenMoeFinalizeBatch();
     }
@@ -580,6 +824,55 @@ void RL::PPO::accumulateGrad(const Tensor &state,
     */
 
     /* ---- Actor: cross-entropy loss ---- */
+    /*
+       ================================================================
+        [2026-11 O17] 共享 trunk 的分支: **一次骨干前向, 两份损失, 一次骨干反向**
+       ================================================================
+       顺序仍然是硬约束 (与 layer.h 的"backward 清 o/e"同一纪律):
+         ① 骨干前向一次;
+         ② 两个头各自前向 (都读同一个 h) —— **必须在任何反向之前**,
+            因为头的 backward 会清掉自己的 o, 而另一个头还要读它自己的 o;
+         ③ 两个头各自反向 -> 各自得到 dL/dh -> 相加;
+         ④ 骨干按相加后的 dL/dh 反向一次。
+       CE 数值与 err 都必须在 ③ 之前读 (backward 会把输出清零, 这一条在本函数顶部
+       已经用一整段注释记过一次事故)。
+       ================================================================
+    */
+    if (sharedTrunk_) {
+        sharedTrunk_->forwardTrunk(state);
+        Tensor &sp = sharedTrunk_->policyFromTrunk();
+        double ceS = 0.0;
+        for (std::size_t i = 0; i < sp.size() && i < actionTarget.size(); i++) {
+            if (actionTarget[i] > 0.0f) {
+                ceS -= (double)actionTarget[i] * std::log((double)sp[i] + 1e-8);
+            }
+        }
+        Tensor ceLossS = Loss::CrossEntropy::df(sp, actionTarget);
+
+        const double vtS = (clampValue > 0.0f)
+                               ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
+                               : (double)valueTarget;
+        criticDiag.total++;
+        criticDiag.targetSum += (double)valueTarget;
+        criticDiag.targetAbsSum += std::fabs((double)valueTarget);
+        if (std::fabs((double)valueTarget) > criticDiag.targetAbsMax) {
+            criticDiag.targetAbsMax = std::fabs((double)valueTarget);
+        }
+        if (clampValue > 0.0f && std::fabs((double)valueTarget) > (double)clampValue) {
+            criticDiag.clamped++;
+        }
+        const float vvS = sharedTrunk_->valueFromTrunk();
+        criticDiag.valueAbsSum += std::fabs((double)vvS);
+        const double errS = (double)vvS - vtS;
+
+        sharedTrunk_->backwardDualDense(state, ceLossS, (float)vtS);
+
+        batchLossSum += errS * errS;
+        batchActorLossSum += ceS;
+        batchLossCount++;
+        return;
+    }
+
     Tensor &policy = actorP.forward(state);
     double ce = 0.0;
     /*
@@ -647,7 +940,7 @@ void RL::PPO::applyGradients(float lr)
         for (std::size_t i = 0; i < actorMoes.size(); i++) {
             actorMoes[i]->addAuxGradient(moeAuxCoef);
         }
-        std::vector<ISparseMoE*> criticMoes = sparseMoeLayers(critic);
+        std::vector<ISparseMoE*> criticMoes = criticSideMoes();
         for (std::size_t i = 0; i < criticMoes.size(); i++) {
             criticMoes[i]->addAuxGradient(moeAuxCoef);
         }
@@ -660,6 +953,41 @@ void RL::PPO::applyGradients(float lr)
        全部梯度读一遍, 而在 TB 骨干上优化器本来就占一步的 ~91%, 主路径上不该白加。
     */
     const bool needNorm = trackGradNorm || (gradClipMode != GRAD_CLIP_PER_TENSOR_UNIT_NORM);
+    /*
+       ================================================================
+        [2026-11 O17] 共享 trunk 的优化器: **骨干只更新一次**
+       ================================================================
+       `actorP` 与 `critic` 在共享口径下是**共用同一批骨干层的两个视图** —— 直接沿用
+       下面那两行 `RMSPropMode` 会让骨干被更新两次 (**等于把学习率乘 2**, 不是"多算
+       一次"), 而且 `freezeCritic` 也会失去意义 (冻结 critic 就等于冻住整条链)。
+       所以共享口径走 `SharedTrunkNet` 的三段各一次:
+           骨干 + 策略头  = 一个 lr        (freezeCritic 不影响它们)
+           价值头        = lr 或 (0, 0)    (冻结时与分离口径同一套"lr=0 且 decay=0")
+       辅助损失同理: `criticSideMoes()` 在共享口径下返回空, 所以 `addAuxGradient`
+       只注入一次 (见那个函数的说明)。
+       ================================================================
+    */
+    if (sharedTrunk_) {
+        if (needNorm) {
+            actorGradNorm = sharedTrunk_->actorGradNorm();
+            criticGradNorm = sharedTrunk_->valueGradNorm();
+        }
+        sharedTrunk_->RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+        if (freezeCritic) {
+            sharedTrunk_->valueRMSPropMode(0.0f, 0.9f, 0.0f, gradClipMode, gradClipNorm);
+        } else {
+            sharedTrunk_->valueRMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+        }
+        learningSteps++;
+        if (batchLossCount > 0) {
+            lastLoss = batchLossSum / (double)batchLossCount;
+            lastActorLoss = batchActorLossSum / (double)batchLossCount;
+        }
+        batchLossSum = 0.0;
+        batchActorLossSum = 0.0;
+        batchLossCount = 0;
+        return;
+    }
     if (needNorm) {
         actorGradNorm = actorP.gradNorm();
         criticGradNorm = critic.gradNorm();
@@ -874,6 +1202,90 @@ void RL::PPO::sparsePolicyBackward(const Tensor &state,
 }
 
 /* ------------------------------------------------------------------
+ *  [2026-11 O17] policyDlogit —— dL/dlogit 的**唯一**算法
+ * ------------------------------------------------------------------
+ *  原样搬自 `accumulateGradSparse` 的内联块 (逐行相同, 连注释一起搬), 抽出来的
+ *  唯一理由是"共享 trunk"那一支也要用同一份: 它与分离口径的差别只在**梯度往哪里
+ *  走**, 而 dlogit 的算法一个字都不能变 —— 两份实现必然漂移。
+ *
+ *  这里**直接算 dL/dlogit**, 不走"先算 dL/dπ 再乘 softmax 雅可比"那条路 ——
+ *  2026-09 踩过一次坑, 记下来免得再犯:
+ *    * 交叉熵对 logit 的梯度就是 **(p − t)** (这是 z 的函数, 不是常数);
+ *    * 而"先写 dL/dπ 再套雅可比"要求写的是 **dL/dπ = −t/p**, 不是 −t。
+ *      我第一版把 `g_i = −t_i` 当成 dL/dπ 套进雅可比, 结果梯度被整体缩小
+ *      `p_i` 倍 (正交性: 雅可比把常数向量投影掉了), test_grad 的 E 节用中心差分
+ *      当场抓到 (解析/差分 = 0.129 的常数倍)。
+ *  现在两种目标都直接给 logit 梯度, 形式统一:
+ *
+ *    CE 目标      : L = −Σ_a t_a·log p_a          ->  dL/dz_i = p_i − t_i
+ *    裁剪代理目标 : L = −Σ_a min(ρ_a·A_a, clip(ρ_a,1±ε)·A_a),  A_a = t_a − p_old,a
+ *                   对**单样本**策略梯度, ∂ρ_a/∂z_i = ρ_a(δ_ai − p_i), 于是
+ *                   dL/dz_i = −[未裁剪项]·ρ_i·A_i + p_i·Σ_a [未裁剪项]·ρ_a·A_a
+ *                           = Σ_a Σ_a' ... 化简后 = (p_i·Σ_a k_a) − k_i,
+ *                   其中 k_a = [未裁剪]·ρ_a·A_a。这一条由 test_grad/test_ppomcts
+ *                   的中心差分与"收紧裁剪位移更小"两条断言共同钉住。
+ *    熵奖励       : + entropyCoef·(−Σ_a p_a log p_a) 对 z 的梯度 =
+ *                   entropyCoef·( −p_i·(log p_i + 1) + p_i·Σ_a p_a(log p_a + 1) )
+ *                   = entropyCoef·p_i·(H̃ − log p_i − 1),  H̃ = Σ_a p_a(log p_a + 1)
+ *                   (写成"p_i 乘一个中心化项"是必须的: 熵对 z 的梯度天然与 z 的
+ *                    平移无关, 少掉那个中心化项就等价于给所有 logit 加了一个常数,
+ *                    对 softmax 无害但会让 dlogit 不满足 Σ dlogit = 0。)
+ * ------------------------------------------------------------------ */
+void RL::PPO::policyDlogit(const std::vector<float> &probs,
+                           const std::vector<float> &tgt,
+                           const std::vector<float> &oldProb,
+                           bool degenerate,
+                           std::vector<float> &dlogit)
+{
+    const std::size_t n = probs.size();
+    dlogit.assign(n, 0.0f);
+    if (degenerate) {
+        return;         /* 退化 (指数和不是有限正数): 一律不更新 */
+    }
+
+    /* k_a: 每个动作在 logit 空间里的"有效优势权重" */
+    std::vector<float> k(n, 0.0f);
+    const bool useRatio = (clipEps > 0.0f) && (oldProb.size() == n);
+    if (useRatio) {
+        for (std::size_t i = 0; i < n; i++) {
+            const float po = (oldProb[i] > 1e-8f) ? oldProb[i] : 1e-8f;
+            const float rho = probs[i] / po;
+            const float adv = tgt[i] - oldProb[i];
+            const float rhoClipped = std::min(std::max(rho, 1.0f - clipEps),
+                                              1.0f + clipEps);
+            /* 取 min 的那一支: 裁剪支更小时 (且继续朝原方向不会改善) 梯度记 0 */
+            const bool clipped = (rhoClipped * adv) < (rho * adv);
+            k[i] = clipped ? 0.0f : (rho * adv);
+        }
+    } else {
+        /* 纯交叉熵: dL/dz_i = p_i − t_i 正好是"k_i = t_i"这一支 */
+        for (std::size_t i = 0; i < n; i++) {
+            k[i] = tgt[i];
+        }
+    }
+
+    double kSum = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        kSum += (double)k[i];
+    }
+    /* 熵项的中心化常数 */
+    double hTilde = 0.0;
+    if (entropyCoef > 0.0f) {
+        for (std::size_t i = 0; i < n; i++) {
+            hTilde += (double)probs[i] * (std::log((double)probs[i] + 1e-8) + 1.0);
+        }
+    }
+    for (std::size_t i = 0; i < n; i++) {
+        double d = (double)probs[i] * kSum - (double)k[i];
+        if (entropyCoef > 0.0f) {
+            d += (double)entropyCoef * (double)probs[i]
+                 * (hTilde - std::log((double)probs[i] + 1e-8) - 1.0);
+        }
+        dlogit[i] = (float)d;
+    }
+}
+
+/* ------------------------------------------------------------------
  *  accumulateGradSparse (R2): 训练侧只算合法列
  *
  *  与 accumulateGrad 的差别只有 Actor 那一路 (critic 一字未改):
@@ -916,6 +1328,103 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
         return;
     }
 
+    if (sharedTrunk_) {
+        /*
+           ================================================================
+            [2026-11 C4] **分层口径的训练梯度** (只有 from 头存在时走这里)
+           ================================================================
+            损失精确分成两项 (推导见 shared_trunk.hpp 的类头):
+                L = −Σ_f t_f·log π_from(f) − Σ_f Σ_t t_ft·log π_to(t|f)
+            于是梯度是两块: dL/du (from 头) + dL/dz (策略头)。它们对 h 的梯度**相加**,
+            与价值的 dL/dh 一起只让骨干反向一次 —— 这正是 O17 那份基础设施的复用。
+            ⚠ 与扁平口径的 `policyDlogit` 是**两套**算法 (扁平那套带 clipEps/熵项;
+              分层这套先只做纯交叉熵, 因为"两层 softmax 上的裁剪比"需要先定义
+              ρ 是哪一个层级的比值 —— 那是下一项的工作, 文档里写明)。
+           ================================================================
+        */
+        if (sharedTrunk_->hierEnabled()) {
+            const std::size_t nh = legalIdx.size();
+            std::vector<float> probsH, tgtH(nh, 0.0f);
+            sharedTrunk_->forwardTrunk(state);
+            if (!sharedTrunk_->policyProbs(legalIdx, probsH) || probsH.size() != nh) {
+                /* 走不了分层归一: 退回全量口径 (慢, 但语义是旧的, 不会算错) */
+                Tensor dense((std::size_t)actionDim, 1);
+                dense.zero();
+                for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
+                    const int a = targetIdx[k];
+                    if (a >= 0 && a < actionDim) { dense[(std::size_t)a] = targetProb[k]; }
+                }
+                accumulateGrad(state, dense, valueTarget);
+                return;
+            }
+            for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
+                const int a = targetIdx[k];
+                for (std::size_t i = 0; i < nh; i++) {
+                    if (legalIdx[i] == a) { tgtH[i] += targetProb[k]; break; }
+                }
+            }
+            double ceH = 0.0;
+            for (std::size_t i = 0; i < nh; i++) {
+                if (tgtH[i] > 0.0f) {
+                    ceH -= (double)tgtH[i] * std::log((double)probsH[i] + 1e-8);
+                }
+            }
+            std::vector<float> dlogitH, fromIdxF, dFromH;
+            sharedTrunk_->hierGradients(legalIdx, probsH, tgtH, dlogitH, fromIdxF, dFromH);
+            std::vector<int> fromIdxI(fromIdxF.begin(), fromIdxF.end());
+
+            /* 价值头**必须先前向** (反向会清输出), 数值也要在反向之前读 */
+            const double vtH = (clampValue > 0.0f)
+                                   ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
+                                   : (double)valueTarget;
+            const float vvH = sharedTrunk_->valueFromTrunk();
+            const double errH = (double)vvH - vtH;
+            /* [C5] 思考头的自监督目标: (本轮目标的归一化熵, |价值目标|) */
+            std::vector<float> thinkTgt;
+            if (sharedTrunk_->thinkEnabled()) {
+                double H = 0.0;
+                for (std::size_t i = 0; i < nh; i++) {
+                    if (probsH[i] > 0.0f) { H -= (double)probsH[i] * std::log((double)probsH[i]); }
+                }
+                const double hmax = std::log((double)nh > 1.0 ? (double)nh : 2.0);
+                thinkTgt.push_back((float)((hmax > 1e-9) ? std::min(1.0, H / hmax) : 0.0));
+                thinkTgt.push_back((float)std::min(1.0, std::fabs((double)vtH)));
+            }
+
+            std::vector<float> dhP, dhF, dhV, dhT;
+            sharedTrunk_->backwardPolicySparse(legalIdx, dlogitH, dhP);
+            sharedTrunk_->backwardFromHead(fromIdxI, dFromH, dhF);
+            sharedTrunk_->backwardValue((float)vtH, dhV);
+            if (!thinkTgt.empty()) {
+                sharedTrunk_->backwardThink(thinkTgt, dhT);
+            }
+            std::size_t m = std::max(std::max(dhP.size(), dhF.size()),
+                                     std::max(std::max(dhV.size(), dhT.size()), dhP.size()));
+            dhP.resize(m, 0.0f);
+            for (std::size_t i = 0; i < m; i++) {
+                if (i < dhF.size()) { dhP[i] += dhF[i]; }
+                if (i < dhV.size()) { dhP[i] += dhV[i]; }
+                if (i < dhT.size()) { dhP[i] += dhT[i]; }
+            }
+            sharedTrunk_->backwardTrunk(state, dhP);
+
+            criticDiag.total++;
+            criticDiag.targetSum += (double)valueTarget;
+            criticDiag.targetAbsSum += std::fabs((double)valueTarget);
+            if (std::fabs((double)valueTarget) > criticDiag.targetAbsMax) {
+                criticDiag.targetAbsMax = std::fabs((double)valueTarget);
+            }
+            if (clampValue > 0.0f && std::fabs((double)valueTarget) > (double)clampValue) {
+                criticDiag.clamped++;
+            }
+            criticDiag.valueAbsSum += std::fabs((double)vvH);
+            batchLossSum += errH * errH;
+            batchActorLossSum += ceH;
+            batchLossCount++;
+            return;
+        }
+    }
+
     /* ---- 1) 前向 + 2) 目标对齐 + CE 数值 (与 BC 共用同一份实现) ---- */
     std::vector<float> probs, tgt;
     double ce = 0.0;
@@ -938,73 +1447,10 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
 
     /*
        ---- 3) 策略项: 纯交叉熵 (旧口径) 或 PPO 裁剪代理目标 (给了 oldProb 时) ----
-
-       这里**直接算 dL/dlogit**, 不走"先算 dL/dπ 再乘 softmax 雅可比"那条路 ——
-       2026-09 踩过一次坑, 记下来免得再犯:
-         * 交叉熵对 logit 的梯度就是 **(p − t)** (这是 z 的函数, 不是常数);
-         * 而"先写 dL/dπ 再套雅可比"要求写的是 **dL/dπ = −t/p**, 不是 −t。
-           我第一版把 `g_i = −t_i` 当成 dL/dπ 套进雅可比, 结果梯度被整体缩小
-           `p_i` 倍 (正交性: 雅可比把常数向量投影掉了), test_grad 的 E 节用中心差分
-           当场抓到 (解析/差分 = 0.129 的常数倍)。
-       现在两种目标都直接给 logit 梯度, 形式统一:
-
-         CE 目标      : L = −Σ_a t_a·log p_a          ->  dL/dz_i = p_i − t_i
-         裁剪代理目标 : L = −Σ_a min(ρ_a·A_a, clip(ρ_a,1±ε)·A_a),  A_a = t_a − p_old,a
-                        对**单样本**策略梯度, ∂ρ_a/∂z_i = ρ_a(δ_ai − p_i), 于是
-                        dL/dz_i = −[未裁剪项]·ρ_i·A_i + p_i·Σ_a [未裁剪项]·ρ_a·A_a
-                                = Σ_a Σ_a' ... 化简后 = (p_i·Σ_a k_a) − k_i,
-                        其中 k_a = [未裁剪]·ρ_a·A_a。这一条由 test_grad/test_ppomcts
-                        的中心差分与"收紧裁剪位移更小"两条断言共同钉住。
-         熵奖励       : + entropyCoef·(−Σ_a p_a log p_a) 对 z 的梯度 =
-                        entropyCoef·( −p_i·(log p_i + 1) + p_i·Σ_a p_a(log p_a + 1) )
-                        = entropyCoef·p_i·(H̃ − log p_i − 1),  H̃ = Σ_a p_a(log p_a + 1)
-                        (写成"p_i 乘一个中心化项"是必须的: 熵对 z 的梯度天然与 z 的
-                         平移无关, 少掉那个中心化项就等价于给所有 logit 加了一个常数,
-                         对 softmax 无害但会让 dlogit 不满足 Σ dlogit = 0。)
+       dL/dlogit 的算法抽在 `policyDlogit` 里 (共享 trunk 那一支要用同一份, 见 ppo.h)。
     */
-    std::vector<float> dlogit(n, 0.0f);
-    if (!degenerate) {
-        /* k_a: 每个动作在 logit 空间里的"有效优势权重" */
-        std::vector<float> k(n, 0.0f);
-        const bool useRatio = (clipEps > 0.0f) && (oldProb.size() == n);
-        if (useRatio) {
-            for (std::size_t i = 0; i < n; i++) {
-                const float po = (oldProb[i] > 1e-8f) ? oldProb[i] : 1e-8f;
-                const float rho = probs[i] / po;
-                const float adv = tgt[i] - oldProb[i];
-                const float rhoClipped = std::min(std::max(rho, 1.0f - clipEps),
-                                                  1.0f + clipEps);
-                /* 取 min 的那一支: 裁剪支更小时 (且继续朝原方向不会改善) 梯度记 0 */
-                const bool clipped = (rhoClipped * adv) < (rho * adv);
-                k[i] = clipped ? 0.0f : (rho * adv);
-            }
-        } else {
-            /* 纯交叉熵: dL/dz_i = p_i − t_i 正好是"k_i = t_i"这一支 */
-            for (std::size_t i = 0; i < n; i++) {
-                k[i] = tgt[i];
-            }
-        }
-
-        double kSum = 0.0;
-        for (std::size_t i = 0; i < n; i++) {
-            kSum += (double)k[i];
-        }
-        /* 熵项的中心化常数 */
-        double hTilde = 0.0;
-        if (entropyCoef > 0.0f) {
-            for (std::size_t i = 0; i < n; i++) {
-                hTilde += (double)probs[i] * (std::log((double)probs[i] + 1e-8) + 1.0);
-            }
-        }
-        for (std::size_t i = 0; i < n; i++) {
-            double d = (double)probs[i] * kSum - (double)k[i];
-            if (entropyCoef > 0.0f) {
-                d += (double)entropyCoef * (double)probs[i]
-                     * (hTilde - std::log((double)probs[i] + 1e-8) - 1.0);
-            }
-            dlogit[i] = (float)d;
-        }
-    }
+    std::vector<float> dlogit;
+    policyDlogit(probs, tgt, oldProb, degenerate, dlogit);
 
     /*
        诊断钩子 (2026-09, 默认关闭): `test_grad` 的 E 节要确认"解析梯度是否等于
@@ -1017,6 +1463,58 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
             gradProbe->push_back(probs[i]);      /* [2i]   p_i */
             gradProbe->push_back(dlogit[i]);     /* [2i+1] dL/dz_i */
         }
+    }
+
+    /*
+       ================================================================
+        [2026-11 O17] 共享 trunk: 价值头复用**同一个 h**, 两份梯度相加后一次进骨干
+       ================================================================
+       走到这里时 `sparsePolicyForward` 刚刚跑完骨干前向, 所以 `trunk.output()` 就是
+       那个 h (`actorP` 是视图, 它的 forwardTrunk 跑的就是 sharedTrunk_->trunk)。
+       于是价值**不需要**再跑一次骨干 —— 这是"每模拟前向 2 -> 1"在训练侧的同一件事。
+       顺序仍与分离口径一致: 先读价值数值 (backward 会清输出), 再做反向。
+       ================================================================
+    */
+    if (sharedTrunk_) {
+        const float vv = sharedTrunk_->valueFromTrunk();
+        const double vtS = (clampValue > 0.0f)
+                               ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
+                               : (double)valueTarget;
+        criticDiag.total++;
+        criticDiag.targetSum += (double)valueTarget;
+        criticDiag.targetAbsSum += std::fabs((double)valueTarget);
+        if (std::fabs((double)valueTarget) > criticDiag.targetAbsMax) {
+            criticDiag.targetAbsMax = std::fabs((double)valueTarget);
+        }
+        if (clampValue > 0.0f && std::fabs((double)valueTarget) > (double)clampValue) {
+            criticDiag.clamped++;
+        }
+        criticDiag.valueAbsSum += std::fabs((double)vv);
+        const double err = (double)vv - vtS;
+
+        /*
+           [2026-11 C5] 思考头的自监督目标 —— **与 C4 无关**, 所以这里也要接:
+           目标来自"搜索本身已经给出的两个量" (本轮目标的归一化熵 / |价值目标|),
+           不需要任何新标签。`thinkEnabled()` 为假时这一整段不执行。
+        */
+        std::vector<float> thinkTgt;
+        if (sharedTrunk_->thinkEnabled()) {
+            double H = 0.0;
+            for (std::size_t i = 0; i < n; i++) {
+                if (probs[i] > 0.0f) { H -= (double)probs[i] * std::log((double)probs[i]); }
+            }
+            const double hmax = std::log((double)((n > 1) ? n : 2));
+            thinkTgt.push_back((float)((hmax > 1e-9) ? std::min(1.0, H / hmax) : 0.0));
+            thinkTgt.push_back((float)std::min(1.0, std::fabs((double)vtS)));
+        }
+
+        sharedTrunk_->backwardDual(state, legalIdx, dlogit, (float)vtS,
+                                   thinkTgt.empty() ? nullptr : &thinkTgt);
+
+        batchLossSum += err * err;
+        batchActorLossSum += ce;
+        batchLossCount++;
+        return;
     }
 
     /* ---- 4) + 5) 头的权重/偏置梯度 (只落合法行) + 骨干反向 (与 BC 共用) ---- */
@@ -1349,6 +1847,17 @@ bool RL::PPO::save(const std::string &actorPara, const std::string &criticPara)
        `a.save(x) == 0 && b.save(y) == 0` 会在第一个失败时短路掉第二个,
        于是 actor 写失败时 critic 文件不会被刷新 (留下新旧不一致的一对)。
     */
+    /*
+       [2026-11 O17] 共享口径: `_actor` = [骨干 | 策略头], `_critic` = [价值头]。
+       仍然是**两个文件** (界面的元数据表与 test_gui_seq_wiring [8] 都钉住这一点),
+       但 `_critic` 里不再有骨干 —— 共享口径下它只有一份, 没有第二份可写。
+       两条分支都会**无条件**跑完自己的两次写 (同一条不短路纪律)。
+    */
+    if (sharedTrunk_) {
+        const int a = sharedTrunk_->saveActor(actorPara);
+        const int c = sharedTrunk_->saveValue(criticPara);
+        return (a == 0) && (c == 0);
+    }
     const int a = actorP.save(actorPara);
     const int c = critic.save(criticPara);
     return (a == 0) && (c == 0);
@@ -1357,6 +1866,23 @@ bool RL::PPO::save(const std::string &actorPara, const std::string &criticPara)
 bool RL::PPO::load(const std::string &actorPara, const std::string &criticPara)
 {
     /* 同上: 不短路, 两个都尝试 */
+    /*
+       [2026-11 O17] 共享口径分两次载入 (骨干+策略头 / 价值头)。`Net::load` 是
+       "整文件预校验通过才改网络"的, 所以失败的那一段本身没被改坏; 但两段之间仍可能
+       出现"骨干换了、价值头没换"的混合状态, 调用方必须当失败处理 (与下面同一口径)。
+    */
+    if (sharedTrunk_) {
+        const int a = sharedTrunk_->loadActor(actorPara);
+        const int c = sharedTrunk_->loadValue(criticPara);
+        if (a != 0 || c != 0) {
+            std::cerr << "[weights] PPO::load 失败 (共享 trunk): 骨干+策略头="
+                      << (a == 0 ? "ok" : "拒绝") << ", 价值头="
+                      << (c == 0 ? "ok" : "拒绝")
+                      << " —— 权重可能处于不一致的混合状态" << std::endl;
+            return false;
+        }
+        return true;
+    }
     const int a = actorP.load(actorPara);
     const int c = critic.load(criticPara);
     if (a != 0 || c != 0) {
@@ -1400,7 +1926,7 @@ std::vector<RL::iLayer*> tokenMoeLayersOf(const RL::Net &net)
 
 int RL::PPO::moeLayerCount() const
 {
-    return (int)(moeLayersOf(actorP).size() + moeLayersOf(critic).size());
+    return sharedTrunk_ ? (int)moeLayersOf(actorP).size() : (int)(moeLayersOf(actorP).size() + moeLayersOf(critic).size());
 }
 
 /*
@@ -1561,7 +2087,7 @@ void RL::PPO::moeUsage(std::vector<long long> &out) const
     out.assign((std::size_t)experts, 0);
 
     std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    std::vector<ISparseMoE*> criticLayers = moeLayersOf(critic);
+    std::vector<ISparseMoE*> criticLayers = sharedTrunk_ ? std::vector<ISparseMoE*>() : moeLayersOf(critic);
     layers.insert(layers.end(), criticLayers.begin(), criticLayers.end());
 
     std::vector<long long> one;
@@ -1586,7 +2112,7 @@ void RL::PPO::moeUsageSplit(std::vector<long long> &trainOut,
     inferOut.assign((std::size_t)experts, 0);
 
     std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    std::vector<ISparseMoE*> criticLayers = moeLayersOf(critic);
+    std::vector<ISparseMoE*> criticLayers = sharedTrunk_ ? std::vector<ISparseMoE*>() : moeLayersOf(critic);
     layers.insert(layers.end(), criticLayers.begin(), criticLayers.end());
 
     /* 与 moeUsage 同一口径: actor + critic 逐专家相加 (一个"容量/流量"读数) */
@@ -1615,7 +2141,7 @@ void RL::PPO::moeBiasSnapshot(std::vector<float> &out) const
 void RL::PPO::resetMoeUsage()
 {
     std::vector<ISparseMoE*> layers = moeLayersOf(actorP);
-    std::vector<ISparseMoE*> criticLayers = moeLayersOf(critic);
+    std::vector<ISparseMoE*> criticLayers = sharedTrunk_ ? std::vector<ISparseMoE*>() : moeLayersOf(critic);
     layers.insert(layers.end(), criticLayers.begin(), criticLayers.end());
     for (std::size_t i = 0; i < layers.size(); i++) {
         layers[i]->resetUsage();
@@ -1635,7 +2161,7 @@ void RL::PPO::setTokenMoeLossFreeBias(bool on, float rate)
     for (std::size_t i = 0; i < layers.size(); i++) {
         layers[i]->tokenMoeSetLossFreeBias(tokenMoeLossFreeBias, tokenMoeLossFreeBiasRate);
     }
-    std::vector<iLayer*> criticLayers = tokenMoeLayers(critic);
+    std::vector<iLayer*> criticLayers = sharedTrunk_ ? std::vector<iLayer*>() : tokenMoeLayers(critic);
     for (std::size_t i = 0; i < criticLayers.size(); i++) {
         criticLayers[i]->tokenMoeSetLossFreeBias(tokenMoeLossFreeBias,
                                                  tokenMoeLossFreeBiasRate);
@@ -1646,7 +2172,7 @@ void RL::PPO::tokenMoeUsage(std::vector<long long> &out) const
 {
     out.clear();
     std::vector<iLayer*> layers = tokenMoeLayersOf(actorP);
-    std::vector<iLayer*> criticLayers = tokenMoeLayersOf(critic);
+    std::vector<iLayer*> criticLayers = sharedTrunk_ ? std::vector<iLayer*>() : tokenMoeLayersOf(critic);
     layers.insert(layers.end(), criticLayers.begin(), criticLayers.end());
     for (std::size_t i = 0; i < layers.size(); i++) {
         std::vector<long long> u;

@@ -19,6 +19,8 @@
 #include "seq_transformer.hpp" /* [2026-10] 真正的序列 Transformer 专家 (SeqExperts 骨干) */
 #include "seq_adapter.hpp"     /* [2026-10 第五轮] Transformer -> MoE 的全局摘要适配层 */
 #include "conv_resnet.hpp"     /* [2026-10 第三轮] conv2d+ResNet 专家 (ConvExperts 骨干) */
+/* [2026-11 O17] actor/critic **共享 trunk** 的载体 (新类, 见那个文件头的完整说明) */
+#include "shared_trunk.hpp"
 
 namespace RL {
 
@@ -27,6 +29,9 @@ namespace RL {
  * 不包含它** (那一份很重: transformer/expert/net 全在里面, 而这里只需要一个指针)。
  */
 class MoERouteProbe;
+/* [2026-11 O17] 稀疏 MoE 的接口 —— 与上面同一个理由只做前置声明: 本头文件只把
+   它当**指针**用 (actor/critic 侧的层清单), 真正的定义在 rl/sparse_moe.hpp。 */
+class ISparseMoE;
 
 /*
  * ============================================================
@@ -443,13 +448,54 @@ public:
            骨架/参数/读写/优化器全部复用既有实现, 所以它**没有**新的数值路径。
            ⚠ 与其它序列骨干**权重互不通用** (参数量/层类型指纹不同, `Net::load` 会拒)。
         */
-        SeqPlain
+        SeqPlain,
+        /*
+           ================================================================
+           [2026-11 O17 用户口径] **actor/critic 共享 trunk 的 token-MoE**
+           ================================================================
+           用户: "使用新的 c++ 类实现 PPO actor/critic 共享 trunk, 然后接入完整的思维链"。
+
+           这一支的**骨干与 `SeqTokenMoe` 逐层相同** (同一个 `PPOSeqExpert`,
+           同样的 E/K/lastOnly 旋钮, 同样的 loss-free 偏置均衡), 唯一的差别是
+           **头怎么接**:
+              分离 (所有既有骨干): [骨干] -> Tanh -> 策略头   +   [骨干] -> Tanh -> 价值头
+              共享 (本枚举)      : [骨干] -> Tanh -> {策略头, 价值头}
+           于是"共享 vs 分离"是**单变量对照** —— 这也正是它必须落在 token-MoE 上的理由
+           (那一支同时开着完整思维链档位, 见 `ChessBoard::applyCotProfile`)。
+
+           为什么不是"再给 PPO 加一个 bool 成员": 共享不是"多建一根指针", 它改变了
+           **前向/反向/优化器/存盘**四件事的口径 (骨干一次前向喂两个头; 两份损失在骨干上
+           相加后只反向一次; 骨干只被优化器更新一次; `_critic` 文件里不再有骨干)。
+           这四件事被收进新类 `RL::SharedTrunkNet` (rl/shared_trunk.hpp), 本枚举只是
+           "按它建网"的开关。
+
+           ⚠ 权重与所有既有骨干**互不通用** (参数量少一份骨干 ⇒ `Net::load` 会拒);
+             权重前缀也另起 (`weights/ppomcts_tokmoe_shared_agent.dat_*`)。
+           ⚠ 判据 (计划 §5 O17): 参数量 ≈ 分离口径的 1/2、**每模拟骨干前向 2 -> 1**
+             (由 `SharedTrunkNet::trunkForwards` 与 agent 的计数器读出来)。
+           ================================================================
+        */
+        SeqTokenMoeShared
     };
     static const char *backboneName(Backbone b);
     /* 骨干名 (供工具/测试做参数与文件名用; 与界面显示名分开) */
     static const char *backboneKey(Backbone b);
     /* 解析 `tb` / `mlp` / `layer` (大小写不敏感); 失败返回 false 且不改 out */
     static bool parseBackbone(const char *s, Backbone &out);
+
+    /*
+       ================================================================
+        [2026-11 O17] 头的接法 (计划 §5 判据 ①: 默认 Separate)
+       ================================================================
+        `Heads::Shared` 目前只有 `Backbone::SeqTokenMoeShared` 一个载体 —— 因为"共享
+        哪一段"必须先有一段可共享的 trunk (token-MoE 的 seq trunk 是最自然的那个)。
+        把它做成独立枚举而不是 bool 参数, 是为了让"接法"与"骨干"在读数里分开:
+        自检面板/测试可以分别报"骨干是什么"与"头怎么接"。
+       ================================================================
+    */
+    enum class Heads { Separate = 0, Shared };
+    static Heads headsOf(Backbone b);
+    static const char *headsName(Heads h);
     /* ConvDense 的默认深度 (残差块数): 比 ConvExperts 的 4 深, 见上面那段口径 */
     static constexpr int PPO_CONV_DENSE_BLOCKS = 6;
 
@@ -506,7 +552,25 @@ public:
                  int tokenMoeE = 4,
                  int tokenMoeK = 1,
                  bool tokenMoeLastOnly = true,
-                 float tokenMoeAuxCoef = 0.0f);
+                 float tokenMoeAuxCoef = 0.0f,
+                 /*
+                    ================================================================
+                    [2026-11 C4/C5] **只对共享 trunk 口径生效**的两个头 (默认都关)
+                    ================================================================
+                    用户口径 (计划 §4 C4/C5, 前置是 O17 的共享 trunk):
+                      C4 分层动作分解 π(from)·π(to|from) —— 需要一个独立的 from 头,
+                         它必须与策略/价值头**吃同一个 h** (共享口径才有);
+                      C5 中间"思考"头驱动搜索控制 —— 同一次前向里的小头, 输出只当
+                         **控制信号** (候选带宽 / 复核门槛), 不进主损失的目标。
+
+                    两个参数都**不改变任何既有骨干的行为** (Separate 口径下根本读不到
+                    它们; 共享口径下默认 false ⇒ 与只做 O17 时的网逐位相同)。
+                    ⚠ `hierPolicy` 会改变**参数与权重格式** (多一个 from 头) ⇒ 打开之后
+                      存量权重载不进这一支 (参数量守卫会拒), 必须重训。
+                    ================================================================
+                 */
+                 bool hierPolicy = false,
+                 bool thinkingHead = false);
     virtual ~PPO(){}
 
     /* Forward - returns policy (Softmax) probabilities */
@@ -535,6 +599,52 @@ public:
 
     /* Forward - returns scalar value V(s) */
     float value(const Tensor &state);
+
+    /*
+       ================================================================
+        [2026-11 O17] 共享 trunk 的入口 (只有 `headsOf(backbone) == Shared` 时非空)
+       ================================================================
+        为什么把这几个函数放在**公开**接口里而不是让调用方直接摸 `sharedTrunk_`:
+        搜索侧 (PPOMCTSAgent) 需要的是"一次骨干前向同时给出策略与价值", 那是一个
+        **语义** (而不是一张网)。所以这里给的是三个动作:
+          * `evalLeafShared`   : 前向一次 -> 合法集上的策略概率 + 价值 (原子操作);
+          * `sharedParamCount`: 参数量 (共享口径 = 1 份骨干 + 2 个头);
+          * `sharedCounters`  : 前向/反向次数 (判据 ② 的读数来源)。
+        分离口径下 `hasSharedTrunk()` 恒假 ⇒ 调用方走原来的两条调用, 一个字节都不变。
+       ================================================================ */
+    bool hasSharedTrunk() const { return sharedTrunk_ != nullptr; }
+    SharedTrunkNet *sharedTrunk() { return sharedTrunk_.get(); }
+    const SharedTrunkNet *sharedTrunk() const { return sharedTrunk_.get(); }
+    /*
+       ================================================================
+        [2026-11 C4/C5] 两个开关的**只读**状态 + 思考头的控制信号
+       ================================================================
+        `hierPolicy` 是**构造期**量 (多一个 from 头 = 网的结构变了), 所以这里只暴露
+        只读查询; `thinkingHead` 也是构造期量 (多一个头)。
+        思考头的**输出**是运行期量: 一次前向就能拿到两个 (0,1) 的控制信号,
+        由 agent 拿去调搜索参数 (候选带宽 / 复核门槛)。不训练它去逼近任何"正确答案",
+        而是自监督对齐"本轮目标的归一化熵"与"|价值目标|" —— 见 shared_trunk.hpp 的说明。
+       ================================================================ */
+    bool hierPolicyEnabled() const { return hierPolicy_; }
+    bool thinkingHeadEnabled() const { return thinkingHead_; }
+    /* 用**当前 h** 取思考信号 (需要先跑过骨干); 空/失败返回 false */
+    bool thinkSignals(std::vector<float> &out);
+    /* 最近一次 evalLeafShared 顺手取到的思考信号 (供 agent 直接读) */
+    const std::vector<float> &lastThinkSignals() const { return thinkSignals_; }
+    /* [C4] 分层归一的读数: 最近一次稀疏前向的"from 边缘"与"to 条件"是否真的分开算了 */
+    long long hierForwards() const { return hierForwards_; }
+    long long thinkForwards() const { return thinkForwards_; }
+    /*
+       叶子估值 + 合法集策略: **一次骨干前向**。
+       返回 false = 不是共享口径, 或走不了稀疏策略路径 —— 调用方必须回退到
+       `actionMasked` + `value` 那两条调用 (**不能**把 probs 当 0 用)。
+    */
+    bool evalLeafShared(const Tensor &state,
+                        const std::vector<int> &legalIdx,
+                        std::vector<float> &probs,
+                        float &valueOut);
+    /* 参数量: 共享口径只算一份骨干 (分离口径 = actorP + critic) */
+    long long paramCount() const;
 
     /* Train on one state: cross-entropy(policy, target) + MSE(value, outcome)
      *   state       : STATE_DIM board encoding
@@ -830,6 +940,20 @@ public:
     void sparsePolicyBackward(const Tensor &state,
                               const std::vector<int> &legalIdx,
                               const std::vector<float> &dlogit);
+    /*
+       [2026-11 O17] dL/dlogit 的**唯一**算法 (ratio 裁剪 + 熵项 + 纯 CE 三种口径)。
+
+       抽成独立函数是因为"共享 trunk"这一支也需要同一份 dlogit: 它与分离口径的差别
+       只有"梯度往哪里走" (共享: 与价值头的 dL/dh 相加后一次进骨干; 分离: 直接
+       backwardFrom), **算法一个字都不能变**。写成两份必然漂移 —— 与本文件上面那对
+       内核函数同一条理由。
+       `degenerate` = 合法集上的指数和不是有限正数 ⇒ 调用方必须让 dlogit 恒为 0。
+    */
+    void policyDlogit(const std::vector<float> &probs,
+                      const std::vector<float> &tgt,
+                      const std::vector<float> &oldProb,
+                      bool degenerate,
+                      std::vector<float> &dlogit);
     /* 把累积的梯度一次性应用 (注入 MoE 辅助损失 -> RMSProp), 然后清零 */
     void applyGradients(float lr);
 
@@ -1167,6 +1291,43 @@ public:
 
     Net actorP;      /* Policy network:  state -> actionDim Softmax */
     Net critic;      /* Value network:   state -> 1-dim scalar    */
+
+    /*
+       ================================================================
+        [2026-11 O17] 共享 trunk 的载体 (**只有** SeqTokenMoeShared 骨干非空)
+       ================================================================
+        `actorP` / `critic` 在共享口径下仍然存在, 但它们是**视图**: 与 `sharedTrunk_`
+        共用同一批层对象 (`shareLayersFrom` 的用途), 于是
+          * `action()` / `actionMasked()` / `value()` / BC 的 `actorP.backward()`
+            这些"只碰一张网"的路径**一行都不用改**;
+          * 而"两份损失都要碰骨干"的那四条路径 (accumulateGrad /
+            accumulateGradSparse / applyGradients / save+load) **必须**走
+            `sharedTrunk_`, 否则骨干会被反向/更新两次 (那等于学习率乘 2)。
+        哪些函数走了视图、哪些走了 `sharedTrunk_`, 每条都在函数体里写明了理由 ——
+        这是本项唯一需要小心的地方。
+       ================================================================
+    */
+    std::unique_ptr<SharedTrunkNet> sharedTrunk_;
+    /*
+       ---- actor 侧 / critic 侧的 MoE 层清单 (共享口径下去重) ----
+       所有"遍历 actor 与 critic 的 MoE 层"的诊断都从这里取。共享口径下两张视图
+       **共用同一批骨干层**, 直接相加会把每一层算两遍 —— 对只读读数只是数字翻倍,
+       但对 `addAuxGradient` / `finalizeMoeBatch` 是**真的把梯度注入两次**。
+       分离口径下它返回的东西与 `sparseMoeLayers(critic)` 逐项相同 (顺序也相同),
+       所以既有读数与行为一个字节都不变。
+    */
+    std::vector<ISparseMoE *> actorSideMoes();
+    std::vector<ISparseMoE *> criticSideMoes();
+    std::vector<iLayer *>     actorSideTokenMoes();
+    std::vector<iLayer *>     criticSideTokenMoes();
+
+    /* [2026-11 C4/C5] 构造期开关 (只有共享口径会真的建出那两个头) + 读数计数 */
+    bool hierPolicy_ = false;
+    bool thinkingHead_ = false;
+    long long hierForwards_ = 0;
+    long long thinkForwards_ = 0;
+    /* 最近一次 evalLeafShared 顺手取到的思考信号 (两个 (0,1) 的控制量) */
+    std::vector<float> thinkSignals_;
 };
 
 } // namespace RL

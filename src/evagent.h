@@ -3,7 +3,7 @@
 
 #include <string>
 #include <vector>
-#include <unordered_map>
+#include <array>
 #include <chrono>
 #include "chess.h"
 #include "aiagent.h"
@@ -67,6 +67,34 @@ public:
         unsigned char flag;       /* 0 = 空, 1 = EXACT, 2 = LOWER, 3 = UPPER */
         signed char fromCell;     /* 起点格 = x*9+y */
         signed char toCell;       /* 终点格 = x*9+y */
+        /*
+           [2026-11 O15] 这一条目是在**哪一代评估口径**下搜出来的。
+
+           原来"blend 一变就整表 clearTT()": 那条规则保证条目不会跨口径被误用, 代价是
+           每爬一次 blend 就要写 524288 个条目 (≈16.8 MB), 而跨手复用 (本类明确记为
+           收益: "对手的应手正是我们上一手搜过的子树") 当场全部作废 ——
+           两条规则互相抵消, 谁也没得到好处。
+           现在: `gen != m_ttGen` 的条目等同于空 (不参与探测, 可被直接覆盖),
+           于是口径变了只是"旧条目过期", 不需要写整张表。
+           放在结构体末尾正好落进原来的 padding (8+8+4+4+2+1+1+1=29 → 30, 仍 32 字节),
+           `sizeof(TTEntry)` 不变。
+        */
+        unsigned char gen = 0;
+
+        /*
+           [2026-11 O15] **显式的"空条目"构造**。
+
+           为什么必须写: 构造函数里 `m_tt.assign(TT_BUCKETS*2, TTEntry())` 走的是
+           **值初始化**; 而本结构体一旦有默认成员初始化器 (`gen = 0`), 值初始化就变成
+           "调用隐式默认构造 + 不碰其他成员" ⇒ `depth` / `key` / `flag` 是**未初始化**
+           的栈/堆残值。原来的代码没有踩到这一点是靠运气: 空条目的 marker 正是
+           `depth == -1`, 而 0 或垃圾值可能被读成"有效条目"。
+           现在把 marker 显式写在构造里 ⇒ "新表 = 全部空条目" 有保证。
+           (`gen = 0` 是第二道保险: 0 永远不等于 `m_ttGen`(从 1 开始), 所以即便
+           有人复制了一份脏内存, 也进不了探测。)
+        */
+        TTEntry() : key(0), score(0.0), id(0), nextId(Stone::ID_NONE),
+                    depth(-1), flag(0), fromCell(0), toCell(0), gen(0) {}
     };
     /*
      * 平表 + 2 路桶 (2026-10 第二轮优化)。
@@ -312,7 +340,21 @@ private:
     /* 搜索状态 */
     std::vector<TTEntry> m_tt;            /* 平表: TT_BUCKETS 个桶 x 2 项 */
     std::vector<Step> m_killers;          /* ply*2 + 0/1 */
-    std::unordered_map<int, int> m_history; /* id*90+cell -> 分值 */
+    /*
+       [2026-11 O16] 历史启发 —— 从 `std::unordered_map<int,int>` 换成**定长数组**。
+
+       键是 `s.id * CELLS + s.nextPos.x*9 + s.nextPos.y` (`historyIndex`), 而
+       `s.id` 只有 0..33 (32 个棋子 + 占位), 格子 0..89 ⇒ 值域是 [0, 33*90+89] = [0, 3059]。
+       用 unordered_map 的代价全在热路径上: `scoreMoves` 对**每个候选走法**查一次
+       (一个节点 ~40 次哈希查找 + 可能的 cache miss), depth 5 的 11 万节点就是百万级;
+       而且值涨过 100000 之后要把**整张表**遍历一遍减半 (满载时又是一次 O(n) 抖动)。
+       数组版: 一次下标访问, 减半是一次 4096 元素的循环 (每 search 最多几次)。
+       `HISTORY_SLOTS` 取 4096 而不是 3060 是为了留余量: 万一将来 `Step.id` 的取值范围
+       变了, 越界会是"静默写坏别人"(数组不做越界检查), 所以这里宁可大一点, 并用
+       `historyIndex` 里的钳位保证不会越界。
+    */
+    static constexpr int HISTORY_SLOTS = 4096;
+    std::array<int, HISTORY_SLOTS> m_history{};
     std::vector<Step> m_path;             /* 当前搜索路径 (目前未使用) */
     std::chrono::steady_clock::time_point m_deadline;
     bool m_aborted;
@@ -329,6 +371,20 @@ private:
     /* 平表置换表的记账: 非空条目数 (自检读数) 与"建表时的 blend" (变了就作废) */
     long long m_ttCount = 0;
     float m_ttBlend = 0.0f;
+    /*
+       [2026-11 O15] 置换表的**评估口径代数**。
+
+       语义: 条目里的 `gen` 只在等于 `m_ttGen` 时才算数。口径变了 (blend 爬动) 就把
+       `m_ttGen` 加一 —— 这是一次**整数自增**, 而不是 16.8 MB 的清表。
+       为什么这比清表好 (两条都是本类自己的读数/注释推出来的):
+         * 跨手复用是明确收益 ("对手的应手正是我们上一手搜过的子树"), 而清表把它
+           抹掉了; 过期机制保留"同口径"的条目, 只淘汰不同口径的;
+         * 清表是内存带宽动作 (524288 条 × 3 字段), 每次在线更新之后都付一次;
+           自增是 O(1)。
+       回卷处理: `unsigned char` 用尽 (255 代) 就真清一次表并回到 1 —— 那次清表是
+       "必须的", 因为代数空间用完了; 0 保留给"空条目"。
+    */
+    unsigned char m_ttGen = 1;
     long long m_aspirationResearches = 0;
     /* 网络隐藏层宽度 (在线更新时要按同样的结构造一份备份用于回滚) */
     int m_hiddenDim;
@@ -359,9 +415,24 @@ private:
     /* 叶子评估的网络值走快路径 (见 useSparseEval / refreshEvalFastPath) */
     double evalNetSparse(int color);
     void clearTT();
+    /* [2026-11 O15] 评估口径换代: O(1), 取代"改 blend 就整表 clearTT()" */
+    void bumpTtGen();
     void scoreMoves(std::vector<Step*> &steps, int ply, const Step *ttMove);
     void recordKiller(int ply, const Step &s);
-    int historyIndex(const Step &s) const { return s.id * CELLS + (s.nextPos.x * 9 + s.nextPos.y); }
+    /*
+       [2026-11 O16] 历史表下标 —— **必须钳到 [0, HISTORY_SLOTS)**。
+       值域本来是 [0, 3060] (s.id ≤ 33, 格子 ≤ 89), 但 `Step` 是公共类型, 谁也不能
+       保证以后没有人塞一个更大的 id 进来; 而 `std::array::operator[]` 不做边界检查
+       ⇒ 一次越界写就是"静默写坏相邻成员" (最坏是写坏 m_killers 的头部)。
+       钳位只在**理论值域之外**才生效, 所以正常路径的行为一个字节都不变。
+    */
+    int historyIndex(const Step &s) const
+    {
+        const int idx = s.id * CELLS + (s.nextPos.x * 9 + s.nextPos.y);
+        if (idx < 0) { return 0; }
+        if (idx >= HISTORY_SLOTS) { return HISTORY_SLOTS - 1; }
+        return idx;
+    }
     bool timeUp();
     void clearSearchState();
 };

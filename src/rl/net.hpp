@@ -78,8 +78,57 @@ public:
         :alpha_(1),beta_(1),layers({layer...}){}
     explicit Net(const Layers &layers_)
         :alpha_(1),beta_(1),layers(layers_){}
-    Net(const Net &r)
-        :alpha_(1),beta_(1),layers(r.layers){}
+    /*
+       ================================================================
+        [2026-11 O9b] 拷贝构造 / 拷贝赋值 **delete**
+       ================================================================
+       原来是 `Net(const Net &r) : layers(r.layers) {}` —— `layers` 是
+       `std::vector<std::shared_ptr<iLayer>>`, 所以那是**浅拷贝**: 拷贝出来的
+       "另一张网"与本体共用同一组层对象 ⇒
+         * `b.forward()` 写的是同一批 `layers[i]->o` (再次前向后互相覆盖);
+         * `b.backward()` 累加进同一批 `g` (两份梯度叠在一起);
+         * "备份 → 训练 → 回滚"里的备份跟着本体一起变 ⇒ 回滚是**空操作**。
+       这个坑在本工程里**已经踩过两次**, 两处注释都写着同一句话:
+         * `src/evagent.cpp` 的回滚路径 ("`RL::Net backup = valueNet;` 与本体共用
+           同一组层, 回滚会变成空操作" ⇒ 现在改成"按同样结构新建 + copyTo");
+         * `src/dqnabagent.h` 的备份路径 ("`RL::Net bak = m_trunk;` 只是给同一个主干
+           起了个别名")。
+       两处存活下来的代码都已经绕开了它, 于是这个构造器唯一的作用就是"让错误写法编得
+       过去" ⇒ 直接 delete。要复制一张网请用 `copyTo()` / `softUpdateTo()`
+       (那两处对形状的检查是 O9a 的事)。
+       注: `Net x = makeNet();` 这类**右值是 prvalue** 的写法仍然合法 ——
+       C++17 的保证省略在初始化时根本不构造临时对象, 所以用不到拷贝构造
+       (`test/test_weights_main.cpp` 里那些 `Net net = makeNet();` 属于这一类)。
+       ================================================================
+    */
+    Net(const Net &) = delete;
+    Net &operator=(const Net &) = delete;
+    /*
+       [2026-11 O9b-2] 移动语义**必须保留**, 而且必须显式 `= default`。
+
+       为什么: 全工程有十几处 `targetNet = Net(Layer<...>::_(...), ...)` 这种
+       "把一个**临时网**赋给成员" 的写法 (dqn.cpp / ddpg.cpp / drpg.cpp / convdqn.cpp /
+       convpg.cpp / qlstm.cpp / ppo.cpp 的 target 网都是这么建的)。一旦把拷贝赋值
+       delete 掉、又不声明移动赋值, 这些赋值会回退到(已删除的)拷贝赋值 ⇒ 直接编译失败。
+       而**移动**是安全的: `layers` 是 vector<shared_ptr<iLayer>>, 移动是"把那个向量
+       搬走", 临时对象随即析构, 不存在"两张网共用同一批层"的问题 —— 那个问题只发生在
+       **左值拷贝**上 (正是上面被 delete 的那两个)。
+       语义与改动前一致: 原来这些语句走的是(浅)拷贝赋值, 效果同样是把临时对象的层向量
+       交给成员; 移动版只是省掉了 shared_ptr 的引用计数加减。
+    */
+    Net(Net &&) = default;
+    Net &operator=(Net &&) = default;
+    /*
+       [2026-11 O9b-3] **显式别名**: 让本网与 `r` 共用同一批层对象。
+
+       这是原来那个浅拷贝构造/赋值的**唯一合法用途**, 现在只剩一个调用点:
+       `test/test_evab_main.cpp` 的 `acceptNet` 对局闸门 —— 它要让"被训练的网络"与
+       "当前采用的配置"在**同一份权重**上对局, 只有 blend 不同。那里明确写着
+       "Net 的拷贝是浅拷贝, 正好符合这里的用途"。
+       名字里带 `share` 是刻意的: 调用点必须一眼看出"改一个, 另一个也变"。
+       除了这个用途, 想复制一张网请用 `copyTo()`。
+    */
+    void shareLayersFrom(const Net &r) { layers = r.layers; }
 
     inline Tensor& output() {return layers.back()->o;}
 
@@ -413,7 +462,31 @@ public:
     static constexpr const char *kWeightMagic = "CHWGT2";
     static constexpr const char *kWeightTmpSuffix = ".tmp";
 
-    /* 每层类型序列的指纹 (不需要密码学强度, 只要"结构不同就一定不同"的常见情形) */
+    /*
+       ================================================================
+        结构指纹 —— [2026-11 O9a] 保留 v1，**另加**一个带形状的 v2
+       ================================================================
+       原来只哈希"层类型序列"(`for i: h ^= type`), 维度靠下游的
+       "文件元素总数 == paramCount()" 兜底。那个兜底挡不住一整类真实错配:
+       把两个隐层从 (64, 128) 换成 (128, 64), 且第一层输入 == 最后一层输出时 ——
+         * 层类型序列不变   ⇒ v1 指纹不变;
+         * 元素总数不变     ⇒ paramCount 兜底也过 (实测 13016 == 13016,
+            见 test_weights 的 [O9a] 两条断言);
+         ⇒ 载入被放行, 然后 `iFcLayer::read` 里的 `w = Tensor::fromString(ws)`
+            把张量整块换成文件里的形状。轻则下一次前向 `contractFailMm` abort,
+            重则形状碰巧能乘、输出全是垃圾 —— 而"交叉载入会被结构指纹当场拒绝"
+            是本工程的明确承诺 (README / test_match [2.14])。
+
+       ⚠ **为什么不直接把 v1 换掉**: 那样等于让 `weights/` 下**所有已有文件**在
+       一次改动后集体失效 —— 本工程吃过这个亏 (C14: 权重集体失效之后所有"续训"
+       都静默从随机权重开始)。所以改成"两个指纹并存":
+         * v1 (`structureFingerprint`)   —— 旧公式, 仍然写在文件头里, 旧文件照旧可读;
+         * v2 (`structureFingerprintV2`) —— 带每层 `paramCount()` 与权重形状,
+                                            新文件才写; 读到时**必须**匹配。
+       于是: 老文件的行为与改动前**一字不差**; 新文件获得形状级保护;
+       而"用新文件去喂另一张同类型不同形状的网"会当场被拒 (v2 对不上)。
+       ================================================================
+    */
     std::uint64_t structureFingerprint() const
     {
         std::uint64_t h = 1469598103934665603ULL;   /* FNV-1a offset basis */
@@ -426,6 +499,33 @@ public:
     }
 
     /*
+       v2 指纹: v1 的全部内容 **加上** 每层的参数量与(若有)二维权重形状。
+       混入顺序固定 (层序 → 类型 → 参数量 → 形状), 所以同一结构任何时候都得到同一个数。
+       两者都只读, 不碰数值。
+    */
+    std::uint64_t structureFingerprintV2() const
+    {
+        std::uint64_t h = 1469598103934665603ULL;   /* 同一套 FNV-1a 参数 */
+        const std::uint64_t prime = 1099511628211ULL;
+        auto mix = [&h, prime](std::uint64_t v) {
+            h ^= v;
+            h *= prime;
+        };
+        for (std::size_t i = 0; i < layers.size(); i++) {
+            mix((std::uint64_t)(int)layers[i]->type);
+            mix((std::uint64_t)layers[i]->paramCount());
+            int rows = 0, cols = 0;
+            if (layers[i]->paramShape(rows, cols)) {
+                mix((std::uint64_t)(std::uint32_t)rows);
+                mix((std::uint64_t)(std::uint32_t)cols);
+            } else {
+                mix(0ULL);          /* 与"有形状"区分开, 免得 (0,0) 与"无形状"同码 */
+            }
+        }
+        return h;
+    }
+
+    /*
        ---- payload 的写出: 磁盘与内存**共用这一份** (2026-10) ----
        两份实现迟早漂移, 而漂移的表现是"内存版与磁盘版写出的字节不同" —— 那是那种
        查起来最贵的 bug (同一个网络, 两条路读回来的东西不一样)。所以格式只写在这里,
@@ -433,8 +533,15 @@ public:
     */
     void writePayload(std::ostream &os) const
     {
+        /*
+           [2026-11 O9a] 头里现在有**两个**指纹:
+             CHWGT2 <层数> <v1 类型序列指纹> <v2 形状指纹>
+           旧文件只有前三个字段 (没有 v2) —— 读侧按"可选第 4 个字段"处理, 所以
+           旧权重照旧能读, 行为与改动前一字不差 (见 structureFingerprintV2 的说明)。
+        */
         os << kWeightMagic << " " << layers.size() << " "
-           << structureFingerprint() << "\n";
+           << structureFingerprint() << " "
+           << structureFingerprintV2() << "\n";
         for (std::size_t i = 0; i < layers.size(); i++) {
             layers[i]->write(os);
         }
@@ -558,6 +665,27 @@ public:
                           << fp << ", 当前网络 " << structureFingerprint()
                           << ") —— 这个权重文件不是给这个网络的" << std::endl;
                 return -1;
+            }
+            /*
+               [2026-11 O9a] **可选的第 4 个字段 = 带形状的 v2 指纹**。
+               有就一定要对上 (那是新文件, 形状级保护已生效); 没有就是改动前的旧文件,
+               行为与原来一字不差 —— 于是这次改动**不会**让 `weights/` 下的存量文件
+               集体失效 (本工程在 C14 吃过一次那个亏)。
+               两个指纹分开报错是刻意的: "v1 过、v2 不过" 的唯一解释是
+               **层类型序列相同而形状不同** —— 那正是这条新字段要抓的那一类,
+               也是原来看不见的那一类。
+            */
+            std::uint64_t fp2 = 0;
+            if (hs >> fp2) {
+                if (fp2 != structureFingerprintV2()) {
+                    std::cerr << "[weights] " << fileName
+                              << ": 形状指纹不匹配 (文件 " << fp2
+                              << ", 当前网络 " << structureFingerprintV2()
+                              << ") —— 层类型序列相同但**参数形状不同** "
+                                 "(例如两个隐层的宽度互换), 拒绝载入"
+                              << std::endl;
+                    return -1;
+                }
             }
             payloadStart = (firstEol == std::string::npos) ? buffer.size() : firstEol + 1;
         }

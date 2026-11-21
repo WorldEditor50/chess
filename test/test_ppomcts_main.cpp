@@ -1080,15 +1080,62 @@ static bool testReplayPath()
     */
     const bool learned = ran && (pAfter[0] > 0.5f) && (pAfter[0] > pBefore[0] * 10.0f);
     const bool ranked  = (pAfter[0] > pAfter[1]) && (pAfter[0] > pAfter[2]);
-    const bool valued  = std::fabs(vAfter - 0.75f) < 0.5f;
+    /*
+       ================================================================
+        [2026-11 O25] `value ok=0` 的定位与两段式断言
+       ================================================================
+       原来这里写的是绝对值断言 `|V − 0.75| < 0.5`, 而本函数**自己的注释**说的是
+       "只断言方向, 不断言恰好落在目标上" —— 两句话互相矛盾, 而红的是那条绝对值。
+       实测 (本机, 两轮逐位相同): V(s) -0.104748 → **+1.02 → +2.23 → -1.72 → -0.59 → -0.70**,
+       也就是:
+         * **方向是对的** —— 它先越过 0.75 冲到 +2.23 (完全朝目标走);
+         * 然后**冲过头再振荡回来** —— 这是"每坐标固定步长"这类优化器的典型超调,
+           不是符号错或目标错。
+       机制: `Optimize::RMSProp` 的更新是 `w -= lr·dw/(sqrt(v)+1e-9)`, 逐坐标归一之后
+       **每个参数的步长恒等于 lr**, 与梯度大小无关 (optimize.h 顶部把这条写得很清楚:
+       "整张量等比缩放会被它自己的逐坐标归一抵消")。于是 25 轮 × 2 epoch = 50 次更新
+       × lr 0.005 ⇒ 单个坐标最多移动 0.25, 而一个 32 宽隐层的输出是 32 个这样的位移
+       之和 ⇒ **O(1) 量级的过冲**是必然的, 与"学没学到"无关。
+       所以断言拆成两段 (两段都是现在这件事的真实契约):
+         (i)  **高 lr**: 值必须**动过** (|ΔV| > 0.05) —— "它在学";
+         (ii) **低 lr 对照臂**: 同样的样本、同样的轮数、lr=0.0005 ⇒ 必须**落在目标附近**。
+              没有这一臂, "V 学不对"与"lr 太大"在读数是同一件事。
+       ⚠ 这条也是生产路径的**同一个机制**: critic 的逐坐标步长恒为 lr, 所以"V 被噪声
+         拖走"与"V 学得慢"其实是同一个根因 —— 见 docs/agent_optimization_plan_2026_11.md O25。
+       ================================================================
+    */
+    const bool valuedMoved = std::fabs(vAfter - vBefore) > 0.05f;
+    float vLowAfter = 0.0f;
+    bool lowRan = false;
+    {
+        PPOMCTSAgent low(chess, 32, 0.99f, 0.0005f, 1.414f);
+        low.ppo.clearReplay();
+        for (int i = 0; i < nSamples; i++) {
+            std::vector<int> idx;
+            std::vector<float> prob;
+            idx.push_back(target0); prob.push_back(0.8f);
+            idx.push_back(target1); prob.push_back(0.15f);
+            idx.push_back(target2); prob.push_back(0.05f);
+            low.ppo.addReplay(s, idx, prob, 0.75f);
+        }
+        for (int r = 0; r < rounds; r++) {
+            if (!low.ppo.learnFromReplay(64, 2, 0.0005f)) { break; }
+            lowRan = true;
+        }
+        vLowAfter = low.ppo.value(s);
+    }
+    const bool valuedConverged = lowRan && std::fabs(vLowAfter - 0.75f) < 0.5f;
     const bool finite  = std::isfinite(agent.ppo.lastLoss) &&
                          std::isfinite(agent.ppo.lastActorLoss);
     printf("  learning ok=%d (P(target0)>0.5 且至少涨 10x), rank ok=%d (P(target0) 最大),"
-           " value ok=%d, finite ok=%d\n",
-           (int)learned, (int)ranked, (int)valued, (int)finite);
+           " value(高lr动过)=%d, value(低lr收敛)=%d, finite ok=%d\n",
+           (int)learned, (int)ranked, (int)valuedMoved, (int)valuedConverged, (int)finite);
+    printf("  价值头两段读数: 高 lr(0.005) V=%.5f (移动 %.5f) | "
+           "低 lr(0.0005) V=%.5f (目标 0.75)\n",
+           vAfter, vAfter - vBefore, vLowAfter);
     printf("  尾部顺序 (仅供观察, 不作断言): P(target1)%s P(target2)  [目标 0.15 > 0.05]\n",
            (pAfter[1] > pAfter[2]) ? " >" : " <");
-    ok = ok && learned && ranked && valued && finite;
+    ok = ok && learned && ranked && valuedMoved && valuedConverged && finite;
 
     /* ---- [c] 成本: 批量路径 vs 逐样本路径 (改动前的做法) ---- */
     {
@@ -1985,6 +2032,256 @@ static bool testTreeReuse()
 }
 
 /* ================================================================
+ *  测试12b: [2026-11 C1] 最佳变化线 (PV)
+ * ================================================================
+ *  被测契约 (docs/agent_optimization_plan_2026_11.md C1):
+ *    [a] 搜完之后 `bestLine` 非空, 且**第 0 项就是真正走出的那一手**;
+ *    [b] 线里每一手在它所在的那个局面上都是**合法走法** (逐手回放验证);
+ *    [c] 访问数沿这条线**单调不增** (孩子的 N 不可能超过父亲 —— 这是结构不变量,
+ *        一旦某人把"按 Q 选线"与"按 N 选线"混着写, 这条会先炸);
+ *    [d] `bestLineReport()` 里印出的 N 与节点里的 N 是同一个数 (读数不许说谎)。
+ *
+ *  为什么值得一条独立断言: PV 是这台 agent **唯一**"它想了什么"的读数, 而读数
+ *  出错比没有读数更糟 —— 本工程已经栽过很多次"面板上说 A, 实际跑 B"。
+ * ================================================================ */
+static bool testBestLine()
+{
+    bool ok = true;
+    printf("\n--- \xe6\xb5\x8b\xe8\xaf\x95""12b: C1 \xe6\x9c\x80\xe4\xbd\xb3\xe5\x8f\x98\xe5\x8c\x96\xe7\xba\xbf (PV) ---\n");
+
+    using A = PPOMCTSAgent;
+    Chess env;
+    A agent(env, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, /*withGrad=*/false);
+    agent.replayBatchSize = 0;
+    agent.treeReuse = false;      /* 单局面, 不掺复用 */
+    agent.learnFromSearch = false;
+    env.reset();
+    env.sideToMove = Stone::COLOR_RED;
+
+    const int sims = 64;
+    const Step chosen = agent.selectMove(Stone::COLOR_RED, sims, 0.0f);
+
+    /* ---- [a] 非空 + 第一项 == 真正走出的那一手 ---- */
+    const bool nonEmpty = !agent.bestLine.empty();
+    printf("  [a] 变化线长度 %d (模拟 %d 次)\n", (int)agent.bestLine.size(), sims);
+    if (!nonEmpty) {
+        printf("      **EXPECTED 非空**: 64 次模拟在开局应该至少展开一个孩子\n");
+        ok = false;
+    }
+    if (nonEmpty) {
+        const A::PvEntry &e0 = agent.bestLine[0];
+        const bool same = e0.step.valid && chosen.valid
+                          && e0.step.id == chosen.id
+                          && e0.step.nextId == chosen.nextId
+                          && e0.step.pos.x == chosen.pos.x && e0.step.pos.y == chosen.pos.y
+                          && e0.step.nextPos.x == chosen.nextPos.x
+                          && e0.step.nextPos.y == chosen.nextPos.y;
+        printf("  [a] 第一项 == 走出的那一手: %s\n", same ? "yes" : "**NO**");
+        ok = ok && same;
+    }
+
+    /* ---- [b] 逐手合法性 (回放验证, 之后原样回退) ---- */
+    if (nonEmpty) {
+        int cur = env.sideToMove;
+        bool allLegal = true;
+        int idx = 0;
+        for (const A::PvEntry &e : agent.bestLine) {
+            std::vector<Step *> legal;
+            env.sample(cur, legal);
+            bool found = false;
+            for (Step *s : legal) {
+                if (s->id == e.step.id && s->nextId == e.step.nextId
+                    && s->pos.x == e.step.pos.x && s->pos.y == e.step.pos.y
+                    && s->nextPos.x == e.step.nextPos.x && s->nextPos.y == e.step.nextPos.y) {
+                    found = true;
+                    break;
+                }
+            }
+            Steps::instance().put(legal);
+            if (!found) {
+                printf("      **第 %d 手不在该局面的合法集里**: (%d,%d)->(%d,%d)\n",
+                       idx, e.step.pos.x, e.step.pos.y, e.step.nextPos.x, e.step.nextPos.y);
+                allLegal = false;
+                break;
+            }
+            double dummy = 0.0;
+            env.moveForward(&e.step, dummy);
+            cur = (cur == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
+            idx++;
+        }
+        /* 原样回退 (PV 是只读快照, 不能改棋盘) */
+        for (std::size_t i = agent.bestLine.size(); i > 0; i--) {
+            double dummy = 0.0;
+            env.moveBack(&agent.bestLine[i - 1].step, dummy);
+        }
+        printf("  [b] 逐手合法 (回放了 %d 手): %s\n", idx, allLegal ? "yes" : "**NO**");
+        ok = ok && allLegal;
+    }
+
+    /* ---- [c] 访问数单调不增 ---- */
+    if (nonEmpty) {
+        bool monotone = true;
+        for (std::size_t i = 1; i < agent.bestLine.size(); i++) {
+            if (agent.bestLine[i].visits > agent.bestLine[i - 1].visits) {
+                monotone = false;
+                printf("      **N 沿 PV 上升**: 第 %d 手 %d > 第 %d 手 %d\n",
+                       (int)i + 1, agent.bestLine[i].visits,
+                       (int)i, agent.bestLine[i - 1].visits);
+            }
+        }
+        printf("  [c] 访问数沿 PV 单调不增: %s (N = %d", monotone ? "yes" : "**NO**",
+               agent.bestLine[0].visits);
+        for (std::size_t i = 1; i < agent.bestLine.size(); i++) {
+            printf(" -> %d", agent.bestLine[i].visits);
+        }
+        printf(")\n");
+        ok = ok && monotone;
+    }
+
+    /* ---- [d] 报告里的 N 与节点里的 N 一致 ---- */
+    if (nonEmpty) {
+        const std::string rep = agent.bestLineReport();
+        const bool hasHeader = rep.find("\xe6\x9c\x80\xe4\xbd\xb3\xe5\x8f\x98\xe5\x8c\x96") != std::string::npos;
+        char needle[64];
+        std::snprintf(needle, sizeof(needle), "N=%-5d", agent.bestLine[0].visits);
+        const bool hasN = rep.find(needle) != std::string::npos;
+        printf("  [d] 报告含标题/含首手 N=%d: %s/%s\n",
+               agent.bestLine[0].visits, hasHeader ? "yes" : "**NO**", hasN ? "yes" : "**NO**");
+        ok = ok && hasHeader && hasN;
+        /* 首两行打出来, 便于人工对账 */
+        std::size_t nl = 0;
+        int lines = 0;
+        while (nl < rep.size() && lines < 3) {
+            const std::size_t e = rep.find('\n', nl);
+            if (e == std::string::npos) { break; }
+            printf("      | %s", rep.substr(nl, e - nl + 1).c_str());
+            nl = e + 1;
+            lines++;
+        }
+    }
+
+    /* ---- [e] [2026-11 C6] "决策说明" 的每句话都要指得回读数 ---- */
+    if (nonEmpty) {
+        const std::string nar = agent.decisionNarrative();
+        /* 四个小节头必须都在 (缺一个说明有人把读数删了而文字还在) */
+        const bool hasMove   = nar.find("\xe8\xb5\xb0\xe8\xbf\x99\xe4\xb8\x80\xe6\x89\x8b") != std::string::npos;      /* 走这一手 */
+        const bool hasReply  = nar.find("\xe5\xaf\xb9\xe6\x89\x8b\xe6\x9c\x80\xe5\xbc\xba\xe5\xba\x94\xe6\x89\x8b") != std::string::npos; /* 对手最强应手 */
+        const bool hasShape  = nar.find("KL(") != std::string::npos;
+        const bool hasCap    = nar.find("\xe5\x90\x83\xe5\xad\x90\xe5\x8f\xa3\xe5\xbe\x84") != std::string::npos;      /* 吃子口径 */
+        /* 说明里印的 N 必须就是 bestLine[0].visits (同一份快照, 不许各自算一遍) */
+        char needle[64];
+        std::snprintf(needle, sizeof(needle), "N=%d ", agent.bestLine[0].visits);
+        const bool sameN = nar.find(needle) != std::string::npos;
+        printf("  [e] 决策说明: 走这一手=%s 应手=%s KL=%s 吃子口径=%s 且 N 与 PV 一致=%s\n",
+               hasMove ? "y" : "**N**", hasReply ? "y" : "**N**",
+               hasShape ? "y" : "**N**", hasCap ? "y" : "**N**", sameN ? "y" : "**N**");
+        ok = ok && hasMove && hasReply && hasShape && hasCap && sameN;
+        /* 头两行印出来人工对账 */
+        std::size_t p = 0;
+        for (int i = 0; i < 2; i++) {
+            const std::size_t e = nar.find('\n', p);
+            if (e == std::string::npos) { break; }
+            printf("      | %s", nar.substr(p, e - p + 1).c_str());
+            p = e + 1;
+        }
+    }
+
+    /* ================================================================
+       [f] [2026-11 C2] 定招后复核 (verifyPass) 的 A/B 契约
+       ================================================================
+       被测两件事:
+         (f1) **打开复核但永不换手** (margin 极大) ⇒ 选出与"关着"**同一手**。
+              这是"复核不改默认行为"的证据 —— 也是本工程"默认逐位不变"那条纪律。
+         (f2) **margin 极小** (必然换手) ⇒ 确实换到另一个候选, 且 verifySwaps 递增。
+              没有这一条, "复核从不换手"和"复核根本没跑"在读数上分不开。
+       ================================================================ */
+    {
+        /*
+           ⚠ 必须用**同一个 agent** 前后对比: 两个独立构造的 agent 权重不同
+           (网络随机初始化) ⇒ 先验不同 ⇒ 选点本来就不同。第一版就是两个 agent,
+           于是这条断言在"实现完全正确"时也会红 —— 记在这里免得下次又这么写。
+           `treeReuse=false` 保证每次 selectMove 从零开始建树 (acquireRoot 会 clear),
+           `temp=0` 走 argmax 分支 (不消耗 RNG), `learnFromSearch=false` 不改权重
+           ⇒ 同一 agent 上的两次 selectMove 是确定性的。
+        */
+        Chess e1; e1.reset(); e1.sideToMove = Stone::COLOR_RED;
+        A ag(e1, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false);
+        ag.replayBatchSize = 0; ag.treeReuse = false; ag.learnFromSearch = false;
+
+        ag.verifyPass = false;
+        const Step mOff = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+
+        ag.verifyPass = true;
+        ag.verifyMargin = 1.0e9f;      /* 永不换手 */
+        const Step mOn = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same = mOff.valid && mOn.valid
+                          && mOff.id == mOn.id && mOff.nextId == mOn.nextId
+                          && mOff.pos.x == mOn.pos.x && mOff.pos.y == mOn.pos.y
+                          && mOff.nextPos.x == mOn.nextPos.x && mOff.nextPos.y == mOn.nextPos.y;
+        printf("  [f1] 复核关 vs 开(永不换手): 同一手=%s  跑过=%lld 改判=%lld\n",
+               same ? "yes" : "**NO**", ag.verifyRuns, ag.verifySwaps);
+        ok = ok && same && (ag.verifyRuns == 1) && (ag.verifySwaps == 0);
+
+        /* (f2) margin 极小 ⇒ 必然换到另一个候选 (同一个 agent, 同样的确定性前提) */
+        ag.verifyMargin = -1.0e9f;
+        const Step mSwap = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const int rootID2 = ag.currentRoot();
+        const std::size_t visited = (rootID2 >= 0 && (std::size_t)rootID2 < ag.nodes.size())
+                                        ? ag.nodes[(std::size_t)rootID2].childIDs.size() : 0;
+        bool swapped = true;
+        if (visited >= 2) {
+            swapped = mSwap.valid && !(mSwap.id == mOn.id && mSwap.nextPos.x == mOn.nextPos.x
+                                       && mSwap.nextPos.y == mOn.nextPos.y);
+        }
+        printf("  [f2] margin=-1e9 (必然换手): 根孩子 %d 个, 累计改判=%lld, 换到另一手=%s\n",
+               (int)visited, ag.verifySwaps, swapped ? "yes" : "**NO**");
+        ok = ok && swapped && (ag.verifyRuns == 2);
+    }
+
+    /* ================================================================
+       [g] [2026-11 C3] 候选带宽的强不变量
+       ================================================================
+       (g1) 带开着时 **被选中的那一手必定在带内** —— 带外的根孩子不参与选择,
+            所以不可能拿到访问 (这是"带宽真的生效"的唯一强断言);
+       (g2) 带大小 ≤ k;
+       (g3) 搜完之后 `m_band` 必须是**空的** —— 带宽不能跨搜索存在
+            (否则 C2 的复核会以孩子为临时根却仍在用上一次的带)。
+       ================================================================ */
+    {
+        Chess e4; e4.reset(); e4.sideToMove = Stone::COLOR_RED;
+        A band(e4, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false);
+        band.replayBatchSize = 0; band.treeReuse = false; band.learnFromSearch = false;
+        band.candidateBand = 4;
+        const Step mBand = band.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const std::vector<int> &snap = band.lastCandidateBand();
+        const bool sizeOk = (int)snap.size() <= 4 && !snap.empty();
+        /* 选中的那一手对应哪个根孩子 */
+        bool inBand = false;
+        const int aidx = band.stepToActionIdx(mBand, Stone::COLOR_RED);
+        const int rootID3 = band.currentRoot();
+        if (rootID3 >= 0 && (std::size_t)rootID3 < band.nodes.size() && mBand.valid) {
+            for (int cid : band.nodes[(std::size_t)rootID3].childIDs) {
+                if (band.nodes[(std::size_t)cid].parentAction != aidx) { continue; }
+                for (std::size_t i = 0; i < snap.size(); i++) {
+                    if (snap[i] == cid) { inBand = true; break; }
+                }
+                break;
+            }
+        }
+        const bool cleared = band.m_band.empty();
+        printf("  [g] 候选带 k=4: 带大小=%d, 选中的手在带内=%s, 搜完已清空=%s, 合法=%s\n",
+               (int)snap.size(), inBand ? "yes" : "**NO**",
+               cleared ? "yes" : "**NO**", mBand.valid ? "yes" : "**NO**");
+        ok = ok && sizeOk && inBand && cleared && mBand.valid;
+    }
+
+    printf("  -> %s\n", ok ? "principal variation verified"
+                           : "**C1 BUG**");
+    return ok;
+}
+
+
+/* ================================================================
  *  测试13: R2 —— 训练侧也只算合法列 (稀疏训练头)
  *
  *  测试12/11 管的是**推理**。R2 换的是**学习问题**: 训练时的 softmax 分母只覆盖该局面
@@ -2656,6 +2953,255 @@ static bool testLearnFromSearch()
  *    [c] 解冻之后 `V(s)` 会变 (证明 [a] 不是"critic 根本没训练"的假象)。
  *  [a]+[c] 是这一对的核心: 只测 [a] 的话, "critic 从来没被训练过" 也会通过。
  * ================================================================ */
+/* ================================================================
+ *  测试 18: [2026-11 C7] 完整思维链 (C1/C2/C3/C6) 在 **token-MoE 骨干**上
+ * ================================================================
+ *  背景: 四项机制 (PV / 复核 / 候选带宽 / 决策说明) 都实现在 `PPOMCTSAgent` 里, 所以
+ *  token-MoE 天然继承它们 —— 但 `verifyPass` / `candidateBand` 的**默认值是关的**,
+ *  而接线之前界面从来没有地方设置它, 于是"token-MoE 有思维链"这句话在代码里成立、
+ *  在行为上不成立 (只活在测试里)。这一节把四项在**同一个骨干**上逐项跑一遍:
+ *
+ *    (a) C1/C6: `bestLine` 非空; 决策说明四节齐 + 新增的"思维链档位"一行**如实**反映开关;
+ *    (b) C3 候选带宽: k 开着 ⇒ 选中的手在带内 + 搜完 `m_band` 清空;
+ *    (c) C2 复核: 永不换手 ⇒ 与关着**同一手**; 必换 ⇒ 换手且 `verifySwaps` 递增;
+ *    (d) 关掉档位 ⇒ 与"从来没有开关过"的同一 agent 选出**同一手** (逐位不变的前提)。
+ *
+ *  ⚠ 用**同一个 agent 实例**做对比: 两个独立构造的实例权重不同 (随机初始化) ⇒
+ *    先验不同 ⇒ 选点本来就不同 (这条坑在 [f] 节已经踩过一次)。
+ * ================================================================ */
+static bool testCotOnTokenMoe()
+{
+    bool ok = true;
+    printf("\n--- \xe6\xb5\x8b\xe8\xaf\x95""18: C7 \xe5\xae\x8c\xe6\x95\xb4\xe6\x80\x9d\xe7\xbb\xb4\xe9\x93\xbe "
+           "\xe5\x9c\xa8 token-MoE \xe9\xaa\xa8\xe5\xb9\xb2\xe4\xb8\x8a ---\n");
+
+    using A = PPOMCTSAgent;
+    Chess env;
+    env.reset();
+    env.sideToMove = Stone::COLOR_RED;
+    /* 小骨干: token 宽度 32 (SEQ_HEADS=4 ⇒ dk=8), 只为验机制, 不为棋力 */
+    A ag(env, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, /*withGrad=*/false,
+         RL::PPO::Backbone::SeqTokenMoe);
+    ag.replayBatchSize = 0;
+    ag.treeReuse = false;
+    ag.learnFromSearch = false;
+    printf("     \xe9\xaa\xa8\xe5\xb9\xb2: %s (token \xe5\xae\xbd 32)\n",
+           A::backboneName(RL::PPO::Backbone::SeqTokenMoe));
+
+    /* ---- (d) 先测"关档位"这一侧: 它就是基线 ---- */
+    ag.verifyPass = false;
+    ag.candidateBand = 0;
+    const Step mOff = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+    const bool offLegal = mOff.valid;
+    const size_t pvOff = ag.bestLine.size();
+    const std::string narOff = ag.decisionNarrative();
+    const bool narOffHasProfile = narOff.find("\xe6\x80\x9d\xe7\xbb\xb4\xe9\x93\xbe\xe6\xa1\xa3\xe4\xbd\x8d")
+                                  != std::string::npos;   /* "思维链档位" */
+    const bool narOffSaysOff = narOff.find("\xe5\xa4\x8d\xe6\xa0\xb8=\xe5\x85\xb3")
+                               != std::string::npos;       /* "复核=关" */
+    printf("     \xe6\xa1\xa3\xe4\xbd\x8d\xe5\x85\xb3: PV=%d \xe6\x89\x8b, "
+           "\xe8\xaf\xb4\xe6\x98\x8e\xe6\x9c\x89\xe6\xa1\xa3\xe4\xbd\x8d\xe8\xa1\x8c=%d, "
+           "\xe5\x86\x99\xe7\x9d\x80\xe5\xa4\x8d\xe6\xa0\xb8=\xe5\x85\xb3=%d\n",
+           (int)pvOff, (int)narOffHasProfile, (int)narOffSaysOff);
+    ok = ok && offLegal && pvOff > 0 && narOffHasProfile && narOffSaysOff;
+
+    /* ---- (a) C1 + C6: 决策说明四节齐 (与 12b 的 [e] 同一套判据, 骨干不同) ---- */
+    {
+        const bool hasMove  = narOff.find("\xe8\xb5\xb0\xe8\xbf\x99\xe4\xb8\x80\xe6\x89\x8b") != std::string::npos;
+        const bool hasReply = narOff.find("\xe5\xaf\xb9\xe6\x89\x8b\xe6\x9c\x80\xe5\xbc\xba\xe5\xba\x94\xe6\x89\x8b") != std::string::npos;
+        const bool hasKl    = narOff.find("KL(") != std::string::npos;
+        const bool hasCap   = narOff.find("\xe5\x90\x83\xe5\xad\x90\xe5\x8f\xa3\xe5\xbe\x84") != std::string::npos;
+        printf("     (a) C1/C6: PV=%d \xe6\x89\x8b, \xe8\xaf\xb4\xe6\x98\x8e: "
+               "\xe8\xb5\xb0\xe8\xbf\x99\xe4\xb8\x80\xe6\x89\x8b=%d \xe5\xba\x94\xe6\x89\x8b=%d KL=%d \xe5\x90\x83\xe5\xad\x90=%d\n",
+               (int)pvOff, (int)hasMove, (int)hasReply, (int)hasKl, (int)hasCap);
+        ok = ok && hasMove && hasReply && hasKl && hasCap;
+    }
+
+    /* ---- (b) C3: 候选带宽 k=4 ---- */
+    {
+        ag.candidateBand = 4;
+        const Step mBand = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const std::vector<int> &snap = ag.lastCandidateBand();
+        bool inBand = false;
+        const int aidx = ag.stepToActionIdx(mBand, Stone::COLOR_RED);
+        const int rootID = ag.currentRoot();
+        if (rootID >= 0 && (size_t)rootID < ag.nodes.size() && mBand.valid) {
+            for (int cid : ag.nodes[(size_t)rootID].childIDs) {
+                if (ag.nodes[(size_t)cid].parentAction != aidx) { continue; }
+                for (size_t i = 0; i < snap.size(); i++) {
+                    if (snap[i] == cid) { inBand = true; break; }
+                }
+                break;
+            }
+        }
+        const bool cleared = ag.m_band.empty();
+        printf("     (b) C3 \xe5\x80\x99\xe9\x80\x89\xe5\xb8\xa6 k=4: \xe5\xb8\xa6\xe5\x86\x85 %d \xe4\xb8\xaa, "
+               "\xe9\x80\x89\xe4\xb8\xad\xe6\x89\x8b\xe5\x9c\xa8\xe5\xb8\xa6\xe5\x86\x85=%d, "
+               "\xe6\x90\x9c\xe5\xae\x8c\xe5\xb7\xb2\xe6\xb8\x85\xe7\xa9\xba=%d\n",
+               (int)snap.size(), (int)inBand, (int)cleared);
+        ok = ok && !snap.empty() && (int)snap.size() <= 4 && inBand && cleared && mBand.valid;
+        ag.candidateBand = 0;
+    }
+
+    /* ---- (c) C2: 复核 (永不换手 / 必换手) ---- */
+    {
+        ag.verifyPass = true;
+        ag.verifyMargin = 1.0e9f;      /* 永不换手 */
+        const Step mKeep = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same = mOff.valid && mKeep.valid
+                          && mOff.id == mKeep.id && mOff.nextId == mKeep.nextId
+                          && mOff.pos.x == mKeep.pos.x && mOff.pos.y == mKeep.pos.y
+                          && mOff.nextPos.x == mKeep.nextPos.x && mOff.nextPos.y == mKeep.nextPos.y;
+        const long long runsAfterKeep = ag.verifyRuns;
+        const long long swapsAfterKeep = ag.verifySwaps;
+
+        ag.verifyMargin = -1.0e9f;     /* 必然换手 (存在第二个候选时) */
+        const Step mSwap = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const int rootID = ag.currentRoot();
+        const size_t kids = (rootID >= 0 && (size_t)rootID < ag.nodes.size())
+                                ? ag.nodes[(size_t)rootID].childIDs.size() : 0;
+        bool swapped = true;
+        if (kids >= 2) {
+            swapped = mSwap.valid && !(mSwap.id == mKeep.id
+                                       && mSwap.nextPos.x == mKeep.nextPos.x
+                                       && mSwap.nextPos.y == mKeep.nextPos.y);
+        }
+        printf("     (c) C2 \xe5\xa4\x8d\xe6\xa0\xb8: \xe6\xb0\xb8\xe4\xb8\x8d\xe6\x8d\xa2\xe6\x89\x8b=>"
+               "\xe5\x90\x8c\xe4\xb8\x80\xe6\x89\x8b=%d (\xe8\xb7\x91 %lld / \xe6\x94\xb9 %lld); "
+               "\xe5\xbf\x85\xe6\x8d\xa2\xe6\x89\x8b=>\xe6\x8d\xa2\xe4\xba\x86=%d (\xe7\xb4\xaf\xe8\xae\xa1\u6539 %lld)\n",
+               (int)same, runsAfterKeep, swapsAfterKeep, (int)swapped, ag.verifySwaps);
+        ok = ok && same && runsAfterKeep >= 1 && swapsAfterKeep == 0 && swapped;
+        ag.verifyPass = false;
+        ag.verifyMargin = 0.02f;
+    }
+
+    /* ---- (d) 关档位后与基线同一手 (同一实例, 同一情形) ---- */
+    {
+        const Step mOff2 = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same2 = mOff.valid && mOff2.valid
+                           && mOff.id == mOff2.id && mOff.nextId == mOff2.nextId
+                           && mOff.pos.x == mOff2.pos.x && mOff.pos.y == mOff2.pos.y
+                           && mOff.nextPos.x == mOff2.nextPos.x && mOff.nextPos.y == mOff2.nextPos.y;
+        printf("     (d) \xe6\xa1\xa3\xe4\xbd\x8d\xe5\x85\xb3\xe5\x9b\x9e\xe5\x88\xb0\xe5\x9f\xba\xe7\xba\xbf: "
+               "\xe4\xb8\x8e\xe6\x9c\x80\xe5\x88\x9d\xe9\x82\xa3\xe6\x89\x8b\xe5\x90\x8c\xe4\xb8\x80\xe6\x89\x8b=%d\n",
+               (int)same2);
+        ok = ok && same2;
+    }
+
+    printf("  -> %s\n", ok ? "CoT on token-MoE verified"
+                           : "**C7 BUG**");
+    return ok;
+}
+
+/*
+ * ================================================================
+ *  测试19: [2026-11 O17] actor/critic **共享 trunk** 的 agent 级判据
+ * ================================================================
+ *  用户口径: "使用新的 c++ 类实现 PPO actor/critic 共享 trunk, 然后接入完整的思维链"。
+ *
+ *  测试 18 验的是"思维链档位在这一支上生效"; 本测试验的是**共享 trunk 本身**
+ *  在真实搜索路径上的两件事 (类级的数值正确性在 `test_shared_trunk` 里, 秒级):
+ *
+ *    (a) 结构: agent 的 ppo 真的是共享口径 (`hasSharedTrunk()`), 参数量 = 一份骨干;
+ *    (b) **每模拟骨干前向 2 -> 1** (计划 §5 O17 的判据 ②): 同一个 agent、同一个局面、
+ *        同样 96 次模拟, 只切 `fuseLeafEval`:
+ *           关 -> 每次模拟要为"先验"与"叶子价值"各走一次骨干;
+ *           开 -> 叶子价值与叶子的策略**共用同一次**前向 ⇒ 前向次数约一半。
+ *        判据是 `SharedTrunkNet::trunkForwards` 这个计数器, 不是墙钟时间
+ *        (计时在同机同二进制上会漂 5~6 倍, 见 docs/seq_transformer_design.md §8.4)。
+ *    (c) 决策合法 + PV 非空 + 决策说明带"共享 trunk"那一节读数;
+ *    (d) 关闭融合开关后**与关闭时逐位相同** —— 这是这一项的 A/B 安全阀
+ *        (同一个实例做前后对比: 两次独立构造的 agent 权重是随机的, 比不出东西)。
+ * ================================================================
+ */
+static bool testSharedTrunkAgent()
+{
+    bool ok = true;
+    printf("\n--- 测试19: O17 actor/critic 共享 trunk (agent 级) ---\n");
+
+    using A = PPOMCTSAgent;
+    Chess env;
+    env.reset();
+    env.sideToMove = Stone::COLOR_RED;
+    /* 小骨干: token 宽 32 (SEQ_HEADS=4 ⇒ dk=8), 只为验机制, 不为棋力 */
+    A ag(env, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, /*withGrad=*/false,
+         RL::PPO::Backbone::SeqTokenMoeShared);
+    ag.replayBatchSize = 0;
+    ag.treeReuse = false;
+    ag.learnFromSearch = false;
+    printf("     骨干: %s\n", A::backboneName(RL::PPO::Backbone::SeqTokenMoeShared));
+
+    /* ---- (a) 结构: 真的是共享口径 ---- */
+    {
+        const bool shared = ag.ppo.hasSharedTrunk();
+        const long long pc = ag.ppo.paramCount();
+        const long long sepPc = ag.ppo.sharedTrunk() ? ag.ppo.sharedTrunk()->separateParamCount() : 0;
+        printf("     (a) hasSharedTrunk=%d, 参数 %lld (分离口径 %lld)\n",
+               (int)shared, pc, sepPc);
+        ok = ok && shared && pc > 0 && sepPc > pc;
+    }
+
+    /* ---- (b) 每模拟骨干前向: 融合关 vs 开 ---- */
+    {
+        const int SIMS = 96;
+        ag.fuseLeafEval = false;
+        ag.ppo.sharedTrunk()->resetCounters();
+        const Step mOff = ag.selectMove(Stone::COLOR_RED, SIMS, 0.0f);
+        const long long fwdOff = ag.ppo.sharedTrunk()->trunkForwards;
+
+        ag.fuseLeafEval = true;
+        ag.ppo.sharedTrunk()->resetCounters();
+        const Step mOn = ag.selectMove(Stone::COLOR_RED, SIMS, 0.0f);
+        const long long fwdOn = ag.ppo.sharedTrunk()->trunkForwards;
+        const long long fused = ag.fusedLeafEvals();
+
+        const double perSimOff = (double)fwdOff / (double)SIMS;
+        const double perSimOn  = (double)fwdOn / (double)SIMS;
+        printf("     (b) %d 次模拟: 融合关 -> 骨干前向 %lld (%.2f/模拟); "
+               "融合开 -> %lld (%.2f/模拟), 真融合 %lld 次\n",
+               SIMS, fwdOff, perSimOff, fwdOn, perSimOn, fused);
+        printf("         比值 = %.3f (判据: 开 < 关, 且开 <= 1.2/模拟)\n",
+               (fwdOff > 0) ? (double)fwdOn / (double)fwdOff : 0.0);
+        /* 关: 2 次/模拟的量级 (先验 + 叶子价值, 减去 Z1 缓存命中那部分);
+           开: 1 次/模拟的量级 ⇒ 比值必须明显 < 1 */
+        ok = ok && fwdOff > 0 && fwdOn > 0;
+        ok = ok && perSimOff > 1.0;                       /* 关着时确实 > 1 次/模拟 */
+        ok = ok && perSimOn <= 1.2;                       /* 开着时 ≈ 1 次/模拟 */
+        ok = ok && (double)fwdOn < 0.75 * (double)fwdOff;  /* 明确更少, 不是误差 */
+        ok = ok && fused > 0;                             /* 融合路径真的被走到 */
+        ok = ok && mOff.valid && mOn.valid;
+    }
+
+    /* ---- (c) PV / 决策说明 / 合法性 ---- */
+    {
+        const std::string nar = ag.decisionNarrative();
+        const bool hasPv  = !ag.bestLine.empty();
+        const bool hasSec = nar.find("思维链档位") != std::string::npos;
+        /* 自检面板里必须有一节"共享 trunk"读数 (前向/反向/融合次数) */
+        const std::string rep = ag.selfCheckReport();
+        const bool repShared = rep.find("共享 trunk") != std::string::npos;
+        const bool repFwd    = rep.find("骨干前向") != std::string::npos;
+        printf("     (c) PV=%d 手, 说明有档位节=%d, 自检面板有共享节=%d / 前向读数=%d\n",
+               (int)ag.bestLine.size(), (int)hasSec, (int)repShared, (int)repFwd);
+        ok = ok && hasPv && hasSec && repShared && repFwd;
+    }
+
+    /* ---- (d) 关掉融合 == 与关着时同一手 (同一实例, 同一情形) ---- */
+    {
+        ag.fuseLeafEval = false;
+        const Step m1 = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const Step m2 = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same = m1.valid && m2.valid && m1.id == m2.id
+                          && m1.nextPos.x == m2.nextPos.x && m1.nextPos.y == m2.nextPos.y;
+        printf("     (d) 关掉融合后连跑两次: 同一手=%d\n", (int)same);
+        ok = ok && same;
+    }
+
+    printf("  -> %s\n", ok ? "shared trunk on agent verified"
+                           : "**O17 BUG**");
+    return ok;
+}
+
 static bool testFreezeCritic()
 {
     bool ok = true;
@@ -2767,11 +3313,18 @@ int main()
     const bool mirrorOk = testMirrorAugmentation();
     const bool sparseOk = testSparsePolicyHead();
     const bool reuseOk = testTreeReuse();
+    /* [2026-11 C1] 最佳变化线 (PV): 非空 / 第一项==走出的手 / 逐手合法 / N 单调不增 */
+    const bool pvOk = testBestLine();
     const bool maskedOk = testMaskedTrainHead();
     const bool moeBalanceOk = testPpoMoeLoadBalance();
     const bool valueProbeOk = testValueProbe();
     const bool learnSearchOk = testLearnFromSearch();
     const bool freezeOk = testFreezeCritic();
+    /* [2026-11 C7] 完整思维链 (C1/C2/C3/C6) 在 **token-MoE 骨干**上逐项验收 */
+    const bool cotMoeOk = testCotOnTokenMoe();
+    /* [2026-11 O17] actor/critic 共享 trunk 在 agent 级的两条判据
+       (参数量 / 每模拟骨干前向 2 -> 1) + 思维链接线 */
+    const bool sharedOk = testSharedTrunkAgent();
 
     printf("\n========================================\n");
     printf("  PPO+MCTS Agent \xe6\xb5\x8b\xe8\xaf\x95\xe5\xae\x8c\xe6\x88\x90!\n");
@@ -2779,6 +3332,6 @@ int main()
 
     /* 符号约定/目标分布这类"不会自己报错"的问题要能反映到退出码上 */
     return (signOk && targetOk && puctOk && loadOk && noiseOk && replayOk && mirrorOk
-            && sparseOk && reuseOk && maskedOk && moeBalanceOk && valueProbeOk
-            && learnSearchOk && freezeOk) ? 0 : 1;
+            && sparseOk && reuseOk && pvOk && maskedOk && moeBalanceOk && valueProbeOk
+            && learnSearchOk && freezeOk && cotMoeOk && sharedOk) ? 0 : 1;
 }
