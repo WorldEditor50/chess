@@ -150,6 +150,27 @@ struct Cfg {
        那是"用便宜的算力换更多模拟"的设计选择, 但它让"骨干谁强"在界面口径下无法回答,
        而模拟次数是本工程唯一测出过棋力的杠杆 (40/64/120 -> 42.2%/50.0%/62.5%)。
     */
+    /*
+       ================================================================
+        [2026-11 O17/C4/C5] **共享口径的两个构造开关** (每侧独立; 只对
+        backbone-ppo-*=tok-moe-shared 生效)
+       ================================================================
+        为什么必须有: 本工具直接用 `RL::PPO` 建 agent, 而界面那一层是在
+        `ChessBoard::makePpomctsTokMoeSharedAgent` 里打开 `fuseLeafEval` /
+        `hierPolicy` / `thinkingHead` 的。没有这三个开关的话:
+          * "共享口径省一半骨干前向"在**对局**上永远测不到 (两侧都跑两次前向);
+          * "C4/C5 开 vs 关" 也永远测不到 (两侧同构)。
+        实测教训: 2026-11-21 第一轮共享 vs 分离的对局里每步耗时是 **1.00x**,
+        正是因为 fuseLeafEval 没开 —— 那不是"没差别", 是"没测到"。
+       ⚠ `hierPolicy` 会改变**参数与权重布局** (多一个 from 头) ⇒ 开了它的那一侧
+         必须**单独重训**, 不能复用另一侧的权重。`fuseLeafEval` 不改布局 ⇒ 可以用
+         同一份权重直接 A/B。
+       ================================================================
+    */
+    bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
+    bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
+    bool thinkA = false, thinkB = false;       /* 思考头 (改权重, 需重训) */
+
     std::string backbonePpoA = "mlp";
     std::string backbonePpoB = "mlp";
     /*
@@ -738,7 +759,10 @@ struct TokenMoeOpts {
 static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbonePpo,
                        const std::string &posKey, float dropoutP, int expertHidden,
                        int headHidden, bool seqAdapt = true,
-                       const TokenMoeOpts &tokenMoe = TokenMoeOpts())
+                       const TokenMoeOpts &tokenMoe = TokenMoeOpts(),
+                       /* [2026-11 O17/C4/C5] 共享口径的三个构造开关 (见 g_cfg 那段说明) */
+                       bool fetchFuse = false, bool fetchHier = false,
+                       bool fetchThink = false)
 {
     ag.kind = kind;
     /* [2026-10 第五轮 · 下一步实验] 出招温度 (两边同参数; 见 Agent::temp 的注释) */
@@ -805,9 +829,26 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                         "(当前 %s)\n", RL::PPO::backboneName(bb));
             std::exit(1);
         }
+        /*
+           [2026-11 O17/C4/C5] 三个开关只对共享口径有实际作用; 传错边就**响亮失败**,
+           而不是让它静默变成一个 no-op —— "开关打错边、现象是没差别"正是这次
+           1.00x 读数差点被误读的那条教训。
+           ⚠ `hier/think` 改变参数与权重布局 ⇒ 开了的那一侧必须**单独重训**;
+             `fuse` 只改运行期行为 (不改布局) ⇒ 同一份权重可以直接 A/B。
+        */
+        const bool isSharedBb = (bb == RL::PPO::Backbone::SeqTokenMoeShared);
+        if ((fetchHier || fetchThink || fetchFuse) && !isSharedBb) {
+            std::printf("[错误] --fuse-ppo/--hier-ppo/--think-ppo 只对 "
+                        "--backbone-ppo-*=tok-moe-shared 生效 (当前 %s)\n",
+                        RL::PPO::backboneName(bb));
+            std::exit(1);
+        }
         ag.ppo.reset(new PPOMCTSAgent(c, headDim, 0.99f, 0.001f, 1.414f, tokDim, 0.1f, true, bb,
                                       0, true, 0, seqAdapt,
-                                      tokenMoe.e, tokenMoe.k, tokenMoe.lastOnly, 0.0f));
+                                      tokenMoe.e, tokenMoe.k, tokenMoe.lastOnly, 0.0f,
+                                      /*hierPolicy=*/isSharedBb && fetchHier,
+                                      /*thinkingHead=*/isSharedBb && fetchThink));
+        ag.ppo->fuseLeafEval = (isSharedBb && fetchFuse);
         ag.headDimUsed = headDim;
         /*
            [2026-10] 序列专家的两个旋钮。**构造之后、载入权重之前**调用 —— 位置编码模式是
@@ -928,7 +969,13 @@ static void parseArgs(int argc, char **argv)
         else if (const char *v = val("--opening")){ g_cfg.openingPlies = std::atoi(v); }
         else if (const char *v = val("--depth"))  { g_cfg.abDepth = std::atoi(v); }
         else if (const char *v = val("--backbone-sac")) { g_cfg.backboneSac = v; }
-        else if (const char *v = val("--backbone-ppo-a")) { g_cfg.backbonePpoA = v; }
+        else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
+    else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
+    else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
+    else if (const char *v = val("--hier-ppo-b"))  { g_cfg.hierB  = (std::atoi(v) != 0); }
+    else if (const char *v = val("--think-ppo-a")) { g_cfg.thinkA = (std::atoi(v) != 0); }
+    else if (const char *v = val("--think-ppo-b")) { g_cfg.thinkB = (std::atoi(v) != 0); }
+    else if (const char *v = val("--backbone-ppo-a")) { g_cfg.backbonePpoA = v; }
         else if (const char *v = val("--backbone-ppo-b")) { g_cfg.backbonePpoB = v; }
         /*
            [2026-10 第五轮] 每侧的 seq-mlp "摘要适配层"开关 (默认 1 = 设计形态;
@@ -1055,10 +1102,10 @@ int main(int argc, char **argv)
     tokB.lastOnly = g_cfg.tokenLastPpoB; tokB.given = g_cfg.tokenGivenB;
     buildAgent(A, ka, board, g_cfg.backbonePpoA,
                g_cfg.posPpoA, g_cfg.dropoutPpoA, g_cfg.expertPpoA, g_cfg.hiddenPpoA,
-               g_cfg.seqAdaptPpoA, tokA);
+               g_cfg.seqAdaptPpoA, tokA, g_cfg.fuseA, g_cfg.hierA, g_cfg.thinkA);
     buildAgent(B, kb, board, g_cfg.backbonePpoB,
                g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB,
-               g_cfg.seqAdaptPpoB, tokB);
+               g_cfg.seqAdaptPpoB, tokB, g_cfg.fuseB, g_cfg.hierB, g_cfg.thinkB);
     const double tBuild1 = nowMs();
 
     /*
