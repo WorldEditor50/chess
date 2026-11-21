@@ -3343,6 +3343,119 @@ static bool testSharedTrunkAgent()
     return ok;
 }
 
+/*
+ * ================================================================
+ *  测试20: [2026-11] 第一档思维链档位在 **MlpExperts 骨干** 上
+ * ================================================================
+ *  测试 18 在 token-MoE 骨干上证过同一套 (C1 PV / C2 复核 / C3 候选带宽 / C6 说明)。
+ *  这一节换到 MLP 专家骨干, 理由是界面新 agent `AGENT_PPOMCTS_MLP_COT` 正是这一支 ——
+ *  "档位在 MLP 骨干上也真的生效"必须有直接读数, 不能只靠"同一份 agent 代码"推出来。
+ *  (MLP 骨干便宜一个数量级, 所以这一节几乎不增加套件时长。)
+ * ================================================================
+ */
+static bool testCotOnMlp()
+{
+    bool ok = true;
+    printf("\n--- 测试20: 第一档思维链 在 MLP 专家骨干上 ---\n");
+
+    using A = PPOMCTSAgent;
+    Chess env;
+    env.reset();
+    env.sideToMove = Stone::COLOR_RED;
+    /* 骨干与界面 AGENT_PPOMCTS_MLP 一致 (MlpExperts, hidden 32 只为快) */
+    A ag(env, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, /*withGrad=*/false,
+         RL::PPO::Backbone::MlpExperts);
+    ag.replayBatchSize = 0;
+    ag.treeReuse = false;
+    ag.learnFromSearch = false;
+    printf("     骨干: %s\n", A::backboneName(RL::PPO::Backbone::MlpExperts));
+
+    /* ---- 基线: 档位关 (就是现役 AGENT_PPOMCTS_MLP 的口径) ---- */
+    ag.verifyPass = false;
+    ag.candidateBand = 0;
+    const Step mOff = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+    const size_t pvOff = ag.bestLine.size();
+    const std::string narOff = ag.decisionNarrative();
+    printf("     档位关: 合法=%d, PV=%d 手\n", (int)mOff.valid, (int)pvOff);
+    ok = ok && mOff.valid && pvOff > 0;   /* C1: PV 在 MLP 骨干上也抽得出 */
+
+    /* ---- (a) C6: 决策说明四节齐 ---- */
+    {
+        const bool hasMove  = narOff.find("\xe8\xb5\xb0\xe8\xbf\x99\xe4\xb8\x80\xe6\x89\x8b") != std::string::npos;
+        const bool hasReply = narOff.find("\xe5\xaf\xb9\xe6\x89\x8b\xe6\x9c\x80\xe5\xbc\xba\xe5\xba\x94\xe6\x89\x8b") != std::string::npos;
+        const bool hasKl    = narOff.find("KL(") != std::string::npos;
+        const bool hasCap   = narOff.find("\xe5\x90\x83\xe5\xad\x90\xe5\x8f\xa3\xe5\xbe\x84") != std::string::npos;
+        printf("     (a) C6: 走这一手=%d 应手=%d KL=%d 吃子=%d\n",
+               (int)hasMove, (int)hasReply, (int)hasKl, (int)hasCap);
+        ok = ok && hasMove && hasReply && hasKl && hasCap;
+    }
+
+    /* ---- (b) C3: 候选带宽 k=4 (这是 AGENT_PPOMCTS_MLP_COT 的默认档位) ---- */
+    {
+        ag.candidateBand = 4;
+        const Step mBand = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const std::vector<int> &snap = ag.lastCandidateBand();
+        bool inBand = false;
+        const int aidx = ag.stepToActionIdx(mBand, Stone::COLOR_RED);
+        const int rootID = ag.currentRoot();
+        if (rootID >= 0 && (size_t)rootID < ag.nodes.size() && mBand.valid) {
+            for (int cid : ag.nodes[(size_t)rootID].childIDs) {
+                if (ag.nodes[(size_t)cid].parentAction != aidx) { continue; }
+                for (size_t i = 0; i < snap.size(); i++) {
+                    if (snap[i] == cid) { inBand = true; break; }
+                }
+                break;
+            }
+        }
+        const bool cleared = ag.m_band.empty();
+        printf("     (b) C3 带 k=4: 带内 %d 个, 选中在带内=%d, 搜完清空=%d\n",
+               (int)snap.size(), (int)inBand, (int)cleared);
+        ok = ok && !snap.empty() && (int)snap.size() <= 4 && inBand && cleared;
+        ag.candidateBand = 0;
+    }
+
+    /* ---- (c) C2: 复核 (永不换手 / 必换手) ---- */
+    {
+        ag.verifyPass = true;
+        ag.verifyMargin = 1.0e9f;
+        const Step mKeep = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same = mOff.valid && mKeep.valid && mOff.id == mKeep.id
+                          && mOff.nextPos.x == mKeep.nextPos.x
+                          && mOff.nextPos.y == mKeep.nextPos.y;
+        const long long runsKeep = ag.verifyRuns;
+        const long long swapsKeep = ag.verifySwaps;
+        ag.verifyMargin = -1.0e9f;
+        const Step mSwap = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const int rootID = ag.currentRoot();
+        const size_t kids = (rootID >= 0 && (size_t)rootID < ag.nodes.size())
+                                ? ag.nodes[(size_t)rootID].childIDs.size() : 0;
+        bool swapped = true;
+        if (kids >= 2) {
+            swapped = mSwap.valid && !(mSwap.id == mKeep.id
+                                       && mSwap.nextPos.x == mKeep.nextPos.x
+                                       && mSwap.nextPos.y == mKeep.nextPos.y);
+        }
+        printf("     (c) C2: 永不换手=>同一手=%d (跑 %lld/改 %lld); 必换手=>换了=%d\n",
+               (int)same, runsKeep, swapsKeep, (int)swapped);
+        ok = ok && same && runsKeep >= 1 && swapsKeep == 0 && swapped;
+        ag.verifyPass = false;
+        ag.verifyMargin = 0.02f;
+    }
+
+    /* ---- (d) 关回档位 == 基线那一手 (同一实例, 只切开关) ---- */
+    {
+        const Step mOff2 = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same2 = mOff.valid && mOff2.valid && mOff.id == mOff2.id
+                           && mOff.nextPos.x == mOff2.nextPos.x
+                           && mOff.nextPos.y == mOff2.nextPos.y;
+        printf("     (d) 关回档位与基线同一手=%d\n", (int)same2);
+        ok = ok && same2;
+    }
+
+    printf("  -> %s\n", ok ? "CoT on MLP backbone verified" : "**COT/MLP BUG**");
+    return ok;
+}
+
 static bool testFreezeCritic()
 {
     bool ok = true;
@@ -3466,6 +3579,8 @@ int main()
     /* [2026-11 O17] actor/critic 共享 trunk 在 agent 级的两条判据
        (参数量 / 每模拟骨干前向 2 -> 1) + 思维链接线 */
     const bool sharedOk = testSharedTrunkAgent();
+    /* [2026-11] 第一档思维链档位在 MLP 专家骨干上 (界面新 agent AGENT_PPOMCTS_MLP_COT 的骨干) */
+    const bool cotMlpOk = testCotOnMlp();
 
     printf("\n========================================\n");
     printf("  PPO+MCTS Agent \xe6\xb5\x8b\xe8\xaf\x95\xe5\xae\x8c\xe6\x88\x90!\n");
@@ -3474,5 +3589,5 @@ int main()
     /* 符号约定/目标分布这类"不会自己报错"的问题要能反映到退出码上 */
     return (signOk && targetOk && puctOk && loadOk && noiseOk && replayOk && mirrorOk
             && sparseOk && reuseOk && pvOk && maskedOk && moeBalanceOk && valueProbeOk
-            && learnSearchOk && freezeOk && cotMoeOk && sharedOk) ? 0 : 1;
+            && learnSearchOk && freezeOk && cotMoeOk && sharedOk && cotMlpOk) ? 0 : 1;
 }

@@ -167,6 +167,15 @@ struct Cfg {
          同一份权重直接 A/B。
        ================================================================
     */
+    /*
+       [2026-11] **第一档思维链档位** (C1 PV / C2 复核 / C3 候选带宽 / C6 说明)。
+       它只影响**决策路径** (verifyPass/candidateBand), 不改权重布局 ⇒ 两侧可以
+       共用**同一份权重**做单变量对照 (与 --fuse-ppo-* 同一类开关)。
+       ⚠ 三个数值必须与 chessboard.cpp 的 COT_VERIFY / COT_CANDIDATE_BAND /
+         COT_BAND_WARMUP 保持一致 —— 改一处要改两处 (这里刻意不做成运行时读。)
+    */
+    bool cotA = false, cotB = false;
+    int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
     bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
     bool thinkA = false, thinkB = false;       /* 思考头 (改权重, 需重训) */
@@ -410,10 +419,20 @@ struct Agent {
     */
     float temp = 0.0f;
 
+    /*
+       [2026-11] **分侧模拟预算** (0 = 用 playGame 传进来的那一个)。
+       为什么需要: "思维链档位开 vs 关"要比较的是**总模拟数** —— 档位一开,
+       一次决策的总模拟 = 1.375 x 入参 (warm-up + 复核), 所以"开"那一侧必须把
+       入参调小 (1160) 才能与"关"那一侧的 1600 对齐。而 playGame 只传一个 sims,
+       所以这里加一个**逐侧覆盖**。
+    */
+    int simsOverride = 0;
     bool trainable() const { return kind == Kind::SAC || kind == Kind::PPO; }
 
     Step move(int color, int sims)
     {
+        /* [2026-11] 逐侧覆盖 (见 simsOverride 的说明); 0 = 用调用方给的那个 */
+        if (simsOverride > 0) { sims = simsOverride; }
         switch (kind) {
         case Kind::SAC:  return sac->selectMove(color, sims, temp);
         case Kind::PPO:  return ppo->selectMove(color, sims, temp);
@@ -969,6 +988,10 @@ static void parseArgs(int argc, char **argv)
         else if (const char *v = val("--opening")){ g_cfg.openingPlies = std::atoi(v); }
         else if (const char *v = val("--depth"))  { g_cfg.abDepth = std::atoi(v); }
         else if (const char *v = val("--backbone-sac")) { g_cfg.backboneSac = v; }
+    else if (const char *v = val("--cot-ppo-a"))   { g_cfg.cotA  = (std::atoi(v) != 0); }
+    else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB  = (std::atoi(v) != 0); }
+    else if (const char *v = val("--sims-a"))      { g_cfg.simsA = std::atoi(v); }
+    else if (const char *v = val("--sims-b"))      { g_cfg.simsB = std::atoi(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
     else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
     else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
@@ -1106,6 +1129,29 @@ int main(int argc, char **argv)
     buildAgent(B, kb, board, g_cfg.backbonePpoB,
                g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB,
                g_cfg.seqAdaptPpoB, tokB, g_cfg.fuseB, g_cfg.hierB, g_cfg.thinkB);
+    /*
+       [2026-11] 逐侧应用"第一档思维链档位"与逐侧模拟预算。
+       档位只改决策路径 (复核 + 候选带宽), 不动权重 => 两侧共用一份权重时,
+       这三行就是唯一的变量。关掉时字段都是默认值 => 与改动前逐位相同。
+    */
+    constexpr bool kCotVerify = true;    /* = chessboard.cpp 的 COT_VERIFY */
+    constexpr int  kCotBand   = 4;       /* = chessboard.cpp 的 COT_CANDIDATE_BAND */
+    if (A.ppo) {
+        A.ppo->verifyPass     = g_cfg.cotA && kCotVerify;
+        A.ppo->candidateBand  = g_cfg.cotA ? kCotBand : 0;
+        A.ppo->bandWarmupSims = 0;       /* = COT_BAND_WARMUP (自动档) */
+    }
+    if (B.ppo) {
+        B.ppo->verifyPass     = g_cfg.cotB && kCotVerify;
+        B.ppo->candidateBand  = g_cfg.cotB ? kCotBand : 0;
+        B.ppo->bandWarmupSims = 0;
+    }
+    A.simsOverride = g_cfg.simsA;
+    B.simsOverride = g_cfg.simsB;
+    if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
+        std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
+                    (int)g_cfg.cotA, g_cfg.simsA, (int)g_cfg.cotB, g_cfg.simsB);
+    }
     const double tBuild1 = nowMs();
 
     /*
