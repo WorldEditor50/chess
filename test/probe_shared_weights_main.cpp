@@ -62,14 +62,69 @@ int main(int argc, char **argv)
     const int D = 1710;      /* STATE_DIM = 19 平面 x 90 格 */
     const int H = 64;
     const int Ah = 8100;
-    const int TOK = 64;
+    int TOK = 64;
+    int cfgE = 4, cfgK = 1;
+    bool cfgLastOnly = true;
+
+    /*
+       ================================================================
+        [2026-11] `--scan=<目标参数量>`: 反查"磁盘上这份权重是哪一套常量训出来的"
+       ================================================================
+        起因: 生产 tok-moe 权重载入被拒 —— 文件 797,947 个元素, 当前网络 802,491 个。
+        层类型一样但维度不同, 说明那份权重是用**与现在不同的宽度/E/K** 训出来的。
+        与其猜, 不如把候选配置枚举一遍, 直接找出参数量等于文件的那一套 ——
+        找到了就能把权重搬出来, 找不到就说明它还差别的结构改动 (那样就该重训)。
+        枚举范围 = 三个真正会改参数量而且历史上被调过的旋钮:
+            seqTokDim (token 宽) x tokenMoeE x tokenMoeK x tokenMoeLastOnly
+       ================================================================
+    */
+    {
+        long long want = -1;
+        for (int i = 1; i < argc; i++) {
+            if (std::strncmp(argv[i], "--scan=", 7) == 0) { want = std::atoll(argv[i] + 7); }
+        }
+        if (want > 0) {
+            std::printf("\n[scan] 反查参数量 == %lld 的那套常量\n", want);
+            const int tokCand[] = { 16, 24, 32, 40, 48, 56, 64, 80, 96, 128 };
+            int found = 0;
+            for (int ti = 0; ti < (int)(sizeof(tokCand) / sizeof(tokCand[0])); ti++) {
+                for (int e = 1; e <= 8; e++) {
+                    for (int k = 1; k <= e && k <= 4; k++) {
+                        for (int lo = 0; lo < 2; lo++) {
+                            RL::PPO p(D, H, Ah, 64, 0.1f, false,
+                                      RL::PPO::Backbone::SeqTokenMoe,
+                                      0, true, tokCand[ti], true, e, k, (lo == 0),
+                                      0.0f);
+                            const long long pc = p.actorP.paramCount();
+                            if (pc == want) {
+                                std::printf("     命中: seqTokDim=%d E=%d K=%d lastOnly=%d "
+                                            "=> actor %lld\n",
+                                            tokCand[ti], e, k, (lo == 0), pc);
+                                TOK = tokCand[ti];
+                                cfgE = e;
+                                cfgK = k;
+                                cfgLastOnly = (lo == 0);
+                                found++;
+                            }
+                        }
+                    }
+                }
+            }
+            if (found == 0) {
+                std::printf("     没有命中 —— 说明那份权重还差**别的**结构改动 "
+                            "(不只是这三个旋钮), 应当重训而不是硬搬\n");
+                return 2;
+            }
+            std::printf("     共 %d 个配置命中; 采用最后一个 (上面已打印)\n", found);
+        }
+    }
 
     RL::PPO sep(D, H, Ah, TOK, 0.1f, /*withGrad=*/false,
                 RL::PPO::Backbone::SeqTokenMoe,
                 /*convBlocks=*/0, /*convCoordPlanes=*/true,
                 /*seqTokDim=*/TOK, /*seqAdaptive=*/true,
-                /*tokenMoeE=*/4, /*tokenMoeK=*/1,
-                /*tokenMoeLastOnly=*/true, /*tokenMoeAuxCoef=*/0.0f);
+                /*tokenMoeE=*/cfgE, /*tokenMoeK=*/cfgK,
+                /*tokenMoeLastOnly=*/cfgLastOnly, /*tokenMoeAuxCoef=*/0.0f);
 
     const std::string srcA = src + "_actor";
     const std::string srcC = src + "_critic";
@@ -110,7 +165,7 @@ int main(int argc, char **argv)
     {
         RL::PPO sh(D, H, Ah, TOK, 0.1f, /*withGrad=*/false,
                    RL::PPO::Backbone::SeqTokenMoeShared,
-                   0, true, TOK, true, 4, 1, true, 0.0f,
+                   0, true, TOK, true, cfgE, cfgK, cfgLastOnly, 0.0f,
                    /*hierPolicy=*/false, /*thinkingHead=*/false);
         CHECK(sh.hasSharedTrunk(), "共享口径建出了 SharedTrunkNet");
         const bool ok = sh.load(dstA, dstC);
@@ -149,3 +204,4 @@ int main(int argc, char **argv)
                     : "搬运有问题, 先修它再谈对局");
     return (g_fail == 0) ? 0 : 1;
 }
+
