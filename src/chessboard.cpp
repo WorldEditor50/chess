@@ -8640,6 +8640,9 @@ void ChessBoard::backgroundTrainLoop()
            一直留到下一次写同一个路径 —— 单看内存不是灾难, 但"看不见的几百 MB" 不值得留。
            在这一行之后才写种子, 所以这次 drop 不可能命中本轮要用的数据。
         */
+        /* [2026-11] 四态读数之一: 过了闸门、真的要开始一轮 (上一版这一行没插进去,
+           于是读数里 started 恒为 0, 而 seedOK=96 —— 读数自身也要能自洽) */
+        m_bgRoundsStarted.fetch_add(1);
         RL::WeightIO::drop(tmpWeights);
         bool seeded = false;
         {
@@ -9379,6 +9382,9 @@ void ChessBoard::backgroundTrainLoop()
            另外每轮开头也会 drop 一次 (见那段注释): 万一某一轮在中途被丢弃 (模式切换 /
            暂停), 那份内存副本就不会留到下一轮才放掉。
         */
+        /* [2026-11] 四态读数之一: 过了闸门、真的要开始一轮 (上一版这一行没插进去,
+           于是读数里 started 恒为 0, 而 seedOK=96 —— 读数自身也要能自洽) */
+        m_bgRoundsStarted.fetch_add(1);
         RL::WeightIO::drop(tmpWeights);
     }
 }
