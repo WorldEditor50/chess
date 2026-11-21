@@ -170,11 +170,13 @@ struct Cfg {
     /*
        [2026-11] **第一档思维链档位** (C1 PV / C2 复核 / C3 候选带宽 / C6 说明)。
        它只影响**决策路径** (verifyPass/candidateBand), 不改权重布局 ⇒ 两侧可以
-       共用**同一份权重**做单变量对照 (与 --fuse-ppo-* 同一类开关)。
+       档位拆成**三个可分别打开的件** (消融用): 1 = 全开 (复核 + 候选带),
+       2 = 只复核 (C2), 3 = 只候选带 (C3)。只有 C3 会**收窄根上的搜索面** ——
+       锚点对照里"开档位赢得更少"若成立, 嫌疑就在它身上, 所以必须能单独测。
        ⚠ 三个数值必须与 chessboard.cpp 的 COT_VERIFY / COT_CANDIDATE_BAND /
          COT_BAND_WARMUP 保持一致 —— 改一处要改两处 (这里刻意不做成运行时读。)
     */
-    bool cotA = false, cotB = false;
+    int cotA = 0, cotB = 0;            /* 0=关 1=全开 2=只复核 3=只候选带 */
     int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
     bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
@@ -1137,20 +1139,20 @@ int main(int argc, char **argv)
     constexpr bool kCotVerify = true;    /* = chessboard.cpp 的 COT_VERIFY */
     constexpr int  kCotBand   = 4;       /* = chessboard.cpp 的 COT_CANDIDATE_BAND */
     if (A.ppo) {
-        A.ppo->verifyPass     = g_cfg.cotA && kCotVerify;
-        A.ppo->candidateBand  = g_cfg.cotA ? kCotBand : 0;
+        A.ppo->verifyPass     = (g_cfg.cotA == 1 || g_cfg.cotA == 2) && kCotVerify;
+        A.ppo->candidateBand  = (g_cfg.cotA == 1 || g_cfg.cotA == 3) ? kCotBand : 0;
         A.ppo->bandWarmupSims = 0;       /* = COT_BAND_WARMUP (自动档) */
     }
     if (B.ppo) {
-        B.ppo->verifyPass     = g_cfg.cotB && kCotVerify;
-        B.ppo->candidateBand  = g_cfg.cotB ? kCotBand : 0;
+        B.ppo->verifyPass     = (g_cfg.cotB == 1 || g_cfg.cotB == 2) && kCotVerify;
+        B.ppo->candidateBand  = (g_cfg.cotB == 1 || g_cfg.cotB == 3) ? kCotBand : 0;
         B.ppo->bandWarmupSims = 0;
     }
     A.simsOverride = g_cfg.simsA;
     B.simsOverride = g_cfg.simsB;
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
-                    (int)g_cfg.cotA, g_cfg.simsA, (int)g_cfg.cotB, g_cfg.simsB);
+                    g_cfg.cotA, g_cfg.simsA, g_cfg.cotB, g_cfg.simsB);
     }
     const double tBuild1 = nowMs();
 
