@@ -2326,6 +2326,17 @@ if(CHESS_BUILD_TESTS)
     #   <build>/probe_pawn_rule
     # ------------------- [2026-11 C5-③] "将军"能不能被判出来 (秒级)
     # 将军延伸的计数恒为 0 时, 需要用三行引擎调用区分"局面没将军"与"判将军写错"。
+    # ------------------- [2026-11] 后台训练一轮到底改不改 PG 权重 (秒级)
+    add_executable(probe_pg_round
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_pg_round_main.cpp)
+    target_include_directories(probe_pg_round PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_pg_round PRIVATE
+        CHESS_CORE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    chess_add_header_deps(probe_pg_round)
+
     add_executable(probe_check_detect
         ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_check_detect_main.cpp)
     target_include_directories(probe_check_detect PRIVATE ${SRC_DIR})

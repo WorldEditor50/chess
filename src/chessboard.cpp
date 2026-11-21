@@ -818,6 +818,28 @@ static PPOMCTSAgent *makePpomctsSeqPlainAgent(Chess &env)
  *    ~1.7 倍模拟。预算由 `agentSimsOf` 给出 (见那里的实测/换算说明)。
  * ================================================================
  */
+/*
+ * ==================================================================
+ *  [2026-11] PG 后台训练的**截断伪终局奖励** —— 接线的唯一写法
+ * ==================================================================
+ *  实测 (probe_pg_round): `PGEagent::train(1 局, 40 手)` / `(1,120)` / `(4,40)`
+ *  三种规模训练完之后**权重逐字节相同**、`lastTrainLoss == 0`。
+ *  根因: 从标准开局自对弈几乎必然"跑到步数上限", 而那条路径把每步 reward 设成 0;
+ *  `DPG::reinforce1` 用折扣回报, 全 0 奖励 ⇒ 回报全 0 ⇒ 优势全 0 ⇒ **梯度 0**。
+ *  于是界面上"后台训练在跑"、PG 的权重却一条都不动 —— 这正是 test_match [2.7k] 的
+ *  两条正对照一直红的原因 (它们没错, 是 PG 真的没在学)。
+ *
+ *  修法: 截断时用**终局子力差**当伪终局奖励 (与 PPO 那一侧的势能塑形是同一件事)。
+ *  ⚠ 与 applyPpoBalance 同一条纪律: **类默认仍是 0 (逐位不变)**, 只在界面这一层
+ *    显式打开 —— bench/历史读数的口径不受影响。
+ * ==================================================================
+ */
+static constexpr float PG_TRUNCATION_REWARD_SCALE = 0.5f;
+
+static void applyPgTruncationReward(PGEagent &ag)
+{
+    ag.truncationRewardScale = PG_TRUNCATION_REWARD_SCALE;
+}
 static PPOMCTSAgent *makePpomctsTokMoeSharedAgent(Chess &env)
 {
     /*
@@ -3472,7 +3494,11 @@ AgentBase *ChessBoard::frozenOpponentOverrideFor(AgentType type) const
 AgentBase *ChessBoard::makeAgentInstance(AgentType type)
 {
     switch (type) {
-    case AGENT_PG:        return new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
+    case AGENT_PG: {
+        PGEagent *pg = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
+        applyPgTruncationReward(*pg);
+        return pg;
+    }
     case AGENT_DQN:       return new DQNAgent(env, 64, 0.99f, 0.001f, 1.0f);
     case AGENT_PPOMCTS: {
         /*
@@ -5002,6 +5028,7 @@ Step ChessBoard::aiThinkRawLocked(int color)
         /* 与后台训练线程互斥: 训练线程会在同一把锁内 loadPolicy() 改写网络权重 */
         if (m_sfPG == nullptr) {
             m_sfPG = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
+            applyPgTruncationReward(*m_sfPG);
             auto it = s_weightPaths.find(AGENT_PG);
             if (it != s_weightPaths.end())
                 m_sfPG->loadPolicy(it->second);
@@ -5518,6 +5545,7 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         PGEagent *ag = decisionInstance(m_sfPG, AGENT_PG);
         if (ag == nullptr) {
             m_sfPG = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
+            applyPgTruncationReward(*m_sfPG);
             ag = m_sfPG;
         }
         preTrainThenDecide(ag, color);
@@ -7241,7 +7269,8 @@ bool ChessBoard::loadAgentModel(AgentType agentType, const std::string &filepath
     std::lock_guard<std::mutex> agentLock(m_agentMutex);
     switch (agentType) {
     case AGENT_PG: {
-        if (m_sfPG == nullptr) { m_sfPG = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f); }
+        if (m_sfPG == nullptr) { m_sfPG = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
+            applyPgTruncationReward(*m_sfPG); }
         return m_sfPG->loadPolicy(filepath);
     }
     case AGENT_DQN: {
@@ -8500,6 +8529,7 @@ void ChessBoard::backgroundTrainLoop()
             case AGENT_PG:
                 if (m_sfPG == nullptr)
                     m_sfPG = new PGEagent(env, 64, 0.9f, 0.01f, 1.0f);
+            applyPgTruncationReward(*m_sfPG);
                 break;
             case AGENT_DQN:
                 if (m_sfDQN == nullptr)
@@ -8757,6 +8787,9 @@ void ChessBoard::backgroundTrainLoop()
             switch (type) {
             case AGENT_PG: {
                 PGEagent clone(trainChess, 64, 0.9f, 0.01f, 1.0f);
+                /* [2026-11] **这一支才是真正在训练的那一支** —— 漏了它, 主 agent 上
+                   打开了截断奖励也不会影响后台训练 (两者是不同的对象)。 */
+                applyPgTruncationReward(clone);
                 if (!clone.loadPolicy(tmpWeights)) {
                     qWarning() << "[train] PG clone 载入种子权重失败, 本轮丢弃";
                     break;

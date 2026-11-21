@@ -218,6 +218,28 @@ Step PGEagent::selectMove(int color, bool training)
 /*  train:  self-play or vs-random training loop                       */
 /*  Uses RL::DPG::reinforce1 which implements REINFORCE with baseline  */
 /* ------------------------------------------------------------------ */
+/*
+   [2026-11] 子力差 (黑减红, 去掉将帅), 归一到 (-1,1)。
+   用途: 截断局面的伪终局奖励 (见 train() 里那段说明)。
+   去掉将帅是必须的: 将帅价值 1000 (胜负标志), 留在里面会把子力差压成 0/±1,
+   而"被吃将"本身是终局、根本走不到截断这条路。
+*/
+float PGEagent::materialLead() const
+{
+    double black = 0.0, red = 0.0;
+    for (std::size_t i = 0; i < chess.stones.size(); i++) {
+        const Stone *s = chess.stones[i];
+        if (s == nullptr || !s->alive) { continue; }
+        if (s->type == Stone::TYPE_JIANG) { continue; }
+        if (s->color == Stone::COLOR_BLACK) { black += s->value; } else { red += s->value; }
+    }
+    /* 满子单边 3.5 (= REWARD_FULL_MATERIAL/2) ⇒ /3.5 之后落在 (-1,1) */
+    const double lead = (black - red) / 3.5;
+    if (lead > 1.0) { return 1.0f; }
+    if (lead < -1.0) { return -1.0f; }
+    return (float)lead;
+}
+
 void PGEagent::train(int episodes, int maxMoves,
                      bool selfPlay, bool verbose)
 {
@@ -378,9 +400,27 @@ void PGEagent::train(int episodes, int maxMoves,
     */
         const int finalResult = chess.getResult(chess.sideToMove);
         if (finalResult == Chess::RESULT_ONGOING || finalResult == Chess::RESULT_DRAW) {
-            /* Draw: reward = 0 for all steps */
+            /*
+               [2026-11] 截断/和棋的**伪终局奖励**。
+
+               原来这里对每一步都写 0。而 `DPG::reinforce1` 用的是折扣回报
+               `G_t = Σ γ^τ r`, 全 0 的奖励 ⇒ 全 0 的回报 ⇒ 减去均值后的优势全 0
+               ⇒ **梯度恰好为 0**, 一次更新都不会发生。实测 (`probe_pg_round`):
+               `train(1,40)` / `train(1,120)` / `train(4,40)` 三种规模的权重
+               **逐字节相同**、`lastTrainLoss == 0` —— 界面显示"训练在跑"、读数
+               却一条不动, 就是这个形状。
+
+               开关 `truncationRewardScale`: 0 = 逐位不变 (存量读数可比);
+               >0 = 用终局子力差 (黑减红, 去掉将帅) 折成 (-1,1) 当伪终局奖励。
+               ⚠ 必须**非零**: 常数奖励靠折扣变成递增的回报序列, 优势才有方差;
+                 若回报也是常数, 减均值之后仍然全相等 ⇒ 梯度还是 0。
+            */
+            float drawReward = 0.0f;
+            if (truncationRewardScale > 0.0f) {
+                drawReward = truncationRewardScale * materialLead();
+            }
             for (auto &step : trajectory) {
-                step.reward = 0.0f;
+                step.reward = drawReward;
             }
             if (!trajectory.empty()) {
                 dpg.reinforce1(trajectory, learningRate);
