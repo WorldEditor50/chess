@@ -2327,6 +2327,14 @@ if(CHESS_BUILD_TESTS)
     # ------------------- [2026-11 C5-③] "将军"能不能被判出来 (秒级)
     # 将军延伸的计数恒为 0 时, 需要用三行引擎调用区分"局面没将军"与"判将军写错"。
     # ------------------- [2026-11] 后台训练一轮到底改不改 PG 权重 (秒级)
+    # ------------------- [2026-11] 把生产权重搬到共享 trunk 口径 (单变量对照的前提)
+    add_executable(probe_shared_weights
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_shared_weights_main.cpp)
+    target_include_directories(probe_shared_weights PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_shared_weights PRIVATE RL_CORE)
+    target_compile_options(probe_shared_weights PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    chess_add_header_deps(probe_shared_weights)
+
     add_executable(probe_pg_round
         ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_pg_round_main.cpp)
     target_include_directories(probe_pg_round PRIVATE ${SRC_DIR})
