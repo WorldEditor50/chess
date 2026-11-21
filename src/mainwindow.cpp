@@ -159,6 +159,14 @@ const AgentChoice kAgents[] = {
        代价与 seq 同档 (~2.1 ms/模拟), 所以模拟预算同为 PPO_SIMS = 1600。
     */
     { "PPO+MCTS (seq主干/无路由)", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
+    /*
+       [2026-11 用户口径] **MLP 专家 + 第一档思维链**: 骨干与上面那个 "稀疏MoE+MLP专家"
+       完全相同, 差别只有"默认开着 C1 PV / C2 复核 / C3 候选带宽 / C6 决策说明"。
+       它进下拉框的理由是**做对照**: 同一骨干、同一套搜索/训练/评估, 只换"档位开不开"。
+       模拟预算按**总模拟数**与其它 PPO 骨干对齐 (1160 -> 总 1595≈1600), 见
+       chessboard.cpp 的 PPO_MLP_COT_SIMS。权重前缀独立: weights/ppomcts_mlp_cot_agent.dat_*
+     */
+    { "PPO+MCTS (MLP专家+思维链)",    ChessBoard::AGENT_PPOMCTS_MLP_COT },
     { "DQN+MCTS (AlphaZero)",        ChessBoard::AGENT_DQNMCTS },
     /*
        [2026-09 dev-dqnmcts-moetb] **同一个算法, 另一个骨干** —— 与上面那一项成对排列
@@ -291,6 +299,8 @@ bool agentIsTrainable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 两个文件 (actor + critic) */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-11] MLP 专家 + 思维链: 两个文件 (actor + critic) */
+    case ChessBoard::AGENT_PPOMCTS_MLP_COT:
         return true;
     default:
         return false;
@@ -2397,6 +2407,9 @@ void MainWindow::selfCheckWorkerLoop()
             /* [2026-10 第五轮 · 下一步实验] 无路由对照臂也要有它一格: "骨干里没有专家/
                没有门控"这句只有在这里能看见 (面板别处会把它读成"专家 0 个 = 故障") */
             ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+            /* [2026-11] MLP 专家 + 思维链: 面板要能看见"档位开着时的读数"
+               (verifyRuns/verifySwaps、候选带、PV/决策说明都在自检报告里) */
+            ChessBoard::AGENT_PPOMCTS_MLP_COT,
             /* [2026-10] SAC 59e5233 还原版两支同样删除 (同上: 不再预加载, 列出来只是噪声)。
                两个类与它们的自检文本都还在, `test_sacaz` [14] 节仍在断言。 */
             /* [2026-09 dev-dqnmcts-moetb] DQN+MCTS (稀疏MoE+TB专家): 独立类, 自检面板

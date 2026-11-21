@@ -219,7 +219,10 @@ int main()
             ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
             /* [2026-11 O17] actor/critic 共享 trunk —— 新类型必须进这张表, 否则
                "它有显示名/有前缀/有文件清单" 这三条断言根本不会检查到它 */
-            ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED
+ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
+            /* [2026-11] MLP 专家 + 第一档思维链: 新类型必须进这张表, 否则"有显示名/
+               有前缀/有文件清单"三条断言根本检查不到它 */
+            ChessBoard::AGENT_PPOMCTS_MLP_COT
         };
         int fallbackCnt = 0;
         int dupCnt = 0;
@@ -304,8 +307,21 @@ int main()
                   && CB::agentSimsOf(CB::AGENT_SACAZ_OLD_MOE)
                          == CB::agentSimsOf(CB::AGENT_SACAZ_MOE),
               "(c) SAC 还原版沿用现役两档 (与改动前一致)");
+        /*
+           [2026-11] 新 agent (MLP 专家 + 思维链): 它的 selectMove 入参**必须小于** 1600,
+           因为档位会把一次决策的总模拟推成 1.375 x S (warm-up + 复核)。
+           这条断言钉住"对齐的是总模拟数, 不是入参"这个口径:
+           1160 x 1.375 = 1595 ≈ 1600。若有人把它改成 1600, 这里当场红。
+        */
+        const int mlpCotSims = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
+        const double mlpCotTotal = (double)mlpCotSims * 1.375;
+        std::printf("     MLP+思维链: 入参 %d -> 总模拟 %.0f (对齐 1600)\n",
+                    mlpCotSims, mlpCotTotal);
+        check(mlpCotSims > 0 && mlpCotSims < ppoSeq,
+              "(c) MLP+思维链 的入参 < 1600 (档位吃掉的那部分在这里体现)");
+        check(mlpCotTotal > 1500.0 && mlpCotTotal < 1700.0,
+              "(c) MLP+思维链 的**总**模拟 ≈ 1600 (等预算对弈的前提)");
     }
-
     /* ========================================================================
      *  [8] [2026-11 O13③] 元数据一致性: canExplore / 权重前缀 / 权重文件清单
      * ========================================================================
@@ -338,6 +354,8 @@ int main()
             { CB::AGENT_PPOMCTS_SEQPLAIN,   "PPO-seqplain",     true,  true  },
             /* [2026-11 O17] 共享 trunk: 有权重 (骨干只有一份) + 两个文件 */
             { CB::AGENT_PPOMCTS_TOKMOE_SHARED, "PPO-tokmoe-shared", true, true },
+            /* [2026-11] MLP 专家 + 思维链: 有权重 + 两个文件 */
+            { CB::AGENT_PPOMCTS_MLP_COT,   "PPO-mlp-cot",      true,  true  },
             { CB::AGENT_DQNMCTS,            "DQNMCTS",          true,  true  },
             { CB::AGENT_DQNMCTS_MOE,        "DQNMCTS-moe",      true,  true  },
             { CB::AGENT_EVAB,               "EVAB",             true,  true  },
@@ -418,6 +436,9 @@ int main()
         const bool defaultOn = CB::cotEnabled();
         const bool tokOn     = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE);
         const bool sharedOn  = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
+        /* [2026-11] 新 agent: MLP 专家 + 第一档思维链 (它不是给 AGENT_PPOMCTS_MLP 开档位) */
+        const bool mlpCotOn  = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_MLP_COT);
+        const bool mlpPlainOn = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_MLP);
         const bool seqOn     = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS);
         const bool plainOn   = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_SEQPLAIN);
         std::printf("     默认开=%d | token-MoE=%d, 共享trunk=%d, 其余 PPO (seq=%d, seqplain=%d)\n",
@@ -426,13 +447,23 @@ int main()
         check(defaultOn && sharedOn,
               "(a) [2026-11 O17] **共享 trunk** 那一支同样拿到档位 (最难读懂的一支)");
         check(!seqOn && !plainOn, "(a) 其余 PPO 骨干**不**拿档位 (保持逐位不变)");
+        /*
+           [2026-11] 新 agent 的"只换档位"口径: 同一骨干的两支, 一支拿档位、一支不拿。
+           这条断言钉住的正是这个 agent 的存在理由 —— 如果哪天有人"顺手"给
+           AGENT_PPOMCTS_MLP 也打开档位, 历史读数就全废了。
+        */
+        std::printf("     新 agent: MLP+思维链=%d, 而 MLP(对照)=%d\n",
+                    (int)mlpCotOn, (int)mlpPlainOn);
+        check(defaultOn && mlpCotOn, "(a) MLP 专家 + 思维链 那一支拿到档位");
+        check(!mlpPlainOn, "(a) 对照臂 AGENT_PPOMCTS_MLP **不**拿档位 (历史读数可比)");
 
         CB::setCotEnabled(false);
         const bool offTok = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE);
         const bool offShared = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
         std::printf("     关掉之后: cotEnabled=%d, token-MoE=%d, 共享trunk=%d\n",
                     (int)CB::cotEnabled(), (int)offTok, (int)offShared);
-        check(!CB::cotEnabled() && !offTok && !offShared,
+        check(!CB::cotEnabled() && !offTok && !offShared &&
+                  !CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_MLP_COT),
               "(b) 关掉 ⇒ 一支都不生效 (A/B 与回归的前提)");
 
         CB::setCotEnabled(true);

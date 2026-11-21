@@ -396,7 +396,25 @@ public:
 
            **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
         */
-        AGENT_PPOMCTS_TOKMOE_SHARED
+        AGENT_PPOMCTS_TOKMOE_SHARED,
+        /*
+           ================================================================
+           [2026-11 用户口径] **PPO+MCTS 的第十种骨干 / MLP 专家 + 第一档思维链**
+           骨干与现役 `AGENT_PPOMCTS_MLP` **完全相同**（`Backbone::MlpExperts`，E=8 top-2），
+           唯一差别是**默认打开第一档思维链档位**（C1 PV / C2 定招后复核 / C3 候选带宽 /
+           C6 决策说明，见 `ChessBoard::applyCotProfile`）。
+           ================================================================
+           为什么不直接给 `AGENT_PPOMCTS_MLP` 打开：那一支是本工程最常拿来做对照的
+           **便宜骨干**（每模拟 ~0.22-0.39 ms），它的历史读数与"等预算对弈"口径必须
+           保持可用。档位一开就多 ~37.5% 模拟（warm-up + 复核），那是**换了一个实验
+           条件**，不能悄悄落在老 agent 上。
+           模拟预算按"**总模拟数**与其它 PPO 骨干对齐"给（`PPO_MLP_COT_SIMS`），而不是
+           把 1600 直接抄过来 —— 见那个常量处的算术。
+           权重前缀独立（`weights/ppomcts_mlp_cot_agent.dat`）：结构与 mlp 那一支相同，
+           但**口径不同**（开着档位），必须分开存，否则两边的读数会互相污染。
+           **必须追加在枚举末尾**（同上面几条的理由）：值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_MLP_COT
     };
 
 public:
@@ -1293,6 +1311,12 @@ private:
        同一个 agent 类, 不同骨干枚举 —— 所以搜索/训练/存盘全部复用同一份实现。
     */
     static PPOMCTSAgent *m_sfPPOMCTSTokMoeShared;
+    /*
+       [2026-11] 第十种骨干 (AGENT_PPOMCTS_MLP_COT): 与 AGENT_PPOMCTS_MLP 同一个类、
+       同一个骨干，差别只有"默认开着第一档思维链档位"。它需要自己的常驻实例 ——
+       否则两边的 verifyRuns/候选带/权重文件会互相污染。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSMLPCot;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
     static DQNMCTSAgent *m_sfDQNMCTS;
