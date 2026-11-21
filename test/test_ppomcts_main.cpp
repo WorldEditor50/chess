@@ -3259,7 +3259,9 @@ static bool testSharedTrunkAgent()
             Stone *rj = &b.redJiang;
             Stone *bj = &b.blackJiang;
             Stone *rc = &b.redChe1;
-            rj->alive = true; rj->pos = Pos(9, 4); b.m_map[Pos(9, 4)] = rj;
+            /* 红帅放 (9,3) 而不是 (9,4): 两个将帅同列对脸本身就判"被将"(象棋规则),
+               第一版摆了 (9,4), 于是连"都没被将"的正对照都不成立 (probe_check_detect 当场证实)。 */
+            rj->alive = true; rj->pos = Pos(9, 3); b.m_map[Pos(9, 3)] = rj;
             bj->alive = true; bj->pos = Pos(0, 4); b.m_map[Pos(0, 4)] = bj;
             rc->alive = true; rc->pos = Pos(1, 0); b.m_map[Pos(1, 0)] = rc;
         }
@@ -3301,15 +3303,35 @@ static bool testSharedTrunkAgent()
             ag2.replayBatchSize = 0;
             ag2.treeReuse = false;
             ag2.learnFromSearch = false;
-            const Step mv = ag2.selectMove(b.sideToMove, 96, 0.0f);
+            const Step mv = ag2.selectMove(b.sideToMove, 240, 0.0f);
             const unsigned long long sig1 = sigOf(b);
-            printf("         决策合法=%d, 棋盘还原=%d, 并进带内的将军着法 %d 个 (累计 %lld)\n",
-                   (int)mv.valid, (int)(sig0 == sig1), ag2.lastCheckExt(),
-                   ag2.checkExtensions());
+            printf("         决策合法=%d, 棋盘还原=%d, 扫了 %d 个孩子 / 带外将军命中 %d / "
+                   "并进带内 %d (累计 %lld)\n",
+                   (int)mv.valid, (int)(sig0 == sig1), ag2.checkScanKids(),
+                   ag2.checkScanHits(), ag2.lastCheckExt(), ag2.checkExtensions());
             ok = ok && mv.valid;
             ok = ok && (sig0 == sig1);      /* make/unmake 必须完整还原 */
-            /* 无条件触发时扫描器一定跑过; 该局面下"轮走方"的将军着法数就是计数 */
-            ok = ok && (ag2.lastCheckExt() > 0);   /* 该局面确实有将军着法可挡 */
+            /*
+               三个数一起看 (上次"计数为 0"读不出方向, 就是因为只有一个数):
+                 扫到孩子数 > 0   ⇒ 扫描真的在非空的树上跑, 不是空转;
+                 带外将军命中 > 0 ⇒ isInCheck 与对手色都写对了;
+                 并进带内 > 0     ⇒ 延伸真的改了候选带。
+            */
+            const int hitsAll = ag2.checkScanHits() + ag2.checkScanUntriedHits();
+            printf("         命中(孩子/未展开) = %d/%d, 延伸后仍被挡在带外 = %d\n",
+                   ag2.checkScanHits(), ag2.checkScanUntriedHits(),
+                   ag2.lastUnprotectedChecks());
+            /*
+               三个数各指向一个不同的病灶:
+                 scanKids > 0      ⇒ 扫描在非空的树上跑 (不是空转);
+                 hitsAll > 0       ⇒ 这个局面**确实有**将军着法, 即判将军与对手色都对;
+                 unprotected == 0  ⇒ 后置不变式: 已是孩子的将军着法全在带内。
+               "并进带内几个"取决于该着法当时有没有孩子 (3 子局面下根只展开了 4 个),
+               所以它**不**作为通过条件 —— 上一版就是把 FAIL 焊在一个与机制无关的量上。
+            */
+            ok = ok && (ag2.checkScanKids() > 0);
+            ok = ok && (hitsAll > 0);
+            ok = ok && (ag2.lastUnprotectedChecks() == 0);
         } else {
             printf("         24 ply 内没找到含将军着法的局面 (视为机制未被覆盖, 记 FAIL)\n");
             ok = false;

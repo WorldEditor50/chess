@@ -995,6 +995,12 @@ public:
     int getBackgroundTrainEpisodes() const { return m_bgTrainEpisodes.load(); }
     int getBackgroundTrainMaxMoves() const { return m_bgTrainMaxMoves.load(); }
     int getBackgroundTrainSims() const { return m_bgTrainSims.load(); }
+    /* [2026-11] 后台训练的四态读数 (见 m_bgRounds* 那段说明; 测试与面板都读它) */
+    int getBgRoundsStarted()  const { return m_bgRoundsStarted.load(); }
+    int getBgRoundsNotWired() const { return m_bgRoundsNotWired.load(); }
+    int getBgRoundsSeedFail() const { return m_bgRoundsSeedFail.load(); }
+    int getBgRoundsSeedOK()   const { return m_bgRoundsSeedOK.load(); }
+    int getBgRoundsApplied()  const { return m_bgRoundsApplied.load(); }
 
 signals:
     /*
@@ -2357,6 +2363,31 @@ private:
     std::atomic<int> m_bgRoundsSkippedByMode{0};
     /* [2026-11] 一轮每手的模拟次数 (<=0 = BG_TRAIN_SIMS); 见 setBackgroundTrainRound */
     std::atomic<int> m_bgTrainSims{-1};
+    /*
+       ================================================================
+        [2026-11] 后台训练的**四态读数** (为什么"训练不动"必须能被读出来)
+       ================================================================
+        起因: `test_match` 的 [2.7k] 有两条正对照一直红 ("训练模式下后台训练确实会
+        把新权重同步回主 agent"), 而排查时发现:
+          * 闸门是开的 (有断言钉住);
+          * 线程是活的 (评估模式下"模式跳过 N 轮"在涨);
+          * 日志里**一条 `[train]` 消息都没有** —— 但这条证据**不可靠**:
+            qInfo/qWarning 在控制台测试里不保证落到 stdout (它们走的是 Qt 的
+            消息通道), 所以"没看到警告"不等于"没有发生"。
+        ⇒ 不靠日志, 靠计数。四个计数器分别钉住四个**会产生"什么都没发生"的出口**:
+             started   : 过了闸门、准备开始一轮
+             notWired  : 这一支没接训练 (trainable=false) ⇒ 本轮什么也不做
+             seedFail  : 种子权重没写出去 (!seeded) ⇒ 跳过本轮
+             applied   : 本轮真的训练并写回了 (roundApplied)
+        不变量 (可断言): `notWired + seedFail + applied <= started`, 且
+        "权重变了" ⟺ `applied` 在涨。任何一条正对照红了, 先看这四个数落在哪个出口。
+       ================================================================
+    */
+    std::atomic<int> m_bgRoundsStarted{0};
+    std::atomic<int> m_bgRoundsNotWired{0};
+    std::atomic<int> m_bgRoundsSeedFail{0};
+    std::atomic<int> m_bgRoundsSeedOK{0};
+    std::atomic<int> m_bgRoundsApplied{0};
     /*
      * 一轮的规模 (见 setBackgroundTrainRound)。用 atomic: GUI/测试线程写、训练线程
      * 每轮开头读, 两边不需要更强的同步 (读到的是"上一轮或这一轮"的规模, 都合法)。

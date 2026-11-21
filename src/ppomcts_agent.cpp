@@ -3403,40 +3403,6 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
               还原顺序与搜索里那三处同一条纪律（错了会让整棵后续搜索都在假局面上跑）。
            ================================================================
         */
-        if (checkExtension && thinkControl && ppo.hasSharedTrunk() &&
-            m_lastDecisive > checkExtThreshold) {
-            const AZNode &root = nodes[(std::size_t)rootID];
-            /* 根上"还没进带"的合法着法 = 未展开的那些 (孩子已经在带里了) */
-            int added = 0;
-            double restoreReward = 0.0;
-            const int mover = root.currentColor;
-            for (std::size_t i = 0; i < root.untriedSteps.size(); i++) {
-                Step s = root.untriedSteps[i];
-                chess.moveForward(&s, restoreReward);
-                const bool givesCheck = chess.isInCheck(-mover);
-                chess.moveBack(&s, restoreReward);
-                if (!givesCheck) { continue; }
-                const int act = root.untriedActionIndices[i];
-                bool inBand = false;
-                for (std::size_t q = 0; q < m_band.size(); q++) {
-                    if (nodes[(std::size_t)m_band[q]].parentAction == act) { inBand = true; break; }
-                }
-                if (inBand) { continue; }
-                /* 并进候选带: 需要它已经有一个孩子才有节点下标可放 */
-                for (std::size_t q = 0; q < root.childIDs.size(); q++) {
-                    const int cid = root.childIDs[q];
-                    if (nodes[(std::size_t)cid].parentAction == act) {
-                        m_band.push_back(cid);
-                        added++;
-                        break;
-                    }
-                }
-            }
-            if (added > 0) {
-                m_lastCheckExt = added;
-                m_checkExtensions += added;
-            }
-        }
         int warm = bandWarmupSims;
         if (warm <= 0) {
             warm = bandK * 2;
@@ -3446,7 +3412,93 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
         for (int sim = 0; sim < warm; sim++) {
             runOneSimulation(rootID, simScratch);
         }
+        /* [2026-11] 顺序是硬约束: **先建带, 再让将军延伸往里加**。
+           第一版把延伸写在建带之前, 于是它 push 进 m_band 的东西被
+           buildCandidateBand 整个覆盖掉 —— 表现是机制跑了但计数恒为 0。 */
         buildCandidateBand(rootID, bandK);
+        if (checkExtension && thinkControl && ppo.hasSharedTrunk() &&
+            m_lastDecisive > checkExtThreshold) {
+            /*
+               ⚠ 扫的是**已展开的孩子**, 不是"未展开的着法" —— 这是第一版最隐蔽的
+               一处自相矛盾: 未展开的着法**根本没有孩子节点**, 而候选带里放的是
+               **节点下标**, 于是那一版永远加不进任何东西 (计数恒为 0, 而"看起来
+               机制在跑")。能被带宽"挡在搜索之外"的, 只可能是已经有节点的那些。
+            */
+            const AZNode &root = nodes[(std::size_t)rootID];
+            int added = 0;
+            double restoreReward = 0.0;
+            /*
+               mover 取**棋盘此刻的走子方**, 而不是 `root.currentColor`:
+               延伸跑在建带之后、主搜索之前, 棋盘正是根局面 (与 runOneSimulation
+               进入时同一条状态), 所以 `chess.sideToMove` 就是根走子方。
+               用棋盘上那一份, 少一层"节点字段有没有被正确初始化"的假设。
+            */
+            const int mover = chess.sideToMove;
+            const std::size_t kidCount = root.childIDs.size();
+            m_checkScanKids = (int)kidCount;
+            m_checkScanHits = 0;
+            for (std::size_t q = 0; q < kidCount; q++) {
+                const int cid = root.childIDs[q];
+                bool inBand = false;
+                for (std::size_t b = 0; b < m_band.size(); b++) {
+                    if (m_band[b] == cid) { inBand = true; break; }
+                }
+                if (inBand) { continue; }          /* 已经在带里 ⇒ 没被挡 */
+                Step s = nodes[(std::size_t)cid].step;
+                chess.moveForward(&s, restoreReward);
+                /*
+                   ⚠ 对手色**不能**写成 `-mover`: `Stone::COLOR_RED = 0, COLOR_BLACK = 1`
+                   (见 stone.h), 于是 `-mover` 对红方仍是 0 (= 自己)、对黑方是 -1。
+                   第一版写的就是 `isInCheck(-mover)` —— "红方走完却去问红方有没有被将"
+                   恒为假 ⇒ 计数恒为 0, 而代码看起来完全正常。这是本轮 C5-③ 抓到的
+                   第二个自相矛盾 (第一个是"扫未展开的着法却要它的节点下标")。
+                   全仓的惯用写法是显式二分 (见 runOneSimulation 里的 nextColor)。
+                */
+                const int opp = (mover == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                            : Stone::COLOR_RED;
+                const bool givesCheck = chess.isInCheck(opp);
+                chess.moveBack(&s, restoreReward);
+                if (!givesCheck) { continue; }
+                m_checkScanHits++;                 /* [读数] 带外孩子里有几个是将军 */
+                m_band.push_back(cid);
+                added++;
+            }
+            /*
+               [读数] 再扫一遍**未展开**的合法着法, 只为了回答"这个局面到底有没有
+               将军着法"。它无法被并进带 (没有节点下标), 但"命中 0"必须能被区分成
+               "这一手还没展开"与"判将军写错了" —— C5-③ 的一整轮排查就卡在这个区分上。
+            */
+            for (std::size_t i = 0; i < root.untriedSteps.size(); i++) {
+                Step s = root.untriedSteps[i];
+                chess.moveForward(&s, restoreReward);
+                const int op2 = (mover == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                            : Stone::COLOR_RED;
+                const bool ck = chess.isInCheck(op2);
+                chess.moveBack(&s, restoreReward);
+                if (ck) { m_checkScanUntriedHits++; }
+            }
+            /* 后置不变式: **已经是孩子**的将军着法, 延伸之后必须全在带内 (应为 0) */
+            m_lastUnprotectedChecks = 0;
+            for (std::size_t q = 0; q < kidCount; q++) {
+                const int cid = root.childIDs[q];
+                bool inB = false;
+                for (std::size_t b = 0; b < m_band.size(); b++) {
+                    if (m_band[b] == cid) { inB = true; break; }
+                }
+                if (inB) { continue; }
+                Step s = nodes[(std::size_t)cid].step;
+                chess.moveForward(&s, restoreReward);
+                const int op3 = (mover == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                            : Stone::COLOR_RED;
+                const bool ck = chess.isInCheck(op3);
+                chess.moveBack(&s, restoreReward);
+                if (ck) { m_lastUnprotectedChecks++; }
+            }
+            if (added > 0) {
+                m_lastCheckExt = added;
+                m_checkExtensions += added;
+            }
+        }
         for (int sim = warm; sim < simulations; sim++) {
             runOneSimulation(rootID, simScratch);
         }

@@ -8726,11 +8726,13 @@ void ChessBoard::backgroundTrainLoop()
            "写不出去", 排查方向完全错了)。
         */
         if (!seeded) {
+            m_bgRoundsSeedFail.fetch_add(1);   /* [2026-11] 四态读数: 种子权重没写出去 */
             qWarning() << "[train] 种子权重写入失败, 跳过本轮训练: agent"
                        << agentDisplayName(type) << "路径" << tmpWeights;
             std::this_thread::sleep_for(std::chrono::seconds(2));
             continue;
         }
+        m_bgRoundsSeedOK.fetch_add(1);         /* [2026-11] 四态读数: 种子写成功 */
 
         /* ---- 在独立棋盘上创建克隆agent并训练4轮 ---- */
         bool roundApplied = false;   /* 本轮成果是否真的写回并同步 (见下面各 case) */
@@ -9231,9 +9233,11 @@ void ChessBoard::backgroundTrainLoop()
            主 agent 就还是旧权重, 界面上却看不出任何异常。
         */
         if (!roundApplied) {
+            m_bgRoundsNotWired.fetch_add(1);   /* [2026-11] 四态读数: 本轮没产出可写回的权重 */
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
+        m_bgRoundsApplied.fetch_add(1);        /* [2026-11] 四态读数: 本轮真的训练并写回了 */
         /*
            ---- 第二轮暂停检查 (P0-b): **在锁内**判, 就在写主 agent 之前 ----
            这一轮可能是在"暂停请求到达之前"就已经开跑的在飞轮次, 所以必须再确认一次。

@@ -1141,8 +1141,18 @@ public:
     float checkExtThreshold = 0.5f;   /* decisive 超过它就触发 */
     long long m_checkExtensions = 0;  /* 累计并进带内的着法数 */
     int m_lastCheckExt = 0;           /* 最近一次加了几个 */
+    /* [C5-③ 读数] 最近一次扫描的范围与命中: 扫了几个孩子 / 带外孩子里有几个是将军。
+       没有这两个数时, "计数为 0"既可能是"机制没跑"、也可能是"没有可挡的东西"。 */
+    int m_checkScanKids = 0;
+    int m_checkScanHits = 0;          /* 带外(即已有孩子)里命中几个将军 */
+    int m_checkScanUntriedHits = 0;   /* 未展开的着法里命中几个将军 (只作读数) */
+    int m_lastUnprotectedChecks = 0;  /* 延伸之后仍被挡在带外的将军着法数 (必须 0) */
     long long checkExtensions() const { return m_checkExtensions; }
     int lastCheckExt() const { return m_lastCheckExt; }
+    int checkScanKids() const { return m_checkScanKids; }
+    int checkScanHits() const { return m_checkScanHits; }
+    int checkScanUntriedHits() const { return m_checkScanUntriedHits; }
+    int lastUnprotectedChecks() const { return m_lastUnprotectedChecks; }
     long long thinkControls() const { return m_thinkControls; }
     float lastThinkSharpness() const { return m_lastSharpness; }
     float lastThinkDecisive() const { return m_lastDecisive; }

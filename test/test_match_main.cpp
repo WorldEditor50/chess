@@ -1323,6 +1323,20 @@ int main(int argc, char *argv[])
         }
         std::printf("    训练模式: 权重 %zu -> %zu 字节, 变了 = %d (非有限值 %d 个)\n",
                     t0.size(), t1.size(), (int)(t1 != t0), nonFiniteWeightCount(w));
+        /*
+           [2026-11] **四态读数**: 正对照红了的时候, 必须先知道后台线程停在哪一个出口
+           (过了闸门 / 没接训练 / 种子写不出去 / 真的训练并写回)。只看"权重没变"
+           根本没法定向 —— 而且 qWarning 在控制台测试里不保证落到 stdout, 所以
+           "没看到警告" 不构成任何证据。
+        */
+        std::printf("    后台训练四态: 开始 %d | 种子OK %d | 种子失败 %d | 未产出 %d | 已写回 %d\n",
+                    board.getBgRoundsStarted(), board.getBgRoundsSeedOK(),
+                    board.getBgRoundsSeedFail(), board.getBgRoundsNotWired(),
+                    board.getBgRoundsApplied());
+        CHECK(board.getBgRoundsStarted() > 0,
+              "后台训练线程确实开始过轮次 (过闸门计数 > 0)");
+        CHECK(board.getBgRoundsApplied() > 0,
+              "至少有一轮真的训练并写回了 (四态里的 applied; 不是只看权重有没有变)");
         CHECK(!t0.empty() && t1 != t0,
               "训练模式下后台训练**确实**会把新权重同步回主 agent (正对照: 否则下面"
               " 那条'不变'证明不了任何事)");
