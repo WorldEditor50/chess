@@ -923,6 +923,56 @@ public:
     std::size_t bcSampleCount = 0;
 
     /*
+       ================================================================
+       [2026-11 V1] 价值头的监督: `valueGrad` / `valueApplyGradients`
+       ================================================================
+       现象 (这是这一节存在的**唯一**理由): 上面那对 BC 入口的承诺是"critic 一个字节
+       都不动" —— 结构性承诺是对的, 但它留下一个洞: **监督训练出来的模型带着一个
+       从没被训练过的价值头**。而这个价值头有两个实实在在的下游:
+         1. MCTS 的**叶子估值** (`PPOMCTSAgent::evaluateLeafAtNode` 读的就是 V(s)):
+            未训练的 V 让 1600 次模拟里的大部分"思考"都在拿噪声当评估;
+         2. 思维链档位的 **C2 定招后复核** (`verifyPass`): 它拿 V(best) 与 V(次优)
+            的**边际**当第二意见。2026-11-22 的配对读数里, 只开复核的那一臂是
+            唯一整体得分率显著下降的臂 (50.5%, 配对 CI [−16.9,−1.1]pp):
+            "复核"等于拿随机数当第二意见。
+       所以这里补一对**与 BC 镜像**的入口:
+
+         `bcGradSparse`  + `bcApplyGradients`  : 只动 actor  (承诺: critic 不动)
+         `valueGrad`     + `valueApplyGradients`: 只动 critic (承诺: **actor 不动**)
+
+       两条承诺都用**权重校验和**钉住 (test_bc 钉前者, test_value_head 钉后者)。
+
+       口径 (这是**监督**, 不是在线):
+         * 目标由调用方给 (`valueTarget`, 走子方视角, 端点是 ±1): AB 根分值归一化
+           或终局 ±1 都行 —— 这里只吃数, 不生成标签;
+         * 损失是**纯 MSE** (`Loss::MSE::df`, 与在线路径 critic 段逐字相同);
+           没有 GAE、没有回报折现、不读 `clipEps`/`entropyCoef` —— 那些是在线路径的机制;
+         * `clampValue` 照旧生效 (把它夹到 ±clampValue); 默认 2.0 对 [−1,1] 的目标
+           不起作用, 但"两条路的夹法一致"这件事比省一次比较重要;
+         * **非有限目标直接丢弃并计数** (`valueTargetSkips`), 不是"夹一下继续" ——
+           一个 NaN 目标会污染价值头的权重, 而且是**静默**的。
+
+       ⚠ 共享 trunk 口径下的取舍 (刻意的, 不是漏写): 只把梯度反到**价值头**,
+         **不反到骨干**。理由:"只训价值头"这条承诺必须是真的 —— 反向进骨干就等于
+         偷偷改 actor 的骨干 (策略立刻变了)。代价是价值头在一片**冻结的 h** 上学。
+         要联合训练就该走 `accumulateGradSparse` —— 那才是它的语义。
+       ================================================================
+    */
+    void valueGrad(const Tensor &state, float valueTarget);
+    /*
+       应用累积的价值头梯度: 只更新 critic (或共享口径的价值头), 只写 `lastLoss`。
+       没有样本时**什么都不做** (不调优化器) —— 否则 RMSProp 会在上一条样本残留的
+       梯度上再走一步, 那是一个静默的重复更新 (与 bcApplyGradients 的空批纪律一致)。
+    */
+    void valueApplyGradients(float lr);
+    /* 价值头监督的只读累计 (与 bcSamples 一族同风格) */
+    long long valueSamples = 0;         /* 真正参与更新的条数 */
+    long long valueSteps = 0;           /* 优化器步数 */
+    long long valueTargetSkips = 0;     /* 非有限目标被丢弃的条数 (必须为 0 才可信) */
+    double valueLossSum = 0.0;          /* 批内 MSE 累加 (valueApplyGradients 取平均写 lastLoss) */
+    std::size_t valueSampleCount = 0;   /* 批次内的样本数 (批边界由调用方控制) */
+
+    /*
        [内部内核] 稀疏策略路径的前后半段。`accumulateGradSparse` (在线) 与
        `bcGradSparse` (BC) **共用**它们: 两条路的第一步与最后一步是同一件事, 各写
        一份必然漂移 (本工程记过很多次"改一处必须改两处"的账), 而中间那一步

@@ -990,8 +990,18 @@ static void parseArgs(int argc, char **argv)
         else if (const char *v = val("--opening")){ g_cfg.openingPlies = std::atoi(v); }
         else if (const char *v = val("--depth"))  { g_cfg.abDepth = std::atoi(v); }
         else if (const char *v = val("--backbone-sac")) { g_cfg.backboneSac = v; }
-    else if (const char *v = val("--cot-ppo-a"))   { g_cfg.cotA  = (std::atoi(v) != 0); }
-    else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB  = (std::atoi(v) != 0); }
+    /*
+       [2026-11-23 ★修正] `--cot-ppo-a/-b` 取的是**档位号**, 不是布尔。
+       原来这里写的是 `(std::atoi(v) != 0)` —— 于是 `--cot-ppo-a=2/3` 全被折叠成 1,
+       而下面的装配 (`verifyPass = (cotA == 1 || cotA == 2)` / `candidateBand = (cotA == 1
+       || cotA == 3)`) 又在按档位号判断 ⇒ **实测跑的是"全开", 日志里却记着我传的 2/3**。
+       这正是本工程反复记的那一类事故: *读数说它没生效, 而口令打对了* —— 只是这次反了,
+       口令被静默改写、日志跟着说谎 (2026-11-22 那几组"只复核/只候选带"的消融读数因此
+       **全部作废**, 见 docs/agent_optimization_plan_2026_11.md §12)。
+       现在改成原样接收并在 0..3 之外**响亮失败**。
+    */
+    else if (const char *v = val("--cot-ppo-a"))   { g_cfg.cotA = std::atoi(v); }
+    else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB = std::atoi(v); }
     else if (const char *v = val("--sims-a"))      { g_cfg.simsA = std::atoi(v); }
     else if (const char *v = val("--sims-b"))      { g_cfg.simsB = std::atoi(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
@@ -1085,6 +1095,21 @@ static void parseArgs(int argc, char **argv)
     if (g_cfg.mode != "match" && g_cfg.mode != "train" && g_cfg.mode != "probe") {
         std::printf("[错误] 未知 --mode=%s (可选 match / train / probe)\n",
                     g_cfg.mode.c_str());
+        std::exit(2);
+    }
+    /*
+       [2026-11-23] CoT 档位号的**范围闸门** (与上面 mode 那条同一理由):
+       0=关 1=全开 2=只复核 3=只候选带。超出范围就拒绝执行 —— 别让它静默跑成"全开"
+       (那正是 2026-11-22 那批消融读数作废的原因, 见 §12)。
+    */
+    if (g_cfg.cotA < 0 || g_cfg.cotA > 3) {
+        std::printf("[错误] --cot-ppo-a=%d 未知档位 (0=关 1=全开 2=只复核 3=只候选带)\n",
+                    g_cfg.cotA);
+        std::exit(2);
+    }
+    if (g_cfg.cotB < 0 || g_cfg.cotB > 3) {
+        std::printf("[错误] --cot-ppo-b=%d 未知档位 (0=关 1=全开 2=只复核 3=只候选带)\n",
+                    g_cfg.cotB);
         std::exit(2);
     }
 }

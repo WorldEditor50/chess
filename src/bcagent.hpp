@@ -226,10 +226,30 @@ bool sampleFrom(AgentT &ag, const Chess &pos, int color,
  */
 inline bool softTargetFromAB(Chess &board, int color, int maxDepth, int depths,
                              std::vector<Step> &movesOut, std::vector<float> &probsOut,
-                             const std::vector<float> &weights = std::vector<float>())
+                             const std::vector<float> &weights = std::vector<float>(),
+                             /*
+                                [2026-11 V1] 顺手把**根分值**交出去 (默认 nullptr = 与
+                                改版前逐位相同)。
+                               为什么要它: 价值头的监督需要一个"这个局面有多好"的标量,
+                               而老师那次搜索**本来就算出了它** (`ABAgent::getLastScore`,
+                               黑方视角)。不给出来的话, 调用方只能再跑一次同样的搜索 ——
+                               那是白烧一遍 depth-4 (~0.5 s/次), 而且**两次搜索的口径**未必
+                               一致 (深度覆写的最后一次才是我要的那一个)。
+                               ⚠ 语义边界 (调用方必须知道): 根循环是"保持当前最好"的窗口
+                                 写法 (见下面的长注释), 所以这个分值对 MAX 节点是**下界**、
+                                 对 MIN 节点是**上界** —— 它偏向 0 (低估优势), 不是无偏估计。
+                                 用它做回归目标没问题 (同一口径下噪声方向一致), 但不要
+                                 把它当"精确胜率"去做概率解释。
+                               `getScoreValid()` 为 false (无合法走法 / 那次搜索是必败的
+                                 ±value_infi 量级) 时写入 NaN, 由调用方丢弃并计数。
+                             */
+                             double *rootScoreOut = nullptr)
 {
     movesOut.clear();
     probsOut.clear();
+    if (rootScoreOut != nullptr) {
+        *rootScoreOut = std::numeric_limits<double>::quiet_NaN();
+    }
     if (depths <= 0 || maxDepth <= 0) {
         return false;
     }
@@ -260,6 +280,16 @@ inline bool softTargetFromAB(Chess &board, int color, int maxDepth, int depths,
     }
     if (votes.empty()) {
         return false;
+    }
+    /*
+       [2026-11 V1] 根分值: 取**最后一次** (最深那一层) 搜索的分值。
+       只有 `getScoreValid()` 为真才给数 —— 那次搜索没有候选 (终局/困毙) 或者分值
+       到达 ±value_infi 量级时, 拿去做回归目标会把价值头一带带偏 (abagent.cpp 的
+       findBestMove 末尾记的就是这条)。
+    */
+    if (rootScoreOut != nullptr) {
+        *rootScoreOut = ab.getScoreValid() ? ab.getLastScore()
+                                           : std::numeric_limits<double>::quiet_NaN();
     }
     double sum = 0.0;
     for (std::size_t i = 0; i < voteW.size(); i++) { sum += (double)voteW[i]; }

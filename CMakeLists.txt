@@ -2091,6 +2091,32 @@ if(CHESS_BUILD_TESTS)
     set_tests_properties(test_bc PROPERTIES TIMEOUT 900
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir_bc}")
 
+    # ------------------- [2026-11 V1] 价值头监督 (进 ctest; 秒级) -------------------
+    # 用户口径: "给价值头灌入训练目标"。
+    # 为什么必须单独一个目标: 这一对入口 (`PPO::valueGrad`/`valueApplyGradients`) 的
+    # **全部价值**是两条承诺 —— "只动 critic (actor 逐字节不变)" 与 "critic 真的变了"。
+    # 承诺只能用权重文件摘要来证明, 而 test_bc 钉的是**相反的那一条** (BC 不碰 critic)。
+    # 再加三条边界: 空批不调优化器 / 非有限目标被丢弃并计数 / 共享口径不反到骨干。
+    add_executable(test_value_head
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_value_head_main.cpp)
+    target_include_directories(test_value_head PRIVATE ${SRC_DIR})
+    target_link_libraries(test_value_head PRIVATE
+        CHESS_CORE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(test_value_head PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_value_head PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_value_head)
+    add_test(NAME test_value_head COMMAND test_value_head)
+    set(_qt_bin_dir_vh "${Qt6_DIR}/../../../bin")
+    cmake_path(NORMAL_PATH _qt_bin_dir_vh)
+    set_tests_properties(test_value_head PROPERTIES TIMEOUT 600
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir_vh}")
+
     # ------------------- 连败自动克隆的纯判据 (进 ctest; 毫秒级) -------------------
     # [2026-10-16 用户口径] "在对弈训练中如果连续负5局就启用行为克隆模仿 ab agent-4
     # 直到胜一局"。判据在 src/rl/bc_auto.hpp (纯函数), 所以这个目标**不链任何库、

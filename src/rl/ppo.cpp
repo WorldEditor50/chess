@@ -1761,6 +1761,109 @@ void RL::PPO::bcApplyGradients(float lr)
     bcSampleCount = 0;
 }
 
+/* ==================================================================
+ *  [2026-11 V1] 价值头的监督 —— 只动 critic (与 BC"只动 actor"互为镜像)
+ *
+ *  为什么必须有这一对入口 (而不是"拿 accumulateGradSparse 再加个 lr=0 的 actor"):
+ *    `accumulateGradSparse` 会**同时**建策略项与价值项的梯度, 把 actor 的 lr 设 0 也
+ *    救不回来 —— 共享口径下两份梯度会相加后一起进骨干 (那是联合训练), 分离口径下
+ *    actor 的梯度虽然被 lr=0 冻住, 但"这一批改过 actor 的优化器状态"这件事仍然发生
+ *    (RMSProp 的 v 状态会变), 于是"actor 一个字节都不动"这条承诺就只剩字面意思了。
+ *    所以把 critic 那一段**单独摘出来**, 让它成为一条**可断言**的性质。
+ *
+ *  与 BC 的两处刻意对称性:
+ *    1. BC 不碰 critic (没有前向/反向/诊断/账本)  <->  this 不碰 actor;
+ *    2. BC 只写 `lastActorLoss`                   <->  this 只写 `lastLoss`。
+ *    `criticDiag` 是**在线路径**的诊断账本 (它记的是"搜索采集到的回报有多少被夹住"),
+ *    监督样本没有那个语义 ⇒ 这里不去污染它。
+ * ================================================================== */
+
+void RL::PPO::valueGrad(const Tensor &state, float valueTarget)
+{
+    /*
+       ---- 0) 目标必须先夹好、且必须是有限数 ----
+       顺序与在线路径一致 (ppo.h 的 clampValue): 先夹到 ±clampValue。默认 2.0 对
+       [−1, 1] 的监督目标不起作用, 但"两条路夹法一致"比省一次比较重要。
+       非有限值**丢弃并计数**: 一个 NaN 目标会静默污染整片价值头权重 —— 这种事故
+       在本工程里出现过 (见 docs/sac_critic_diagnosis_2026_09.md 的同类推导)。
+    */
+    if (!std::isfinite((double)valueTarget)) {
+        valueTargetSkips++;
+        return;
+    }
+    const double vt = (clampValue > 0.0f)
+                          ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
+                          : (double)valueTarget;
+
+    if (sharedTrunk_) {
+        /*
+           共享口径: 先跑骨干拿到 h, 读价值 (反向会清输出, 所以数值要在反向之前读),
+           然后**只**反到价值头。
+           ⚠ 这里刻意**不**调 `backwardTrunk`: 骨干与策略头是 actor, 反进骨干就等于
+             偷偷改了策略 —— "只训价值头"这条承诺会当场变成假的。代价 (刻意的取舍):
+             价值头在一片**冻结的 h** 上学。见 ppo.h 那段说明。
+           也不调 `backwardThink`: 思考头的自监督目标来自"本轮目标", 监督口径没有它。
+        */
+        sharedTrunk_->forwardTrunk(state);
+        const double v = (double)sharedTrunk_->valueFromTrunk();
+        const double err = v - vt;
+        std::vector<float> dhUnused;
+        sharedTrunk_->backwardValue((float)vt, dhUnused);   /* dhUnused 刻意丢弃 = 不进骨干 */
+        valueLossSum += err * err;
+    } else {
+        /* 分离口径: critic 是一张独立的网 ([骨干] -> Tanh(h) -> Linear(1)) */
+        Tensor &v = critic.forward(state);
+        const double err = (double)v[0] - vt;
+        Tensor target(1, 1);
+        target[0] = (float)vt;
+        Tensor mseLoss = Loss::MSE::df(v, target);
+        critic.backward(state, mseLoss);
+        valueLossSum += err * err;
+    }
+    valueSampleCount++;
+    valueSamples++;
+}
+
+void RL::PPO::valueApplyGradients(float lr)
+{
+    /*
+       空批 = **什么都不做** (包括不调优化器)。
+       理由与 bcApplyGradients 的空批纪律同源: RMSProp 会读该层的 `g` (上一批留下的),
+       空批时调它等于把上一次的更新再做一遍。批边界由调用方控制。
+    */
+    if (valueSampleCount == 0) {
+        return;
+    }
+
+    if (sharedTrunk_) {
+        /* 只有价值头动 —— 骨干/策略头/from 头/思考头一个都不碰 */
+        sharedTrunk_->valueRMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+    } else {
+        /*
+           MoE 辅助损失: **只注入 critic 自己的稀疏 MoE**。
+           actor 侧这一批根本没有前向, 它的门控批统计是别的批的残留 —— 注进去等于用
+           别人的负载去推 actor 的路由 (bcApplyGradients 里记的是同一条账, 方向相反)。
+        */
+        if (moeAuxCoef > 0.0f) {
+            std::vector<ISparseMoE*> criticMoes = criticSideMoes();
+            for (std::size_t i = 0; i < criticMoes.size(); i++) {
+                criticMoes[i]->addAuxGradient(moeAuxCoef);
+            }
+        }
+        critic.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+    }
+    valueSteps++;
+
+    /*
+       损失账本: 只写 `lastLoss` (critic 的 MSE)。
+       这一条正是"把界面那条曲线从假数据变成真数据"的改动 —— 历史上 BC 期间
+       `lastLoss` 一直是初始 NaN/常数, 面板上看起来像"训练没跑起来"。
+    */
+    lastLoss = valueLossSum / (double)valueSampleCount;
+    valueLossSum = 0.0;
+    valueSampleCount = 0;
+}
+
 bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
 {
     if (epochs <= 0 || batchSize == 0 || replay.size() < batchSize) {
