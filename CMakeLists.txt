@@ -2328,6 +2328,18 @@ if(CHESS_BUILD_TESTS)
     # 将军延伸的计数恒为 0 时, 需要用三行引擎调用区分"局面没将军"与"判将军写错"。
     # ------------------- [2026-11] 后台训练一轮到底改不改 PG 权重 (秒级)
     # ------------------- [2026-11] 把生产权重搬到共享 trunk 口径 (单变量对照的前提)
+    # ------------------- [2026-11] DAgger 式纠偏 (学生自己走, 老师标注)
+    add_executable(train_dagger
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/train_dagger_main.cpp)
+    target_include_directories(train_dagger PRIVATE ${SRC_DIR})
+    target_link_libraries(train_dagger PRIVATE
+        CHESS_CORE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(train_dagger PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    chess_add_header_deps(train_dagger)
     add_executable(probe_shared_weights
         ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_shared_weights_main.cpp)
     target_include_directories(probe_shared_weights PRIVATE ${SRC_DIR})
