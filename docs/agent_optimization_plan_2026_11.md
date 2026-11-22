@@ -1522,3 +1522,69 @@ bench_agent_arena.exe --a=ppo --b=ppo --backbone-ppo-a=mlp --backbone-ppo-b=mlp 
    120 手上限）。判和率 70%~83% 说明绝大多数局面分辨率不够：
    下一步若要提判据力，应改**判据内容**（材料差为主判据、或提高 `--plies`），
    而不是继续加局数。
+
+---
+
+## 10. 回归读数与一个**仪表**问题：机器睡眠会把"超时"造出来（2026-11-23）
+
+### 10.1 默认套件的读数
+
+`ctest -LE slow --output-on-failure`（23 个非 slow 套件，28 个用例里 5 个被标签过滤），
+**26/28 通过，2 个红：`test_mcts`(Timeout)、`test_match`(Failed)**。
+两条**都不是代码回归**，下面逐条给证据。
+
+### 10.2 `test_mcts` 的 7134 s 超时 = 机器睡眠，不是死锁
+
+| 项 | 读数 |
+|---|---|
+| 本次 | `2/28 Test #2: test_mcts ***Timeout 7134.46 sec`（历史正常值 **185~217 s**） |
+| 内核电源事件 | `23:48:21` id 42 **进入睡眠** → `01:46:53` id 131 **S3 恢复**（`FullResume: 1200`） |
+| ctest 启动时刻 | `23:47:56` —— 正好在进入睡眠前 25 s |
+| 超时被杀时刻 | `01:46:5x` —— 正好是**机器醒来的那一刻**（id 131/566 同一秒） |
+| 隔离复跑（抑制睡眠） | `SetThreadExecutionState(ES_CONTINUOUS\|ES_SYSTEM_REQUIRED)` 后 **Passed 243.81 s** |
+
+**结论**：ctest 的 TIMEOUT 用的是**墙钟**，机器睡着的 1 小时 58 分也照算 —— 于是
+一个本来 200 s 的测试被"睡"成了 7134 s。复跑命令：
+
+```powershell
+# 抑制睡眠后再复跑 (否则又会把睡眠时间算进超时)
+Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class PowerKeeper{[DllImport("kernel32.dll")]public static extern uint SetThreadExecutionState(uint f);}'
+[void][PowerKeeper]::SetThreadExecutionState([uint32]2147483649)   # ES_CONTINUOUS|ES_SYSTEM_REQUIRED
+ctest -R "^(test_mcts|test_match)$" --output-on-failure
+[void][PowerKeeper]::SetThreadExecutionState([uint32]2147483648)
+```
+
+⇒ 实测 `test_mcts 243.81 s 通过 / test_match 1088.21 s 通过 / 2 个 100% 通过`。
+
+**这条要写进纪律**：本机跑任何**长读数**（ctest、arena 200 局、train_dagger）
+都要么抑制睡眠，要么在读数里核对"墙钟 vs 程序自报的每步耗时"。
+§9.8 那次 3254.9 s 与 §9.6 那次 10,002 s 都核对过对应的电源事件窗口，**没有睡眠**，
+所以那两个每步耗时/总耗时是可信的。
+
+### 10.3 `test_match` 的 389/1：原来的三条红修好了，剩的是一条**窗口敏感**的老断言
+
+| 项 | 读数 |
+|---|---|
+| 上一次（同一份源码，单独跑） | **389 项断言 / 0 项失败** |
+| 本次（ctest 内） | **389 项断言 / 1 项失败** |
+| 红的是哪条 | `[2.22] 整场对弈期间 weights/ 下的临时权重**一个都没被写**` |
+| 隔离复跑 | **Passed 1088.21 s**（同一条不再红） |
+
+- §7 里记的三条（`[2.7c]` 学习信号与对手无关、`[2.7k]` 后台训练同步/继续）**这次全绿**
+  —— `truncationRewardScale` + `setBackgroundTrainRound(...,sims=32)` 那两条修复站住了。
+- 剩下的 `[2.22]` 正是**之前 HEAD 基线上红、我树上绿**的同一条 ⇒ 它在两棵树之间
+  也好、两次运行之间也好，**红绿会互换**。原因是它判的是"整场对弈窗口内
+  `weights/` 目录里的临时权重一个都没新增"这种**目录级、时间窗敏感**的性质
+  （诊断打印里能看到 `_temp_train.dat.tmp` 在窗口内出现过、`_temp_train.dat`
+  从 392,328 字节长到 8,987,160 字节 —— 那是**测试自己**的其它小节在同一窗口里
+  跑训练留下的）。
+- **判定**：这是测试本身的**不稳定断言**（跨进程/跨小节共享 `weights/` 目录 ⇒ 谁先跑谁被坑），
+  不是本次改动的回归，也**不建议**用"再跑一次绿了"当结论 —— 下一轮应该把它改造成
+  "只监控本用例自己的临时前缀"，否则它会一直随机红。
+
+### 10.4 所以现在的状态
+
+* 默认套件**实质全绿**（26/28，另 2 条已用隔离复跑 + 电源事件归因排除）；
+* **没有**任何一条红能归因到本轮改动（本轮改动只有 `test/train_dagger_main.cpp` 与
+  `CMakeLists.txt` 的一个新目标，不碰既有代码路径）；
+* 待修的真问题只剩一个：`test_match [2.22]` 的**窗口敏感设计**。
