@@ -442,6 +442,58 @@ static void testRealTeacher()
           "真实老师的目标上训练集 MSE 下降 ≥ 20% (AB 的根分值是可学的信号)");
 }
 
+/* ============================================================
+ *  [5] [V2] 叶子价值缩放 (agent 层): 默认逐位不变 / 只缩网络值 / 缩到 0 恰好是 0
+ * ============================================================ */
+static void testLeafValueScale()
+{
+    std::printf("\n[5] 叶子价值缩放 leafValueScale (默认 1.0 = 逐位不变)\n");
+
+    Chess env;
+    env.reset();
+    RL::Random::setSeed(20260105u);   /* 建网之前 (见 [1] 的说明) */
+    PPOMCTSAgent agent(env, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f,
+                       /*withGrad=*/true, RL::PPO::Backbone::MlpExperts);
+    CHECK(agent.leafValueScale == 1.0f, "默认 leafValueScale == 1.0 (既有行为一个字节都不变)");
+
+    Chess pos;
+    makePosition(3, 24680u, pos, 6);
+    agent.chess = pos;
+
+    /* 网络的原话 (先取, 免得被 evaluateLeaf 内部的 encodeState 遮住视线) */
+    RL::Tensor st((std::size_t)PPOMCTSAgent::STATE_DIM, 1);
+    agent.encodeState(st);
+    const double raw = (double)agent.ppo.value(st);
+    CHECK(std::fabs(raw) > 1e-6, "这个局面上网络给出的 V 不是 0 (否则下面三条断言没有分辨力)");
+
+    RL::Tensor scratch((std::size_t)PPOMCTSAgent::STATE_DIM, 1);
+    const double vFull = agent.evaluateLeaf(scratch);
+    /*
+       scale = 1 时必须是**逐位相同** (不是"差不多"): `(double)v * 1.0` 在 IEEE 下就是 v,
+       所以这里用 == 而不是 fabs(...) < eps —— 这条断言钉的是"默认不动", 容差会放过它。
+    */
+    CHECK(vFull == raw, "scale=1.0: 叶子值 == ppo.value() **逐位相同**");
+
+    agent.leafValueScale = 0.5f;
+    const double vHalf = agent.evaluateLeaf(scratch);
+    const double vZero = [&] {
+        agent.leafValueScale = 0.0f;
+        return agent.evaluateLeaf(scratch);
+    }();
+    std::printf("  V(网络)=%.6f | scale=1: %.6f | scale=0.5: %.6f | scale=0: %.6f\n",
+                raw, vFull, vHalf, vZero);
+    CHECK(vHalf == raw * 0.5, "scale=0.5: 叶子值 == 0.5 × V (逐位)");
+    CHECK(vZero == 0.0, "scale=0: 非终局叶子值恰好 0 (Q 恒 0 ⇒ PUCT 退化成按先验走)");
+
+    /*
+       ⚠ 终局 ±1 **不被缩** 这一点在这里没有单独断言 —— 它是**结构**保证的:
+         乘法只挂在 `evaluateLeaf` / `evaluateLeafAtNode` 里那两条 `ppo.value(...)` 的
+         返回路径上, 而终局分支在那两条之前就 `return ±1.0` 了。
+         把"结构保证"写成断言需要一个被将死的局面, 而那要先构造杀棋 —— 留到
+         `test_ppomcts` 的搜索节去钉更合适 (那里已经有现成的杀棋局面)。
+    */
+}
+
 int main()
 {
     std::printf("=== test_value_head: 价值头监督 (只动 critic, 不碰 actor) ===\n");
@@ -449,6 +501,7 @@ int main()
     testBatchingEdges();
     testSharedTrunk();
     testRealTeacher();
+    testLeafValueScale();
 
     std::printf("\n=== %d 项断言, %d 项失败 ===\n", g_checks, g_failed);
     return g_failed;

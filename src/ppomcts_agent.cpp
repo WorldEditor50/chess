@@ -907,11 +907,11 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
                 n.priorValues        = probs;
                 n.priorCached        = true;
                 m_fusedLeafEvals++;
-                return (double)v;
+                return (double)v * (double)leafValueScale;
             }
         }
     }
-    return (double)ppo.value(leafStateScratch);
+    return (double)ppo.value(leafStateScratch) * (double)leafValueScale;
 }
 
 double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
@@ -926,7 +926,7 @@ double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
         return (winner == chess.sideToMove) ? 1.0 : -1.0;
     }
     encodeState(leafStateScratch);
-    return (double)ppo.value(leafStateScratch);
+    return (double)ppo.value(leafStateScratch) * (double)leafValueScale;
 }
 
 /*

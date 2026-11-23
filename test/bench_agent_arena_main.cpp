@@ -178,6 +178,8 @@ struct Cfg {
     */
     int cotA = 0, cotB = 0;            /* 0=关 1=全开 2=只复核 3=只候选带 */
     int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
+    /* [2026-11 V2] 叶子价值缩放 (逐侧; -1 = 不动, 见 ppomcts_agent.h 的 leafValueScale) */
+    float vscaleA = -1.0f, vscaleB = -1.0f;
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
     bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
     bool thinkA = false, thinkB = false;       /* 思考头 (改权重, 需重训) */
@@ -1004,6 +1006,13 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB = std::atoi(v); }
     else if (const char *v = val("--sims-a"))      { g_cfg.simsA = std::atoi(v); }
     else if (const char *v = val("--sims-b"))      { g_cfg.simsB = std::atoi(v); }
+    /*
+       [2026-11 V2] 叶子价值的缩放系数 (逐侧)。默认 -1 = **不动** (与改版前逐位相同);
+       给了就覆盖 `PPOMCTSAgent::leafValueScale`。用途见 ppomcts_agent.h 的那段说明:
+       它是"训准的价值头为什么让棋变差"这条解释的**剂量-反应**判据。
+    */
+    else if (const char *v = val("--vscale-ppo-a")) { g_cfg.vscaleA = (float)std::atof(v); }
+    else if (const char *v = val("--vscale-ppo-b")) { g_cfg.vscaleB = (float)std::atof(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
     else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
     else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
@@ -1175,6 +1184,29 @@ int main(int argc, char **argv)
     }
     A.simsOverride = g_cfg.simsA;
     B.simsOverride = g_cfg.simsB;
+    /*
+       [2026-11 V2] 叶子价值缩放: 只对 PPO 侧有意义。给到非 PPO 侧就**响亮失败** ——
+       "旋钮打错边、现象是没差别"正是第一轮 1.00x 差点被误读的那条教训。
+    */
+    if (g_cfg.vscaleA >= 0.0f) {
+        if (!A.ppo) {
+            std::printf("[错误] --vscale-ppo-a 只对 PPO agent 有效 (A = %s)\n", A.label.c_str());
+            std::exit(1);
+        }
+        A.ppo->leafValueScale = g_cfg.vscaleA;
+    }
+    if (g_cfg.vscaleB >= 0.0f) {
+        if (!B.ppo) {
+            std::printf("[错误] --vscale-ppo-b 只对 PPO agent 有效 (B = %s)\n", B.label.c_str());
+            std::exit(1);
+        }
+        B.ppo->leafValueScale = g_cfg.vscaleB;
+    }
+    if (g_cfg.vscaleA >= 0.0f || g_cfg.vscaleB >= 0.0f) {
+        std::printf("  [叶子价值] A: scale=%.3f | B: scale=%.3f  (只缩网络给出的 V, 不缩终局 ±1)\n",
+                    (double)((g_cfg.vscaleA >= 0.0f) ? g_cfg.vscaleA : 1.0f),
+                    (double)((g_cfg.vscaleB >= 0.0f) ? g_cfg.vscaleB : 1.0f));
+    }
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
                     g_cfg.cotA, g_cfg.simsA, g_cfg.cotB, g_cfg.simsB);
