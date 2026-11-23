@@ -1178,6 +1178,23 @@ int main(int argc, char **argv)
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
                     g_cfg.cotA, g_cfg.simsA, g_cfg.cotB, g_cfg.simsB);
+        /*
+           [2026-11-23] **预算漏传的响亮警告**。
+           事故现场: 重跑"只复核"那一臂时只写了 `--sims-a=1280` 而漏了 `--sims-b=800`,
+           于是锚点侧 B 回落到默认 `--sims=64` ⇒ 那一场打出 **85.0%** (70 胜 0 负 30 和),
+           看上去像"这一个机制让棋力暴涨", 其实是**对手被换成了 1/12 预算的 MCTS**。
+           回显里 `B: cot=0 sims=0` 是唯一线索, 而它太容易被略读过去。
+           所以这里显式把"B 会用 --sims 的默认值"喊出来 —— 只要一侧设了预算而另一侧没设。
+        */
+        if (g_cfg.simsA > 0 && g_cfg.simsB == 0) {
+            std::printf("  [警告] 只给了 --sims-a, **B 会用 --sims=%d** (基准协议通常是 --sims-b=800);\n"
+                        "         这一场的比分只在这个预算下成立, 不要拿去和 800 锚点的历史读数比。\n",
+                        g_cfg.sims);
+        }
+        if (g_cfg.simsB > 0 && g_cfg.simsA == 0) {
+            std::printf("  [警告] 只给了 --sims-b, **A 会用 --sims=%d** (对照臂的预算可能不是你要的)\n",
+                        g_cfg.sims);
+        }
     }
     const double tBuild1 = nowMs();
 
