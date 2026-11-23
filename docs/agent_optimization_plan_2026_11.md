@@ -1918,3 +1918,127 @@ V 有量级 ⇒ 每一步都被"只搜 4 层的材料+位置表"覆盖。**要�
   （③），否则就是在重复 ① 的 −7pp。
 * **C2 复核**的结论不受影响：它读的是**重搜出来的 Q**，而 `_sft` 的随机 V 参与其中
   已经测出无害/小赚（§12.4/12.5）。
+
+---
+
+## 14. 把"能用的优化"落进 chess 程序（2026-11-23）
+
+前 13 节量了一堆东西，真正**该落到产品里**的只有一条半。本节记集成点、默认值、
+以及"为什么其它几条**不**进"。
+
+### 14.1 进产品的（有读数支撑）
+
+| 项 | 决定 | 依据 |
+|---|---|---|
+| **C3 候选带** | **默认关**（`candidateBand = 0`） | §12.4：单独开 52.5%（27/22/51），14 个和棋换 14 个输局，材料还是正的 ⇒ 不是丢子，是被将死 |
+| **C2 定招后复核** | **默认开**（`verifyPass = true`） | §12.4/12.5：锚点 65.0%（34/4/62）、同场配对 52.5%、输局 8→4 |
+| **思维链主搜索预算** | **1160 → 1280** | 预算反算：只开复核时总模拟 = `S + 2·S/8 = 1.25·S`，`S = 1280 ⇒ 1600`（旧档含候选带是 `1.375·S ⇒ 1160`） |
+| **档位口径可切** | `CotTier::Measured`（默认）/ `Legacy` | Legacy 只为**复跑 2026-11-22 那批历史读数**；新口径是产品口径 |
+
+改动落在**一处算法**上（`cotProfileCompute`），`applyCotProfile` 与新增的只读入口
+`ChessBoard::cotProfileValuesOf` 都调它 —— 于是"面板/测试看到的口径"与
+"真的写进 agent 的口径"**不可能**对不上（本工程被"两处各写一份、然后漂移"咬过多次）。
+
+| 新/改的 API | 作用 |
+|---|---|
+| `ChessBoard::setCotTier(int)` / `cotTier()` | 0 = Legacy / 1 = Measured（默认）；越界夹回默认，**不会**静默变成第三档 |
+| `ChessBoard::cotMainSims()` | 当前口径下思维链那一支的主搜索入参（1160 / 1280） |
+| `ChessBoard::cotProfileValuesOf(type, &verify, &band)` | 只读元数据（不需要实例 ⇒ 测试可断言），与 `applyCotProfile` 同源 |
+| `agentSimsOf(AGENT_PPOMCTS_MLP_COT)` | 改成返回 `cotMainSims()`（后台训练 clone 也用同一个，见下） |
+| `PPOMCTSAgent::selfCheckReport` 第 ⑤ 节 | 多印一行 `叶子价值缩放`（§13 的旋钮：1 = 不缩），于是"它开着/缩着"在面板上可见 |
+
+`setCotEnabled(false)` 仍然把**整档**关掉 ⇒ 与"档位出现之前"逐位相同（回归判据）。
+⚠ 主搜索预算**不跟着开关走**，它跟着**口径**走 —— 关档位时那个入参就是纯主搜索预算
+（此时没有额外开销）。这条也写成了断言，防止哪天有人把两件事绑在一起。
+
+### 14.2 不进产品的（以及为什么）
+
+| 项 | 为什么不进 |
+|---|---|
+| 价值头按 AB-d4 根分值训练 | §11.4：**−51 Elo**（31/2/167）；反号对照臂 49.0% 证明不是符号问题 |
+| 叶子价值缩放 ≠ 1 | §13：缩到 0.25 与"关掉"无差别（50.25%），**没有收益**；1.0 是默认 ⇒ 旋钮留着做判据，不进产品 |
+| DAgger 纠偏 | §9.8：±2.7pp 内等价（50.5%），训练量翻 10 倍没动 |
+| 共享 trunk 当默认 agent | 省 8~11% 时长但**需要一份同口径重训的权重**；现有 `_shared` 权重是实验产物，且 tok-moe 的正式权重文件是**旧的**（§早前记过 797,947 vs 802,491 元素对不上）⇒ 换默认会变成"静默跑随机初始化" |
+| C4 / C5（分层策略 / 思考头） | n=16、50.0% ⇒ **没测到**，不是"没用"。它们改权重布局，要单独重训一档（≥200 局配对）才有资格进产品 |
+| C1 PV / C6 说明 | 本来就在（只进面板，不改搜索），保留 |
+
+### 14.3 验证
+
+* **接线测试**：`test_gui_seq_wiring` 从 34 条 → **46 条断言 / 0 失败**，
+  新增 [9b] 节把四件事钉住：(a) 默认 Measured（复核开 / 带关 / 1280）；
+  (b) Legacy 仍可复跑（复核开 / 带 k=4 / 1160）；(c) 两个口径的**总模拟**都 ≈1600；
+  (d) 整档关掉后两机制都不生效、且预算不随开关变。
+* **口径算术**：`1280 × 1.25 = 1600`、`1160 × 1.375 = 1595` 都在测试里现算现比。
+* **全量构建**：`chess` 与 `bench_agent_arena` / `test_*` 目标全部 0 error。
+* **默认套件**：见 14.4 的回填读数。
+
+### 14.4 回归读数：**29/29 全绿**（本工程这一轮第一次）
+
+`ctest -LE slow --output-on-failure`（含 `test_match` 的 389 条断言、`test_value_head`、
+`test_gui_seq_wiring` 的 46 条），**抑制睡眠**后跑（见 §10.2 那条教训）：
+
+```
+1/29 test_ab ....................... Passed    4.08 sec
+2/29 test_mcts ..................... Passed  198.74 sec      ← §10.2 里被睡眠拖成 7134s 那一条
+...
+12/29 test_match ................... Passed  （389 项断言 / 0 失败，[2.22] 这次没红）
+...
+100% tests passed, 0 tests failed out of 29
+Total Test time (real) = 1465.51 sec
+```
+
+### 14.5 ⚠ 集成验证时撞上的**既有阻断**：app 现在启动就 abort（与本轮改动无关）
+
+按纪律去 GUI 里验一遍（`QT_QPA_PLATFORM=offscreen` 跑 `chess.exe`，12 s 后看还有没有进程）：
+
+```
+[SIMD] AVX2 kernels active (CPU supports AVX2)
+[weights] PPO+MCTS: 146 ms
+[PPOMCTS] 位置编码 2d 设不上: 骨干 稀疏MoE(序列Transformer专家) 不支持它 (只有 seq 骨干支持 1d/2d/rope)。
+         请把 PPOMCTS_BACKBONE 改回 SeqExperts, 或把 PPOMCTS_POS_MODE 改成该骨干支持的口径。
+DEAD after 10s          ← qFatal: 进程已经没了
+```
+
+**它不是这轮改出来的**（证据三条）：
+
+1. 触发它的两个常量都在 `HEAD` 里就是这样：
+   `static const RL::PPO::Backbone PPOMCTS_BACKBONE = ...SeqExperts;`
+   `static const char *const PPOMCTS_POS_MODE = "2d";`
+   —— 最后一次改动是 **26371d5 (2026-10-11)**；
+2. `git diff -- src/chessboard.cpp` 里**没有**任何一行碰过这两个常量或 `applyPpomctsPosMode`；
+3. 本轮所有验收（29 个套件 + 46 条接线断言）都走 `chessboard` 的 API，**没有一条**经过
+   `main()` 的 eager-load 路径，所以它一直被遮着。
+
+**矛盾点（这才是真问题）**：`SeqTransformerExpert::setPosModeByKey` **是**实现了 2d 的
+（`src/rl/seq_transformer.hpp:811`），而且测试目标里同一份构造点不 abort ⇒ 说明
+**app 目标与测试目标的编译宏不一致**（`test_gui_seq_wiring` 自己的提示也写着
+"检查 `CHESS_CORE_SEQ` 是否真的带上了那四个宏"）。也就是说：app 那一支的
+`SeqExperts` 根本没有把 `setPosModeByKey` 转发到专家上。
+
+⇒ **这一条要单独决策**（两条路，都不是我能替产品拍板的）：
+  * **A**：修 CMake，让 app 目标也带上那四个 seq 宏（**症状消失，但等于改 app 的编译口径**，
+        可能把"另一支实现"整体换进来 —— 必须重跑全量读数）；
+  * **B**：改 `PPOMCTS_POS_MODE`/骨干配套（把 eager-load 那一步对 SeqExperts 变成"告知"而不是
+        `qFatal`，因为该专家自带位置编码）。
+  在此之前，**GUI 这一侧的验证只能停在"接线断言 + 构建"**，我不能声称"在界面上跑过了"。
+
+### 14.6 权重落位（可用的那份模型真的被装进程序了）
+
+程序里 `AGENT_PPOMCTS_MLP_COT` 的正式权重前缀是 `weights/ppomcts_mlp_cot_agent.dat`
+（`_actor` / `_critic` 两个文件，见 `defaultWeightPath`）。仓库里这一支**原本没有权重**
+（`weights/` 是被 gitignore 的运行期目录，我核对过 `weights/ppomcts_mlp_cot_agent.dat*`
+之前不存在）⇒ 界面上选它跑的是**随机初始化**的网络。
+
+已把实测最好那一档装进去（**这一步只有文件，不改代码**）：
+
+| 目标文件 | 来源 | SHA256 |
+|---|---|---|
+| `weights/ppomcts_mlp_cot_agent.dat_actor` | `_sft_mlp_actor`（13,058,312 B） | `466BDAD9…6004DD` |
+| `weights/ppomcts_mlp_cot_agent.dat_critic` | `_sft_mlp_critic`（10,250,659 B） | `DDE84E76…AEFF9` |
+
+于是"代码里的默认口径（C2 开 / C3 关 / 1280）"与"权重（SFT + 未训练 critic）"
+合起来**正好就是 §12.4 里 65.0% 那一臂**的配置。⚠ 但见 14.5：app 现在起不来，
+所以这一条**只做到"文件与口径就位"**，还没在界面上跑过。
+
+（顺带确认：offscreen 探测过程中这两个文件哈希不变 —— app 是被 abort 掉的，
+没有走"退出保存"，否则会把实测权重覆盖成一次后台训练的结果。）

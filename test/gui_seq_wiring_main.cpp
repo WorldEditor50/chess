@@ -309,18 +309,27 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
               "(c) SAC 还原版沿用现役两档 (与改动前一致)");
         /*
            [2026-11] 新 agent (MLP 专家 + 思维链): 它的 selectMove 入参**必须小于** 1600,
-           因为档位会把一次决策的总模拟推成 1.375 x S (warm-up + 复核)。
-           这条断言钉住"对齐的是总模拟数, 不是入参"这个口径:
-           1160 x 1.375 = 1595 ≈ 1600。若有人把它改成 1600, 这里当场红。
+           因为档位会把一次决策的总模拟推高。这条断言钉住"对齐的是总模拟数, 不是入参":
+             实测档 (只复核): S + 2·S/8 = 1.25·S  ⇒ S=1280 ⇒ 1600
+             旧  档 (复核+带): S + S/8 + S/4 = 1.375·S ⇒ S=1160 ⇒ 1595
+           [2026-11-23] 两个口径都要成立 —— 于是这里把档位切一次再量一次。
         */
         const int mlpCotSims = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
-        const double mlpCotTotal = (double)mlpCotSims * 1.375;
-        std::printf("     MLP+思维链: 入参 %d -> 总模拟 %.0f (对齐 1600)\n",
+        const double mlpCotTotal = (double)mlpCotSims * 1.25;
+        std::printf("     MLP+思维链 (实测档): 入参 %d -> 总模拟 %.0f (对齐 1600)\n",
                     mlpCotSims, mlpCotTotal);
         check(mlpCotSims > 0 && mlpCotSims < ppoSeq,
               "(c) MLP+思维链 的入参 < 1600 (档位吃掉的那部分在这里体现)");
         check(mlpCotTotal > 1500.0 && mlpCotTotal < 1700.0,
               "(c) MLP+思维链 的**总**模拟 ≈ 1600 (等预算对弈的前提)");
+        CB::setCotTier(0);   /* 旧档: 复核 + 候选带, 系数 1.375 */
+        const int legacySims = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
+        const double legacyTotal = (double)legacySims * 1.375;
+        std::printf("     MLP+思维链 (旧档)  : 入参 %d -> 总模拟 %.0f (对齐 1600)\n",
+                    legacySims, legacyTotal);
+        check(legacyTotal > 1500.0 && legacyTotal < 1700.0,
+              "(c) 旧档口径的总模拟同样 ≈1600 (历史读数的前提)");
+        CB::setCotTier(1);   /* 立刻复原成默认口径, 后面的断言依赖它 */
     }
     /* ========================================================================
      *  [8] [2026-11 O13③] 元数据一致性: canExplore / 权重前缀 / 权重文件清单
@@ -472,6 +481,75 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         std::printf("     恢复之后: cotEnabled=%d, token-MoE=%d, 共享trunk=%d\n",
                     (int)CB::cotEnabled(), (int)backTok, (int)backShared);
         check(backTok && backShared, "(c) 恢复是活的 (不是一次性开关)");
+    }
+
+    /* ========================================================================
+     *  [9b] [2026-11-23 ★实测档] 档位**口径**: C2 开 / C3 关, 预算跟着走
+     * ========================================================================
+     *  钉住四件事 (读数依据: 文档 §12 —— 只复核 65.0%, 只候选带 52.5%):
+     *    (a) 默认口径 = Measured (1), 且 Measured 下 verifyPass=开 / candidateBand=0;
+     *    (b) Legacy 口径仍能复跑 (verifyPass=开 / candidateBand=4) —— 历史读数要用它;
+     *    (c) 总模拟数在两个口径下都 ≈1600 (Measured: S + 2·S/8 = 1.25·S, S=1280;
+     *        Legacy: S + S/8 + S/4 = 1.375·S, S=1160) —— 这是"等预算对弈"的前提;
+     *    (d) 整档关掉之后, 两个机制都不生效且预算回到 1280 的**主搜索本身**
+     *        (档位关 = 不额外花模拟; 此时不再要求总数 ≈1600, 因为那是档位带来的开销)。
+     * ======================================================================== */
+    std::printf("\n--- [9b] 档位口径: 默认 Measured (复核开/候选带关) ---\n");
+    {
+        using CB = ChessBoard;
+        bool verify = false;
+        int band = -1;
+        std::printf("     默认档位号 = %d (0=Legacy 1=Measured)\n", CB::cotTier());
+        check(CB::cotTier() == 1, "(a) 默认口径是 Measured");
+
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP_COT, &verify, &band);
+        std::printf("     Measured: 复核=%d | 候选带宽=%d | 主搜索=%d\n",
+                    (int)verify, band, CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT));
+        check(verify, "(a) Measured: 复核**开** (实测它无害, 锚点 65.0% / 输局 8->4)");
+        check(band == 0, "(a) Measured: 候选带宽**关** (实测它把 14 个和棋换成 14 个输局)");
+        const int simsMeasured = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
+        check(simsMeasured == 1280 && CB::cotMainSims() == 1280,
+              "(a) Measured: 主搜索预算 = 1280 (1280 + 2*160 = 1600)");
+        /* 同一口径下: 拿档位的三支应该**同值**, 不拿档位的四支应该 verify=0/band=0 */
+        bool v2 = true;
+        int b2 = -1;
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_TOKMOE, &v2, &b2);
+        check(v2 == verify && b2 == band,
+              "(a) token-MoE 与 MLP+思维链 拿到**同一份**口径");
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP, &v2, &b2);
+        check(!v2 && b2 == 0, "(a) 对照臂 AGENT_PPOMCTS_MLP 一项都不拿");
+
+        /* ---- (b)(c) 旧档: 只为复跑历史读数 ---- */
+        CB::setCotTier(0);
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP_COT, &verify, &band);
+        const int simsLegacy = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
+        std::printf("     Legacy  : 复核=%d | 候选带宽=%d | 主搜索=%d\n",
+                    (int)verify, band, simsLegacy);
+        check(CB::cotTier() == 0 && verify && band == 4,
+              "(b) Legacy: 复核开 + 候选带 k=4 (与 2026-11-22 那批读数同口径)");
+        check(simsLegacy == 1160 && CB::cotMainSims() == 1160,
+              "(c) Legacy: 主搜索预算 = 1160 (1160*1.375 = 1595)");
+
+        /* ---- (d) 整档关掉 ---- */
+        CB::setCotEnabled(false);
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP_COT, &verify, &band);
+        std::printf("     档位关  : 复核=%d | 候选带宽=%d | 主搜索=%d\n",
+                    (int)verify, band, CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT));
+        check(!verify && band == 0, "(d) 整档关: 两个机制都不生效 (与「档位出现之前」一致)");
+        /*
+           预算这一条刻意**不**随开关变: 主搜索入参由**档位口径**决定 (此刻是 Legacy=1160),
+           而不是由开关决定 —— 关掉档位时这个入参就是"纯主搜索"的预算 (没有额外开销,
+           总数就等于它本身)。若哪天有人让开关也去改预算, 这一条会红,
+           提醒他"两件事被绑在一起了"。
+        */
+        check(CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT) == 1160,
+              "(d) 关档位不改预算入参 (它由口径决定, 不由开关决定)");
+
+        CB::setCotEnabled(true);
+        CB::setCotTier(1);
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP_COT, &verify, &band);
+        check(CB::cotTier() == 1 && verify && band == 0 && CB::cotMainSims() == 1280,
+              "(d) 恢复 Measured 口径 (开=复核开/带关/1280)");
     }
 
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);

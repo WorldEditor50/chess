@@ -410,19 +410,53 @@ static constexpr int PPO_TOKMOE_SHARED_SIMS = AgentBudget::kPpoTokMoeSharedSims;
 
 /*
    ================================================================
-    [2026-11] **MLP 专家 + 第一档思维链** 的每步模拟预算 (`AGENT_PPOMCTS_MLP_COT`)
+    [2026-11-23 ★实测档] 思维链档位的**两套口径** (Legacy / Measured)
+   ================================================================
+    2026-11-23 的配对读数把"档位里哪一件有用、哪一件有害"分开了
+    (同一 SFT 权重、同一 50 开局集、MCTS-800 锚点、预算对齐; 记账见
+     docs/agent_optimization_plan_2026_11.md §12):
 
-    为什么不直接抄 `PPO_SIMS = 1600`: 档位一开, 一次决策的**总**模拟数是
-        S(主搜索) + warm-up(max(2k, S/8)) + 复核(2 x clamp(S/8, 8, 256))
-      k=4 时 = S + S/8 + S/4 = **1.375·S**。要让总模拟与其它 PPO 骨干的 1600 可比:
-        S = 1600 / 1.375 ≈ 1164, 取 1160 => 总模拟 = 1160 + 145 + 290 = **1595 ≈ 1600**
-      (差 0.3%, 在噪声内)。
+        档位全关 @1600           27/8/65    59.5%
+        只复核 (C2) @1280        34/4/62    65.0%   ← 胜局最多、输局最少
+        只候选带 (C3) @1422      27/22/51   52.5%   ← 14 个和棋换成 14 个输局
+        全开 (C2+C3) @1160       28/22/50   53.0%
 
-    ⚠ "等预算对弈"对齐的是**总模拟数**, 不是 selectMove 的入参。若哪天改了
-      COT_CANDIDATE_BAND 或复核比例, 这个 1160 必须跟着重算。
+    ⇒ 产品口径: **C2 开、C3 关**。
+      * C2 单独开是唯一"胜局明显变多"的臂 (锚点 65.0%, 同场配对 52.5%、
+        输局 8→4), 机制上它是"多花 2·S/8 次模拟再确认一遍";
+      * C3 的负收益有明确机制: 候选带 k=4 把**防守/解围着法**挤出候选 ——
+        它不是丢子 (材料差还是正的 +0.3), 而是**被将死**。
+
+    **预算必须跟着变** (这一点最容易漏): 档位一开, 一次决策的总模拟数是
+         S(主搜索) + 复核 2·clamp(S/8, 8, 256)          [C2 开, C3 关]
+    要让总模拟仍是 1600:  S + 2·(S/8) = 1.25·S = 1600  ⇒  **S = 1280**
+    (旧档同时带候选带, 是 S + S/8 + S/4 = 1.375·S ⇒ S = 1160; 两者都 ≈1600。)
+
+    ⚠ `Legacy` 保留的唯一目的是复跑历史读数 (1160 + 候选带 k=4);
+      `setCotEnabled(false)` 仍然把整档关掉 ⇒ 与"档位出现之前"逐位相同。
    ================================================================
 */
-static constexpr int PPO_MLP_COT_SIMS = 1160;
+enum class CotTier { Legacy = 0, Measured = 1 };
+static bool    s_cotEnabled = true;                    /* 档位总开关 (默认开) */
+static CotTier s_cotTier    = CotTier::Measured;       /* 默认 = 实测档 (C2 开 / C3 关) */
+/* C2 定招后复核: 两套口径都开 (实测它无害/小赚; C3 那种"换输局"的现象没有出现) */
+static constexpr bool COT_VERIFY = true;
+/* C3 候选带宽: **只有旧档开**; 实测档恒 0 (k=4 会把解围着法挤出候选) */
+static constexpr int COT_CANDIDATE_BAND_LEGACY = 4;
+static constexpr int COT_BAND_WARMUP = 0;              /* 0 = 自动 (max(2k, sims/8)) */
+
+/*
+   ================================================================
+    [2026-11] **MLP 专家 + 思维链** 的每步主搜索预算 (`AGENT_PPOMCTS_MLP_COT`)
+
+    两个数都按"**总模拟数** ≈1600"反算出来的 (算术见上面那段档位说明):
+        旧档 (含候选带):  1160 => 1160 + 145 + 290 = 1595
+        实测档 (只复核):  1280 => 1280 + 320       = 1600
+    ⚠ 想按模拟数比较棋力时请用 bench 显式 `--sims=`, 不要把界面预算当"同预算"证据。
+   ================================================================
+*/
+static constexpr int PPO_MLP_COT_SIMS_LEGACY   = 1160;
+static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
 static constexpr int DQNMCTS_ITERATIONS = AgentBudget::kDqnmctsSims;/* DQN+MCTS 每次决策的迭代次数 */
 /*
  * SAC+AZ 每次决策的 MCTS 模拟次数。实测 (test_sacaz, 本机 AVX2): 64 次模拟约 3 ms,
@@ -754,13 +788,12 @@ static PPOMCTSAgent *makePpomctsSeqMlpAgent(Chess &env)
  *  而界面从来没有地方设置 ⇒ 它们在 token-MoE 上**一次都没生效过** (只活在测试里)。
  *  这里把"档位"做成一个开关 + 一处写法, 理由见 chessboard.h 里那段说明。
  *
- *  ⚠ 只有 token-MoE 默认开: 它是对照实验那一支, 而且"它为什么走这一手"最难从读数里读懂。
+ *  ⚠ 只有 token-MoE / 共享 trunk / MLP_COT 三支默认开: 它们是对照实验那几支,
+ *    而且"它为什么走这一手"最难从读数里读懂。
  *    `setCotEnabled(false)` ⇒ 与改动前**逐位相同** (回归判据用这个)。
+ *  [2026-11-23] 两套口径 (Legacy / Measured) 与预算反算见本文件第 411 行起的那一段;
+ *    状态与常量定义在那里, 这里只放"写法"。
  * ================================================================== */
-static bool s_cotEnabled = true;          /* 默认开 (只对 token-MoE 生效) */
-static constexpr bool COT_VERIFY        = true;   /* C2: 定招后复核 */
-static constexpr int  COT_CANDIDATE_BAND = 4;     /* C3: 候选带宽 k */
-static constexpr int  COT_BAND_WARMUP    = 0;     /* 0 = 自动 (max(2k, sims/8)) */
 
 /* 把档位写进一个 PPO agent。**所有构造点都走这一处**, 免得某条路径忘了开/忘了关。 */
 bool ChessBoard::cotProfileAppliesTo(AgentType type)
@@ -779,25 +812,71 @@ bool ChessBoard::cotProfileAppliesTo(AgentType type)
     return (type == ChessBoard::AGENT_PPOMCTS_TOKMOE) ||
            (type == ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED) ||
            /*
-              [2026-11 用户口径] 新 agent: MLP 专家 + 第一档思维链。
+              [2026-11 用户口径] 新 agent: MLP 专家 + 思维链。
               注意**不是**给 AGENT_PPOMCTS_MLP 打开 —— 那一支是对照用的便宜骨干,
               它的读数必须保持逐位可比; 这一支是"换了个实验条件的同一骨干"。
            */
            (type == ChessBoard::AGENT_PPOMCTS_MLP_COT);
 }
 
+/*
+   档位的**唯一算法**。`applyCotProfile` 与对外的只读入口 `cotProfileValuesOf`
+   都走这里 —— 写成两份必然漂移 ("改一处必须改两处"是本工程记过很多次的老账)。
+*/
+static void cotProfileCompute(ChessBoard::AgentType type, bool &verify, int &band)
+{
+    const bool on = ChessBoard::cotProfileAppliesTo(type);
+    const bool legacy = (s_cotTier == CotTier::Legacy);
+    verify = on && COT_VERIFY;
+    band   = (on && legacy) ? COT_CANDIDATE_BAND_LEGACY : 0;
+}
+
 static void applyCotProfile(PPOMCTSAgent *ag, ChessBoard::AgentType type)
 {
     if (ag == nullptr) { return; }
-    /* 只有 token-MoE 这一支获得档位; 其余骨干保持默认关 (逐位不变) */
-    const bool on = ChessBoard::cotProfileAppliesTo(type);
-    ag->verifyPass      = on && COT_VERIFY;
-    ag->candidateBand   = on ? COT_CANDIDATE_BAND : 0;
+    /*
+       [2026-11-23 ★实测档] 两件机制**分开**写, 因为它们的作用相反:
+         C2 复核  —— 实测档/旧档**都开** (锚点 65.0%, 输局 8→4);
+         C3 候选带 —— **只有旧档开**; 实测档恒 0 (它就是"14 个和棋换 14 个输局"的来源)。
+       口径说明与读数在 chessboard.h 的 `setCotTier` 注释和文档 §12。
+    */
+    bool verify = false;
+    int band = 0;
+    cotProfileCompute(type, verify, band);
+    ag->verifyPass      = verify;
+    ag->candidateBand   = band;
     ag->bandWarmupSims  = COT_BAND_WARMUP;
+}
+
+void ChessBoard::cotProfileValuesOf(AgentType type, bool *verify, int *band)
+{
+    bool v = false;
+    int b = 0;
+    cotProfileCompute(type, v, b);
+    if (verify != nullptr) { *verify = v; }
+    if (band != nullptr)   { *band = b; }
 }
 
 void ChessBoard::setCotEnabled(bool on) { s_cotEnabled = on; }
 bool ChessBoard::cotEnabled() { return s_cotEnabled; }
+
+void ChessBoard::setCotTier(int tier)
+{
+    /* 越界即夹回默认 (实测档) —— 一个拼错的口径值不该静默变成"另一个档" */
+    s_cotTier = (tier == (int)CotTier::Legacy) ? CotTier::Legacy : CotTier::Measured;
+}
+int ChessBoard::cotTier() { return (int)s_cotTier; }
+
+/*
+   档位决定的主搜索预算: 只复核 ⇒ 1.25·S = 1600 ⇒ S = 1280;
+   旧档 (复核 + 候选带) ⇒ 1.375·S ≈ 1600 ⇒ S = 1160。
+   ⚠ 这是"等**总模拟**"口径, 不是"等墙钟" —— 两个档位的墙钟本来就差一点。
+*/
+int ChessBoard::cotMainSims()
+{
+    return (s_cotTier == CotTier::Legacy) ? PPO_MLP_COT_SIMS_LEGACY
+                                          : PPO_MLP_COT_SIMS_MEASURED;
+}
 
 
 static PPOMCTSAgent *makePpomctsTokMoeAgent(Chess &env)
@@ -3401,8 +3480,12 @@ int ChessBoard::agentSimsOf(AgentType type)
     case AGENT_PPOMCTS_TOKMOE:       return PPO_TOKMOE_SIMS;
     /* [2026-11 O17] 共享 trunk: 每模拟只跑**一次**骨干 ⇒ 同墙钟能给更多模拟 (见常量) */
     case AGENT_PPOMCTS_TOKMOE_SHARED: return PPO_TOKMOE_SHARED_SIMS;
-    /* [2026-11] MLP 专家 + 思维链: 预算按**总模拟数** 1595≈1600 对齐 (见那个常量的算术) */
-    case AGENT_PPOMCTS_MLP_COT:      return PPO_MLP_COT_SIMS;
+    /*
+       [2026-11] MLP 专家 + 思维链: 预算按**总模拟数** ≈1600 对齐, 而且**跟档位走**
+       (实测档 1280 = 1280 + 2·160 只复核; 旧档 1160 = 1160 + 145 + 290 含候选带)。
+       见 `setCotTier` 的注释与文件头那段预算反算。
+    */
+    case AGENT_PPOMCTS_MLP_COT:      return cotMainSims();
     case AGENT_DQNMCTS:              return DQNMCTS_ITERATIONS;
     case AGENT_DQNMCTS_MOE:          return DQNMCTS_MOE_SIMS;
     case AGENT_SACAZ:                return SACAZ_SIMS;
@@ -9131,8 +9214,8 @@ void ChessBoard::backgroundTrainLoop()
                    骨干, 差别只有默认开着第一档思维链档位 —— 手抄参数 (或直接退回上面那支
                    的手写 new) 得到的是"结构一样、档位没开"的 clone, 而档位不进权重文件,
                    load/save 都不会报错: 训练侧缺档位, 权重往返**看不出来**。
-                   模拟次数用 PPO_MLP_COT_SIMS: 与 mlp 那一支拿 PPO_MLP_SIMS 的规矩一致 ——
-                   训练 clone 与决策实例同一预算, 两支的读数才可比。
+                   模拟次数用 `cotMainSims()`: 与 mlp 那一支拿 PPO_MLP_SIMS 的规矩一致 ——
+                   训练 clone 与决策实例同一预算 (而且同一档位), 两支的读数才可比。
                    `unique_ptr` 保证每条 break 都释放那一份网络 (它带着搜索/前向缓存)。
                 */
                 std::unique_ptr<PPOMCTSAgent> clone(makePpomctsMlpCotAgent(trainChess));
@@ -9144,7 +9227,7 @@ void ChessBoard::backgroundTrainLoop()
                                << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
                     break;
                 }
-                clone->trainSelfPlay(roundEpisodes, PPO_MLP_COT_SIMS,
+                clone->trainSelfPlay(roundEpisodes, cotMainSims(),
                                      roundMaxMoves, false);
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {

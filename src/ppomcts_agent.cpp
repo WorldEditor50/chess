@@ -1304,6 +1304,14 @@ std::string PPOMCTSAgent::decisionNarrative() const
                   candidateBand, (int)lastCandidateBand().size(),
                   (int)bestLine.size());
     out += buf;
+    /*
+       [2026-11-23 V2] 叶子价值缩放: 它直接改变搜索看什么, 所以"缩没缩、缩到多少"
+       必须与档位一起印出来 —— 否则同一个 agent 报出两种强度, 没人能归因。
+       1.000 是默认口径 (不缩), 与改动前逐位相同。
+    */
+    std::snprintf(buf, sizeof(buf), "  * 叶子价值缩放: %g (1 = 不缩; 只缩网络值, 不缩终局 ±1)\n",
+                  (double)leafValueScale);
+    out += buf;
     return out;
 }
 
