@@ -1409,6 +1409,25 @@ std::string PPOMCTSAgent::selfCheckReport() const
     */
     out += decisionNarrative();
     out += "\n";
+    /*
+       ================= [2026-11-23] 档位一览 (面板必须能一眼看到) =================
+       为什么单列一行: 档位/缩放这三件事**直接改变它走哪一手**, 而上面两节 (PV / 说明)
+       在"还没走过一手"时是空的 —— 那时候面板上就没法回答"复核开着吗"。
+       这一行**恒有内容**, 且全部是**从 agent 自己身上读出来的**字段 (不是口令值):
+         * 复核 (C2)     : 实测档开 (锚点 65.0%, 输局 8->4);
+         * 候选带宽 (C3) : 实测档 0 (单独开会把 14 个和棋换成 14 个输局);
+         * 叶子价值缩放  : 1 = 不缩 (缩到 0.25 与关掉无差别, 见文档 §13)。
+       "档位口径代号" (Legacy/Measured) 住在 ChessBoard 里 (它决定 sims 预算),
+       所以这里只印**落到这个 agent 身上的实际值** —— 两处各印一份必然漂移。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "思维链档位: 复核=%s | 候选带宽=%d | 叶子价值缩放=%g | PV=%d 手\n"
+                  "  判读: 复核/带宽/缩放都会改变它走哪一手; 预算是 ChessBoard::cotMainSims() "
+                  "(Measured 档 = 1280, 旧档 = 1160)\n",
+                  verifyPass ? "开" : "关", candidateBand, (double)leafValueScale,
+                  (int)bestLine.size());
+    out += buf;
+    out += "\n";
 
     /*
        [2026-11 O5] 回合提交读数: `commitEpisode` 调用次数 / 自对弈局数。

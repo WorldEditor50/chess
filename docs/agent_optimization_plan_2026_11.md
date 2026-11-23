@@ -2042,3 +2042,84 @@ DEAD after 10s          ← qFatal: 进程已经没了
 
 （顺带确认：offscreen 探测过程中这两个文件哈希不变 —— app 是被 abort 掉的，
 没有走"退出保存"，否则会把实测权重覆盖成一次后台训练的结果。）
+
+### 14.7 方案 B 已落地：app 起来了（`qFatal` → 响亮告知）
+
+改动只有一处（`applyPpomctsPosMode`，`src/chessboard.cpp`）：
+
+```cpp
+if (ag.setExpertPosMode(PPOMCTS_POS_MODE)) { return; }
+const bool knownKey = (key=="1d") || (key=="2d") || (key=="rope");
+if (!knownKey) { qFatal("... 不是合法口径 (1d/2d/rope) —— 口令写错, 不是骨干不支持"); }
+qWarning("[PPOMCTS] 位置编码 \"%s\" 在这个骨干上设不上 (骨干 %s), 已退回类默认 (1d); ...");
+```
+
+**为什么这不是"把红项糊掉"**：位置编码是**增强旋钮**，不是正确性前提；设不上时网络仍用
+类默认 `1d`，一切照跑。而"设了却没生效"这件事**仍然是可见的**（两条独立读数）：
+① 这行 `qWarning` 直接进 stderr；② `selfCheckReport` 印的是**从网里读回来**的
+`posModeInUse()`，不是口令值。**唯一还保留 `qFatal` 的是"口令本身写错"**（拼错成
+`2dd` 之类）—— 那才是真 bug。
+
+启动实测（`QT_QPA_PLATFORM=offscreen`，15 s 后进程仍在）：
+
+```
+[weights] PPO+MCTS: 135 ms
+[PPOMCTS] 位置编码 "2d" 在这个骨干上设不上 (骨干 稀疏MoE(序列Transformer专家)),
+          已退回类默认 (1d); 这不是致命错误 —— 面板的自检报告会印从网里读回来的 posModeInUse()。
+[weights] PPO+MCTS (MLP专家+思维链): 359 ms          ← **装进去的那份实测权重被载入了**
+[weights] PPO+MCTS (seq提特征+摘要适配+MLP专家): 557 ms
+[weights] PPO+MCTS (seq+token级MoE): 267 ms
+[weights] PPO+MCTS (seq主干/无路由): 157 ms
+[selfcheck] PPO+MCTS (MLP专家+思维链): 最佳变化: ...
+ALIVE after 15s          ← 之前是 DEAD（qFatal）
+```
+
+**⚠ 一条必须写下来的观察（尚未归因）**：`SeqTransformerExpert::setPosModeByKey` 在源码里
+**是**实现了 2d 的（`src/rl/seq_transformer.hpp:811`），而 app 这一支却设不上 ⇒
+**"app 与测试两个目标的编译宏是否真的一致"这件事并没有被证实过**。
+方案 B 让 app 能跑，但**不解释**这个矛盾；下一轮应该先查清它（线索：`CHESS_CORE_SEQ`
+的 PUBLIC 宏与 `chess`/`test_match` 各自链的是哪个库），因为它可能意味着 app 里的
+`SeqExperts` 并不是我们在 bench 上量过的那一份。
+
+### 14.8 GUI 侧验证（回填）
+
+**A. 启动**（重建后的二进制，`QT_QPA_PLATFORM=offscreen`，18 s 后仍在）：`ALIVE after 18s`。
+启动日志（摘）：
+
+```
+[weights] PPO+MCTS: 130 ms
+[PPOMCTS] 位置编码 "2d" 在这个骨干上设不上 (骨干 稀疏MoE(序列Transformer专家)), 已退回类默认 (1d); ...
+[weights] PPO+MCTS (MLP专家+思维链): 357 ms      ← **装进去的实测权重被载入了**
+[weights] PPO+MCTS (seq提特征+摘要适配+MLP专家): 353 ms
+[selfcheck] PPO+MCTS (MLP专家+思维链): 最佳变化: ...   ← 启动自检跑到这一支了
+```
+
+⚠ 顺带确认：offscreen 探测期间 `weights/ppomcts_mlp_cot_agent.dat_*` 的 SHA256 **不变**
+（app 是被强杀的，没走"退出保存"，否则会把实测权重覆盖成一次后台训练的结果）。
+
+**B. 面板那一行**：新工具 `probe_agent_panel`（`test/probe_agent_panel_main.cpp`，
+链 `CHESS_CORE_SEQ` = 与 `chess` 同一份库）走的就是面板那条路径
+（`ChessBoard::getAgentSelfCheck`）。在**仓库根目录**跑（与 app 同 CWD，否则
+`startupLoad()` 找不到 `weights/` ⇒ 实例不建 ⇒ 报告是空串，而空串会被误读成
+"这一支没有自检"）：
+
+```
+=== 档位口径: cotTier=1 (0=Legacy 1=Measured), 思维链主搜索=1280 ===
+----- PPO+MCTS (MLP专家+思维链) (type=24) 的自检报告 -----
+...
+思维链档位: 复核=开 | 候选带宽=0 | 叶子价值缩放=1 | PV=0 手
+  判读: 复核/带宽/缩放都会改变它走哪一手; 预算是 ChessBoard::cotMainSims()
+        (Measured 档 = 1280, 旧档 = 1160)
+```
+
+⇒ **产品口径在生产构造路径上真的是"复核开 / 候选带关 / 1280"**，不是只活在测试里。
+
+为了这一行能在**面板**上看见（原来它只活在 C6 决策说明里，而"还没走过一手"时
+决策说明是空的），`PPOMCTSAgent::selfCheckReport()` 新增了这一行 —— 它读的全是
+agent 自己的字段（`verifyPass` / `candidateBand` / `leafValueScale`），不是口令值。
+
+**C. 回归**（重建后）：`test_gui_seq_wiring`（46 条）、`test_value_head`（34 条）、
+`test_bc`、`test_bc_auto`、`test_ppo_backbone`、`test_shared_trunk`、`test_token_moe`、
+`test_weights`、`test_grad` —— **9/9 套件通过（24.63 s）**。
+`test_match` 在重建前那次单跑里是 **389 断言 / 1 失败**，失败项正是 §10.3 记过的
+**窗口敏感老断言 `[2.22]`**（同一条在 29/29 那次全绿），与本节改动无关。

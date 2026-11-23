@@ -2354,6 +2354,28 @@ if(CHESS_BUILD_TESTS)
     # 将军延伸的计数恒为 0 时, 需要用三行引擎调用区分"局面没将军"与"判将军写错"。
     # ------------------- [2026-11] 后台训练一轮到底改不改 PG 权重 (秒级)
     # ------------------- [2026-11] 把生产权重搬到共享 trunk 口径 (单变量对照的前提)
+    # ------------------- [2026-11-23] 面板自检那一行的读数 (进 ctest 之外, 手工/脚本用) --
+    # 用户口径: "集成到 chess 程序之后要能在界面上验一遍"。
+    # `test_match [2.11]` 只印完整报告的**一个例子**, app 启动日志只印 `[selfcheck] 最佳变化`
+    # ⇒ "面板上写着复核开不开、候选带宽几、叶子价值缩没缩"没有任何读数能确认。
+    # 这个目标走的就是界面那条路径 (`ChessBoard::getAgentSelfCheck`), 所以它印出来的
+    # 第 ⑤ 节就是用户在面板上会看到的那几行。
+    # 链 CHESS_CORE_SEQ: 与 `chess` 用同一份库 (同一套专家宏), 否则读到的不是界面那一支。
+    add_executable(probe_agent_panel
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_agent_panel_main.cpp)
+    target_include_directories(probe_agent_panel PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_agent_panel PRIVATE
+        CHESS_CORE_SEQ
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_agent_panel PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_agent_panel PROPERTIES
+        AUTOMOC ON
+        AUTOUIC OFF)
+    chess_add_header_deps(probe_agent_panel)
+
     # ------------------- [2026-11] DAgger 式纠偏 (学生自己走, 老师标注)
     add_executable(train_dagger
         ${CMAKE_CURRENT_SOURCE_DIR}/test/train_dagger_main.cpp)

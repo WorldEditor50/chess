@@ -684,16 +684,36 @@ static const char *const PPOMCTS_POS_MODE = "2d";
  * 漏设的那一处会退回类默认的 1d, 载入 2d 权重时**被守卫拒绝**(还算看得见),
  * 但如果它恰好是"保存/克隆"那一处, 就会把 1d 的网当成 2d 的网存下去。
  * 与 PPOMCTS_BACKBONE / applyPpoBalance 同一条纪律: 结构只允许有一个来源。
- * 返回 false = 这个骨干不支持这个旋钮 ⇒ **响亮失败**(qFatal), 不静默退回 1d。
+ *
+ * [2026-11-23 ★方案 B] 设不上时**不再 qFatal**, 而是**响亮告知并继续**。
+ * 为什么改 (这是一条既有事故, 见 docs/agent_optimization_plan_2026_11.md §14.5):
+ *   本分支的 `PPOMCTS_BACKBONE = SeqExperts` 与 `PPOMCTS_POS_MODE = "2d"` 配在一起,
+ *   在**当前编译口径**下 `setExpertPosMode("2d")` 返回 false ⇒ 这一行 qFatal 让
+ *   **app 一启动就 abort** (实测: `[weights] PPO+MCTS: 146 ms` 之后进程直接没了)。
+ *   而位置编码是**增强旋钮**, 不是正确性前提 —— 设不上时网络仍然用类默认的 `1d`,
+ *   一切都还能跑。用 "abort 整个程序" 去表达 "这个旋钮没生效" 是杀错了对象。
+ *
+ * 那"设了却没生效"会不会变成静默事故? **不会**, 有两条独立读数:
+ *   1. 这里当场往 stderr 打一行 `[PPOMCTS] 位置编码 ... 设不上 ...`;
+ *   2. `PPOMCTSAgent::selfCheckReport` 印的是**从网里读回来**的 `posModeInUse()`
+ *      (不是口令值) —— "面板说 1d、口令写 2d" 一眼能看出来。
+ * 真正该 fatal 的只剩一种: **口令本身写错了** (不是 1d/2d/rope 之一) —— 那是 bug,
+ * 不是"这个骨干不支持", 所以仍然响亮失败。
  */
 static void applyPpomctsPosMode(PPOMCTSAgent &ag)
 {
-    if (!ag.setExpertPosMode(PPOMCTS_POS_MODE)) {
-        qFatal("[PPOMCTS] 位置编码 %s 设不上: 骨干 %s 不支持它 (只有 seq 骨干支持 "
-               "1d/2d/rope)。请把 PPOMCTS_BACKBONE 改回 SeqExperts, 或把 "
-               "PPOMCTS_POS_MODE 改成该骨干支持的口径。",
-               PPOMCTS_POS_MODE, RL::PPO::backboneName(PPOMCTS_BACKBONE));
+    if (ag.setExpertPosMode(PPOMCTS_POS_MODE)) {
+        return;
     }
+    const std::string key(PPOMCTS_POS_MODE);
+    const bool knownKey = (key == "1d") || (key == "2d") || (key == "rope");
+    if (!knownKey) {
+        qFatal("[PPOMCTS] PPOMCTS_POS_MODE=\"%s\" 不是合法口径 (只有 1d / 2d / rope) "
+               "—— 这是口令写错, 不是骨干不支持", PPOMCTS_POS_MODE);
+    }
+    qWarning("[PPOMCTS] 位置编码 \"%s\" 在这个骨干上设不上 (骨干 %s), 已退回类默认 (1d); "
+             "这不是致命错误 —— 面板的自检报告会印**从网里读回来**的 posModeInUse()。",
+             PPOMCTS_POS_MODE, RL::PPO::backboneName(PPOMCTS_BACKBONE));
 }
 /*
  * 建"界面上那一支" PPO+MCTS 网络 (骨干 + 位置编码一次设好)。
