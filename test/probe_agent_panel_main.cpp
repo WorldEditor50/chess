@@ -1,4 +1,4 @@
-﻿/*
+/*
  * probe_agent_panel_main.cpp 鈥?鎶婄晫闈?妯″瀷鑷"闈㈡澘閭ｄ竴琛?*鍘熸牱**鎵撳嚭鏉? * ============================================================================
  * 涓轰粈涔堥渶瑕佽繖涓伐鍏?(鑰屼笉鏄潬鏃ュ織): `test_match [2.11]` 鍙嵃瀹屾暣鎶ュ憡鐨?*涓€涓緥瀛?*
  * (Alpha-Beta), 鍏朵綑 19 鏀彧鎶ヨ鏁?瀛楄妭鏁? 鑰?app 鐨勫惎鍔ㄦ棩蹇楀彧鍗?`[selfcheck] ... 鏈€浣冲彉鍖朻銆? * 浜庢槸"闈㈡澘涓婂埌搴曞啓鐫€澶嶆牳寮€涓嶅紑銆佸€欓€夊甫瀹藉嚑銆佸彾瀛愪环鍊肩缉娌＄缉"**娌℃湁浠讳綍涓€鏉¤鏁?*鑳界‘璁ゃ€? *
@@ -64,6 +64,19 @@ int main(int argc, char **argv)
     }
 
     const std::string rep = board.getAgentSelfCheck((ChessBoard::AgentType)type);
+    /*
+       [2026-11] 先印**权重状态**再印自检报告 —— 这正是界面面板的顺序
+       (`getAgentWeightStatus` + `getAgentSelfCheck`)。
+       为什么要加: `startupLoad()` **忽略 loadModel 的返回值**, 所以"实例存在"**不能**
+       证明权重载入成功 (载入失败时实例照样建出来, 只是随机权重)。这一行是"盘上有文件
+       且真的载进来了没有"的唯一可读证据。
+    */
+    {
+        const std::string w = board.getAgentWeightStatus((ChessBoard::AgentType)type);
+        if (!w.empty()) {
+            std::printf("\n----- 权重状态 (type=%d) -----\n%s", type, w.c_str());
+        }
+    }
     std::printf("\n----- %s (type=%d) 鐨勮嚜妫€鎶ュ憡 -----\n%s",
                 ChessBoard::agentDisplayNameOf((ChessBoard::AgentType)type).toUtf8().constData(),
                 type, rep.c_str());

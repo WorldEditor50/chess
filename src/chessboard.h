@@ -414,7 +414,91 @@ public:
            但**口径不同**（开着档位），必须分开存，否则两边的读数会互相污染。
            **必须追加在枚举末尾**（同上面几条的理由）：值经 GUI 下拉框 userData 传出去。
         */
-        AGENT_PPOMCTS_MLP_COT
+        AGENT_PPOMCTS_MLP_COT,
+        /*
+           ================================================================
+           [2026-11 用户口径] **PPO+MCTS 的第十一种骨干 / MLP 专家 + 贪婪杀敌奖励**
+           骨干与现役 `AGENT_PPOMCTS_MLP` **完全相同**（`Backbone::MlpExperts`，E=8 top-2），
+           搜索/训练/存盘也是同一份实现（同一个类 `PPOMCTSAgent`）。唯一差别是**奖励口径**：
+           见 `PPOMCTSAgent::greedyKill` 那一段，由 `ChessBoard::applyGreedyKillProfile`
+           一处设置。
+           ================================================================
+           用户: "增加新的 PPO + MOE + MLP agent 实现贪婪杀敌策略, 强调多吃对方棋子优先,
+                  弱化短期杀将能力"。
+
+           四条机制（默认值即界面口径，算术见 `ChessBoard::KILL_*` 常量的注释，单位是
+           `stone.h` 的 `Stone::value` —— 一方全部非将子力 = 3.5）:
+             * 材质系数 0.1 -> **0.2**（車 0.10 / 兵 0.02，默认口径是 0.05 / 0.01）；
+             * 每吃一个子再 **+0.03**（"多吃"按个数记账 ⇒ 車 0.13 / 兵 0.05）；
+             * 终局 ±1 -> **±0.15**（"弱化短期杀将"：吃車 ≈ 0.87 个赢盘，
+               吃車+吃馬 = 1.5 个赢盘）；
+             * 势能 Φ 里的位置/将安全项权重 **1.0**（与默认口径**同一份 Φ**）;
+             * 势能强度 **α = 2.0**（把稠密那部分放大一倍; α·Φ 仍是状态函数 ⇒ 不改最优策略）。
+           材质/终局之比因此从默认的 0.35 抬到 **7.67（22 倍）** —— "吃子优先"在数字上成立。
+
+           ---- [2026-11 调优] 位置权重为什么**必须**是 1.0 (第一版写错了) ----
+           用户口径: "这个策略的目的是解决将奖励稠密化, 并且放大奖励信号"。
+           第一版把位置权重设成 0 (想"弱化杀将"), 结果**把稠密化本身关掉了**:
+           `Φ = tanh(材质差/2)` 在两次吃子之间是常数 ⇒ ΔΦ≡0 ⇒ 占九成的安静着法零信号。
+           实测 (test/probe_kill_reward, 只走不吃子的着法逐手读 Φ):
+               位置权重 0 → 安静着法 |ΔΦ|>1e-3 占 **0.0%**, |target|>0.1 占 **0.0%**
+               位置权重 1 → 同上 **100.0%** / **53.9%**; 再加 α=2 → **83.3%**
+           ⇒ 位置/空间/机动性/将安全是 Φ **唯一逐手变化**的来源, "稠密化"只能靠它;
+             材质与终局天生都是稀疏的。完整读数与口径表见
+             `docs/kill_reward_densification_2026_11.md`。
+
+           ⚠ **奖励口径不影响推理**: 它不进网络、不进前向。同权重下贪婪支与 mlp 支
+             `selectMove` **逐手相同** (probe_kill_reward [F] 实测 4/4) ⇒ "载入权重直接打
+             MCTS-800"这种对照里两支的比分差只可能来自噪声/开局/先后手。要比出奖励口径的
+             差别, 只有**训练**这一条路。
+           ⚠ α 可以扫 (PBRS 不变性对任何 α 成立), 但目标幅值要留在安全区:
+             α=2 时 max|target| = 0.87 (默认口径 0.46); α=3 会到 1.41 并进入工程实测过的
+             "叶子价值越大越有害"剂量区 (agent_optimization_plan_2026_11.md §7) ——
+             α=3 是**下一轮该用配对局验证的臂**, 不是现在就该写进默认值的数。
+
+           ⚠ 这是一支**故意不追求棋力**的实验臂，不是"更强的 agent"。它存在的理由与
+             工程里其它对照臂（seqplain / mlp-cot）一样：把"吃子驱动 vs 胜负驱动"这条轴
+             单独拎出来，在**同一骨干、同一搜索、同一预算**下与 `AGENT_PPOMCTS_MLP`
+             对打。所以它**不许**顺手改掉 mlp 那一支的默认口径（历史读数要可比）。
+
+           ⚠ 模拟预算 = `PPO_MLP_SIMS`（= `PPO_SIMS`，与 mlp 同档）：骨干与搜索都没变，
+             变的是奖励 ⇒ "等预算对弈"的前提成立，两支的比分差可以归因到奖励这一项。
+             它**不拿**思维链档位（`cotProfileAppliesTo` 恒 false），否则又多一个变量。
+
+           权重前缀独立（`weights/ppomcts_mlp_kill_agent.dat`）：结构与 mlp 那一支**逐位
+           相同**，参数总量守卫挡不住交叉载入 ⇒ 前缀是唯一的分界线，必须分开存，
+           否则两边的读数会互相污染（与 mlp-cot 同一条纪律）。
+
+           **必须追加在枚举末尾**（同上面几条的理由）：值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_MLP_KILL,
+        /*
+           ================================================================
+           [2026-11 用户口径] **PPO+MCTS 的第十二种骨干 / token-MoE + 稠密奖励口径**
+           骨干与现役 `AGENT_PPOMCTS_TOKMOE` **完全相同**（`Backbone::SeqTokenMoe`，
+           序列 Transformer + 每格 top-k 路由，E=4 top-1），搜索/训练/存盘同一份实现。
+           唯一差别是**奖励口径**：与 `AGENT_PPOMCTS_MLP_KILL` 共用同一份 profile
+           （材质 0.2 + 每子 0.03 / 终局 0.15 / 位置权重 1.0 / α=2 / 塑形衰减 2000 局），
+           由 `ChessBoard` 的**注册表** `kDenseRewardRegs` 决定，见那里的说明。
+           ================================================================
+           用户: "将当前所有策略优化应用到所有带 transformer 的 agent"。
+
+           为什么先只做这一支 (而不是一次加五支): 每加一个 agent 类型要动约 32 处接线
+           (枚举/显示名/canExplore/奖励表/预算/构造工厂/两个决策入口/存读/自检/MoE 面板/
+           终局回填/BC/价值探针/可训练/后台训练四件套/临时前缀/正式前缀/文件清单/
+           主窗口三处/测试三张表)。**一次做五支 = 160 处**, 出错概率远高于收益。
+           所以先把"口径"做成**按类型查表的注册表**(加一行即可), 再用这一支做完整样板;
+           其余四支 (PPOMCTS / SEQMLP / SEQPLAIN / TOKMOE_SHARED) 的精确接线清单见
+           docs/sparse_reward_optimization_plan_2026_11.md §11, 照本支复制即可。
+
+           ⚠ 它是 token-MoE 骨干 ⇒ 每模拟比 MLP 那一支贵 ~1.15x, 所以模拟预算沿用
+             `PPO_TOKMOE_SIMS`(1400) 而不是 mlp 的 1600 —— 与基座 `AGENT_PPOMCTS_TOKMOE`
+             **同档**, 这样"它 vs 基座"才是等预算对照。
+           ⚠ 权重前缀独立 (`weights/ppomcts_tokmoe_kill_agent.dat`): 参数量与基座相同,
+             结构守卫挡不住交叉载入 ⇒ 前缀是唯一分界线 (与 mlp 那一对同一纪律)。
+           **必须追加在枚举末尾** (值经 GUI 下拉框 userData 传出去)。
+        */
+        AGENT_PPOMCTS_TOKMOE_KILL
     };
 
 public:
@@ -1317,6 +1401,19 @@ private:
        否则两边的 verifyRuns/候选带/权重文件会互相污染。
     */
     static PPOMCTSAgent *m_sfPPOMCTSMLPCot;
+    /*
+       [2026-11] 第十一种骨干 (AGENT_PPOMCTS_MLP_KILL): 与 AGENT_PPOMCTS_MLP 同一个类、
+       同一个骨干，差别只有"奖励口径是贪婪杀敌"(见 PPOMCTSAgent::greedyKill)。
+       它需要自己的常驻实例 —— 奖励旋钮是**实例成员**, 共用实例就是"改一支等于改两支"
+       (而且权重前缀不同, 两边的样本池也必须分开)。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSMLPKill;
+    /*
+       [2026-11] 第十二种骨干 (AGENT_PPOMCTS_TOKMOE_KILL): 基座是 token-MoE 那一支
+       (序列 Transformer + 每格路由), 奖励换成同一套稠密口径。
+       自己的常驻实例 —— 奖励旋钮是实例成员, 共用实例就是"改一支等于改两支"。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSTokMoeKill;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
     static DQNMCTSAgent *m_sfDQNMCTS;
@@ -1795,7 +1892,20 @@ public:
                /* [2026-10 第五轮] token 级 MoE 的 critic 同样是标量 V(s) (同一个类) */
                || type == AGENT_PPOMCTS_TOKMOE
                /* [2026-10 第五轮 · 下一步实验] 无路由对照臂的 critic 同样是标量 V(s) */
-               || type == AGENT_PPOMCTS_SEQPLAIN;
+               || type == AGENT_PPOMCTS_SEQPLAIN
+               /*
+                  [2026-11 补齐] 下面三支**结构上同样是 `Tanh(h) -> Linear(1)` 的标量 V(s)**,
+                  但以前漏在这张门禁清单里 —— 后果是界面按 `valueProbeOfSupported` 门禁
+                  (`chessboard.cpp` 里 `valueProbeOn` 那一处) **静默关掉**它们的价值校准曲线:
+                  不报错、不提示, 只是那一支永远没有 VALUE 读数。
+                  这不是"新支才有的问题": MLP+思维链 与 共享trunk 两支从加进枚举那天起就漏了。
+                  ⇒ 以后新增 PPO 骨干**必须同时**改三张表: `valueProbeOf` 的 switch、
+                    这张门禁、以及 `agentHasLearningRewardTable`。
+               */
+               || type == AGENT_PPOMCTS_MLP_COT
+               || type == AGENT_PPOMCTS_TOKMOE_SHARED
+               || type == AGENT_PPOMCTS_MLP_KILL
+               || type == AGENT_PPOMCTS_TOKMOE_KILL;
     }
     /*
      * 这一对选手**能不能**开"对局中克隆": 只要**至少一侧**是能做 BC 的学生就行 ——
@@ -2240,6 +2350,42 @@ public:
     static void cotProfileValuesOf(AgentType type, bool *verify, int *band);
     /* 这一支会不会拿到"完整思维链"档位 (纯元数据: 不需要实例, 测试可直接断言) */
     static bool cotProfileAppliesTo(AgentType type);
+
+    /*
+       ================================================================
+       [2026-11] **贪婪杀敌**奖励口径 (AGENT_PPOMCTS_MLP_KILL)
+       ================================================================
+       与 `cotProfileAppliesTo` 同一个手法: 口径落成**纯元数据**, 不需要实例就能断言
+       ⇒ 测试能钉住"哪一支拿它、拿到的四个数是多少", 而不必先跑一次搜索。
+       `greedyKillProfileAppliesTo` 是"这一支会不会拿到"的唯一来源, `applyGreedyKillProfile`
+       读的就是它 —— 于是"面板/测试看到的口径"与"真的生效的口径"不可能对不上
+       (本工程反复栽的"改一处忘了改两处"就是靠这种单一来源挡的)。
+    */
+    static bool greedyKillProfileAppliesTo(AgentType type);
+    /*
+       落在这支身上的**五个**数 (任一指针可为 nullptr)。默认口径下全是"关"那一档,
+       调用方据此就不会误读成"贪婪杀敌开着"。
+       ⚠ `shapingAlpha` 回报的是**生效值**: 口径关掉时它恒为 1.0 (那时这一支跑的就是
+          mlp 的老奖励, 留着 2.0 的 α 就不再"逐位相同"了)。
+    */
+    static void greedyKillValuesOf(AgentType type, bool *on, float *materialCoef,
+                                   float *captureBonus, float *terminalScale,
+                                   float *posWeight, float *shapingAlpha);
+    /*
+       [2026-11 防黑客] 两条安全阀 (塑形衰减 / 和棋惩罚) 的**生效值**。
+       它们不进权重文件, 所以"某一支到底开着没开"在盘上看不出来 —— 面板与测试都读这里。
+       口径关掉时回报 "关" (0 / 0), 因为那时这一支与 mlp 逐位相同。
+    */
+    static void antiHackValuesOf(AgentType type, int *decayEpisodes, float *alphaTo,
+                                 float *drawFraction);
+    /*
+       口径总开关 (默认开): 关掉之后 `AGENT_PPOMCTS_MLP_KILL` 的奖励与
+       `AGENT_PPOMCTS_MLP` **逐位相同** —— 这是"贪婪那一支到底差在哪"的 A/B 前提
+       (与 `setCotEnabled` 同一个角色)。它只改**元数据**, 已经在跑的实例要等下一次
+       `applyGreedyKillProfile` 才跟着变 (决策前会再写一次, 所以运行期即生效)。
+    */
+    static void setGreedyKillEnabled(bool on);
+    static bool greedyKillEnabled();
 
     /* 该类型的权重前缀 (空 = 没有可训练权重)。与 defaultWeightPath 同口径。 */
     static std::string agentWeightPrefixOf(AgentType type);

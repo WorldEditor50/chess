@@ -131,6 +131,21 @@ QString agentDisplayName(ChessBoard::AgentType type)
     */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT:
         return QStringLiteral("PPO+MCTS (MLP专家+思维链)");
+    /*
+       [2026-11] 第十一支: 骨干与 "PPO+MCTS (稀疏MoE+MLP专家)" **完全相同**, 差别只有
+       奖励口径 (贪婪杀敌: 材质 x0.2 + 每子 +0.03 / 终局 x0.15 / 纯材质势能)。
+       名字里必须写明"贪婪杀敌" —— 三支 MLP 骨干若同名, 比分表上完全没法归因
+       (这一支存在的意义正是那个对照)。
+    */
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
+        return QStringLiteral("PPO+MCTS (MLP专家+贪婪杀敌)");
+    /*
+       [2026-11] 第十二支: 基座是 token-MoE (序列 Transformer + 每格路由), 奖励换成同一套
+       稠密口径 (注册表 kDenseRewardRegs 里的一条)。名字必须写明"token级MoE+贪婪杀敌"
+       —— 与基座 "seq+token级MoE" 若同名, 比分表上完全没法归因。
+    */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
+        return QStringLiteral("PPO+MCTS (token级MoE+贪婪杀敌)");
     }
     return QStringLiteral("agent");
 }
@@ -165,6 +180,10 @@ bool agentCanExplore(ChessBoard::AgentType type)
     /* [2026-11] MLP 专家 + 第一档思维链: 同一个类, 同样实现了 exploreAndTrain */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT:
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
+    /* [2026-11] MLP 专家 + 贪婪杀敌奖励: 同一个类, 同样实现了 exploreAndTrain */
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 同样实现了 exploreAndTrain */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
         return true;
     default:
         return false;
@@ -198,9 +217,17 @@ bool agentHasLearningRewardTable(ChessBoard::AgentType type)
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类, 奖励口径逐字相同 */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
     /* [2026-11 O17] 共享 trunk: 同一个类, 奖励口径逐字相同 */
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 同样有"学习口径" */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
     /* [2026-11] MLP 专家 + 思维链: 同一个类, 奖励口径逐字相同 */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT:
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
+    /*
+       [2026-11] MLP 专家 + 贪婪杀敌: **同样有**"学习口径"(否则奖励曲线会退回引擎口径,
+       把 ±35 量级的引擎账画在 ±1 量级的曲线上), 只是**系数不同** —— 标签由
+       `agentRewardCaliperLabel` 显式写成"贪婪口径", 两张曲线因此不会被误比大小。
+    */
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
     case ChessBoard::AGENT_DQNMCTS:
     case ChessBoard::AGENT_SACAZ:
     case ChessBoard::AGENT_SACAZ_MOE:
@@ -457,6 +484,25 @@ static constexpr int COT_BAND_WARMUP = 0;              /* 0 = 自动 (max(2k, si
 */
 static constexpr int PPO_MLP_COT_SIMS_LEGACY   = 1160;
 static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
+/*
+   ================================================================
+    [2026-11] **MLP 专家 + 贪婪杀敌**的每步主搜索预算 (`AGENT_PPOMCTS_MLP_KILL`)
+
+    刻意**就是** `PPO_MLP_SIMS`(=`PPO_SIMS`=1600), 不为它新开一档:
+      * 骨干一样 (`Backbone::MlpExperts`)、搜索一样、档位不拿 ⇒ 每模拟代价与 mlp 那一支
+        同档, 同预算的比较才把"差在哪"干净地归到**奖励**这一项上;
+      * 新开一个数就是给"两支到底谁强"再掺一个变量 (与 AGENT_PPOMCTS_CONV 那里
+        "不新增预算常量"是同一条纪律)。
+    对照读法: `bench_*` 里显式给同一 `--sims=`, 不要拿界面预算当"同预算"的证据。
+   ================================================================
+*/
+static constexpr int PPO_MLP_KILL_SIMS = PPO_MLP_SIMS;
+/*
+   [2026-11] **token级MoE + 贪婪杀敌**的每步主搜索预算 (`AGENT_PPOMCTS_TOKMOE_KILL`)
+   沿用基座 `PPO_TOKMOE_SIMS`(1400), 而**不是** mlp 的 1600: token-MoE 每模拟比 MLP
+   贵 ~1.15x, 与基座同档才让"它 vs 基座"是**等预算**对照 (只差奖励口径这一项)。
+*/
+static constexpr int PPO_TOKMOE_KILL_SIMS = PPO_TOKMOE_SIMS;
 static constexpr int DQNMCTS_ITERATIONS = AgentBudget::kDqnmctsSims;/* DQN+MCTS 每次决策的迭代次数 */
 /*
  * SAC+AZ 每次决策的 MCTS 模拟次数。实测 (test_sacaz, 本机 AVX2): 64 次模拟约 3 ms,
@@ -837,6 +883,13 @@ bool ChessBoard::cotProfileAppliesTo(AgentType type)
               它的读数必须保持逐位可比; 这一支是"换了个实验条件的同一骨干"。
            */
            (type == ChessBoard::AGENT_PPOMCTS_MLP_COT);
+    /*
+       ⚠ `AGENT_PPOMCTS_MLP_KILL` (MLP 专家 + 贪婪杀敌) **故意不在这张名单里**:
+       那一支换的是**奖励口径** (`applyGreedyKillProfile`), 它要回答的问题是
+       "同一骨干、同一搜索、同一预算下, 吃子优先的奖励会下出什么棋"。再叠一层档位
+       (多 ~37.5% 模拟 + 复核) 就同时动了两个变量, 那个问题就答不了了。
+       要单独量"档位 × 贪婪"的交互, 请走 bench 显式开档位, 不要在这里默认打开。
+    */
 }
 
 /*
@@ -879,6 +932,230 @@ void ChessBoard::cotProfileValuesOf(AgentType type, bool *verify, int *band)
 
 void ChessBoard::setCotEnabled(bool on) { s_cotEnabled = on; }
 bool ChessBoard::cotEnabled() { return s_cotEnabled; }
+
+/* ================================================================
+ *  [2026-11] **贪婪杀敌奖励口径**的唯一写法 (`AGENT_PPOMCTS_MLP_KILL`)
+ * ================================================================
+ *  与 `applyCotProfile` 同一个套路: 一份"元数据算法" (`greedyKillProfileCompute`) +
+ *  一个"写进实例"的函数 (`applyGreedyKillProfile`) + 一个"给测试/面板读"的入口
+ *  (`greedyKillValuesOf`)。三处共用一个算法, 所以"面板说 A / 实际跑 B"不可能发生。
+ *
+ *  这四个数就是用户口径的四条机制 (算术见 `KILL_*` 常量的注释):
+ *      材质系数 0.1 -> 0.2      (車 0.13 / 兵 0.05, 含每子定额)
+ *      每子另加 +0.03           ("多吃" 按个数记账)
+ *      终局 ±1    -> ±0.15      (赢一盘 < 吃車 + 吃馬 —— 弱化短期杀将)
+ *      势能里的位置权重 -> 0    (Φ 退化成纯材质势能, 把"将安全/空间"摘掉)
+ *
+ *  ⚠ **只对这一支生效**: 其余 PPO 骨干一个数都不读 (`greedyKill` 默认 false),
+ *    于是 mlp / mlp-cot / seq / ... 的全部历史读数保持逐位可比。这是本工程的纪律 ——
+ *    "新机制只由界面那一层显式打开, 类默认必须是老口径"。
+ * ================================================================ */
+/* 口径总开关 (默认开; 关 = 这一支的奖励与 mlp 那一支逐位相同, 用于 A/B) */
+static bool s_greedyKillEnabled = true;
+
+/* 四条机制的出厂值 (改数字只改这里)
+   ---- 为什么是这四个数 (算术, 单位是 stone.h 的 `Stone::value`) ----
+   一方全部非将子力 = **3.5** (車 2x0.5 / 馬炮 2x0.3 / 仕相 2x0.2 / 兵 5x0.1)。
+   默认口径 (系数 0.1 / 终局 1.0) 下: 車 0.05, 兵 0.01, 一方全材质 **0.35**
+   ⇒ 材质/终局 = 0.35, 也就是"赢一盘 = 吃七个車", 这正是"胜负驱动"的原点。
+   贪婪口径 (系数 0.2 + 每子 0.03 / 终局 0.15) 下:
+       車 0.13 / 馬炮 0.09 / 仕相 0.07 / 兵 0.05 ; 一方 15 子吃光 **1.15** ; 赢一盘 **0.15**
+   ⇒ 材质/终局 = 7.67, 是默认口径的 **22 倍**; 而"吃一个車"已经是"赢一盘"的 0.87 倍、
+      "吃車 + 吃馬" 就是 1.5 倍 —— "多吃对方棋子优先"在**数字上**成立, 不靠措辞。
+
+   ---- [2026-11 调优] 位置权重为什么必须是 1.0 (这一条是第一版写错的地方) ----
+   用户口径: "这个策略的目的是解决**将奖励稠密化**, 并且**放大奖励信号**"。
+   第一版把位置权重设成 0 (想"弱化杀将"), 结果是**把稠密化本身关掉了**:
+   `Φ = tanh(材质差/2)` 在两次吃子之间是**常数** ⇒ ΔΦ ≡ 0 ⇒ 安静着法(占 90% 的手)零信号,
+   这恰恰与"稠密化"相反。实测 (test/probe_kill_reward, 逐手 ΔΦ):
+       位置权重 0 → 安静着法里 |ΔΦ|>1e-3 的占比 = **0.0%**, |target|>0.1 占比 **0.0%**
+       位置权重 1 → 同上 **100.0%**, |target|>0.1 占比 **53.9%**, 相对 MSE **0.98**
+   位置/空间/机动性/将安全项是 `evaluatePositional()` 里**唯一逐手变化**的成分,
+   所以"稠密化"只能靠它 —— 材质奖励与终局奖励天生都是稀疏的。
+   ⇒ 位置权重 = **1.0** (与默认口径同一份 Φ), 贪婪口径只改"材质/终局的相对权重"
+     与"α 的放大倍数"这两件事。这也让"这支 vs mlp 对照"真的只差奖励权重, 不差势能。
+
+   ⚠ 为什么**不**把系数抬到 0.5 那种量级: critic 头是 `Tanh(h) -> Linear(1)` (输出**不封顶**),
+     所以"越界"不是结构限制, 但工程已实测过"叶子价值越大越有害"的剂量曲线
+     (docs/agent_optimization_plan_2026_11.md §7)。本口径把目标量级控制在 |target| < 1
+     (实测最大 0.87), 是那条曲线上的安全区。 */
+static constexpr float KILL_MATERIAL_COEF   = 0.2f;
+static constexpr float KILL_CAPTURE_BONUS   = 0.03f;
+static constexpr float KILL_TERMINAL_SCALE  = 0.15f;
+/* **稠密化**的关键: 1.0 = 保留位置/将安全项 (Φ 逐手变化, 见上面的实测) */
+static constexpr float KILL_POS_WEIGHT      = 1.0f;
+/*
+   **放大信号**的关键: α 乘在势能上。α·Φ 仍是状态函数 ⇒ PBRS 的"不改变最优策略"不变性
+   对任何 α 都成立 (推导见 stone.h), 所以这是个**只改信号强度、不改最优解**的旋钮。
+   实测 (同一批 seed/局数/模拟数):
+       α=1: |target|>0.1 占 53.9% | 目标 σ=0.144 | 相对 MSE 0.98
+       α=2: |target|>0.1 占 83.3% | 目标 σ=0.403 | 相对 MSE 0.83  ← 选它
+   两条都更好, 而且 critic 的**尺度无关**拟合误差还更低 ⇒ 2.0 不是"赌一个数"。
+   ⚠ 这是可扫的旋钮: `probe_kill_reward` 里 3.0 也能直接试, 不必改代码。
+*/
+static constexpr float KILL_SHAPING_ALPHA   = 2.0f;
+/*
+   ================================================================
+    [2026-11 防黑客] 两条安全阀 (用户第二版方案 §三)
+   ================================================================
+   用户: "必须配合衰减和潜在奖赏等价, 防止 agent 学会贪吃子、刷将军的黑客行为"。
+   本工程**已经有**潜在奖赏等价 (PBRS, stone.h) 与"不吃子只给每步代价"两道防线;
+   这里补的两条是"放大"的配套, 否则"放大"就是单向的:
+
+   (1) **塑形衰减** `KILL_SHAPING_DECAY_EPISODES` / `KILL_SHAPING_ALPHA_TO`
+       前期 α=2 把稠密信号放大 (让 critic 先学到东西), 在这么多局内线性退到 1.0
+       (默认口径), 让真目标接管。**终点是 1.0 而不是 0** —— α=0 等于把稠密信号
+       整个关掉 (实测: 安静着法零信号, 见 docs/kill_reward_densification_2026_11.md)。
+       窗口取 **2000 局**: 它是工程里"有效果的训练量"的下界 (SFT 是 2000 个局面,
+       DAgger 是 6 轮 x 40 局), 且远长于 critic 的跟随速度。
+   (2) **和棋惩罚** `KILL_DRAW_REWARD_FRACTION`
+       和棋值 = fraction x 终局量级 (输是 −0.15)。
+       按**比例**给而不是写死 −0.1: 写死会让"输 −0.15 / 和 −0.10"只差 0.05,
+       agent 会拿和棋去换赌博 —— 本工程实测过那个形状 ("14 个和棋换成 14 个输局")。
+       ⚠ 与 `truncationBootstrap` 的分工: **截断局不算和棋** (工程一直把
+         END_TRUNCATED 与 DRAW 分开统计), 所以截断路径不吃这个惩罚。
+
+       ⚠⚠ **[2026-11 实测: 出厂关掉]** 机制实现好了, 但**默认值取 0.0f (关)**,
+       原因是实测到它**有害**。同起点 (`_sft_mlp`) / 同 seed=555 / 各训 50 局 /
+       配对 100 局, 只切换这一个旋钮:
+           关 (fraction=0)   : 臂A 35胜 28和 37负 | 臂B 37胜 28和 35负  (A 得分 48.6%)
+           开 (fraction=−0.1): 臂A 44胜 21和 35负 | 臂B 35胜 21和 44负  (A 得分 55.7%)
+       即: 和棋 **−7**, 而被惩罚那一臂的负局 **+9** —— 被压掉的和棋变成了**输局**,
+       与被惩罚那一臂自己的目标正好相反。这正是工程记过的 C3 事故形状
+       ("14 个和棋换成 14 个输局")。
+       ⇒ 结论: 在"材质/终局 = 7.67"这套口径下, agent 已经足够不愿和棋, 再加惩罚
+         只会把它推向赌博。**要重开它, 先用 >=3 个 seed 重跑上面那组对照**, 并且
+         必须同时看"和棋变化 vs 负局变化", 只看得分率会漏掉这个形状。
+   ================================================================
+*/
+static constexpr int   KILL_SHAPING_DECAY_EPISODES   = 2000;
+static constexpr float KILL_SHAPING_ALPHA_TO          = 1.0f;
+/* 实测有害 ⇒ 出厂关 (见上面那段读数); 打开的办法: `setGreedyKillProfile` 的常量或
+   bench_dense_reward 的 `--b-draw=-0.1` */
+static constexpr float KILL_DRAW_REWARD_FRACTION      = 0.0f;
+
+/* ================================================================
+ *  [2026-11] **"稠密奖励口径"的注册表** —— 哪些 agent 类型套这一套口径
+ * ================================================================
+ *  用户: "将当前所有策略优化应用到所有带 transformer 的 agent"。
+ *
+ *  原来"谁拿这套口径"是硬编码的一条判断 (`type == AGENT_PPOMCTS_MLP_KILL`)。
+ *  改成**查表**之后, "把同一套优化应用到另一支骨干" = **表里加一行**, 而不是去改
+ *  `greedyKillProfileAppliesTo` / `greedyKillValuesOf` / `antiHackValuesOf` 三处判断
+ *  —— 本工程反复栽的"改一处忘了改两处"正是这种散落判断造成的。
+ *
+ *  ⚠ **注册一条的前提** (不满足就别注册):
+ *    1. 该类型必须有自己的**常驻实例**与**独立权重前缀** —— 否则两支持续互相覆盖权重,
+ *       而结构相同 ⇒ 载入一定成功 ⇒ **静默串读数**;
+ *    2. 该类型必须已经接进 `agentInstance` / `makeAgentInstance` / 后台训练四件套等
+ *       所有 switch (也就是"一个能用 agent"的完整接线), 奖励口径只是最后加的那一层;
+ *    3. **默认口径不许改** —— 注册 ≠ 修改老 agent; 老 agent 的读数必须保持可比。
+ *
+ *  当前已注册 (见 kDenseRewardRegs):
+ *    * `AGENT_PPOMCTS_MLP_KILL`    → 基座 `AGENT_PPOMCTS_MLP`    (MlpExperts)
+ *    * `AGENT_PPOMCTS_TOKMOE_KILL` → 基座 `AGENT_PPOMCTS_TOKMOE` (SeqTokenMoe, transformer)
+ *  其余 transformer 骨干 (PPOMCTS / SEQMLP / SEQPLAIN / TOKMOE_SHARED) 的接线清单见
+ *  docs/sparse_reward_optimization_plan_2026_11.md §11。
+ * ================================================================ */
+struct DenseRewardReg {
+    ChessBoard::AgentType type;   /* 拿到这套口径的类型 */
+    ChessBoard::AgentType base;   /* 它的基座 (同骨干、老口径的那一支; 供对照与文档) */
+};
+static const DenseRewardReg kDenseRewardRegs[] = {
+    { ChessBoard::AGENT_PPOMCTS_MLP_KILL,    ChessBoard::AGENT_PPOMCTS_MLP },
+    { ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL, ChessBoard::AGENT_PPOMCTS_TOKMOE },
+};
+static const int kDenseRewardRegCount = (int)(sizeof(kDenseRewardRegs)
+                                              / sizeof(kDenseRewardRegs[0]));
+
+/* 查表: 拿到这套口径的**基座类型** (没注册 = false) */
+static bool denseRewardBaseOf(ChessBoard::AgentType type, ChessBoard::AgentType *base)
+{
+    for (int i = 0; i < kDenseRewardRegCount; i++) {
+        if (kDenseRewardRegs[i].type == type) {
+            if (base != nullptr) { *base = kDenseRewardRegs[i].base; }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 口径的**唯一算法**: 谁拿它 + 五个数的出厂值 */
+static void greedyKillProfileCompute(ChessBoard::AgentType type, bool &on,
+                                     float &materialCoef, float &captureBonus,
+                                     float &terminalScale, float &posWeight,
+                                     float &shapingAlpha)
+{
+    const bool applies = denseRewardBaseOf(type, nullptr);
+    on            = applies && s_greedyKillEnabled;
+    materialCoef  = KILL_MATERIAL_COEF;
+    captureBonus  = KILL_CAPTURE_BONUS;
+    terminalScale = KILL_TERMINAL_SCALE;
+    posWeight     = KILL_POS_WEIGHT;
+    shapingAlpha  = KILL_SHAPING_ALPHA;
+}
+
+static void applyGreedyKillProfile(PPOMCTSAgent *ag, ChessBoard::AgentType type)
+{
+    if (ag == nullptr) { return; }
+    bool on = false;
+    float mc = 0.0f, cb = 0.0f, ts = 1.0f, pw = 0.0f, sa = 1.0f;
+    greedyKillProfileCompute(type, on, mc, cb, ts, pw, sa);
+    ag->greedyKill          = on;
+    ag->greedyMaterialCoef  = mc;
+    ag->greedyCaptureBonus  = cb;
+    ag->greedyTerminalScale = ts;
+    ag->greedyPosWeight     = pw;
+    /*
+        α 写进 `greedyShapingAlpha` (agent 自己的成员), **不**写 `shapingAlpha` ——
+        greedyKill 为假时 alpha 一律取 `shapingAlpha`, 两条路互不影响 (见头文件那一段)。
+        ⚠ 口径关掉时也把它复位成 1.0: 关掉口径之后这一支跑的就是 mlp 的老奖励,
+          留着一个 2.0 的 α 会让"关掉口径"与 mlp 不再逐位相同 —— 而这是 A/B 的前提。
+    */
+    ag->greedyShapingAlpha  = on ? sa : 1.0f;
+    /*
+       [2026-11 防黑客] 两条安全阀随同一份口径走:
+         * 口径开着 ⇒ 塑形衰减 + 和棋惩罚按 KILL_* 生效 (放大必须配安全阀);
+         * 口径关掉 ⇒ 两个都复位成"关" (0 / 0), 否则"关掉口径"就不再与 mlp 逐位相同。
+       它们都**不进权重文件**, 所以面板上必须能读到 (见 selfCheckReport 的"防黑客"节)。
+    */
+    ag->shapingDecayEpisodes = on ? KILL_SHAPING_DECAY_EPISODES : 0;
+    ag->shapingAlphaTo       = KILL_SHAPING_ALPHA_TO;
+    ag->drawRewardFraction   = on ? KILL_DRAW_REWARD_FRACTION : 0.0f;
+}
+
+bool ChessBoard::greedyKillProfileAppliesTo(AgentType type)
+{
+    return denseRewardBaseOf(type, nullptr);
+}
+
+void ChessBoard::greedyKillValuesOf(AgentType type, bool *on, float *materialCoef,
+                                    float *captureBonus, float *terminalScale,
+                                    float *posWeight, float *shapingAlpha)
+{
+    bool o = false;
+    float mc = 0.0f, cb = 0.0f, ts = 1.0f, pw = 0.0f, sa = 1.0f;
+    greedyKillProfileCompute(type, o, mc, cb, ts, pw, sa);
+    if (on != nullptr)            { *on = o; }
+    if (materialCoef != nullptr)  { *materialCoef = mc; }
+    if (captureBonus != nullptr)  { *captureBonus = cb; }
+    if (terminalScale != nullptr) { *terminalScale = ts; }
+    if (posWeight != nullptr)     { *posWeight = pw; }
+    /* 口径关掉时**生效的** α 是 1.0 (见 applyGreedyKillProfile 的说明), 如实回报 */
+    if (shapingAlpha != nullptr)  { *shapingAlpha = o ? sa : 1.0f; }
+}
+
+void ChessBoard::antiHackValuesOf(AgentType type, int *decayEpisodes, float *alphaTo,
+                                  float *drawFraction)
+{
+    const bool applies = denseRewardBaseOf(type, nullptr) && s_greedyKillEnabled;
+    if (decayEpisodes != nullptr) { *decayEpisodes = applies ? KILL_SHAPING_DECAY_EPISODES : 0; }
+    if (alphaTo != nullptr)       { *alphaTo = KILL_SHAPING_ALPHA_TO; }
+    if (drawFraction != nullptr)  { *drawFraction = applies ? KILL_DRAW_REWARD_FRACTION : 0.0f; }
+}
+
+void ChessBoard::setGreedyKillEnabled(bool on) { s_greedyKillEnabled = on; }
+bool ChessBoard::greedyKillEnabled() { return s_greedyKillEnabled; }
 
 void ChessBoard::setCotTier(int tier)
 {
@@ -967,6 +1244,58 @@ static PPOMCTSAgent *makePpomctsMlpCotAgent(Chess &env)
                                         RL::PPO::Backbone::MlpExperts);
     applyPpomctsPosMode(*ag);
     applyCotProfile(ag, ChessBoard::AGENT_PPOMCTS_MLP_COT);
+    return ag;
+}
+/*
+ * ================================================================
+ *  [2026-11 用户口径] **AGENT_PPOMCTS_MLP_KILL 的构造点** (MLP 专家 + 贪婪杀敌奖励)
+ * ================================================================
+ *  用户: "增加新的 PPO + MOE + MLP agent 实现贪婪杀敌策略, 强调多吃对方棋子优先,
+ *         弱化短期杀将能力"。
+ *
+ *  骨干与 `makePpomctsMlpAgent` **逐字相同** (Backbone::MlpExperts, hidden 64 / aux 0.1),
+ *  外加一次 `applyGreedyKillProfile` —— 奖励口径换成"吃子优先/弱化杀将"那一套
+ *  (四个数见 `applyGreedyKillProfile` 的注释)。**刻意不给 mlp 那一支加开关**: 那一支是
+ *  本工程最常拿来做对照的便宜骨干, 它的历史读数与"等预算对弈"口径必须保持可用。
+ *
+ *  ⚠ 与 mlp-cot 的区别: 那一支改的是**搜索口径** (档位), 这一支改的是**奖励口径**。
+ *    两者都可能将来合流, 但现在必须分开 —— 同时开两个变量就没法归因。
+ *  ⚠ 模拟预算由 `agentSimsOf` 给 (`PPO_MLP_KILL_SIMS` = `PPO_MLP_SIMS`), 与 mlp 同档。
+ * ================================================================
+ */
+static PPOMCTSAgent *makePpomctsMlpKillAgent(Chess &env)
+{
+    PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true,
+                                        RL::PPO::Backbone::MlpExperts);
+    applyPpomctsPosMode(*ag);
+    applyGreedyKillProfile(ag, ChessBoard::AGENT_PPOMCTS_MLP_KILL);
+    return ag;
+}
+/*
+ * ================================================================
+ *  [2026-11 用户口径] **AGENT_PPOMCTS_TOKMOE_KILL 的构造点**
+ *  (token-MoE 骨干 + 同一套稠密奖励口径)
+ * ================================================================
+ *  骨干与基座 `makePpomctsTokMoeAgent` **逐字相同** (Backbone::SeqTokenMoe, E=4/K=1/
+ *  只换最后一层 + 2d 位置编码), 外加一次 `applyGreedyKillProfile` —— 口径由
+ *  `kDenseRewardRegs` 注册表给出 (与 MLP_KILL 共用同一份五个数)。
+ *  ⚠ 这是"把同一套优化应用到 transformer 骨干"的**第一支样板**: 其余四支
+ *    (PPOMCTS / SEQMLP / SEQPLAIN / TOKMOE_SHARED) 照本函数复制即可, 清单见
+ *    docs/sparse_reward_optimization_plan_2026_11.md 的 §11。
+ *  ⚠ 构造必须走这里: 手抄参数会得到一个"结构对、口径没换"的实例, 而奖励不进权重文件
+ *    ⇒ 载入/存盘/对弈全都不报错 (只有棋风与读数安静地不同)。
+ * ================================================================
+ */
+static PPOMCTSAgent *makePpomctsTokMoeKillAgent(Chess &env)
+{
+    PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true,
+                                        RL::PPO::Backbone::SeqTokenMoe,
+                                        /*convBlocks=*/0, /*convCoordPlanes=*/true,
+                                        /*seqTokDim=*/0, /*seqAdaptive=*/true,
+                                        /*tokenMoeE=*/4, /*tokenMoeK=*/1,
+                                        /*tokenMoeLastOnly=*/true, /*tokenMoeAuxCoef=*/0.0f);
+    applyPpomctsPosMode(*ag);
+    applyGreedyKillProfile(ag, ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL);
     return ag;
 }
 /*
@@ -1190,6 +1519,13 @@ static const char *TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED =
 /* [2026-11] MLP 专家 + 第一档思维链 的临时前缀。结构同 mlp 那一支, 但**口径不同**
    (开着档位), 必须分开, 否则两轮训练会互相覆盖到对方的前缀上。 */
 static const char *TMP_WEIGHTS_PPOMCTS_MLP_COT = "weights/_temp_train_ppomcts_mlp_cot";
+/* [2026-11] MLP 专家 + 贪婪杀敌 的临时前缀。**结构与 mlp 那一支逐位相同** (同一个骨干、
+   同样两个文件、同样参数量) ⇒ 参数守卫挡不住交叉载入, 前缀是唯一的分界线。共用前缀的
+   后果是"两支轮流把对方的权重读成自己的种子", 而且**不会报错** (结构完全对得上)。 */
+static const char *TMP_WEIGHTS_PPOMCTS_MLP_KILL = "weights/_temp_train_ppomcts_mlp_kill";
+/* [2026-11] token-MoE + 贪婪杀敌 的临时前缀。结构与基座**逐位相同** (同骨干、同两文件),
+   参数守卫挡不住交叉载入 ⇒ 前缀是唯一分界线。 */
+static const char *TMP_WEIGHTS_PPOMCTS_TOKMOE_KILL = "weights/_temp_train_ppomcts_tokmoe_kill";
 static const char *TMP_WEIGHTS_SACAZ = "weights/_temp_train_sacaz";
 /*
    [2026-09 dev-sacmoetb] AGENT_SACAZ_MOE 改成共享骨干口径 ⇒ 临时文件前缀也跟着换。
@@ -1266,6 +1602,10 @@ static const char *tmpWeightsOf(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED: return TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED;
     /* [2026-11] MLP 专家 + 思维链: 自己的临时前缀 */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT: return TMP_WEIGHTS_PPOMCTS_MLP_COT;
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 自己的临时前缀 (结构与 mlp 相同, 守卫挡不住, 见定义处) */
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL: return TMP_WEIGHTS_PPOMCTS_MLP_KILL;
+    /* [2026-11] token-MoE + 璐┆鏉€鏁? 鑷繁鐨勪复鏃跺墠缂€ (缁撴瀯鍚屽熀搴? 瀹堝崼鎸′笉浣? */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL: return TMP_WEIGHTS_PPOMCTS_TOKMOE_KILL;
     case ChessBoard::AGENT_SACAZ:     return TMP_WEIGHTS_SACAZ;
     case ChessBoard::AGENT_SACAZ_MOE: return TMP_WEIGHTS_SACAZ_MOE;
     /* [2026-09 独立类] MoE+MLP 专家那一支的临时前缀: 与另外三支**必须不同** (同一条纪律) */
@@ -1718,6 +2058,8 @@ static bool trainSACRound(AgentT &clone,
  */
 static const ChessBoard::AgentType kWeightAgents[] = {
     ChessBoard::AGENT_EVAB,
+    /* [2026-11] token-MoE + 贪婪杀敌: 与基座同量级, 同一组 */
+    ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL,
     ChessBoard::AGENT_PPOMCTS_MLP,
     /*
        [2026-10 第三轮] conv2d+ResNet 专家骨干那一支: 权重只有 ~4.3 MB (819,948 参数),
@@ -1746,6 +2088,8 @@ static const ChessBoard::AgentType kWeightAgents[] = {
     ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
     /* [2026-11] MLP 专家 + 第一档思维链: 权重与 mlp 那一支同量级 (几十 MB), 同一组 */
     ChessBoard::AGENT_PPOMCTS_MLP_COT,
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 结构与 mlp 那一支相同 ⇒ 同一组 (同样几十 MB) */
+    ChessBoard::AGENT_PPOMCTS_MLP_KILL,
     ChessBoard::AGENT_DQNMCTS,
     ChessBoard::AGENT_PPOMCTS,
     ChessBoard::AGENT_SACAZ,
@@ -1807,6 +2151,10 @@ static std::vector<std::string> weightFilesOf(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 同样是 <prefix>_actor / _critic (与 mlp 那一支一致) */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 同样两个文件 (布局与 mlp 一致, 只是前缀不同) */
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 同样两个文件 (布局与基座一致, 前缀不同) */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
         return { p + "_actor", p + "_critic" };
     /* 一个模型三个文件: actor + 双 critic */
     case ChessBoard::AGENT_SACAZ:
@@ -1856,6 +2204,10 @@ PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqPlain = nullptr;
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSTokMoeShared = nullptr;
 /* [2026-11] 第十种骨干 (AGENT_PPOMCTS_MLP_COT): 与 mlp 那一支同一个类/同一个骨干, 只是开着档位 */
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSMLPCot = nullptr;
+/* [2026-11] 第十一种骨干 (AGENT_PPOMCTS_MLP_KILL): 同一个类/同一个骨干, 奖励换成贪婪杀敌 */
+PPOMCTSAgent *ChessBoard::m_sfPPOMCTSMLPKill = nullptr;
+/* [2026-11] 绗崄浜岀楠ㄥ共 (AGENT_PPOMCTS_TOKMOE_KILL): 鍩哄骇 token-MoE, 濂栧姳鎹㈡垚绋犲瘑鍙ｅ緞 */
+PPOMCTSAgent *ChessBoard::m_sfPPOMCTSTokMoeKill = nullptr;
 DQNMCTSAgent *ChessBoard::m_sfDQNMCTS = nullptr;
 EVABAgent *ChessBoard::m_sfEVAB = nullptr;
 SACAZAgent *ChessBoard::m_sfSACAZ = nullptr;
@@ -2049,6 +2401,17 @@ void ChessBoard::startupLoad()
         m_sfPPOMCTSMLP->loadModel(s_weightPaths[AGENT_PPOMCTS_MLP]);
         logLoad("PPO+MCTS (MLP专家)");
     }
+    if (s_weightPaths.count(AGENT_PPOMCTS_TOKMOE_KILL)) {
+        /* [2026-11] token-MoE + 贪婪杀敌 的预加载: 与上面那块对称, 只换实例/前缀。
+           构造必须走 makePpomctsTokMoeKillAgent —— 口径只有它给全。 */
+        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (token级MoE+贪婪杀敌) 权重…"));
+        if (m_sfPPOMCTSTokMoeKill == nullptr) {
+            m_sfPPOMCTSTokMoeKill = makePpomctsTokMoeKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeKill);
+        }
+        m_sfPPOMCTSTokMoeKill->loadModel(s_weightPaths[AGENT_PPOMCTS_TOKMOE_KILL]);
+        logLoad("PPO+MCTS (token级MoE+贪婪杀敌)");
+    }
     if (s_weightPaths.count(AGENT_PPOMCTS_MLP_COT)) {
         /*
            [2026-11] MLP 专家 + 思维链的预加载: 与上面 mlp 那一块对称, 只换实例/前缀。
@@ -2064,6 +2427,21 @@ void ChessBoard::startupLoad()
         }
         m_sfPPOMCTSMLPCot->loadModel(s_weightPaths[AGENT_PPOMCTS_MLP_COT]);
         logLoad("PPO+MCTS (MLP专家+思维链)");
+    }
+    if (s_weightPaths.count(AGENT_PPOMCTS_MLP_KILL)) {
+        /*
+           [2026-11] MLP 专家 + 贪婪杀敌 的预加载: 与上面两块对称, 只换实例/前缀。
+           构造必须走 makePpomctsMlpKillAgent —— 奖励口径 (greedyKill + 四个系数) 只有它给全。
+           手抄一遍参数的后果**尤其隐蔽**: 结构完全一样, 载入成功、对弈照跑, 只是这一支
+           安静地在用 mlp 的老奖励 —— 正是本工程反复栽的那种静默失效。
+        */
+        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (MLP专家+贪婪杀敌) 权重…"));
+        if (m_sfPPOMCTSMLPKill == nullptr) {
+            m_sfPPOMCTSMLPKill = makePpomctsMlpKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSMLPKill);
+        }
+        m_sfPPOMCTSMLPKill->loadModel(s_weightPaths[AGENT_PPOMCTS_MLP_KILL]);
+        logLoad("PPO+MCTS (MLP专家+贪婪杀敌)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_CONV)) {
         /*
@@ -3437,6 +3815,26 @@ QString ChessBoard::agentRewardCaliperLabel(AgentType type)
     if (!agentHasLearningRewardTable(type)) {
         return QStringLiteral("引擎口径(材质x1+终局±1)");
     }
+    /*
+       [2026-11] **贪婪杀敌那一支的口径与其他 PPO 支不同** (材质 x0.2 + 每子 +0.03,
+       终局 x0.15, 势能 α=2), 所以标签必须跟着说清楚 —— 否则同一张图上"材质x0.1"与
+       实际的 0.2 差 2 倍、α 又差 2 倍, 两条曲线会被直接比大小。这与文件头 §1.1 记的
+       那个坑是同一类。
+    */
+    if (greedyKillProfileAppliesTo(type)) {
+        bool on = false;
+        float mc = 0.0f, cb = 0.0f, ts = 1.0f, pw = 1.0f, sa = 1.0f;
+        greedyKillValuesOf(type, &on, &mc, &cb, &ts, &pw, &sa);
+        if (on) {
+            return QStringLiteral("学习口径·贪婪杀敌(材质x%1+每子+%2+终局x%3+α%4)")
+                .arg((double)mc, 0, 'g', 3)
+                .arg((double)cb, 0, 'g', 3)
+                .arg((double)ts, 0, 'g', 3)
+                .arg((double)sa, 0, 'g', 3);
+        }
+        /* 口径开关关掉 ⇒ 这一支此刻跑的就是 mlp 的老奖励, 标签也必须这么说 */
+        return QStringLiteral("学习口径(材质x0.1+每步代价+终局±1) [贪婪口径已关]");
+    }
     return QStringLiteral("学习口径(材质x0.1+每步代价+终局±1)");
 }
 
@@ -3506,6 +3904,14 @@ int ChessBoard::agentSimsOf(AgentType type)
        见 `setCotTier` 的注释与文件头那段预算反算。
     */
     case AGENT_PPOMCTS_MLP_COT:      return cotMainSims();
+    /*
+       [2026-11] MLP 专家 + 贪婪杀敌: 预算**就是** mlp 那一档 (`PPO_MLP_KILL_SIMS`
+       = `PPO_MLP_SIMS`) —— 骨干/搜索/档位都没变, 变的只有奖励 ⇒ 等预算对弈的前提成立,
+       比分差可以归因到奖励这一项 (理由写在那个常量的注释里)。
+    */
+    case AGENT_PPOMCTS_MLP_KILL:     return PPO_MLP_KILL_SIMS;
+    /* [2026-11] token-MoE + greedy-kill: same tier as its base (1400) */
+    case AGENT_PPOMCTS_TOKMOE_KILL:  return PPO_TOKMOE_KILL_SIMS;
     case AGENT_DQNMCTS:              return DQNMCTS_ITERATIONS;
     case AGENT_DQNMCTS_MOE:          return DQNMCTS_MOE_SIMS;
     case AGENT_SACAZ:                return SACAZ_SIMS;
@@ -3577,6 +3983,15 @@ void ChessBoard::resetAgentNonParamState(AgentType type)
     case AGENT_PPOMCTS_MLP_COT:
         static_cast<PPOMCTSAgent *>(inst)->ppo.resetNonParamState();
         break;
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 同一个类 —— 同样要清 loss-free 偏置, 否则
+       "从同一出发点跑两条臂"的实验会带着上一段训练的残留偏置开跑 */
+    case AGENT_PPOMCTS_MLP_KILL:
+        static_cast<PPOMCTSAgent *>(inst)->ppo.resetNonParamState();
+        break;
+    /* [2026-11] token-MoE + greedy-kill: same class, must also reset loss-free bias */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
+        static_cast<PPOMCTSAgent *>(inst)->ppo.resetNonParamState();
+        break;
     default:
         break;      /* 其它 agent 没有这类非参数控制回路 (或者不该被这个测试碰) */
     }
@@ -3598,6 +4013,10 @@ AgentBase *ChessBoard::agentInstance(AgentType type) const
     case AGENT_PPOMCTS_TOKMOE_SHARED: return m_sfPPOMCTSTokMoeShared;
     /* [2026-11] MLP 专家 + 思维链: 自己的常驻实例 (与 mlp 那一支不同对象) */
     case AGENT_PPOMCTS_MLP_COT: return m_sfPPOMCTSMLPCot;
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 自己的常驻实例 (奖励旋钮是实例成员, 不能共用) */
+    case AGENT_PPOMCTS_MLP_KILL: return m_sfPPOMCTSMLPKill;
+    /* [2026-11] token-MoE + greedy-kill: its own resident instance */
+    case AGENT_PPOMCTS_TOKMOE_KILL: return m_sfPPOMCTSTokMoeKill;
     /* [2026-10 第五轮 · 下一步实验] 同一个类的第六个骨干 (无路由对照臂) */
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain;
     case AGENT_DQNMCTS:     return m_sfDQNMCTS;
@@ -3718,6 +4137,23 @@ AgentBase *ChessBoard::makeAgentInstance(AgentType type)
         applyPpoBalance(*ag);
         return ag;
     }
+    case AGENT_PPOMCTS_MLP_KILL: {
+        /*
+           [2026-11] 与 mlp 那一支是**同一个类/同一个骨干**, 差别只有奖励口径
+           (贪婪杀敌, 见 makePpomctsMlpKillAgent)。构造必须走它自己那一个工厂: 手抄
+           一遍 "参数都写对了" 的老路得到的是"结构一样、奖励没换"的实例, 而奖励不进
+           权重文件 ⇒ 载入/保存/对弈全都看不出来, 只有读数和棋力会安静地不同。
+        */
+        PPOMCTSAgent *ag = makePpomctsMlpKillAgent(env);
+        applyPpoBalance(*ag);
+        return ag;
+    }
+    case AGENT_PPOMCTS_TOKMOE_KILL: {
+        /* token-MoE base, only the reward profile differs -> must use its own factory. */
+        PPOMCTSAgent *ag2 = makePpomctsTokMoeKillAgent(env);
+        applyPpoBalance(*ag2);
+        return ag2;
+    }
     case AGENT_PPOMCTS_CONV: {
         /*
            conv 骨干那一支: 参数 (含通道数 = PPO_CONV_CHANNELS) 只有 makePpomctsConvAgent
@@ -3821,6 +4257,10 @@ bool ChessBoard::saveWeightsOf(AgentBase *inst, AgentType type, const std::strin
     case AGENT_PPOMCTS:     return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
     /* [2026-11] MLP 专家 + 思维链: 写同样的 _actor/_critic */
     case AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 同一个类, 写同样的 _actor/_critic (前缀不同) */
+    case AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 写同样的 _actor/_critic (前缀不同) */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
     case AGENT_PPOMCTS_MLP: return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
     /* [2026-10 第三轮] conv 骨干那一支: 同一个类, 只是权重文件不同 (<prefix>_actor/_critic) */
     case AGENT_PPOMCTS_CONV: return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
@@ -3873,6 +4313,10 @@ bool ChessBoard::loadWeightsInto(AgentBase *inst, AgentType type, const std::str
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 读自己的 _actor/_critic */
     case AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 读自己的 _actor/_critic */
+    case AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 读自己的 _actor/_critic */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
         return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     case AGENT_DQNMCTS:     return static_cast<DQNMCTSAgent *>(inst)->loadModel(filepath);
     case AGENT_EVAB:        return static_cast<EVABAgent *>(inst)->loadModel(filepath);
@@ -4492,6 +4936,20 @@ std::string ChessBoard::getAgentSelfCheck(AgentType type) const
             return m_sfPPOMCTSMLPCot->selfCheckReport();
         }
         break;
+    /* [2026-11] MLP 专家 + 贪婪杀敌 的自检: 同一个类的 selfCheckReport
+       (报告里多一节"奖励 (贪婪杀敌)" —— 那一支与 mlp 结构相同, 这是面板上唯一能看出
+        "它到底吃的是哪一套奖励"的地方) */
+    case AGENT_PPOMCTS_MLP_KILL:
+        if (m_sfPPOMCTSMLPKill != nullptr) {
+            return m_sfPPOMCTSMLPKill->selfCheckReport();
+        }
+        break;
+    /* [2026-11] token-MoE + 贪婪杀敌 的自检 (报告里多一节"奖励 (贪婪杀敌)") */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
+        if (m_sfPPOMCTSTokMoeKill != nullptr) {
+            return m_sfPPOMCTSTokMoeKill->selfCheckReport();
+        }
+        break;
     /* AGENT_ALPHABETA / AGENT_MCTS 在函数开头就返回了 (它们不碰常驻 agent) */
     default:
         break;
@@ -4632,6 +5090,37 @@ bool ChessBoard::getMoeLoad(AgentType type, MoeLoadSnapshot &out) const
             out.splitReady = !out.train.empty();
             out.applicable = (out.experts > 0);
             m_liveMoeProbe.store(m_sfPPOMCTSMLPCot->moeRouteProbe(), std::memory_order_release);
+        }
+        break;
+    /*
+       [2026-11] MLP 专家 + 贪婪杀敌: 同一个骨干 (MlpExperts, E=8 top-2), 所以读数口径与
+       上面两支**逐字相同**; 唯一必须换掉的是实例与探针 —— 否则呼吸灯显示的是另一支的
+       专家路由 (三支 MLP 骨干可以同时存在, 且各自在训)。
+    */
+    case AGENT_PPOMCTS_MLP_KILL:
+        out.capable = true;
+        if (m_sfPPOMCTSMLPKill != nullptr) {
+            out.experts = m_sfPPOMCTSMLPKill->moeExpertCount();
+            out.topK = m_sfPPOMCTSMLPKill->moeTopK();
+            m_sfPPOMCTSMLPKill->moeUsage(out.total);
+            m_sfPPOMCTSMLPKill->moeUsageSplit(out.train, out.infer);
+            out.splitReady = !out.train.empty();
+            out.applicable = (out.experts > 0);
+            m_liveMoeProbe.store(m_sfPPOMCTSMLPKill->moeRouteProbe(), std::memory_order_release);
+        }
+        break;
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个骨干 ⇒ 读数口径与基座逐字相同, 只换实例与探针 */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
+        out.capable = true;
+        if (m_sfPPOMCTSTokMoeKill != nullptr) {
+            out.experts = m_sfPPOMCTSTokMoeKill->moeExpertCount();
+            out.topK = m_sfPPOMCTSTokMoeKill->moeTopK();
+            m_sfPPOMCTSTokMoeKill->moeUsage(out.total);
+            m_sfPPOMCTSTokMoeKill->moeUsageSplit(out.train, out.infer);
+            out.splitReady = !out.train.empty();
+            out.applicable = (out.experts > 0);
+            m_liveMoeProbe.store(m_sfPPOMCTSTokMoeKill->moeRouteProbe(),
+                                 std::memory_order_release);
         }
         break;
     /*
@@ -4990,6 +5479,11 @@ ChessBoard::HumanEndChannel ChessBoard::humanEndChannel(AgentType type)
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 同一个类, 终局回填通道逐字相同 (档位不影响这条通道) */
     case AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 同一个类, 终局回填通道逐字相同
+       (奖励口径不影响这条通道; 回填的终局值会经 terminalRewardScale 缩放, 与其它路径同一式) */
+    case AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 终局回填通道逐字相同 */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
         return HUMAN_END_REAL_SAMPLE;
     /* 显式列出而不是 default: 见上面的理由 (新增一支时编译器会提醒这里要想一次) */
     case AGENT_PG:
@@ -5085,6 +5579,11 @@ bool ChessBoard::notifyHumanGameEnd(int result)
         /* [2026-11] MLP 专家 + 思维链: **自己的**实例 (与 mlp 那一支不是同一个对象,
            拿错就会把终局值写进另一支的样本池) */
         case AGENT_PPOMCTS_MLP_COT: agent = m_sfPPOMCTSMLPCot; break;
+        /* [2026-11] MLP 专家 + 贪婪杀敌: **自己的**实例 (奖励旋钮是实例成员, 拿错就会把
+           终局值写进另一支的样本池, 而且那条样本的目标还带着对方的奖励口径) */
+        case AGENT_PPOMCTS_MLP_KILL: agent = m_sfPPOMCTSMLPKill; break;
+        /* [2026-11] token-MoE + 贪婪杀敌: 自己的实例 (拿错就会把终局值写进基座的样本池) */
+        case AGENT_PPOMCTS_TOKMOE_KILL: agent = m_sfPPOMCTSTokMoeKill; break;
         case AGENT_PPOMCTS_CONV:  agent = m_sfPPOMCTSConv;   break;
         /* [2026-10 第五轮] 新骨干: 同一个类, 池里的 decision 样本同样由终局回填 */
         case AGENT_PPOMCTS_SEQMLP: agent = m_sfPPOMCTSSeqMlp; break;
@@ -5334,6 +5833,45 @@ Step ChessBoard::aiThinkRawLocked(int color)
         applyCotProfile(m_sfPPOMCTSMLPCot, AGENT_PPOMCTS_MLP_COT);
         return finishDecisionSearchPPO(m_sfPPOMCTSMLPCot, [&] {
             return m_sfPPOMCTSMLPCot->selectMove(color, agentSimsOf(AGENT_PPOMCTS_MLP_COT), 0.0f);
+        });
+    }
+    case AGENT_PPOMCTS_MLP_KILL: {
+        /*
+           [2026-11] 同一个算法、同一个类/同一个骨干 (稀疏 MoE + MLP 专家 E=8 top-2),
+           差别只有**奖励口径** (贪婪杀敌) ⇒ 构造必须走 makePpomctsMlpKillAgent:
+           手抄一遍参数的老路是"结构对了、奖励却没换", 而奖励不进权重文件, 载入/对弈/
+           存盘全都不会报错 (只有棋风与读数安静地不同)。见 aiThinkRawLocked 的同一支。
+        */
+        if (m_sfPPOMCTSMLPKill == nullptr) {
+            applyPpoBalance(*m_sfPPOMCTSMLPKill);
+            auto it = s_weightPaths.find(AGENT_PPOMCTS_MLP_KILL);
+            if (it != s_weightPaths.end())
+                m_sfPPOMCTSMLPKill->loadModel(it->second);
+        }
+        preTrainThenDecide(m_sfPPOMCTSMLPKill, color);
+        /*
+           决策前**再写一次**贪婪口径: `ChessBoard::setGreedyKillEnabled` 因此在运行期
+           就生效, 而"构造时装配"与"决策时装配"调的是同一个函数 (与档位那几支同一写法)。
+        */
+        applyGreedyKillProfile(m_sfPPOMCTSMLPKill, AGENT_PPOMCTS_MLP_KILL);
+        return finishDecisionSearchPPO(m_sfPPOMCTSMLPKill, [&] {
+            return m_sfPPOMCTSMLPKill->selectMove(color, agentSimsOf(AGENT_PPOMCTS_MLP_KILL), 0.0f);
+        });
+    }
+    case AGENT_PPOMCTS_TOKMOE_KILL: {
+        /* token-MoE base + dense reward profile: build via its own factory. */
+        if (m_sfPPOMCTSTokMoeKill == nullptr) {
+            m_sfPPOMCTSTokMoeKill = makePpomctsTokMoeKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeKill);
+            auto it = s_weightPaths.find(AGENT_PPOMCTS_TOKMOE_KILL);
+            if (it != s_weightPaths.end())
+                m_sfPPOMCTSTokMoeKill->loadModel(it->second);
+        }
+        preTrainThenDecide(m_sfPPOMCTSTokMoeKill, color);
+        applyGreedyKillProfile(m_sfPPOMCTSTokMoeKill, AGENT_PPOMCTS_TOKMOE_KILL);
+        return finishDecisionSearchPPO(m_sfPPOMCTSTokMoeKill, [&] {
+            return m_sfPPOMCTSTokMoeKill->selectMove(
+                color, agentSimsOf(AGENT_PPOMCTS_TOKMOE_KILL), 0.0f);
         });
     }
     case AGENT_PPOMCTS_CONV: {
@@ -6106,6 +6644,50 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         applyCotProfile(ag, AGENT_PPOMCTS_MLP_COT);
         return finishDecisionSearchPPO(ag, [&] {
             return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_MLP_COT), 0.0f);
+        });
+    }
+    case AGENT_PPOMCTS_MLP_KILL: {
+        /*
+           [2026-11] 与上面两支 mlp **同一个类/同一个骨干** (稀疏 MoE + MLP 专家 E=8
+           top-2), 差别只有奖励口径 (贪婪杀敌)。因此构造走 makePpomctsMlpKillAgent
+           那一个工厂 (奖励只有它给全) —— 手抄参数就是"结构对了、奖励没换"的老路。
+           模拟次数 = agentSimsOf(AGENT_PPOMCTS_MLP_KILL) = PPO_MLP_SIMS: 骨干与搜索
+           都没变, 变的只有奖励 ⇒ 等预算对弈的前提成立。
+        */
+        PPOMCTSAgent *ag = decisionInstance(m_sfPPOMCTSMLPKill, AGENT_PPOMCTS_MLP_KILL);
+        if (ag == nullptr) {
+            m_sfPPOMCTSMLPKill = makePpomctsMlpKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSMLPKill);
+            ag = m_sfPPOMCTSMLPKill;
+            /* 与上面各支同一条约定: 建了对象就把权重载上 */
+            auto it = s_weightPaths.find(AGENT_PPOMCTS_MLP_KILL);
+            if (it != s_weightPaths.end()) {
+                ag->loadModel(it->second);
+            }
+        }
+        preTrainThenDecide(ag, color);
+        /* [2026-11] 同上: 决策前重写一次贪婪口径 ⇒ 开关运行期即生效 (见另一处决策入口) */
+        applyGreedyKillProfile(ag, AGENT_PPOMCTS_MLP_KILL);
+        return finishDecisionSearchPPO(ag, [&] {
+            return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_MLP_KILL), 0.0f);
+        });
+    }
+    case AGENT_PPOMCTS_TOKMOE_KILL: {
+        /* same as above: factory only; budget = agentSimsOf(...) = PPO_TOKMOE_SIMS. */
+        PPOMCTSAgent *ag2 = decisionInstance(m_sfPPOMCTSTokMoeKill, AGENT_PPOMCTS_TOKMOE_KILL);
+        if (ag2 == nullptr) {
+            m_sfPPOMCTSTokMoeKill = makePpomctsTokMoeKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeKill);
+            ag2 = m_sfPPOMCTSTokMoeKill;
+            auto it = s_weightPaths.find(AGENT_PPOMCTS_TOKMOE_KILL);
+            if (it != s_weightPaths.end()) {
+                ag2->loadModel(it->second);
+            }
+        }
+        preTrainThenDecide(ag2, color);
+        applyGreedyKillProfile(ag2, AGENT_PPOMCTS_TOKMOE_KILL);
+        return finishDecisionSearchPPO(ag2, [&] {
+            return ag2->selectMove(color, agentSimsOf(AGENT_PPOMCTS_TOKMOE_KILL), 0.0f);
         });
     }
     case AGENT_PPOMCTS_CONV: {
@@ -7358,6 +7940,18 @@ std::string ChessBoard::defaultWeightPath(AgentType agentType)
     /* [2026-11] MLP 专家 + 思维链: 结构同 mlp 那一支, 但口径不同 ⇒ 必须分开存 */
     case AGENT_PPOMCTS_MLP_COT: return "weights/ppomcts_mlp_cot_agent.dat";
     /*
+       [2026-11] MLP 专家 + 贪婪杀敌: **结构同 mlp 那一支逐位相同** (同一个骨干、同样两个
+       文件、同样参数量), 所以"载错权重"这件事**参数守卫挡不住** —— 前缀是唯一的分界线。
+       共用 `ppomcts_mlp_agent.dat` 的后果是两支的权重互相覆盖, 而且载入一定会成功,
+       只有棋风/读数会安静地变成另一支的 (与 mlp-cot 分开存是同一条纪律)。
+    */
+    case AGENT_PPOMCTS_MLP_KILL: return "weights/ppomcts_mlp_kill_agent.dat";
+    /*
+       [2026-11] token-MoE + 贪婪杀敌: 结构与基座**逐位相同** (同骨干、同两个文件),
+       参数守卫挡不住交叉载入 ⇒ 前缀是唯一分界线, 必须分开存。
+    */
+    case AGENT_PPOMCTS_TOKMOE_KILL: return "weights/ppomcts_tokmoe_kill_agent.dat";
+    /*
        [2026-10 第五轮 · 下一步实验] 无路由对照臂的正式前缀。必须单独一个名字:
        它的参数量 (actor 727,735) 与 seq (1,009,772) / seqmlp / tok-moe (802,491) 都不同,
        复用任何既有前缀都会让"载入时结构不符"变成一次看起来像文件损坏的失败。
@@ -7437,6 +8031,8 @@ bool ChessBoard::hasAgentInstance(AgentType agentType) const
 {
     switch (agentType) {
     case AGENT_PG:        return m_sfPG != nullptr;
+    /* [2026-11] token-MoE + 贪婪杀敌: 自己的常驻实例 */
+    case AGENT_PPOMCTS_TOKMOE_KILL: return m_sfPPOMCTSTokMoeKill != nullptr;
     case AGENT_DQN:       return m_sfDQN != nullptr;
     case AGENT_PPOMCTS:   return m_sfPPOMCTS != nullptr;
     case AGENT_DQNMCTS:   return m_sfDQNMCTS != nullptr;
@@ -7460,6 +8056,8 @@ bool ChessBoard::hasAgentInstance(AgentType agentType) const
     case AGENT_PPOMCTS_TOKMOE_SHARED: return m_sfPPOMCTSTokMoeShared != nullptr;
     /* [2026-11] MLP 专家 + 思维链: 自己的常驻实例 */
     case AGENT_PPOMCTS_MLP_COT: return m_sfPPOMCTSMLPCot != nullptr;
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 自己的常驻实例 (退出保存按这一列决定存不存) */
+    case AGENT_PPOMCTS_MLP_KILL: return m_sfPPOMCTSMLPKill != nullptr;
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 自己的常驻实例 */
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain != nullptr;
     default:              return false;
@@ -7589,6 +8187,25 @@ bool ChessBoard::loadAgentModel(AgentType agentType, const std::string &filepath
             applyPpoBalance(*m_sfPPOMCTSMLPCot);
         }
         return m_sfPPOMCTSMLPCot->loadModel(filepath);
+    }
+    case AGENT_PPOMCTS_MLP_KILL: {
+        /* [2026-11] 与 mlp 那一支同一个类/同一个骨干, 差别只有奖励口径 —— 所以这一支的
+           构造也必须走 makePpomctsMlpKillAgent (手抄参数会少掉贪婪口径, 而奖励不进权重
+           文件 ⇒ 载入照样成功, 只是实例还在用老口径) */
+        if (m_sfPPOMCTSMLPKill == nullptr) {
+            m_sfPPOMCTSMLPKill = makePpomctsMlpKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSMLPKill);
+        }
+        return m_sfPPOMCTSMLPKill->loadModel(filepath);
+    }
+    case AGENT_PPOMCTS_TOKMOE_KILL: {
+        /* [2026-11] 构造必须走 makePpomctsTokMoeKillAgent (奖励不进权重文件 ⇒ 手抄参数
+           载入照样成功, 只是实例还在用老口径)。 */
+        if (m_sfPPOMCTSTokMoeKill == nullptr) {
+            m_sfPPOMCTSTokMoeKill = makePpomctsTokMoeKillAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSTokMoeKill);
+        }
+        return m_sfPPOMCTSTokMoeKill->loadModel(filepath);
     }
     case AGENT_PPOMCTS_CONV: {
         /* 同上: 参数 (含通道数 = PPO_CONV_CHANNELS) 只有 makePpomctsConvAgent 一处 */
@@ -7814,6 +8431,10 @@ bool ChessBoard::bcSupported(AgentType type)
     case AGENT_PPOMCTS_MLP:
     /* [2026-11] MLP 专家 + 思维链: 同一个类 + 同一套胶水层 (档位只改搜索口径, 不改 BC 通路) */
     case AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 同一个类 + 同一套胶水层 (奖励口径只改训练信号, 不改 BC 通路) */
+    case AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个类 + 同一套胶水层 */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
     /* [2026-10 第三轮] conv 骨干那一支也走同一条 BC 路径 (同一个类 + 同一个胶水层) */
     case AGENT_PPOMCTS_CONV:
     /* [2026-10 第五轮] 新骨干: 同一个类 + 同一个胶水层 (BC 由 bcGradSparse 走合法列口径) */
@@ -8136,6 +8757,14 @@ void ChessBoard::bcOnStudentMove(AgentType studentType, const Chess &pos, int co
         break;
     /* [2026-11] MLP 专家 + 思维链: 同一个类, 同一份采集 (学生实例由 agentInstance 按类型给) */
     case AGENT_PPOMCTS_MLP_COT:
+        bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
+        break;
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 同一个类, 同一份采集 */
+    case AGENT_PPOMCTS_MLP_KILL:
+        bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
+        break;
+    /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 同一份采集 */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
         bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
         break;
     /* [2026-10 第三轮] conv 骨干那一支: 与另外两支 PPO 同一个类 ⇒ 同一份采集 */
@@ -8560,6 +9189,11 @@ bool ChessBoard::valueProbeOf(AgentType type, Chess &pos, int color, double &out
     case AGENT_PPOMCTS_MLP:
     /* [2026-11] MLP 专家 + 思维链: critic 同样是标量 V(s) (同一个类), 值校准曲线同样成立 */
     case AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: critic 同样是标量 V(s); 只是**目标口径**是贪婪那一套
+       (终局 x0.4 / 纯材质势能) —— 值校准曲线依然成立, 读它时必须连着奖励标签一起读 */
+    case AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: critic 同样是标量 V(s) ⇒ 值校准曲线成立 */
+    case AGENT_PPOMCTS_TOKMOE_KILL:
     /* [2026-10 第三轮] conv 骨干那一支的 critic 同样是标量 V(s), 所以这条读数也成立 */
     case AGENT_PPOMCTS_CONV:
     /* [2026-10 第五轮] 新骨干的 critic 也是标量 V(s) (同一个类), 价值校准曲线成立 */
@@ -8780,6 +9414,11 @@ void ChessBoard::backgroundTrainLoop()
         /* [2026-11] MLP 专家 + 思维链: 有可训练权重, 下面四个 switch 里都补了 case
            (漏一个的表现是"该 agent 的后台训练尚未接入"或"种子权重写入失败") */
         case AGENT_PPOMCTS_MLP_COT:
+        /* [2026-11] MLP 专家 + 贪婪杀敌: 有可训练权重, 下面四个 switch 里都必须有 case
+           (漏一个的表现与上面完全相同 —— 而那正是本工程反复栽的那种静默失效) */
+        case AGENT_PPOMCTS_MLP_KILL:
+        /* [2026-11] token-MoE + 贪婪杀敌: 有可训练权重, 下面四个 switch 里都必须有 case */
+        case AGENT_PPOMCTS_TOKMOE_KILL:
         /* [2026-10 第三轮] conv 骨干那一支: 有可训练权重, 下面四个 switch 里都有 case
            (漏一个的表现是"该 agent 的后台训练尚未接入"或"种子权重写入失败") */
         case AGENT_PPOMCTS_CONV:
@@ -8869,6 +9508,25 @@ void ChessBoard::backgroundTrainLoop()
                 if (m_sfPPOMCTSMLPCot == nullptr) {
                     m_sfPPOMCTSMLPCot = makePpomctsMlpCotAgent(env);
                     applyPpoBalance(*m_sfPPOMCTSMLPCot);
+                }
+                break;
+            /*
+               [2026-11] MLP 专家 + 贪婪杀敌: 同样**同一个类/同一个骨干**, 差别只有奖励口径
+               ⇒ 必须走 makePpomctsMlpKillAgent。理由与上面那条同一条: 奖励口径只要有一处与
+               主 agent 不同, 下面那个训练 clone 训出来的就是"另一套目标下的棋", 而奖励
+               不进权重文件, 权重往返**看不出来**。
+            */
+            case AGENT_PPOMCTS_MLP_KILL:
+                if (m_sfPPOMCTSMLPKill == nullptr) {
+                    m_sfPPOMCTSMLPKill = makePpomctsMlpKillAgent(env);
+                    applyPpoBalance(*m_sfPPOMCTSMLPKill);
+                }
+                break;
+            /* [2026-11] token-MoE + 贪婪杀敌: 同样走 makePpomctsTokMoeKillAgent (含 E/K + 口径) */
+            case AGENT_PPOMCTS_TOKMOE_KILL:
+                if (m_sfPPOMCTSTokMoeKill == nullptr) {
+                    m_sfPPOMCTSTokMoeKill = makePpomctsTokMoeKillAgent(env);
+                    applyPpoBalance(*m_sfPPOMCTSTokMoeKill);
                 }
                 break;
             /* [2026-10 第三轮] conv 骨干那一支同样走 makePpomctsConvAgent (参数一处给全) */
@@ -9014,6 +9672,16 @@ void ChessBoard::backgroundTrainLoop()
                与 mlp 那一支共用前缀的话, 两支的种子/成果会在同一个文件上互相覆盖 */
             case AGENT_PPOMCTS_MLP_COT:
                 if (m_sfPPOMCTSMLPCot) seeded = m_sfPPOMCTSMLPCot->saveModel(tmpWeights);
+                break;
+            /* [2026-11] MLP 专家 + 贪婪杀敌: 写自己的临时前缀 (TMP_WEIGHTS_PPOMCTS_MLP_KILL) ——
+               结构与 mlp 那一支**逐位相同**, 共用前缀会让两支的种子/成果在同一个文件上
+               互相覆盖, 而且载入一定会成功 (参数守卫挡不住) */
+            case AGENT_PPOMCTS_MLP_KILL:
+                if (m_sfPPOMCTSMLPKill) seeded = m_sfPPOMCTSMLPKill->saveModel(tmpWeights);
+                break;
+            /* [2026-11] token-MoE + 贪婪杀敌: 写自己的临时前缀 (结构同基座, 守卫挡不住) */
+            case AGENT_PPOMCTS_TOKMOE_KILL:
+                if (m_sfPPOMCTSTokMoeKill) seeded = m_sfPPOMCTSTokMoeKill->saveModel(tmpWeights);
                 break;
             /* [2026-10 第三轮] conv 骨干那一支: 写自己的临时前缀 (TMP_WEIGHTS_PPOMCTS_CONV) */
             case AGENT_PPOMCTS_CONV:
@@ -9252,6 +9920,62 @@ void ChessBoard::backgroundTrainLoop()
                 roundLoss = clone->getLastTrainLoss();
                 if (!clone->saveModel(tmpWeights)) {
                     qWarning() << "[train] PPO+MCTS (MLP专家+思维链) 训练权重写回失败, 本轮丢弃";
+                    break;
+                }
+                roundApplied = true;
+                break;
+            }
+            case AGENT_PPOMCTS_TOKMOE_KILL: {
+                /*
+                   [2026-11] token-MoE + 贪婪杀敌的同一套往返 (与 mlp-kill 那一支逐段对称)。
+                   clone 必须走 **makePpomctsTokMoeKillAgent**: 手抄参数 (或直接退回基座那支)
+                   得到的是"结构一样、口径没换"的 clone, 而奖励不进权重文件 ⇒ 训练侧在
+                   老口径下学, 权重往返**看不出来**。
+                   模拟次数用 `PPO_TOKMOE_KILL_SIMS` (= PPO_TOKMOE_SIMS), 与基座同档。
+                */
+                std::unique_ptr<PPOMCTSAgent> clone(makePpomctsTokMoeKillAgent(trainChess));
+                /* 与上面几支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel 之前 */
+                applyPpoBalance(*clone);
+                if (!clone->loadModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (token级MoE+贪婪杀敌) clone 载入种子权重失败,"
+                               << "本轮丢弃 (临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
+                    break;
+                }
+                clone->trainSelfPlay(roundEpisodes, PPO_TOKMOE_KILL_SIMS,
+                                     roundMaxMoves, false);
+                roundLoss = clone->getLastTrainLoss();
+                if (!clone->saveModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (token级MoE+贪婪杀敌) 训练权重写回失败, 本轮丢弃";
+                    break;
+                }
+                roundApplied = true;
+                break;
+            }
+            case AGENT_PPOMCTS_MLP_KILL: {
+                /*
+                   [2026-11] MLP 专家 + 贪婪杀敌的同一套往返 (与上面两支 mlp 逐段对称)。
+                   clone 必须走 **makePpomctsMlpKillAgent**: 这一支与 mlp 是同一个类/同一个
+                   骨干, 差别只有奖励口径 —— 手抄参数 (或直接退回上面那支的手写 new) 得到的是
+                   "结构一样、奖励没换"的 clone, 而奖励不进权重文件, load/save 都不会报错:
+                   训练侧在老奖励下学, 权重往返**看不出来**, 只有棋风会不对。
+                   模拟次数用 `PPO_MLP_KILL_SIMS` (= PPO_MLP_SIMS): 与 mlp 那一支同一预算 ——
+                   训练 clone 与决策实例同预算同奖励, 两支的读数才可比。
+                   `unique_ptr` 保证每条 break 都释放那一份网络 (它带着搜索/前向缓存)。
+                */
+                std::unique_ptr<PPOMCTSAgent> clone(makePpomctsMlpKillAgent(trainChess));
+                /* 与上面几支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel
+                   之前 (偏置是非参数缓冲, 不进权重文件 —— 漏掉在读数上看不出来) */
+                applyPpoBalance(*clone);
+                if (!clone->loadModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (MLP专家+贪婪杀敌) clone 载入种子权重失败, 本轮丢弃"
+                               << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
+                    break;
+                }
+                clone->trainSelfPlay(roundEpisodes, PPO_MLP_KILL_SIMS,
+                                     roundMaxMoves, false);
+                roundLoss = clone->getLastTrainLoss();
+                if (!clone->saveModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (MLP专家+贪婪杀敌) 训练权重写回失败, 本轮丢弃";
                     break;
                 }
                 roundApplied = true;
@@ -9677,6 +10401,19 @@ void ChessBoard::backgroundTrainLoop()
             case AGENT_PPOMCTS_MLP_COT:
                 if (m_sfPPOMCTSMLPCot && !m_sfPPOMCTSMLPCot->loadModel(tmpWeights)) {
                     qWarning() << "[train] PPO+MCTS (MLP专家+思维链) 权重同步回主 agent 失败";
+                }
+                break;
+            /* [2026-11] MLP 专家 + 贪婪杀敌: 从自己的临时前缀同步回自己的实例
+               (拿成 m_sfPPOMCTSMLP 就是把贪婪那一支训出来的权重倒进对照臂) */
+            case AGENT_PPOMCTS_MLP_KILL:
+                if (m_sfPPOMCTSMLPKill && !m_sfPPOMCTSMLPKill->loadModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (MLP专家+贪婪杀敌) 权重同步回主 agent 失败";
+                }
+                break;
+            /* [2026-11] token-MoE + 贪婪杀敌: 从自己的临时前缀同步回自己的实例 */
+            case AGENT_PPOMCTS_TOKMOE_KILL:
+                if (m_sfPPOMCTSTokMoeKill && !m_sfPPOMCTSTokMoeKill->loadModel(tmpWeights)) {
+                    qWarning() << "[train] PPO+MCTS (token级MoE+贪婪杀敌) 权重同步回主 agent 失败";
                 }
                 break;
             /* [2026-10 第三轮] conv 骨干那一支: 从**自己的**临时前缀同步回**自己的**实例 */

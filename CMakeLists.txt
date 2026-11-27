@@ -2376,6 +2376,90 @@ if(CHESS_BUILD_TESTS)
         AUTOUIC OFF)
     chess_add_header_deps(probe_agent_panel)
 
+    # ------------------- [2026-11] "贪婪杀敌"奖励口径的**信号读数** (手工/脚本用)
+    # 用户口径: "这个策略的目的是解决将奖励稠密化, 并且放大奖励信号, 但初步测试仍然比不过
+    # mcts-800"。这两件事都不能从对局比分读出来 (比分混着"奖励口径"与"权重训到什么程度"),
+    # 所以单独给一个能**扫口径**的探针: 稠密度 (|target|>0.1 占比, 与 test_reward_diag [4]
+    # 同一判据)、幅值 (均值/中位/最大/标准差)、势能的逐手变化、奖励成分。
+    # 链 CHESS_CORE (与 test_reward_diag 同一份库): 它只读目标分布, 不碰界面那一支的专家宏。
+    add_executable(probe_kill_reward
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_kill_reward_main.cpp)
+    target_include_directories(probe_kill_reward PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_kill_reward PRIVATE
+        CHESS_CORE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_kill_reward PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_kill_reward PROPERTIES
+        AUTOMOC ON
+        AUTOUIC OFF)
+    chess_add_header_deps(probe_kill_reward)
+
+    # ------------------- [2026-11] 稠密奖励口径的**配对棋力对照** (手工/脚本用)
+    # 用户要求"根据优化建议给出优化方案并对比验证棋力"。两条硬约束决定了它长什么样:
+    #   ① 奖励口径**不进网络、不进前向** (probe_kill_reward [F] 实测同权重下逐手相同)
+    #      ⇒ "载入同一份权重直接对打"恒为 50%, 不是读数;
+    #   ② 从随机权重跑几十局, 两臂都还在乱下区间 (随机初始化 vs MCTS-800 是 33%~56%)。
+    # 所以本工具从**同一份已训练权重** (`_sft_mlp`) 出发, 两臂只差奖励口径, 各训练 N 局
+    # 之后配对对打, 并同时报训练侧的 critic/目标读数 (棋力差的因果链)。
+    add_executable(bench_dense_reward
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_dense_reward_main.cpp)
+    target_include_directories(bench_dense_reward PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_dense_reward PRIVATE
+        CHESS_CORE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_dense_reward PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_dense_reward PROPERTIES
+        AUTOMOC ON
+        AUTOUIC OFF)
+    chess_add_header_deps(bench_dense_reward)
+
+    # ------------------- [2026-11] 后台训练"一轮真实往返"的验证 (手工/脚本用)
+    # 后台训练是**四件套**接线 (建实例 / 写种子 / clone / 同步回写), 在 chessboard.cpp 里
+    # 是四个独立 switch; 漏一个的表现是"尚未接入"或"种子写入失败" —— 不报错、只是永远
+    # 学不动。所以"编译过 + 元数据对"不算接线完成, 必须真跑一轮。
+    add_executable(probe_bg_train_round
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_bg_train_round_main.cpp)
+    target_include_directories(probe_bg_train_round PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_bg_train_round PRIVATE
+        CHESS_CORE_SEQ
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_bg_train_round PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_bg_train_round PROPERTIES
+        AUTOMOC ON
+        AUTOUIC OFF)
+    chess_add_header_deps(probe_bg_train_round)
+
+    # ------------------- [2026-11] 对**固定锚点 MCTS-N** 的配对评测 + 训练后重测
+    # 上一轮实测: 自对弈训练 + 互打这个协议有 **±19pp 的 seed 零带** (co-adaptation
+    # divergence, 见 docs/sparse_reward_optimization_plan_2026_11.md §9.6)。
+    # 本工具走替代协议: **对着固定 MCTS 训练, 对着固定锚点给绝对读数**。MCTS 不学习
+    # ⇒ 没有 co-adaptation 通道; 绝对读数也便于跨会话比较。
+    # 与 bench_agent_arena 的分工: 那个的 --sims 是 A/B 共用的 (等预算), 而本工程的
+    # "MCTS-800 锚点"是 PPO@1600 vs MCTS@800 —— 这里两边预算分开给。
+    add_executable(bench_vs_mcts
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_vs_mcts_main.cpp)
+    target_include_directories(bench_vs_mcts PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_vs_mcts PRIVATE
+        CHESS_CORE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_vs_mcts PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_vs_mcts PROPERTIES
+        AUTOMOC ON
+        AUTOUIC OFF)
+    chess_add_header_deps(bench_vs_mcts)
+
     # ------------------- [2026-11] DAgger 式纠偏 (学生自己走, 老师标注)
     add_executable(train_dagger
         ${CMAKE_CURRENT_SOURCE_DIR}/test/train_dagger_main.cpp)

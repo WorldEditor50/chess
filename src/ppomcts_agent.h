@@ -653,6 +653,180 @@ public:
 
     /*
      * ====================================================================
+     *  [2026-11 用户口径] **贪婪杀敌 (greedy kill) 奖励口径** —— 界面那一支
+     *  `AGENT_PPOMCTS_MLP_KILL` 的默认口径, 由 `ChessBoard::applyGreedyKillProfile` 设置
+     * ====================================================================
+     *  用户: "增加新的 PPO + MOE + MLP agent 实现贪婪杀敌策略, 强调多吃对方棋子优先,
+     *        弱化短期杀将能力"。
+     *
+     *  这是一个**故意不追求棋力**的一支: 它把"吃子"抬到比"赢"更值钱, 把"杀将"压到
+     *  接近噪声。它存在的意义与工程里其它对照臂一样 —— 把"吃子驱动 vs 胜负驱动"这条
+     *  轴单独拎出来量 (同一骨干 `Backbone::MlpExperts`、同一套搜索/训练, 只换奖励)。
+     *
+     *  ⚠ **默认全关**: `greedyKill=false` 时下面五个数一个都不读 ⇒ 与改动前逐位相同
+     *    (mlp / mlp-cot / 其余 9 支 PPO 骨干的历史读数保持可比)。这也是本工程的纪律:
+     *    新机制只能由**界面那一层**显式打开, 类默认必须是老口径。
+     *
+     *  四条机制各管一件事, 一起读才对得上下面那句"吃子优先" (第 (4)(5) 条是
+     *  [2026-11 调优] 补的: 没有它们, (1)(2)(3) 的"吃子优先"根本没有稠密信号可用):
+     *
+     *   (1) `greedyMaterialCoef` 替换 `stone.h` 的 `REWARD_MATERIAL_COEF` (0.1):
+     *       取 **0.2** ⇒ 車 0.10 / 馬炮 0.06 / 仕相 0.04 / 兵 0.02 (单位 = `Stone::value`)。
+     *       一方全部非将子力 = 3.5, 所以"吃光对方"= 0.70 (默认口径下是 0.35)。
+     *   (2) `greedyCaptureBonus` 每吃一个子**再加**一个定额 (**0.03**): "多吃"要按**个数**
+     *       记账, 否则"吃两个兵"与"吃一个馬"在奖励上可能倒挂, 而策略会学成"只挑大的吃一次"。
+     *       加上它之后: 車 0.13 / 馬炮 0.09 / 仕相 0.07 / 兵 0.05, 一方 15 子吃光 = 1.15。
+     *   (3) `greedyTerminalScale` 把终局 ±1 缩到 **0.15**: 吃車 (0.13) ≈ 0.87 个赢盘,
+     *       吃車+吃馬 (0.22) 已是 1.5 个赢盘 —— 这就是"弱化短期杀将"的**主杠杆**:
+     *       价值头 V 的目标被压低之后, MCTS 的叶子估值不再为"三手内将死"支付溢价,
+     *       搜索也就不再把模拟花在杀棋路线上。材质/终局之比从默认的 0.35 抬到 7.67
+     *       (**22 倍**), 这是本支唯一真正要动的东西。
+     *   (4) `greedyPosWeight` 是势能 Φ 里"位置/将安全"那一份的权重。
+     *       ⚠ **[2026-11 调优] 它必须是 1.0, 第一版设成 0 是个 bug**: 设成 0 之后
+     *       `Φ = tanh(材质差/2)` 在两次吃子之间是**常数** ⇒ ΔΦ≡0 ⇒ 占九成的安静着法
+     *       **一点信号都没有**, 与"把奖励稠密化"正好相反。实测 (probe_kill_reward [C],
+     *       只走不吃子的着法逐手读 Φ):
+     *           位置权重 0 → 安静着法 |ΔΦ|>1e-3 占 0.0%, |target|>0.1 占 0.0%
+     *           位置权重 1 → 100.0% / 53.9%
+     *       即 `evaluatePositional()` 里的空间/机动性/将安全/士象完整度是 Φ **唯一逐手
+     *       变化**的来源 (材质与终局天生稀疏)。**它仍是状态函数** ⇒ PBRS 的"不改变最优
+     *       策略"不变性依然成立, 所以保留它既稠密化了信号, 又不改最优解。
+     *       完整的口径表与读数见 `docs/kill_reward_densification_2026_11.md`。
+     *   (5) `greedyShapingAlpha` (**α = 2.0**) 把稠密那一部分放大一倍 —— 这是"放大奖励
+     *       信号"的旋钮。α·Φ 仍是状态函数 ⇒ 对任何 α 都不改最优策略, 所以可以放心扫。
+     *       实测: α=1 → |target|>0.1 占 53.9% / σ 0.144; α=2 → 83.3% / σ 0.403
+     *       (默认口径是 67.2% / 0.180)。
+     *
+     *  ⚠ 量级约束 (这四个数**不能**随手放大): critic 头是 `Tanh(h) -> Linear(1)`
+     *    (**输出不封顶**, 所以不是结构限制), 但工程实测过"叶子价值越大越有害"的剂量
+     *    曲线 (`docs/agent_optimization_plan_2026_11.md` §7)。本口径把 `max|target|`
+     *    控制在 **0.87** (默认口径 0.46); α=3 会到 1.41 并进入那条剂量区 ——
+     *    所以 α=3 是下一轮该用**配对局**验证的臂, 不是现在就该写进默认值的数。
+     *
+     *  ⚠ 与 `materialRewardEnabled` 的关系: 贪婪口径下**显式材质项与材质势能同时开**,
+     *    这在默认口径下是刻意的重复计账 (见 `materialRewardEnabled` 的说明: 显式材质
+     *    不受 PBRS 不变性保护, 会把策略推向吃子优先) —— 而"推向吃子优先"**正是本支
+     *    的规格**。要量"势能那一半有多少功劳", 把 `materialRewardEnabled` 置 false
+     *    就是那个对照臂 (此时一股棋只剩 Φ 的 0.14 量级跳变)。
+     *
+     *  ⚠ 终局缩放**同时作用于截断局的自举值** (`bootstrapOutcome()` 返回的 ±V):
+     *    两边都是"未来会怎样"的度量, 一起缩才与"终局不值钱"这个规格自洽。
+     */
+    bool  greedyKill          = false;
+    /* 四个数的**出厂值**与 `ChessBoard::KILL_*` 逐字相同 —— 界面路径由
+       `applyGreedyKillProfile` 覆盖写; 这里是"自己 new 一个 agent 再打开开关"时拿到的口径
+       (bench / 单测走那条路)。两处若漂开, 面板读数与 bench 读数就没法互相对照。 */
+    float greedyMaterialCoef  = 0.2f;
+    float greedyCaptureBonus  = 0.03f;
+    float greedyTerminalScale = 0.15f;
+    float greedyPosWeight     = 1.0f;
+    /*
+     *  **稠密信号的放大器** (α): 贪婪口径下势能强度的**独立旋钮**。
+     *
+     *  为什么贪婪口径需要自己的 α (而不是复用 `shapingAlpha`): 界面上"这一支用哪一套口径"
+     *  必须**一个开关说清**。若 α 还从 `shapingAlpha` 取, 那就变成"两个地方都要设对",
+     *  而漏设的表现只是"信号小一倍" —— 面板与测试都看不出来 (本工程反复栽的那类)。
+     *  ⇒ `greedyKill=true` 时, 势能强度一律取这里; `shapingAlpha` 那一档 A/B 只在
+     *    非贪婪 agent 上生效 (两者不会同时被读)。
+     *
+     *  为什么是 2.0 (实测, 见 test/probe_kill_reward_main.cpp 与
+     *  docs/kill_reward_densification_2026_11.md):
+     *      α=1: |target|>0.1 占 53.9%, 目标 σ=0.144, 相对 MSE 0.98
+     *      α=2: |target|>0.1 占 83.3%, 目标 σ=0.403, 相对 MSE 0.83  ← 选它
+     *  即 α=2 同时提高稠密度与幅值, 而且 critic 的**尺度无关**拟合误差还更低。
+     *  ⚠ α·Φ 仍是状态函数 ⇒ PBRS 的"不改变最优策略"不变性对任何 α 成立 (见 stone.h),
+     *    所以这个旋钮只改"信号有多强", 不改"最优解在哪"。这也意味着它可以安全地扫。
+     */
+    float greedyShapingAlpha  = 2.0f;
+
+    /*
+     * ====================================================================
+     *  [2026-11] **防黑客** (reward hacking) 的两个旋钮 —— 默认全关 (= 逐位不变)
+     * ====================================================================
+     *  用户口径 (第二版方案 §三): "必须配合衰减和潜在奖赏等价, 防止 agent 学会贪吃子、
+     *  刷将军的黑客行为"。本工程**已经有**潜在奖赏等价 (PBRS, 见 stone.h) 和"不吃子
+     *  只有每步代价"这两道防线; 这里补的是另外两道:
+     *
+     *  (1) **塑形衰减** `shapingDecayEpisodes` / `shapingAlphaTo`
+     *      α 随训练进度从"当前值"线性降到 `shapingAlphaTo`。这是**放大得以安全**的关键:
+     *      前期把稠密信号放大 (α=2) 让 critic 先学到东西, 后期退回默认口径 (α=1)
+     *      让"真正的目标"接管 —— 否则 agent 会长期优化塑形项而不是赢棋。
+     *      ⚠ 退火**终点不要给 0**: α=0 等于把稠密信号整个关掉 (安静着法零信号, 见
+     *        docs/kill_reward_densification_2026_11.md 的实测)。退到 1.0 就够。
+     *      ⚠ 退火让 α 变成**非平稳**的, 于是 critic 要追一个移动的尺度 —— 工程里
+     *        `shapingAlpha` 的注释本来就写了"留它出来是为了退火", 所以这是**被设计
+     *        允许**的用法, 但退火窗口不能短于 critic 的跟随速度 (经验值: 数百局以上)。
+     *
+     *  (2) **和棋惩罚** `drawRewardFraction`
+     *      和棋的终局值 = `drawRewardFraction * terminalRewardScale()`。
+     *      ⚠ 为什么按**终局量级**的**比例**给, 而不是写死 −0.1:
+     *        写死 −0.1 会与 `greedyTerminalScale` (0.15) 打架 —— 那时"输"是 −0.15、
+     *        "和"是 −0.10, 两者只差 0.05, agent 会**拿和棋去换赌博**. 本工程实测过
+     *        这类事故的形状: "14 个和棋换成 14 个输局" (C3 候选带宽那一轮)。
+     *        按比例给 (fraction=−0.1 ⇒ 和棋 = 输的 10%) 无论终局怎么缩放, 序与间距都
+     *        不会坏。默认 0.0 = 和棋仍然是 0 = 与改动前逐位相同。
+     *  ⚠ 两个旋钮都**不进权重文件** (它们是训练口径), 所以"存盘/读盘看不出来"——
+     *    这正是必须让面板能读到它们的原因 (见 selfCheckReport 的"防黑客"一节)。
+     */
+    int   shapingDecayEpisodes = 0;    /* >0 才生效: 在这么多局内线性退火 */
+    float shapingAlphaTo       = 1.0f; /* 退火终点 (建议 1.0, 不要 0) */
+    float drawRewardFraction   = 0.0f; /* 和棋终局值 = fraction × terminalRewardScale() */
+
+    /*
+     *  终局值的缩放系数 (单一写法): 贪婪口径下 = `greedyTerminalScale`, 否则 1.0。
+     *  三条终局通道 (`commitEpisode` 的 finalOutcome、`endOnline`、`exploreAndTrain` 的
+     *  finalOutcome) 都读它 —— 各写一遍的话, "某一条通道没缩"这种错**不会报错**,
+     *  只会让"终局到底值多少钱"在几条路径上不同。
+     */
+    float terminalRewardScale() const
+    {
+        return greedyKill ? greedyTerminalScale : 1.0f;
+    }
+
+    /*
+     *  势能强度 α 的**实际取值** (单一写法): 贪婪口径用 `greedyShapingAlpha`, 否则用
+     *  `shapingAlpha`; 若开了**塑形衰减** (`shapingDecayEpisodes > 0`), 再按已练局数
+     *  从该值线性退火到 `shapingAlphaTo`。
+     *
+     *  势能相关的四处 (finalPhiScaled / applyPotentialShaping / learnFromSearchStep /
+     *  自检面板) 全部读它 —— 见 `greedyShapingAlpha` 的说明: "这一支用哪一套口径"
+     *  只能有一个开关, 否则就是"漏设一处、信号小一半且看不出来"。
+     *  ⚠ 退火按 `totalEpisodes` 算 (每提交一局 +1), 所以它是**训练进度**的函数, 不是
+     *    "调用次数"的函数 —— 后者会让"一局里调两次"的两条路径退火速度不同。
+     */
+    float shapingAlphaEffective() const
+    {
+        const float base = greedyKill ? greedyShapingAlpha : shapingAlpha;
+        if (shapingDecayEpisodes <= 0) {
+            return base;   /* 默认: 不退火, 与改动前逐位相同 */
+        }
+        float t = (float)totalEpisodes / (float)shapingDecayEpisodes;
+        if (!(t > 0.0f)) { t = 0.0f; }   /* 同时挡住 NaN */
+        if (t > 1.0f) { t = 1.0f; }
+        return base + (shapingAlphaTo - base) * t;
+    }
+
+    /* 和棋的终局值 (按终局量级的**比例**给, 见 `drawRewardFraction` 的说明) */
+    float drawTerminalValue() const
+    {
+        return drawRewardFraction * terminalRewardScale();
+    }
+
+    /*
+     *  贪婪口径下"吃这一手值多少"的唯一写法 (显式那一半; 势能那一半在 Φ 里)。
+     *  与 `stone.h` 的 `stepReward()` 同源: 吃将不单设 (它是终局, 由 (3) 承担),
+     *  不吃子只留每步代价。`victimValue` 取 `Stone::value`。
+     */
+    float greedyStepReward(bool capturedSomething, bool capturedJiang, double victimValue) const
+    {
+        if (!capturedSomething || capturedJiang) {
+            return REWARD_STEP_COST;
+        }
+        return greedyMaterialCoef * (float)victimValue + greedyCaptureBonus + REWARD_STEP_COST;
+    }
+
+    /*
+     * ====================================================================
      *  P0.1 (2026-09): 无界面常驻训练器的两个钩子
      * ====================================================================
      *
@@ -1222,7 +1396,17 @@ public:
                           默认 false ⇒ 其余调用点逐位不变 (只有自举那两处传 true,
                           且传的是 `truncationBootstrap`, A/B 的另一臂也不动)。
                        */
-                       bool outcomeAlreadyShaped = false);
+                       bool outcomeAlreadyShaped = false,
+                       /*
+                          [2026-11 防黑客] `terminalIsDraw`:
+                          true = 这一局是**和棋**。此时 `finalOutcome` 一律被
+                                 `drawTerminalValue()` 取代 (默认 0.0f ⇒ 与改动前逐位相同),
+                                 因为"和棋值"是口径而不是调用方算出来的数 ——
+                                 各调用点各写一遍就会出现"某一条路径忘了给和棋惩罚"。
+                          ⚠ 与 `outcomeAlreadyShaped` 的分工: 那个说的是"塑形边界项",
+                            这个说的是"和棋口径", 两件事互不替代。
+                       */
+                       bool terminalIsDraw = false);
 
     /*
        ---- 截断局的自举 (2026-09) ----

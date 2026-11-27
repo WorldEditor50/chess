@@ -406,7 +406,20 @@ float PPOMCTSAgent::computeReward(const Step &s, int color)
         return REWARD_STEP_COST;
     }
 
-    if (s.nextId == Stone::ID_NONE) return stepReward(false, false, 0.0);
+    /*
+       [2026-11] **贪婪杀敌口径** (只由 AGENT_PPOMCTS_MLP_KILL 打开, 见头文件):
+       同一份结构, 只把"吃这一手值多少钱"换成"材质 x `greedyMaterialCoef` + 每个子再
+       + `greedyCaptureBonus`" (界面口径 0.2 / 0.03, 算术见 `ChessBoard::KILL_*` 的注释)。
+       ⚠ 走法与默认口径**逐字同构** —— 同样先看 `s.nextId`、同样**不检查** `victim->alive`
+       (理由见下面那段), 于是"落子前调用"与"落子后调用"这两类调用点读到的仍然是同一个值
+       (本函数被两类调用点共用: `learnFromSearchStep` 在落子**前**, 训练/在线两条在
+       落子**后**)。把判据写成依赖棋盘当前状态的任何东西 (例如"对方是否被将军")
+       都会在这两类调用点上取到不同的帧 —— 那是本工程记过很多次的静默错口径。
+    */
+    if (s.nextId == Stone::ID_NONE) {
+        return greedyKill ? greedyStepReward(false, false, 0.0)
+                          : stepReward(false, false, 0.0);
+    }
 
     Stone *victim = chess.stones[s.nextId];
     /*
@@ -414,7 +427,10 @@ float PPOMCTSAgent::computeReward(const Step &s, int color)
        moveForward() 之后求奖励, 那时被吃子已 alive=false, 加判断会让吃子奖励
        恒为 0 (吃将那条分支也不可达)。
     */
-    if (victim == nullptr) return stepReward(false, false, 0.0);
+    if (victim == nullptr) {
+        return greedyKill ? greedyStepReward(false, false, 0.0)
+                          : stepReward(false, false, 0.0);
+    }
 
     /*
        吃將不再单设 +100: 吃將本来就是**终局**, 单设 100 会让同一个胜负事件同时有
@@ -428,7 +444,11 @@ float PPOMCTSAgent::computeReward(const Step &s, int color)
        Chess::moveForward 的 totalReward 是另一套 (黑方视角) 记账, 两者同源;
        回归钉在 test_match 的 [2.6] 节。
     */
-    return stepReward(true, victim->type == Stone::TYPE_JIANG, victim->value);
+    const bool isJiang = (victim->type == Stone::TYPE_JIANG);
+    if (greedyKill) {
+        return greedyStepReward(true, isJiang, victim->value);
+    }
+    return stepReward(true, isJiang, victim->value);
 }
 
 /* ------------------------------------------------------------------
@@ -446,6 +466,31 @@ float PPOMCTSAgent::potentialOf(int colorToMove)
        它只在这里被调用 (每手两次), 所以可以算得细; ABAgent 的叶子评估仍用便宜的
        evaluate(), 两边的分工见 chess.h 的说明。
     */
+    /*
+       [2026-11] **贪婪杀敌口径**: 把 Φ 里"位置/将安全"那一份的权重降到
+       `greedyPosWeight` (默认 0)。默认 0 时 Φ 退化成纯材质势能:
+           Φ(s) = tanh((我的非将子力 − 对方非将子力) / REWARD_POTENTIAL_SCALE)
+       这么做有两个理由, 与 `greedyKill` 的规格一一对应:
+         * evaluatePositional() 里的**将安全 / 空间 / 机动性**正是"杀将倾向"的来源
+           (它给"贴近对方将"的局面加分), 留着它谈"弱化短期杀将"就是自相矛盾;
+         * 材质差是状态函数 ⇒ PBRS 的"不改变最优策略"不变性**依然成立**, 所以这一条
+           只改"信号有多密", 不改"最优解在哪"。`greedyPosWeight > 0` 时按权重线性混合
+           两份走子方视角的量 (1 = 纯位置, 0 = 纯材质), 留它出来只为做剂量对照。
+       子力价值口径与 `materialOfColor` 一致 (跳过将 —— 将的价值就是"被吃" = 终局)。
+    */
+    if (greedyKill) {
+        const int opp = (colorToMove == Stone::COLOR_BLACK) ? Stone::COLOR_RED
+                                                            : Stone::COLOR_BLACK;
+        const double matFrame = materialOfColor(colorToMove) - materialOfColor(opp);
+        if (greedyPosWeight <= 0.0f) {
+            /* 纯材质势能: **不**调 evaluatePositional() (它与本规格相反, 而且不便宜) */
+            return potentialReward((float)matFrame);
+        }
+        const double e = chess.evaluatePositional();   /* 黑方视角 */
+        const double moverFrame = (colorToMove == Stone::COLOR_BLACK) ? e : -e;
+        const double w = (greedyPosWeight > 1.0f) ? 1.0 : (double)greedyPosWeight;
+        return potentialReward((float)(w * moverFrame + (1.0 - w) * matFrame));
+    }
     const double e = chess.evaluatePositional();   /* 黑方视角 */
     const double moverFrame = (colorToMove == Stone::COLOR_BLACK) ? e : -e;
     return potentialReward((float)moverFrame);
@@ -480,24 +525,28 @@ double PPOMCTSAgent::materialOfColor(int color)
 /* 边界项用的"最后一步落子后"的势能 (已乘 α; 塑形关闭或 α=0 时为 0) */
 float PPOMCTSAgent::finalPhiScaled(const std::vector<RL::Step> &traj) const
 {
-    if (!potentialShaping || shapingAlpha == 0.0f || traj.empty()) {
+    /* [2026-11] 用 shapingAlphaEffective(): 贪婪口径的 α 走 greedyShapingAlpha,
+       两者不会同时被读 (见头文件里那两个成员的说明) */
+    const float alpha = shapingAlphaEffective();
+    if (!potentialShaping || alpha == 0.0f || traj.empty()) {
         return 0.0f;
     }
-    return traj.back().potential * shapingAlpha;
+    return traj.back().potential * alpha;
 }
 
 void PPOMCTSAgent::applyPotentialShaping(std::vector<RL::Step> &trajectory) const
 {
-    if (!potentialShaping || shapingAlpha == 0.0f || trajectory.empty()) {
+    const float alpha = shapingAlphaEffective();
+    if (!potentialShaping || alpha == 0.0f || trajectory.empty()) {
         return;   /* A/B 消融 (α=0) 或关掉塑形: Φ 恒为 0, 奖励保持原样 */
     }
     /*
        α 是势能强度 (可退火): α·Φ 仍然是状态函数, 所以**任何 α 都保持策略不变性**
        (推导里把 Φ 换成 αΦ 即可), 于是"由弱到强"连续过渡不会让价值函数失效。
     */
-    float phiBefore = m_phiInit * shapingAlpha;
+    float phiBefore = m_phiInit * alpha;
     for (std::size_t t = 0; t < trajectory.size(); t++) {
-        const float phiAfter = trajectory[t].potential * shapingAlpha;
+        const float phiAfter = trajectory[t].potential * alpha;
         trajectory[t].reward = shapedStepReward(trajectory[t].reward,
                                                phiBefore,
                                                phiAfter,
@@ -1939,14 +1988,41 @@ std::string PPOMCTSAgent::selfCheckReport() const
     }
 
     std::snprintf(buf, sizeof(buf),
-                  "奖励 (PBRS): 势能塑形=%s alpha=%.2f | 显式材质奖励=%s | 截断自举=%s"
+                  "奖励 (PBRS): 势能塑形=%s alpha=%.2f%s | 显式材质奖励=%s | 截断自举=%s"
                   " | 混合池材质补齐=%s\n",
-                  potentialShaping ? "开" : "关", (double)shapingAlpha,
+                  potentialShaping ? "开" : "关", (double)shapingAlphaEffective(),
+                  greedyKill ? " (贪婪口径: 取自 greedyShapingAlpha)" : "",
                   materialRewardEnabled ? "开" : "关",
                   truncationBootstrap ? "开" : "关",
                   mixedOpponentMaterialDelta ? "开" : "关");
     out += buf;
-    if (!potentialShaping || shapingAlpha <= 0.0f) {
+    /*
+       ---- [2026-11 防黑客] 塑形衰减 + 和棋惩罚 ----
+       为什么必须在面板上印出来: 这两个旋钮**不进权重文件** (它们是训练口径), 所以
+       "存盘/读盘"看不出某一支到底开着没开 —— 与档位 (verifyPass) 同一类问题。
+       而且它们正是"放大奖励"的安全阀: 只放大不衰减 = 长期优化塑形项而不是赢棋。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "奖励 (防黑客): 塑形衰减=%s (已练 %d 局, 当前 α=%.3f -> 终点 %.2f, 窗口 %d 局)"
+                  " | 和棋值=%.4f (终局量级的 %.0f%%)\n",
+                  (shapingDecayEpisodes > 0) ? "开" : "关",
+                  totalEpisodes, (double)shapingAlphaEffective(),
+                  (double)shapingAlphaTo, shapingDecayEpisodes,
+                  (double)drawTerminalValue(), (double)(drawRewardFraction * 100.0f));
+    out += buf;
+    if (shapingDecayEpisodes > 0 && shapingAlphaTo <= 0.0f) {
+        out += "  ⚠ 判读: 退火**终点是 0** ⇒ 训练后期稠密信号被整个关掉 (安静着法零信号)。\n"
+               "     建议退到 1.0 (默认口径), 不要退到 0 —— 见 docs/kill_reward_densification_2026_11.md\n";
+    } else if (shapingDecayEpisodes > 0) {
+        out += "  判读: 衰减中 —— α 是**非平稳**的 (critic 在追一个移动的尺度), 所以窗口不能短于"
+               " critic 的跟随速度\n";
+    } else if (drawRewardFraction != 0.0f) {
+        out += "  判读: 和棋惩罚开着, 但**没有衰减** ⇒ 放大后的塑形会一路留到最后;"
+               " 建议与塑形衰减一起用\n";
+    } else {
+        out += "  判读: 两道防线都关 = 与改动前逐位相同 (和棋仍为 0, α 不退火)\n";
+    }
+    if (!potentialShaping || shapingAlphaEffective() <= 0.0f) {
         out += "  判读: 塑形关闭或 α=0 -> 价值目标只剩 材质 + gamma*maxQ 这条基线"
                " (这是 A/B 对照口径, 不是默认)\n";
     } else if (materialRewardEnabled) {
@@ -1955,6 +2031,51 @@ std::string PPOMCTSAgent::selfCheckReport() const
     } else {
         out += "  判读: 材质只由 Φ 承担 (标准做法), 显式项只剩每步代价; 任意 α 都是状态"
                "函数, 保持策略不变性, 可退火\n";
+    }
+    /*
+       ---- [2026-11] 贪婪杀敌口径的读数 (只对 AGENT_PPOMCTS_MLP_KILL 有内容) ----
+       为什么必须在自检里印出来: 这一支与 mlp/mlp-cot **结构完全相同**、权重文件只差前缀,
+       于是"它到底吃的是哪一套奖励"在面板上唯一的可读证据就是这几行。默认口径下
+       greedyKill=false, 这里只印一句"关", 老 agent 的报告逐字不变。
+    */
+    if (greedyKill) {
+        std::snprintf(buf, sizeof(buf),
+                      "奖励 (贪婪杀敌): 开 | 材质系数=%.2f (默认口径 %.2f) | 每子另加=%.2f"
+                      " | 终局缩放=%.2f | 势能里位置权重=%.2f | 势能强度 α=%.2f\n",
+                      (double)greedyMaterialCoef, (double)REWARD_MATERIAL_COEF,
+                      (double)greedyCaptureBonus, (double)greedyTerminalScale,
+                      (double)greedyPosWeight, (double)greedyShapingAlpha);
+        out += buf;
+        std::snprintf(buf, sizeof(buf),
+                      "  判读: 吃車 %.2f / 吃馬炮 %.2f / 吃兵 %.2f / 赢一盘 %.2f "
+                      "⇒ 吃車+吃馬 ≈ %.1f 个赢盘; 势能 Φ=%s\n",
+                      (double)(greedyMaterialCoef * Stone::value_che + greedyCaptureBonus),
+                      (double)(greedyMaterialCoef * Stone::value_ma + greedyCaptureBonus),
+                      (double)(greedyMaterialCoef * Stone::value_bing + greedyCaptureBonus),
+                      (double)greedyTerminalScale,
+                      (double)((greedyMaterialCoef * (Stone::value_che + Stone::value_ma)
+                                + 2.0 * greedyCaptureBonus)
+                               / (greedyTerminalScale > 0.0f ? greedyTerminalScale : 1.0f)),
+                      (greedyPosWeight <= 0.0f) ? "tanh(纯材质差/2) (无将安全/位置项)"
+                                                : "位置+材质的加权混合");
+        out += buf;
+        /*
+           [2026-11 调优] 稠密化的**根因读数**: 势能的位置/将安全项是唯一逐手变化的成分。
+           它一旦被置 0, Φ 在两次吃子之间是常数 ⇒ ΔΦ=0 ⇒ 安静着法零信号 (与稀疏的材质
+           奖励没有区别)。实测 (probe_kill_reward [C]): 位置权重 0 → 0.0%, 位置权重 1 →
+           100%。所以这里直接把它印成一句判读, 面板上就能发觉"这一支的稠密化被关掉了"。
+        */
+        if (greedyPosWeight < 1.0f) {
+            out += "  判读: **位置权重 < 1** ⇒ Φ 只在吃子时跳变, 安静着法零信号"
+                   " (稠密化失效); 界面口径是 1.0\n";
+        } else {
+            out += "  判读: 位置权重 = 1 ⇒ Φ 与默认口径同一份 (逐手变化), 稠密信号完整;\n"
+                   "        贪婪口径只改了**材质/终局的相对权重**与**α 的放大倍数**\n";
+        }
+        out += "  判读: 终局缩放只乘\"真实胜负/自举值\", 不乘 PBRS 边界项 Φ(s_end+1) ——"
+               " 混在一起缩就不是严格的势能塑形\n";
+    } else {
+        out += "  奖励 (贪婪杀敌): 关 (默认口径, 与 mlp / mlp-cot 逐位相同)\n";
     }
     if (mixedOpponentMaterialDelta) {
         out += "  判读: 混合池材质补齐=开 -> 对手那一手造成的**学习方**材质变化已折进上一手"
@@ -2332,12 +2453,21 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                                  const std::vector<std::vector<int>> *legalPerStep,
                                  float searchValueRoot,
                                  bool searchValueValid,
-                                 bool outcomeAlreadyShaped)
+                                 bool outcomeAlreadyShaped,
+                                 bool terminalIsDraw)
 {
     if (trajectory.empty()) {
         return;
     }
     m_commitCalls++;      /* [2026-11 O5] 读数: 与 totalEpisodes 的比值应当 ≈ 1.00 */
+    /*
+       [2026-11 防黑客] 和棋口径**只有这一处**: 调用方只说"这是和棋", 值由
+       `drawTerminalValue()` 给 (默认 0.0f ⇒ 与改动前逐位相同)。这样"和棋惩罚"
+       不会因为某个调用点忘了给而半生效 —— 本工程反复栽的正是那类"某条路径漏一处"。
+    */
+    if (terminalIsDraw) {
+        finalOutcome = drawTerminalValue();
+    }
     /*
        ================================================================
         ⚠ [2026-11 O5] **本函数只能对同一条 `trajectory` 调用一次**
@@ -2389,8 +2519,18 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        于是三条路径、两套口径, 肉眼看不出 —— 现在由调用方说清楚自己是哪一种。
     */
     const float shiftedOutcome = outcomeAlreadyShaped
-                                     ? finalOutcome
-                                     : (finalOutcome - finalPhiScaled(trajectory));
+                                     ? finalOutcome * terminalRewardScale()
+                                     : (finalOutcome * terminalRewardScale()
+                                        - finalPhiScaled(trajectory));
+    /*
+       [2026-11] **终局缩放** (`terminalRewardScale()`): 默认口径下恒为 1.0 ⇒ 逐位不变;
+       只有贪婪杀敌那一支 (`AGENT_PPOMCTS_MLP_KILL`) 把它乘成 `greedyTerminalScale`
+       (界面口径 0.15)。
+       它乘在 **PBRS 边界项之前** —— 边界项 `Φ(s_end+1)` 是"势能平移", 不是"终局有多值钱",
+       混在一起缩放就不是严格的势能塑形了 (表现为"塑形与不塑形之差 ≠ Φ(s_0)")。
+       ⚠ 截断局的自举值 (`bootstrapOutcome()` 的 ±V) 走 `outcomeAlreadyShaped=true` 那条,
+         它同样被缩放 —— 两边都是"未来会怎样"的度量, 一起缩才与"终局不值钱"自洽。
+    */
     /*
        ---- [2026-10 第六轮] 价值目标混合 (默认关: β = 0 ⇒ 与改动前逐位相同) ----
        终局结果是所有学习信号里最依赖"跟谁下"的那一个: 打弱对手多半是"赢",
@@ -2860,7 +3000,8 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
     const float rawReward = computeReward(step, color);
 
     /* 4) 势能 Φ(s) / Φ(s'): 试走一手, 拿 s' / done / V(s') */
-    const float alpha = (potentialShaping && shapingAlpha != 0.0f) ? shapingAlpha : 0.0f;
+    const float alpha = (potentialShaping && shapingAlphaEffective() != 0.0f)
+                            ? shapingAlphaEffective() : 0.0f;
     const float phiBeforeScaled = alpha * potentialOf(color);
     const int savedSideToMove = chess.sideToMove;
     chess.sideToMove = color;
@@ -2874,11 +3015,18 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
     encodeState(nextState);   /* sideToMove 此刻 = 对手, 与 rollout 的 nextState 同口径 */
     float finalOutcome;
     if (done) {
-        /* 终局: 真实胜负 − Φ(s') —— 与 exploreAndTrain 的 finalOutcome 同一式 */
-        finalOutcome = outcomeForMover(gameResult, color) - phiAfterScaled;
+        /* 终局: 真实胜负 − Φ(s') —— 与 exploreAndTrain 的 finalOutcome 同一式。
+           [2026-11] 终局缩放只乘在"真实胜负"上, 不乘 PBRS 边界项 (见 commitEpisode);
+           [2026-11 防黑客] 和棋改走 `drawTerminalValue()` (默认 0 ⇒ 逐位不变) */
+        const float z = (gameResult == Chess::RESULT_DRAW)
+                            ? drawTerminalValue()
+                            : outcomeForMover(gameResult, color) * terminalRewardScale();
+        finalOutcome = z - phiAfterScaled;
     } else {
         finalOutcome = -(float)ppo.value(nextState);
         finalOutcome = std::max(-1.0f, std::min(1.0f, finalOutcome));
+        /* [2026-11] 自举值同样被终局缩放 (贪婪口径下"未来"与"终局"一起缩) */
+        finalOutcome *= terminalRewardScale();
     }
     chess.moveBack(&applied, dummy);
     chess.sideToMove = savedSideToMove;
@@ -2954,7 +3102,12 @@ bool PPOMCTSAgent::notifyGameResult(int chessResult, int perspective)
             return true;   /* 已经带终局 (自己将死对方那一手): 幂等, 不重复写 */
         }
         it->done = true;
-        const float terminal = outcomeForMover(chessResult, perspective);
+        /* [2026-11] 终局缩放 (贪婪杀敌口径; 默认 1.0 ⇒ 逐位不变): 只缩终局那一项;
+           [2026-11 防黑客] 和棋改走 drawTerminalValue() (默认 0 ⇒ 逐位不变) */
+        const float terminal = (chessResult == Chess::RESULT_DRAW)
+                                   ? drawTerminalValue()
+                                   : outcomeForMover(chessResult, perspective)
+                                         * terminalRewardScale();
         it->valueTarget = it->rawReward + it->phiBeforeScaled + gamma * terminal;
         if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
             if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
@@ -3964,7 +4117,9 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                                "为什么这里没混"在代码里可读。 */
                             commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
                                           lastRootQ,
-                                          lastRootQValid && lastRootMover == currentColor);
+                                          lastRootQValid && lastRootMover == currentColor,
+                                          /*outcomeAlreadyShaped=*/false,
+                                          /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW);
                         }
                         const int winnerColor = winnerOfResult(gameResult);
                         finishEpisodePfsp(learnerScore2Of(winnerColor,
@@ -4199,7 +4354,9 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                                       ep, moveNum, trajectory.size(), legalPerStep.size());
                         commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
                                       lastRootQ,
-                                      lastRootQValid && lastRootMover == currentColor);
+                                      lastRootQValid && lastRootMover == currentColor,
+                                      /*outcomeAlreadyShaped=*/false,
+                                      /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW);
                         ppoTrainTrace("[ppo] ep=%d move=%d commitEpisode(终局) 结束\n",
                                       ep, moveNum);
                     }
@@ -4552,7 +4709,10 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                     /* 势能塑形 (Phase 2): 记下落子**之后**局面的势能 Φ(s_{i+1}) */
                     trajectory.back().potential = potentialOf(chess.sideToMove);
                     if (!trajectory.empty()) {
-                        commitEpisode(trajectory, outcomeForLastMover, &legalPerStep);
+                        commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
+                                      /*searchValueRoot=*/0.0f, /*searchValueValid=*/false,
+                                      /*outcomeAlreadyShaped=*/false,
+                                      /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW);
                     }
                     totalEpisodes++;
                     /* 同 trainSelfPlay: 必须用 winnerOfResult 换算 (Chess::Result 与
@@ -4719,6 +4879,16 @@ void PPOMCTSAgent::endOnline(int winner, int myColor)
     float finalOutcome = 0.0f;
     if (winner == myColor) finalOutcome = 1.0f;
     else if (winner != Stone::COLOR_NONE) finalOutcome = -1.0f;
+    /* [2026-11] 终局缩放 (贪婪杀敌口径; 默认 1.0 时逐位不变) —— 见 commitEpisode 的说明 */
+    finalOutcome *= terminalRewardScale();
+    /*
+       [2026-11 防黑客] 和棋 (winner == COLOR_NONE) 改走 `drawTerminalValue()`, 默认 0.0f
+       ⇒ 与改动前逐位相同。写在这里而不是并进上面的 `*= scale`: 和棋值是**口径**,
+       不是一个"缩放过的 0"。
+    */
+    if (winner == Stone::COLOR_NONE) {
+        finalOutcome = drawTerminalValue();
+    }
 
     if (!m_onlineTrajectory.empty()) {
         /* 势能塑形 (Phase 2): 与自对弈路径同一套 */
@@ -4863,12 +5033,27 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
            critic 只能学成一个常数 —— 这是"安静局面没有位置感"的直接原因。
         */
         float finalOutcome = 0.0f;
+        /*
+           [2026-11] 终局缩放 (贪婪杀敌口径; 默认 1.0 ⇒ 逐位不变): 乘在**真实终局/自举**
+           那一项上, **不乘** PBRS 边界项 —— 边界项是"势能平移", 不是"终局有多值钱"
+           (见 commitEpisode 里同一段推导)。
+        */
+        const float outScale = terminalRewardScale();
         if (rolloutEnded) {
             /*
                终局常量要跟着势能一起平移 (PBRS 的边界项): 见 commitEpisode 里同一处
                的推导 —— finalOutcome' = finalOutcome - Φ(落子后局面)。
+               [2026-11 防黑客] **和棋走 `drawTerminalValue()`**: rollout 在终局给的
+               `r` 是 `outcomeForMover(...)`, 和棋时为 **0.0** —— 如果照抄 `0 * outScale`,
+               这一条路径就**绕过**了和棋惩罚, 于是"人机/rollout 那条路的和棋"与
+               "自对弈那条路的和棋"值不同。这正是本工程反复栽的"某条路径漏一处"
+               (和棋口径现在收敛到 `commitEpisode` + 这里共两处, 两处都读同一个函数)。
+               `done` 分支里 `r == 0` 只可能是和棋 (gameResult 已 != ONGOING), 所以这个
+               判据是精确的。
             */
-            finalOutcome = terminalReward - finalPhiScaled(traj);
+            const float z = (terminalReward == 0.0f) ? drawTerminalValue()
+                                                     : terminalReward * outScale;
+            finalOutcome = z - finalPhiScaled(traj);
         } else if (haveNextState) {
             /*
                自举: V(s_end+1) 是"轮到走棋的一方(即最后一步走子方的对手)"的价值,
@@ -4879,6 +5064,7 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
             finalOutcome = -(float)ppo.value(lastNextState);
             /* 价值头理论上在 (-1,1); 夹一下防止未收敛时给出离谱的自举值 */
             finalOutcome = std::max(-1.0f, std::min(1.0f, finalOutcome));
+            finalOutcome *= outScale;
         }
         /* 势能塑形 (Phase 2): 原地写进 reward, 再交给 RL 内核算折现回报 */
         applyPotentialShaping(traj);

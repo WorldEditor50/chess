@@ -167,6 +167,30 @@ const AgentChoice kAgents[] = {
        chessboard.cpp 的 PPO_MLP_COT_SIMS。权重前缀独立: weights/ppomcts_mlp_cot_agent.dat_*
      */
     { "PPO+MCTS (MLP专家+思维链)",    ChessBoard::AGENT_PPOMCTS_MLP_COT },
+    /*
+       [2026-11 用户口径] **MLP 专家 + 贪婪杀敌**: 骨干与上面那个 "稀疏MoE+MLP专家"
+       完全相同, 差别只有**奖励口径** —— 材质 x0.2 + 每吃一个子再 +0.03 / 终局 ±1 缩到 ±0.15 /
+       势能 Φ **保留**位置/将安全项 (与默认口径同一份) 但强度放大到 α=2
+       (见 PPOMCTSAgent::greedyKill 与 docs/kill_reward_densification_2026_11.md)。
+       设计目的是**把奖励稠密化并放大信号**: 位置/空间/机动性/将安全是 Φ 里唯一逐手变化的
+       成分, 去掉它安静着法就零信号 (实测 |target|>0.1 占比 0% → 83.3%)。
+       它进下拉框的理由同样是**做对照**: 同一骨干、同一套搜索/训练/预算, 只换奖励。
+       用法提示: 这一支会**明显偏爱多吃子**、并**牺牲短期杀将**
+       (吃一个車 ≈ 0.87 个赢盘, 吃車+吃馬 = 1.5 个赢盘) —— 这是规格, 不是缺陷;
+       想看棋力请拿它和 "稀疏MoE+MLP专家" 对打, 不要单看胜率。
+       ⚠ 奖励口径**不进网络** ⇒ 同一份权重下它和 mlp 走子逐手相同;
+         要比出奖励的差别只能靠**训练** (比对局比分本身没有信息量)。
+       模拟预算与 mlp 同档 (PPO_SIMS = 1600)。权重前缀独立:
+       weights/ppomcts_mlp_kill_agent.dat_actor / _critic
+    */
+    { "PPO+MCTS (MLP专家+贪婪杀敌)",  ChessBoard::AGENT_PPOMCTS_MLP_KILL },
+    /*
+       [2026-11 用户口径] **token级MoE + 贪婪杀敌**: 骨干与上面 "seq+token级MoE" 完全相同,
+       差别只有**奖励口径** (同一套稠密口径, 见 ChessBoard 的 kDenseRewardRegs 注册表)。
+       它在这里的理由与 MLP 那一对相同: 同一骨干、同一搜索、同一预算, 只换奖励 ⇒ 可归因。
+       预算与基座同档 (1400)。权重前缀独立: weights/ppomcts_tokmoe_kill_agent.dat_actor/_critic
+    */
+    { "PPO+MCTS (token级MoE+贪婪杀敌)", ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL },
     { "DQN+MCTS (AlphaZero)",        ChessBoard::AGENT_DQNMCTS },
     /*
        [2026-09 dev-dqnmcts-moetb] **同一个算法, 另一个骨干** —— 与上面那一项成对排列
@@ -301,6 +325,10 @@ bool agentIsTrainable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
     /* [2026-11] MLP 专家 + 思维链: 两个文件 (actor + critic) */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT:
+    /* [2026-11] MLP 专家 + 贪婪杀敌: 两个文件 (actor + critic, 前缀不同) */
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-11] token-MoE + 贪婪杀敌: 两个文件 (actor + critic, 前缀不同) */
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
         return true;
     default:
         return false;
@@ -2410,6 +2438,13 @@ void MainWindow::selfCheckWorkerLoop()
             /* [2026-11] MLP 专家 + 思维链: 面板要能看见"档位开着时的读数"
                (verifyRuns/verifySwaps、候选带、PV/决策说明都在自检报告里) */
             ChessBoard::AGENT_PPOMCTS_MLP_COT,
+            /* [2026-11] MLP 专家 + 贪婪杀敌: 面板要能看见"奖励 (贪婪杀敌)"那一节
+               (四个系数 + "吃子比赢棋值钱"的判读) —— 这一支与 mlp 结构相同, 那是唯一
+               能看出"它到底吃的是哪一套奖励"的地方 */
+            ChessBoard::AGENT_PPOMCTS_MLP_KILL,
+            /* [2026-11] token-MoE + 贪婪杀敌: 面板要能看见"奖励 (贪婪杀敌)"那一节 */
+            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL,
+
             /* [2026-10] SAC 59e5233 还原版两支同样删除 (同上: 不再预加载, 列出来只是噪声)。
                两个类与它们的自检文本都还在, `test_sacaz` [14] 节仍在断言。 */
             /* [2026-09 dev-dqnmcts-moetb] DQN+MCTS (稀疏MoE+TB专家): 独立类, 自检面板

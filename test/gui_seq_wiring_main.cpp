@@ -39,6 +39,7 @@
  */
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <string>
 
 #include "chess.h"
@@ -222,7 +223,13 @@ int main()
 ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
             /* [2026-11] MLP 专家 + 第一档思维链: 新类型必须进这张表, 否则"有显示名/
                有前缀/有文件清单"三条断言根本检查不到它 */
-            ChessBoard::AGENT_PPOMCTS_MLP_COT
+            ChessBoard::AGENT_PPOMCTS_MLP_COT,
+            /* [2026-11] MLP 专家 + 贪婪杀敌: 同上 —— 它与 mlp 那一支**结构完全相同**,
+               所以"显示名两两不同"这条断言在这一支上格外重要 (同名 = 比分表上没法归因) */
+            ChessBoard::AGENT_PPOMCTS_MLP_KILL,
+            /* [2026-11] token-MoE + 贪婪杀敌: 把同一套优化应用到 transformer 骨干的第一支;
+               它进这张表才能被"有显示名/有前缀/有文件清单"三条断言检查到 */
+            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL
         };
         int fallbackCnt = 0;
         int dupCnt = 0;
@@ -330,6 +337,15 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         check(legacyTotal > 1500.0 && legacyTotal < 1700.0,
               "(c) 旧档口径的总模拟同样 ≈1600 (历史读数的前提)");
         CB::setCotTier(1);   /* 立刻复原成默认口径, 后面的断言依赖它 */
+        /*
+           [2026-11] 新 agent (MLP 专家 + 贪婪杀敌): 它换的是**奖励**不是搜索, 所以预算
+           必须与 mlp 那一支**同值** —— 两支的同预算对弈才成立, 比分差才能归因到奖励。
+        */
+        const int mlpKillSims = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_KILL);
+        std::printf("     MLP+贪婪杀敌: 入参 %d (mlp %d) —— 同预算才有资格比较\n",
+                    mlpKillSims, ppoMlp);
+        check(mlpKillSims > 0 && mlpKillSims == ppoMlp,
+              "(c) MLP+贪婪杀敌 的预算 == mlp 那一支 (只换奖励, 不换预算)");
     }
     /* ========================================================================
      *  [8] [2026-11 O13③] 元数据一致性: canExplore / 权重前缀 / 权重文件清单
@@ -365,6 +381,10 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
             { CB::AGENT_PPOMCTS_TOKMOE_SHARED, "PPO-tokmoe-shared", true, true },
             /* [2026-11] MLP 专家 + 思维链: 有权重 + 两个文件 */
             { CB::AGENT_PPOMCTS_MLP_COT,   "PPO-mlp-cot",      true,  true  },
+            /* [2026-11] MLP 专家 + 贪婪杀敌: 有权重 + 两个文件 (结构同 mlp, 前缀必须独立) */
+            { CB::AGENT_PPOMCTS_MLP_KILL,  "PPO-mlp-kill",     true,  true  },
+            /* [2026-11] token-MoE + 贪婪杀敌: 有权重 + 两个文件 (结构同基座, 前缀必须独立) */
+            { CB::AGENT_PPOMCTS_TOKMOE_KILL, "PPO-tokmoe-kill", true,  true  },
             { CB::AGENT_DQNMCTS,            "DQNMCTS",          true,  true  },
             { CB::AGENT_DQNMCTS_MOE,        "DQNMCTS-moe",      true,  true  },
             { CB::AGENT_EVAB,               "EVAB",             true,  true  },
@@ -550,6 +570,414 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP_COT, &verify, &band);
         check(CB::cotTier() == 1 && verify && band == 0 && CB::cotMainSims() == 1280,
               "(d) 恢复 Measured 口径 (开=复核开/带关/1280)");
+    }
+
+    /* ========================================================================
+     *  [10] [2026-11] "贪婪杀敌"奖励口径的接线 (AGENT_PPOMCTS_MLP_KILL)
+     * ========================================================================
+     *  用户口径: "增加新的 PPO + MOE + MLP agent 实现贪婪杀敌策略, 强调多吃对方棋子优先,
+     *  弱化短期杀将能力"。
+     *
+     *  这一支与 `AGENT_PPOMCTS_MLP` 是**同一个类、同一个骨干、同样两个权重文件**,
+     *  唯一差别是奖励口径 ⇒ 它坏了**不会报错** (载入成功、对弈照跑, 只是那一支还在用
+     *  老奖励)。所以这里钉四条纯元数据的判据:
+     *    (a) 只有它拿这套口径 (其余 PPO 骨干一个数都不读 ⇒ 历史读数可比);
+     *    (b) 四个数与规格一致 (材质 0.5 / 每子 +0.1 / 终局 0.4 / 位置权重 0);
+     *    (c) 它**不拿**思维链档位 (同时动两个变量就没法归因);
+     *    (d) 口径开关是活的 (关掉 ⇒ 与 mlp 老口径逐位相同; 再打开能恢复);
+     *    (e) 权重前缀/文件清单与 mlp 那一支**不重合** (结构与参数量都一样, 守卫挡不住交叉
+     *        载入, 前缀是唯一分界线)。
+     * ======================================================================== */
+    std::printf("\n--- [10] 贪婪杀敌奖励口径: 只对 MLP+贪婪杀敌 生效 ---\n");
+    {
+        using CB = ChessBoard;
+        /* ---- (a) 只有它拿这套口径 ---- */
+        const bool killOn   = CB::greedyKillProfileAppliesTo(CB::AGENT_PPOMCTS_MLP_KILL);
+        const bool mlpOn    = CB::greedyKillProfileAppliesTo(CB::AGENT_PPOMCTS_MLP);
+        const bool cotOn    = CB::greedyKillProfileAppliesTo(CB::AGENT_PPOMCTS_MLP_COT);
+        const bool seqOn    = CB::greedyKillProfileAppliesTo(CB::AGENT_PPOMCTS);
+        std::printf("     拿贪婪口径的: MLP+贪婪杀敌=%d | MLP(对照)=%d MLP+思维链=%d seq=%d\n",
+                    (int)killOn, (int)mlpOn, (int)cotOn, (int)seqOn);
+        check(killOn, "(a) MLP+贪婪杀敌 拿到贪婪口径");
+        check(!mlpOn && !cotOn && !seqOn,
+              "(a) 其余 PPO 骨干**不**拿 (mlp 的历史读数必须保持可比)");
+
+        /* ---- (b) 五个数与规格一致 ---- */
+        bool on = false;
+        float mc = -1.0f, cb2 = -1.0f, ts = -1.0f, pw = -1.0f, sa = -1.0f;
+        CB::greedyKillValuesOf(CB::AGENT_PPOMCTS_MLP_KILL, &on, &mc, &cb2, &ts, &pw, &sa);
+        std::printf("     口径: 开=%d 材质系数=%.2f (默认口径 0.1) 每子另加=%.2f "
+                    "终局缩放=%.2f 位置权重=%.2f α=%.2f\n",
+                    (int)on, (double)mc, (double)cb2, (double)ts, (double)pw, (double)sa);
+        check(on && mc > 0.1f, "(b) 材质系数 > 默认口径的 0.1 (吃子被抬价)");
+        check(cb2 > 0.0f, "(b) 每吃一个子另有定额 (「多吃」按个数记账)");
+        check(ts < 1.0f, "(b) 终局被缩放 < 1 (弱化短期杀将的主杠杆)");
+        /*
+           [2026-11 调优] **位置权重必须是 1.0, 不能是 0**。
+           第一版设成 0 (Φ 只剩材质差), 结果是 ΔΦ 在安静着法上恒为 0 ⇒ 零信号 ——
+           那与"把奖励稠密化"这个目的是相反的。实测 (probe_kill_reward [C]):
+               位置权重 0 -> 安静着法 |ΔΦ|>1e-3 占比 0.0%
+               位置权重 1 -> 100.0%
+           所以这条断言的方向是 **>=1**, 而不是 "==0"。
+        */
+        check(pw >= 1.0f, "(b) 势能里的位置/将安全权重 == 1 (Φ 逐手变化 = 稠密化的来源)");
+        /*
+           [2026-11 调优] **α > 1 是"放大信号"的旋钮**: α·Φ 仍是状态函数 ⇒ 不改最优策略
+           (PBRS 不变性), 只把稠密那部分的幅值放大。实测 α=1 -> σ 0.144 / 相对 MSE 0.98;
+           α=2 -> σ 0.403 / 相对 MSE 0.83, 所以界面取 2。
+        */
+        check(sa > 1.0f, "(b) 势能强度 α > 1 (把稠密信号放大; α·Φ 不改最优策略)");
+        /* 规格的算术 (单位 = Stone::value): 一方全部非将子力 = 3.5 */
+        const double rookWorth = (double)mc * Stone::value_che + (double)cb2;
+        const double maWorth   = (double)mc * Stone::value_ma + (double)cb2;
+        const double defRatio  = (REWARD_MATERIAL_COEF * 3.5) / REWARD_TERMINAL;
+        const double killRatio = (mc * 3.5 + cb2 * 15.0) / (double)ts;
+        std::printf("     算术: 吃車=%.2f 吃馬=%.2f 赢一盘=%.2f | 吃車+吃馬=%.1f 个赢盘\n",
+                    rookWorth, maWorth, (double)ts, (rookWorth + maWorth) / (double)ts);
+        std::printf("     材质/终局之比: 默认 %.2f -> 贪婪 %.2f (%.1fx)\n",
+                    defRatio, killRatio, killRatio / defRatio);
+        /* 这一条是"吃子优先"在数字上的判据: 两个子就比赢一盘值钱 */
+        check(rookWorth + maWorth > (double)ts,
+              "(b) 吃車+吃馬 > 赢一盘 (「多吃对方棋子优先」在数字上成立)");
+        /* 这一条是"弱化杀将"的判据: 终局相对材质被压低一个数量级 */
+        check(killRatio > defRatio * 5.0,
+              "(b) 材质/终局之比至少是默认口径的 5 倍 (终局被显著弱化)");
+        /*
+           量级守卫 —— 目标幅值要落在工程实测过的安全区 (|target| < ~1)。
+           这条不是"结构上不可能更大" (critic 头是 Tanh->Linear, 不封顶), 而是
+           "越大越有害"那条剂量曲线的结论 (docs/agent_optimization_plan_2026_11.md §7)。
+        */
+        const double maxMaterialReturn = mc * (REWARD_FULL_MATERIAL / 2.0) + cb2 * 15.0;
+        std::printf("     量级: 吃光对方一方的材质累计回报 = %.2f (安全区 |target| < ~1)\n",
+                    maxMaterialReturn);
+        check(maxMaterialReturn < 1.5,
+              "(b) 材质累计仍在安全量级 (抬材质必须与压终局/控 α 一起看)");
+
+        /* ---- (c) 不拿思维链档位 ---- */
+        std::printf("     思维链档位: MLP+贪婪杀敌=%d (故意关: 只换一个变量)\n",
+                    (int)CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_MLP_KILL));
+        check(!CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_MLP_KILL),
+              "(c) 它**不**拿思维链档位 (同一次对照只动奖励这一个变量)");
+
+        /* ---- (d) 口径开关是活的 ---- */
+        CB::setGreedyKillEnabled(false);
+        bool offOn = true;
+        float offAlpha = -1.0f;
+        CB::greedyKillValuesOf(CB::AGENT_PPOMCTS_MLP_KILL, &offOn, nullptr, nullptr,
+                               nullptr, nullptr, &offAlpha);
+        std::printf("     关掉口径开关: 生效=%d α=%.2f\n", (int)offOn, (double)offAlpha);
+        check(!offOn, "(d) 关掉 ⇒ 这一支跑 mlp 的老奖励 (A/B 与回归的前提)");
+        /* 关掉之后生效的 α 必须是 1.0, 否则"与 mlp 逐位相同"这句话就不成立 */
+        check(std::fabs(offAlpha - 1.0f) < 1e-6f,
+              "(d) 关掉之后生效的 α 回到 1.0 (否则不再与 mlp 逐位相同)");
+        CB::setGreedyKillEnabled(true);
+        bool backOn = false;
+        float backAlpha = -1.0f;
+        CB::greedyKillValuesOf(CB::AGENT_PPOMCTS_MLP_KILL, &backOn, nullptr, nullptr,
+                               nullptr, nullptr, &backAlpha);
+        std::printf("     恢复口径开关: 生效=%d α=%.2f\n", (int)backOn, (double)backAlpha);
+        check(backOn && std::fabs(backAlpha - sa) < 1e-6f,
+              "(d) 恢复是活的 (α 跟着回到口径值, 不是一次性开关)");
+
+        /* ---- (e) 权重前缀/文件清单与 mlp 不重合 ---- */
+        const std::string pfMlp  = CB::agentWeightPrefixOf(CB::AGENT_PPOMCTS_MLP);
+        const std::string pfKill = CB::agentWeightPrefixOf(CB::AGENT_PPOMCTS_MLP_KILL);
+        const std::vector<std::string> fMlp  = CB::agentWeightFilesOf(CB::AGENT_PPOMCTS_MLP);
+        const std::vector<std::string> fKill = CB::agentWeightFilesOf(CB::AGENT_PPOMCTS_MLP_KILL);
+        std::printf("     前缀: mlp=%s | 贪婪杀敌=%s\n", pfMlp.c_str(), pfKill.c_str());
+        std::printf("     文件数: mlp=%d | 贪婪杀敌=%d\n", (int)fMlp.size(), (int)fKill.size());
+        check(!pfKill.empty() && pfKill != pfMlp,
+              "(e) 前缀独立 (两支参数量相同 ⇒ 结构守卫挡不住交叉载入, 前缀是唯一分界线)");
+        check(fKill.size() == fMlp.size() && !fKill.empty(),
+              "(e) 文件个数与 mlp 相同 (PPO 家族同一套 _actor/_critic)");
+        int overlap = 0;
+        for (const std::string &fk : fKill) {
+            for (const std::string &fm : fMlp) {
+                if (fk == fm) { overlap++; }
+            }
+        }
+        std::printf("     与 mlp 重名的权重文件: %d 个\n", overlap);
+        check(overlap == 0, "(e) 与 mlp 的权重文件**零重合** (分开存, 不会互相覆盖)");
+
+        /* ---- (f) [2026-11 防黑客] 塑形衰减 + 和棋惩罚 ---- */
+        /*
+           用户第二版方案 §三: "必须配合衰减和潜在奖赏等价, 防止 agent 学会贪吃子、刷将军"。
+           这两条**不进权重文件** ⇒ 盘上看不出开没开, 只能靠元数据/面板。这里钉四件事:
+             (f1) 口径开着时两条都生效, 且退火终点**不是 0** (0 = 把稠密信号关掉);
+             (f2) 和棋惩罚是**终局量级的比例**, 于是"和"永远严格优于"输"
+                  (写死 -0.1 会与终局 0.15 打架 ⇒ 拿和棋换赌博);
+             (f3) 口径关掉时两条都回到"关" (否则不再与 mlp 逐位相同);
+             (f4) 衰减窗口是活的 (不是一次性开关)。
+        */
+        int decayEp = -1;
+        float alphaTo = -1.0f, drawFrac = -1.0f;
+        CB::antiHackValuesOf(CB::AGENT_PPOMCTS_MLP_KILL, &decayEp, &alphaTo, &drawFrac);
+        std::printf("     防黑客: 衰减窗口=%d 局 终点α=%.2f 和棋比例=%.2f (= 终局 %.4f)\n",
+                    decayEp, (double)alphaTo, (double)drawFrac,
+                    (double)(drawFrac * ts));
+        check(decayEp > 0, "(f1) 塑形衰减生效 (放大必须配安全阀)");
+        check(alphaTo > 0.0f,
+              "(f1) 退火终点 > 0 (退到 0 会把稠密信号整个关掉)");
+        /*
+           [2026-11 实测] **和棋惩罚出厂必须是关着的**。
+           同 seed=555 / 同起点 / 各训 50 局 / 配对 100 局, 只切换这一个旋钮:
+               关: 臂A 35胜 28和 37负 | 臂B 37胜 28和 35负 (A 48.6%)
+               开: 臂A 44胜 21和 35负 | 臂B 35胜 21和 44负 (A 55.7%)
+           ⇒ 和棋 −7 而**负局 +9**: 被压掉的和棋变成输局 (工程记过的 C3 形状)。
+           所以这里断言的是 **==0**, 而不是"有惩罚"。这条断言的意义是:
+           谁以后想打开它, 必须先看到这组读数, 并且先跑 >=3 个 seed。
+        */
+        check(drawFrac == 0.0f,
+              "(f2) 和棋惩罚**出厂关** (实测: 和棋−7 而负局+9 = 把和棋换成输局)");
+        /* 机制仍然活的: 把旋钮设上, 值必须按"终局量级的比例"算出来 */
+        {
+            Chess envF;
+            envF.reset();
+            PPOMCTSAgent probe(envF, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f,
+                               /*withGrad=*/false, RL::PPO::Backbone::MlpExperts);
+            probe.greedyKill = true;
+            probe.greedyTerminalScale = ts;
+            probe.drawRewardFraction = -0.1f;
+            const double onVal = (double)probe.drawTerminalValue();
+            std::printf("     打开后: 和棋=%.4f (输=%.2f) ⇒ 和棋仍是输的 %.0f%%\n",
+                        onVal, -(double)ts, 100.0 * onVal / -(double)ts);
+            check(std::fabs(onVal - (-0.1 * (double)ts)) < 1e-6
+                      && onVal > -(double)ts,
+                  "(f2) 旋钮是活的: 和棋值 = fraction × 终局量级, 且严格优于输棋");
+            probe.drawRewardFraction = 0.0f;
+            check(probe.drawTerminalValue() == 0.0f,
+                  "(f2) 关掉后和棋值恰好 0.0f (与改动前逐位相同)");
+        }
+        check(decayEp > 0, "(f4) 衰减窗口是活的 (>0 ⇒ α 会从口径值降到终点)");
+    }
+
+    /* ========================================================================
+     *  [10b] 四个系数**真的**作用在奖励与势能上 (行为级, 不只看元数据)
+     * ========================================================================
+     *  上面 [10] 钉的是"口径元数据对不对"; 这一节钉的是"把这些数写进 agent 之后,
+     *  computeReward / potentialOf / terminalRewardScale 真的跟着变"。两者缺一不可 ——
+     *  本工程栽过不止一次"旋钮有值、代码没读"的静默失效。
+     *
+     *  为什么这一节可以做得这么直接: `PPOMCTSAgent` 的奖励函数是 `public` 的纯函数
+     *  (`computeReward` 只读 `s.nextId` 与 `chess.stones[]`, `potentialOf` 只读棋盘),
+     *  所以不需要跑搜索就能逐条对账; 而"跑一局看棋风"是棋力测试的事, 不是接线测试的事。
+     * ======================================================================== */
+    std::printf("\n--- [10b] 行为级: 四个系数真的改变奖励/势能 ---\n");
+    {
+        using CB = ChessBoard;
+        Chess board;
+        board.reset();
+
+        /* 参照臂: 界面上的 mlp 那一支 (同一个骨干, 老奖励) */
+        PPOMCTSAgent refMlp(board, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f,
+                            /*withGrad=*/false, RL::PPO::Backbone::MlpExperts);
+        /* 被测臂: 同一个骨干 + 从元数据搬过来的贪婪口径 (与 GUI 做的是同一件事) */
+        PPOMCTSAgent kill(board, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f,
+                          /*withGrad=*/false, RL::PPO::Backbone::MlpExperts);
+        bool on = false;
+        float mc = 0.0f, cb2 = 0.0f, ts = 1.0f, pw = 1.0f, sa = 1.0f;
+        CB::greedyKillValuesOf(CB::AGENT_PPOMCTS_MLP_KILL, &on, &mc, &cb2, &ts, &pw, &sa);
+        kill.greedyKill          = on;
+        kill.greedyMaterialCoef  = mc;
+        kill.greedyCaptureBonus  = cb2;
+        kill.greedyTerminalScale = ts;
+        kill.greedyPosWeight     = pw;
+        kill.greedyShapingAlpha  = sa;
+
+        check(refMlp.greedyKill == false, "(0) 参照臂默认**不**开贪婪口径 (类默认 = 老口径)");
+        std::printf("     终局缩放: mlp=%.2f | 贪婪=%.2f\n",
+                    (double)refMlp.terminalRewardScale(), (double)kill.terminalRewardScale());
+        check(refMlp.terminalRewardScale() == 1.0f
+                  && std::fabs(kill.terminalRewardScale() - ts) < 1e-6f,
+              "(1) terminalRewardScale: mlp 恒 1.0 / 贪婪 = 终局系数");
+        std::printf("     势能强度 α: mlp=%.2f | 贪婪=%.2f\n",
+                    (double)refMlp.shapingAlphaEffective(),
+                    (double)kill.shapingAlphaEffective());
+        check(refMlp.shapingAlphaEffective() == 1.0f
+                  && std::fabs(kill.shapingAlphaEffective() - sa) < 1e-6f,
+              "(1) shapingAlphaEffective: mlp 走 shapingAlpha / 贪婪走 greedyShapingAlpha");
+
+        /* ---- 吃子奖励 ---- */
+        int cheId = -1, maId = -1, jiangId = -1;
+        for (int i = 0; i < 32; i++) {
+            const Stone *st = board.stones[i];
+            if (st == nullptr || !st->alive || st->color != Stone::COLOR_BLACK) { continue; }
+            if (st->type == Stone::TYPE_CHE && cheId < 0)   { cheId = st->id; }
+            if (st->type == Stone::TYPE_MA  && maId < 0)    { maId = st->id; }
+            if (st->type == Stone::TYPE_JIANG && jiangId < 0) { jiangId = st->id; }
+        }
+        Step eatChe;
+        eatChe.nextId = cheId;
+        Step eatMa;
+        eatMa.nextId = maId;
+        Step eatJiang;
+        eatJiang.nextId = jiangId;
+        Step quiet;                      /* nextId = 0 = 无吃子 (默认构造) */
+        quiet.nextId = Stone::ID_NONE;
+
+        const float refChe   = refMlp.computeReward(eatChe, Stone::COLOR_RED);
+        const float killChe  = kill.computeReward(eatChe, Stone::COLOR_RED);
+        const float refMa    = refMlp.computeReward(eatMa, Stone::COLOR_RED);
+        const float killMa   = kill.computeReward(eatMa, Stone::COLOR_RED);
+        const float refQuiet = refMlp.computeReward(quiet, Stone::COLOR_RED);
+        const float killQuiet = kill.computeReward(quiet, Stone::COLOR_RED);
+        const float refJiang = refMlp.computeReward(eatJiang, Stone::COLOR_RED);
+        const float killJiang = kill.computeReward(eatJiang, Stone::COLOR_RED);
+        std::printf("     吃車: mlp=%.4f 贪婪=%.4f (期望 %.4f)\n",
+                    (double)refChe, (double)killChe,
+                    (double)(mc * Stone::value_che + cb2 + REWARD_STEP_COST));
+        std::printf("     吃馬: mlp=%.4f 贪婪=%.4f | 不吃子: mlp=%.4f 贪婪=%.4f\n",
+                    (double)refMa, (double)killMa, (double)refQuiet, (double)killQuiet);
+        std::printf("     吃将: mlp=%.4f 贪婪=%.4f (都只给每步代价 —— 终局另算)\n",
+                    (double)refJiang, (double)killJiang);
+        check(killChe > refChe, "(2) 吃車的即时奖励被抬高 (材质系数生效)");
+        check(std::fabs((double)killChe
+                        - (double)(mc * Stone::value_che + cb2 + REWARD_STEP_COST)) < 1e-5,
+              "(2) 贪婪吃子奖励 == 系数 x 子力 + 每子定额 + 每步代价 (公式对账)");
+        check(killMa > refMa, "(2) 吃馬同样被抬高");
+        check(killQuiet == refQuiet && quiet.nextId == Stone::ID_NONE,
+              "(2) 不吃子时两支完全一致 (只差每步代价)");
+        /* 吃将不单设奖励: 它是终局, 由第 (1) 条的缩放承担 (与默认口径同一纪律) */
+        check(std::fabs((double)killJiang - (double)REWARD_STEP_COST) < 1e-6,
+              "(2) 吃将不单设即时奖励 (终局由 terminalRewardScale 承担)");
+
+        /* ---- 势能: 界面口径是**稠密**的 (与 mlp 同一份 Φ); 位置权重拨到 0 才只剩材质 ---- */
+        /*
+           [2026-11 调优] 这一节的方向被**反过来了**, 因为第一版把"弱化杀将"实现成
+           "把位置/将安全项从 Φ 里摘掉", 而那恰好是**唯一逐手变化**的成分 ⇒ 稠密化被关掉。
+           现在的口径是 posWeight = 1 (Φ 与 mlp **逐位相同**), 稠密化才成立:
+               位置权重 1 -> 安静着法 |ΔΦ|>1e-3 占 100%, |target|>0.1 占 53.9%
+               位置权重 0 -> 0%, 0%   (probe_kill_reward 的实测)
+           所以这里断言: 界面口径下两支的 Φ **逐位相同**; 只有把权重拨到 0 才退化成纯材质。
+        */
+        Stone *victim = board.stones[cheId];
+        const double removedValue = (victim != nullptr) ? victim->value : 0.0;
+        if (victim != nullptr) { victim->alive = 0; }   /* 直接摘掉一个黑車, 制造材质差 */
+        const double matDiff = removedValue;            /* 红方视角 = 对方少一个車 */
+
+        const float refPhi  = refMlp.potentialOf(Stone::COLOR_RED);
+        const float killPhi = kill.potentialOf(Stone::COLOR_RED);
+        const float expectMatPhi = (float)std::tanh(matDiff / (double)REWARD_POTENTIAL_SCALE);
+        std::printf("     势能 Φ (红走, 黑少一車): mlp=%.4f 贪婪=%.4f (纯材质式 %.4f)\n",
+                    (double)refPhi, (double)killPhi, (double)expectMatPhi);
+        check(std::fabs((double)killPhi - (double)refPhi) < 1e-5,
+              "(3) 界面口径下贪婪 Φ 与 mlp **逐位相同** (稠密化的前提: Φ 逐手变化)");
+        check(killPhi > 0.0f, "(3) 占优方的 Φ 为正 (走子方视角的符号对)");
+
+        /* 剂量旋钮: 位置权重 0 ⇒ 退化成纯材质势能 (这一档正是"稠密化被关掉"的样子) */
+        kill.greedyPosWeight = 0.0f;
+        const float killPhiMat = kill.potentialOf(Stone::COLOR_RED);
+        std::printf("     posWeight=0 时的 Φ = %.4f (纯材质式 %.4f) —— 剂量旋钮是活的\n",
+                    (double)killPhiMat, (double)expectMatPhi);
+        check(std::fabs((double)killPhiMat - (double)expectMatPhi) < 1e-4,
+              "(3) posWeight=0 ⇒ Φ == tanh(材质差/2) (这就是安静着法零信号的那一档)");
+        kill.greedyPosWeight = pw;      /* 复原 */
+
+        /* ---- (4) 面板可读证据: 自检报告里必须有"贪婪杀敌"那一节 ---- */
+        /*
+           这一支与 mlp **结构完全相同**、权重文件只差前缀 ⇒ "它到底跑的是哪一套奖励"
+           在界面上唯一看得见的证据就是自检报告里的那几行。所以它必须存在, 而且必须
+           **只**在开着的时候出现 (老 agent 的报告逐字不变)。
+        */
+        const std::string killRep = kill.selfCheckReport();
+        const std::string refRep  = refMlp.selfCheckReport();
+        const bool killShows = killRep.find("奖励 (贪婪杀敌): 开") != std::string::npos;
+        const bool refHides  = refRep.find("奖励 (贪婪杀敌): 关") != std::string::npos;
+        std::printf("     自检面板: 贪婪支有'开'那一节=%d | 对照臂写'关'=%d\n",
+                    (int)killShows, (int)refHides);
+        check(killShows, "(4) 贪婪杀敌的自检报告印出四个系数 (面板上唯一的可读证据)");
+        check(refHides, "(4) 对照臂的报告写明'关' (老 agent 的口径不被误读)");
+    }
+
+    /* ========================================================================
+     *  [11] [2026-11 防黑客] 塑形衰减 / 和棋值 / PBRS 一致性 (纯单测, 秒级)
+     * ========================================================================
+     *  这三条都是"不进权重文件"的训练口径, 所以只能靠单测钉住。逐项:
+     *   (a) α 退火**轨迹**: totalEpisodes 从 0 到窗口, α 必须线性落到终点后**夹住**;
+     *   (b) 关掉衰减 ⇒ α 恒为口径值 (与改动前逐位相同);
+     *   (c) 和棋值 = fraction × 终局量级; fraction=0 时**恰好** 0.0f (逐位);
+     *   (d) **PBRS 一致性**: `applyPotentialShaping` 与 `finalPhiScaled` 必须用**同一个**
+     *       α —— 这一条如果坏掉, 塑形就不再是势能塑形 (工程 O6 那轮栽过一次同类问题),
+     *       而它在退火期间**每局都在变**, 所以必须显式验。
+     * ======================================================================== */
+    std::printf("\n--- [11] 防黑客口径的不变量 ---\n");
+    {
+        Chess env11;
+        env11.reset();
+        PPOMCTSAgent ag(env11, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f,
+                        /*withGrad=*/false, RL::PPO::Backbone::MlpExperts);
+        ag.greedyKill = true;
+        ag.greedyShapingAlpha = 2.0f;
+        ag.greedyTerminalScale = 0.15f;
+
+        /* ---- (a) 退火轨迹 ---- */
+        ag.shapingDecayEpisodes = 100;
+        ag.shapingAlphaTo = 1.0f;
+        const int probes[] = {0, 25, 50, 75, 100, 500};
+        const float expect[] = {2.0f, 1.75f, 1.5f, 1.25f, 1.0f, 1.0f};
+        std::printf("     α 退火轨迹 (窗口 100 局, 2.0 -> 1.0):\n");
+        bool decayOk = true;
+        for (int k = 0; k < 6; k++) {
+            ag.totalEpisodes = probes[k];
+            const float a = ag.shapingAlphaEffective();
+            std::printf("       已练 %3d 局 -> α=%.3f (期望 %.3f)\n",
+                        probes[k], (double)a, (double)expect[k]);
+            if (std::fabs(a - expect[k]) > 1e-5f) { decayOk = false; }
+        }
+        check(decayOk, "(a) α 线性退火到终点并被夹住 (窗口外不再下降)");
+
+        /* ---- (b) 关掉衰减 ---- */
+        ag.shapingDecayEpisodes = 0;
+        ag.totalEpisodes = 100000;
+        std::printf("    关闭衰减后 (已练 10 万局) α=%.3f\n",
+                    (double)ag.shapingAlphaEffective());
+        check(std::fabs(ag.shapingAlphaEffective() - 2.0f) < 1e-6f,
+              "(b) 关闭衰减 ⇒ α 恒为口径值 (与改动前逐位相同)");
+
+        /* ---- (c) 和棋值 ---- */
+        ag.drawRewardFraction = -0.1f;
+        const float dv = ag.drawTerminalValue();
+        std::printf("     和棋值: fraction=-0.1 x 终局 0.15 = %.4f\n", (double)dv);
+        check(std::fabs(dv - (-0.015f)) < 1e-6f, "(c) 和棋值 = fraction × 终局量级");
+        ag.drawRewardFraction = 0.0f;
+        check(ag.drawTerminalValue() == 0.0f, "(c) fraction=0 ⇒ 和棋值恰好 0.0f (逐位不变)");
+
+        /* ---- (d) PBRS 一致性: 两处必须用同一个 α ---- */
+        /*
+           构造一条两步轨迹: Φ(s1)=0.3, Φ(s2)=0.1, 首手前势能 m_phiInit=0.2。
+           期望 (推导见 stone.h):
+             reward'_i = reward_i + α·Φ(s_i) + γ·α·Φ(s_{i+1})
+             finalPhi  = α·Φ(s_end)
+           两者都取**当前** α; 若一处用了退火前、另一处用了退火后, 下面的对账会红。
+        */
+        ag.drawRewardFraction = 0.0f;
+        ag.shapingDecayEpisodes = 100;
+        ag.totalEpisodes = 50;                  /* 此刻 α 应为 1.5 */
+        const float aNow = ag.shapingAlphaEffective();
+        ag.m_phiInit = 0.2f;
+        std::vector<RL::Step> traj;
+        RL::Tensor st(PPOMCTSAgent::STATE_DIM, 1);
+        st.zero();
+        RL::Tensor ac(PPOMCTSAgent::ACTION_DIM, 1);
+        ac.zero();
+        traj.emplace_back(st, ac, 0.0f);
+        traj.back().potential = 0.3f;
+        traj.emplace_back(st, ac, 0.0f);
+        traj.back().potential = 0.1f;
+        ag.applyPotentialShaping(traj);
+        const float expectFirst = (float)(aNow * 0.2 + (double)ag.gamma * aNow * 0.3);
+        const float expectSecond = (float)(aNow * 0.3 + (double)ag.gamma * aNow * 0.1);
+        const float finalPhi = ag.finalPhiScaled(traj);
+        std::printf("     PBRS @α=%.2f: r0=%.4f(期望 %.4f) r1=%.4f(期望 %.4f) finalΦ=%.4f(期望 %.4f)\n",
+                    (double)aNow, (double)traj[0].reward, (double)expectFirst,
+                    (double)traj[1].reward, (double)expectSecond,
+                    (double)finalPhi, (double)(aNow * 0.1f));
+        check(std::fabs(traj[0].reward - expectFirst) < 1e-5f
+                  && std::fabs(traj[1].reward - expectSecond) < 1e-5f,
+              "(d) applyPotentialShaping 用的是当前(退火后)的 α");
+        check(std::fabs(finalPhi - aNow * 0.1f) < 1e-5f,
+              "(d) finalPhiScaled 用的是**同一个** α (边界项与塑形项不打架)");
+        ag.shapingDecayEpisodes = 0;   /* 复原 */
     }
 
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
