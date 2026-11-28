@@ -215,7 +215,7 @@ cd build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-on-failure
 
 * 程序图标（窗口/任务栏 + exe 文件图标，由脚本生成）
 * 载入/保存权重时的沙漏等待窗（复用思考指示器；**快的操作不闪窗**，延迟 300 ms 才显示）
-* **启动时加载 9 组权重**（名单 = `chessboard.cpp` 的 `kWeightAgents`；**E=8/top-2 那一轮的
+* **启动时加载 9 组权重**（名单 = `src/chessboard_agentfactory.cpp` 的 `kWeightAgents`；**E=8/top-2 那一轮的
   实测**：启动到界面可用 ≈40.0 s，其中 PPO+MCTS **17.6 s**（读 2×529 MB）、SAC+AZ-MoE
   建网 2.9 s + 读 3×146 MB 12.0 s、DQN+AB 建网 1.1 s + 读 267 MB 3.7 s 三组占了大头；
   沙漏全程给反馈）。
@@ -486,7 +486,7 @@ build\...\bench_ppo_vs_ab.exe --load=weights/ppomcts_seq_agent.dat    # 用 GUI 
 >
 > **[2026-10-11 第二轮] 界面 `AGENT_PPOMCTS` 改用 2D 位置编码 + 模拟次数与 MLP 专家对齐**
 > （用户口径："chess程序使用2d编码，模拟次数与mlp专家对齐"）：
-> * `PPOMCTS_POS_MODE = "2d"`（可学 10 行 + 9 列；`chessboard.cpp` 一处常量 +
+> * `PPOMCTS_POS_MODE = "2d"`（可学 10 行 + 9 列；`src/chessboard_agentprofile.cpp` 一处常量 +
 >   `makePpomctsAgent` 唯一构造入口 ⇒ 7 个构造点不会漏设）；
 > * `PPO_SIMS = PPO_MLP_SIMS = 1600`（原来 400，那是 TB 骨干时代的预算）；
 >   实测每手 **1.49 s → 5.96 s**（seq 骨干 3.71 ms/模拟 ×1600）；
@@ -771,7 +771,7 @@ build\...\bench_uci_anchor.exe --engine=C:\path\to\pikafish.exe ^
 | 退出码 **3** | 上面任一计数非零 —— 让"跑完了但数据不可信"能被脚本抓住 |
 
 * `--agent` 只支持"构造即用"的三支：`ab:<depth>` / `mcts` / `evab:<depth>:<ms>`
-  （它们不依赖 GUI 的实例管理与权重路径，所以这个工具能完全脱离 `chessboard.cpp`）。
+  （它们不依赖 GUI 的实例管理与权重路径，所以这个工具能完全脱离 `chessboard_*` 那一族 TU）。
 * 坐标口径：`file = 'a' + y`、`rank = '0' + (9 - x)`，着法写成 `from+to`。
   **本机没有引擎二进制 ⇒ 对局模式未实测**；第一次接引擎请先 `--probe`，
   它会直接告诉你这套映射对不对。细节与验收见
@@ -905,7 +905,7 @@ chess/
 | [`docs/xiangqi_capacity.md`](docs/xiangqi_capacity.md) | "多少参数量才能覆盖象棋求解空间"（~10⁴⁰ 参数 → 物理上不可能） |
 | [`docs/agent_review_2026_11.md`](docs/agent_review_2026_11.md) | **2026-11 的 agent 层代码审查**（agent / RL 内核 / 界面装配三条线）：七条"当场的错"（冻结对手 `shared` 口径、判和局双提交、截断 Φ 双减、top-k 越界、`posOf` 下标、决策锁里读权重…）+ 三个天花板（对象模型 / 评测方法学 / 只做一半的优化）+ 每条都带 `文件:行` |
 | [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) | **上文的可执行计划与执行台账**（30 项：O1–O26 工程项 + C1–C7 思维链项；C7 = 把整套思维链接进 PPO+token-MoE）：每项六个字段（现象 / 证据 / 改法 / **默认口径** / 验收 / 状态）；含逐项编译与套件读数、**O25 的 critic 步长定位**、O19 外部锚点的用法、O17/O18 为何仍挂着 |
-| [`docs/analysis.md`](docs/analysis.md) | 文件树与模块分析 |
+| [`docs/code_structure_optimization_plan_2026_11.md`](docs/code_structure_optimization_plan_2026_11.md) | **工程代码结构优化建议（2026-11）**：全仓唯一超 1 万行的文件 `src/chessboard.cpp`（**10639 行**，最近 50 次提交被改 **47 次**、churn 第 1）怎么办。**结论是"先治增长、再搬文件"**：阶段 0 纯文件内部改造（PPO 家族收敛成**一张 spec 表 + 一个工厂**、4 个靠人肉同步的注册 `switch` 改表驱动并**去掉 `default:`** 让漏改变成编译错误、`backgroundTrainLoop` **1216 行**拆 6 段 + 20 个 `bgTrainRound_*`），阶段 1–4 再按功能搬成 **13 个 TU + 1 个内部头**（`chessboard.h` **API 面一位不动**）。含结构地图（9 个功能域 + 6 个 >300 行函数）、跨 TU 符号三类清单（**模板必须进头**否则 `LNK2019`）、CMake 只有 2 处要改、**四道校验**（行数守恒 / **注释逐字守恒** / `dumpbin` 符号集 / `test_match` 314 断言 + 权重哈希）、9 条风险与 5 条止损条件。**另附 PPO 家族的判定**：10 个 agent 类型应为 **2 个类 + 1 张表**，**不要一 agent 一子类**——本仓库在 `SACAZLegacyAgent` 上已经用一次漂移事故（F1 目标网同步率）+ 一条 `static_assert` 把继承封死过 |
 | [`docs/rl_plan_optimized.md`](docs/rl_plan_optimized.md) | **三轮讨论收敛出的可执行方案**（过强对手/信心崩塌、和棋率、更新器与回放容量）：逐条"原建议 → 优化后"、数字按本机吞吐重算、明确不做清单、验收标准；**Part 6 是 P0 实施记录**（改了什么 / 怎么跑 / 实测数字 / 下一步） |
 | [`docs/tensor_optimization_plan.md`](docs/tensor_optimization_plan.md) | **`Tensor` 优化方案（2026-10，待执行）**：把四轮讨论（对齐后要不要换 `std::vector` / 自建内存池能否提速 / 重新设计该加什么删什么 / 参考 Caffe-PyTorch 有没有更好的办法）合并成 P0–P6 可执行阶段，每条带落点 `文件:行`、依据、代价、风险与**验收标准**，Part 6 是执行台账（没实测数字不算完成）。要点：**内存池上限仅 0.04%**、【实测】构造一次 `Tensor` 恰好 **3 次堆分配**（(19,1) 947~1036 ns）、move 没标 `noexcept` ⇒ `std::vector<Tensor>` 增长 **3.08×**（增长部分 16×）、`embedding` 拷 4 个 float 要 **457~489 ns**（memcpy 的 270~440×）；而**最大的机会不在 `Tensor` 类里** —— seq 骨干 forward 有 **76% 不在 GEMM 上**（注意力 39% + 逐 token 搬运 37%），正好是 Caffe 的 `im2col→GEMM` 与 PyTorch 的 `strides` 视图从架构上就不产生的部分 |
 | [`docs/agent_evab_design.md`](docs/agent_evab_design.md) | EVAB 专篇 |

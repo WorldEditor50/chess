@@ -170,7 +170,26 @@ set(CHESS_CORE_SOURCES
     # (train_ppo / bench_ppo_* / test_diag …) 全都得再加 mcts.cpp + abagent.cpp,
     # 而其中大多数根本不用这个功能。理由见 src/ppo_train_opponents.cpp 顶部。
     ${SRC_DIR}/ppo_train_opponents.cpp
+    # [2026-11 结构优化 · 阶段 1] `chessboard.cpp` 已按功能拆成 13 个 TU (P1–P4 完成):
+    #   chessboard_agentprofile / agentfactory / agentinstance / agentmeta / bc /
+    #   bgtrain / diagnostics / gameflow / lifecycle / match / render / think / weightio
+    #   （`chessboard.cpp` 本身只剩 include 与文件级说明）
+    # ⚠ 每一新 TU 都必须加进**每一个直接列源文件的目标** (见下面 repro_concurrency 那段
+    #   反复记录的 LNK2019 教训) —— 目前只有本目标与 repro_concurrency 两处直接列源文件。
     ${SRC_DIR}/chessboard.cpp
+    ${SRC_DIR}/chessboard_render.cpp
+    ${SRC_DIR}/chessboard_gameflow.cpp
+    ${SRC_DIR}/chessboard_think.cpp
+    ${SRC_DIR}/chessboard_match.cpp
+    ${SRC_DIR}/chessboard_bc.cpp
+    ${SRC_DIR}/chessboard_bgtrain.cpp
+    ${SRC_DIR}/chessboard_agentmeta.cpp
+    ${SRC_DIR}/chessboard_diagnostics.cpp
+    ${SRC_DIR}/chessboard_agentprofile.cpp
+    ${SRC_DIR}/chessboard_agentfactory.cpp
+    ${SRC_DIR}/chessboard_agentinstance.cpp
+    ${SRC_DIR}/chessboard_lifecycle.cpp
+    ${SRC_DIR}/chessboard_weightio.cpp
 )
 add_library(CHESS_CORE STATIC ${CHESS_CORE_SOURCES})
 target_include_directories(CHESS_CORE PUBLIC ${SRC_DIR})
@@ -868,7 +887,24 @@ if(CHESS_BUILD_TESTS)
     # 工具; 计时与调度变了它可能一时不复现, 那就不要拿它当门禁。
     add_executable(repro_concurrency
         ${CMAKE_CURRENT_SOURCE_DIR}/test/repro_concurrency_main.cpp
+        # [2026-11 结构优化] `chessboard.cpp` 已按域拆成 13 个 TU + 1 个"外壳":
+        #   现在它只有 include 与文件级说明, 实现全在下面这些文件里。
+        #   ⚠ 本目标**直接列源文件** (不是走 CHESS_CORE), 所以**每一个** chessboard_*.cpp
+        #     都必须出现在这里 —— 少一个就是 LNK2019 (见下面那段教训)。
         ${SRC_DIR}/chessboard.cpp
+        ${SRC_DIR}/chessboard_agentprofile.cpp
+        ${SRC_DIR}/chessboard_agentfactory.cpp
+        ${SRC_DIR}/chessboard_agentinstance.cpp
+        ${SRC_DIR}/chessboard_agentmeta.cpp
+        ${SRC_DIR}/chessboard_bc.cpp
+        ${SRC_DIR}/chessboard_bgtrain.cpp
+        ${SRC_DIR}/chessboard_diagnostics.cpp
+        ${SRC_DIR}/chessboard_gameflow.cpp
+        ${SRC_DIR}/chessboard_lifecycle.cpp
+        ${SRC_DIR}/chessboard_match.cpp
+        ${SRC_DIR}/chessboard_render.cpp
+        ${SRC_DIR}/chessboard_think.cpp
+        ${SRC_DIR}/chessboard_weightio.cpp
         ${SRC_DIR}/chess.cpp
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
@@ -896,6 +932,9 @@ if(CHESS_BUILD_TESTS)
         # —— 他构建的是整个工程 (Qt Creator 会连带构建这个目标), 不是单独构建 chess。
         # ⚠ 教训: 新增一个 .cpp 要加到**每一个直接列源文件的目标**上, 不能只加
         # CHESS_CORE; 只在 --target chess 下构建是查不出来的。
+        # [2026-11] 上面几条注释里的 `chessboard.cpp` 指的是**拆分前**那个单文件
+        # (10639 行)。对应代码现在分布在 chessboard_*.cpp 里, 教训一字未变:
+        # 新增的 chessboard_*.cpp 同样必须列进本目标。
         # [2026-10 第四轮] 同一条教训又踩了一次: chessboard.cpp 的后台训练 clone
         # 现在会调 `PPOMCTSAgent::enableMixedOpponentTraining` (混合对手池), 而它的
         # 定义在 ppo_train_opponents.cpp 里 —— 本目标直接列源文件, 所以必须显式加它
@@ -2437,6 +2476,29 @@ if(CHESS_BUILD_TESTS)
         AUTOMOC ON
         AUTOUIC OFF)
     chess_add_header_deps(probe_bg_train_round)
+
+    # ------------------- [2026-11-28] "对弈期间不落盘"那条断言的**时序性质**
+    # test_match [2.22] 有一条"整场对弈期间 weights/ 下的临时权重一个都没被写"。
+    # 它在同一天的三次运行里出现 通过-失败-失败 的不一致, 而失败快照的差是
+    # "`_temp_train.dat` 换了大小 + 多出一个 `.tmp`" = 一次 Net::save 落了盘。
+    # 成因是**真实存在的缝**: `shouldDivert` 在写入那一刻判, 而断言"等改道打开后
+    # 立刻取快照"—— 一次在打开**之前**已通过检查的 save, 会把字节写在打开**之后**。
+    # 所以它是**概率性**断言, 不反映代码对错。本工具把这条缝量化 (重放窗口 N 次)。
+    # 用途: 结构重构后确认 "[2.22] 的红/绿与本次改动无关"。⚠ 必须独占跑。
+    add_executable(probe_divert_race
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_divert_race_main.cpp)
+    target_include_directories(probe_divert_race PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_divert_race PRIVATE
+        CHESS_CORE_SEQ
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_divert_race PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_divert_race PROPERTIES
+        AUTOMOC ON
+        AUTOUIC OFF)
+    chess_add_header_deps(probe_divert_race)
 
     # ------------------- [2026-11] 对**固定锚点 MCTS-N** 的配对评测 + 训练后重测
     # 上一轮实测: 自对弈训练 + 互打这个协议有 **±19pp 的 seed 零带** (co-adaptation

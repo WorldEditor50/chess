@@ -51,6 +51,18 @@ class MoERouteProbe;
 }
 
 /*
+   [2026-11 结构优化 · 阶段 0.5] 混合对手池的条目类型 —— 同样只**前置声明**:
+   `bgMatchGameSeries` 的签名里只是 `const std::vector<Entry>&`, 而池子的权重与
+   采样 (rl/mixed_opponents.hpp) 只在 chessboard.cpp 里需要。与上面 MoERouteProbe /
+   下面几个 agent 类是同一个做法: 头文件不把实现拖进来。
+*/
+namespace RL {
+namespace MixedPool {
+struct Entry;
+}
+}
+
+/*
    AGENT_SACAZ_OLD 的实例类型。这里只**前置声明**就够了 (成员是指针, 上报损失是个模板),
    真正的定义在 src/sacazlegacyagent.cpp 里 —— 头文件不必把那份实现拖进来。
    [2026-09] 它不再是 SACAZAgent 的派生类, 所以不能拿 SACAZAgent* 存它 (那是编译错误,
@@ -498,7 +510,22 @@ public:
              结构守卫挡不住交叉载入 ⇒ 前缀是唯一分界线 (与 mlp 那一对同一纪律)。
            **必须追加在枚举末尾** (值经 GUI 下拉框 userData 传出去)。
         */
-        AGENT_PPOMCTS_TOKMOE_KILL
+        AGENT_PPOMCTS_TOKMOE_KILL,
+        /*
+           ---- [2026-11 结构优化 · 阶段 0.3] 哨兵: **必须是最后一个, 永远不要给它赋值** ----
+
+           为什么要有它: agent 类型在 5 处**必须同时登记** (kPpoVariants[] /
+           kBgTrainableAgents[] / bgTrainRoundDispatch / decideOnEnvRawLocked /
+           aiThinkRawLocked)。改造前漏一处是**静默**的 —— 那一支永远学不动、或静默
+           回退 Alpha-Beta (本文件在 EVAB 上栽过一次)。本工程没有开 /W4, 所以编译器
+           的"switch 未覆盖枚举值"诊断帮不上忙。
+
+           有了它就能在 chessboard.cpp 里写一条 static_assert 钉住**当前的枚举个数**:
+           新增一个 AgentType ⇒ 那条断言当场编译失败 ⇒ 作者被迫去看那 5 处并把这个
+           数字 +1。这是本工程能做到的"把漏改变成编译错误"。
+           ⚠ 它不是一个真 agent: 不要为它建实例 / 载权重 / 加进任何 switch 分支。
+        */
+        AGENT_COUNT
     };
 
 public:
@@ -681,6 +708,22 @@ public:
 
     /* 让两个 agent 互相对弈 games 局 (每局交换先后手), 阻塞直到结束或被中止 */
     MatchStats matchAgents(AgentType typeA, AgentType typeB, int games);
+
+    /*
+       ========================================================================
+        [2026-11 结构优化 · 阶段 0.5] matchAgents 的**每局循环**
+       ========================================================================
+        搬自 matchAgents 中间的 `for (int g = 0; g < games; ++g)` (247 行)。
+        ⚠ setup 那 246 行**没有搬**: 里面挂着 4 个 RAII 守卫
+          (FrozenGuard / PlayDivertGuard / AutoBcGuard / BgResumeGuard), 必须在
+          matchAgents 的栈帧里析构 —— 搬进 helper 会当场释放, 冻结/改道/自动 BC 立刻失效。
+        ⚠ 参数名与 setup 里的局部变量同名 ⇒ 循环体一个字符都没改。
+        `RL::MixedPool::Entry` 在本头里只做**前置声明** (见文件上方), 完整定义
+        (池子的权重与采样) 只在 chessboard.cpp 里需要。
+       ========================================================================
+    */
+    void bgMatchGameSeries(int games, AgentType typeA, AgentType typeB, bool usePool,
+                           const std::vector<RL::MixedPool::Entry> &pool, MatchStats &st);
 
     /*
      * ---- "自由走子"调试开关 (2026-09, 用户要求) ----
@@ -1302,6 +1345,81 @@ private:
      * 抽成一处而不是再抄一份 switch: 抄一份就是"SAC 掩码只改了一半"那类事故的温床。
      */
     Step decideOnEnvRawLocked(int color, AgentType agentType);
+
+    /*
+       ========================================================================
+        [2026-11 结构优化 · 阶段 0.5] decideOnEnvRawLocked 的 23 个分支
+       ========================================================================
+        那个函数原来是 499 行, 其中 496 行是**一个** switch。每个 case 都自成一体、
+        只读 color / agentType 与成员, 所以逐字搬成 23 个私有成员函数, switch 本体
+        收缩成一张转发表 (留在原处: 它是"类型 -> 分支"的唯一映射, 便于一眼看全)。
+
+        为什么做成成员而不是文件级 static: 分支里要碰 env / m_sf* / emitStage /
+        decisionInstance 这些私有状态。参数名刻意与原来的局部变量**同名**
+        (color / agentType) ⇒ 分支体一个字符都没改。
+
+        ⚠ 这是决策热路径: 改这里必须 test_match（arena / 人机 / 价值曲线）全绿。
+       ========================================================================
+    */
+    Step bgDecide_AlphaBeta(int color, AgentType agentType);
+    Step bgDecide_MCTS(int color, AgentType agentType);
+    Step bgDecide_PG(int color, AgentType agentType);
+    Step bgDecide_DQN(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS(int color, AgentType agentType);
+    Step bgDecide_DQNMCTS(int color, AgentType agentType);
+    Step bgDecide_EVAB(int color, AgentType agentType);
+    Step bgDecide_SACAZ(int color, AgentType agentType);
+    Step bgDecide_SACAZ_MOE(int color, AgentType agentType);
+    Step bgDecide_SACAZ_MOE_MLP(int color, AgentType agentType);
+    Step bgDecide_SACAZ_OLD(int color, AgentType agentType);
+    Step bgDecide_SACAZ_OLD_MOE(int color, AgentType agentType);
+    Step bgDecide_DQNAB(int color, AgentType agentType);
+    Step bgDecide_DQNMCTS_MOE(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_MLP(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_MLP_COT(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_MLP_KILL(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_TOKMOE_KILL(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_CONV(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_TOKMOE(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_SEQMLP(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_SEQPLAIN(int color, AgentType agentType);
+    Step bgDecide_PPOMCTS_TOKMOE_SHARED(int color, AgentType agentType);
+
+    /*
+       ========================================================================
+        [2026-11 结构优化 · 阶段 0.5] aiThinkRawLocked 的 23 个分支
+       ========================================================================
+        `aiThinkRawLocked` 原来 543 行, 其中 500 多行是**一个** `switch (m_agentType)`
+        （这一支是"建实例时顺便读权重"的老口径, 与 decideOnEnvRawLocked 相近但**不等价**,
+        见上面 decideOnEnvRawLocked 那段说明 —— 两者都没有合并, 只各自瘦身）。
+        分支键是成员 `m_agentType`, 成员函数里可直接读, 所以参数只有 color。
+       ========================================================================
+    */
+    Step bgThink_AlphaBeta(int color);
+    Step bgThink_MCTS(int color);
+    Step bgThink_PG(int color);
+    Step bgThink_DQN(int color);
+    Step bgThink_PPOMCTS(int color);
+    Step bgThink_PPOMCTS_MLP(int color);
+    Step bgThink_PPOMCTS_MLP_COT(int color);
+    Step bgThink_PPOMCTS_MLP_KILL(int color);
+    Step bgThink_PPOMCTS_TOKMOE_KILL(int color);
+    Step bgThink_PPOMCTS_CONV(int color);
+    Step bgThink_PPOMCTS_SEQMLP(int color);
+    Step bgThink_PPOMCTS_TOKMOE(int color);
+    Step bgThink_PPOMCTS_SEQPLAIN(int color);
+    Step bgThink_PPOMCTS_TOKMOE_SHARED(int color);
+    Step bgThink_DQNMCTS(int color);
+    Step bgThink_EVAB(int color);
+    Step bgThink_SACAZ(int color);
+    Step bgThink_SACAZ_MOE(int color);
+    Step bgThink_SACAZ_MOE_MLP(int color);
+    Step bgThink_SACAZ_OLD(int color);
+    Step bgThink_SACAZ_OLD_MOE(int color);
+    Step bgThink_DQNAB(int color);
+    Step bgThink_DQNMCTS_MOE(int color);
+
+
     /*
      * 决策输出的合法性闸门 (见 chessboard.cpp 的实现注释):
      * agent 返回无效走法、而棋盘上还有合法走法时, 用第一个合法走法兜底并报警。
@@ -2417,6 +2535,30 @@ private:
 
     /* 后台训练 */
     std::thread m_bgTrainThread;
+
+    /*
+       ========================================================================
+        [2026-11 结构优化 · 阶段 0.4 第二轮] backgroundTrainLoop 的四段
+       ========================================================================
+        主循环从 611 行降下来靠的就是这几个**私有**成员函数
+        （公开 API 一位不动 —— 全部落在现有 `private:` 段里）：
+           bgRoundGate        暂停 / 模式闸门（含"只报一次"的日志状态，走参数）
+           bgEnsureMainAgent  "主 agent 还没建就先建出来"（原来那 164 行的大块）
+           bgSeedTmpWeights   把主 agent 权重写成种子临时文件（失败 = 本轮不训）
+           bgSyncBackToMain   训练完把权重同步回主 agent（只在四件套全通时调）
+
+       为什么做成**成员**而不是文件级 static：它们要碰 m_bgPauseMutex / m_agentMutex /
+       m_sf* 这些私有状态。做成成员之后**函数体逐字不动**；若做成文件级 static，
+       得为它造一大堆别名（像 bgTrainRound_* 那样），反而多一层要维护的映射。
+       这条取舍与 rl/weightio.hpp 的"改道"是同一类：能不改字节就不改字节。
+       ========================================================================
+    */
+    enum BgGateResult { BG_GATE_PROCEED, BG_GATE_SKIP, BG_GATE_STOP };
+    BgGateResult bgRoundGate(bool &modeGateReported);
+    void bgEnsureMainAgent(AgentType type);
+    bool bgSeedTmpWeights(AgentType type, const char *tmpWeights);
+    /* 返回 false = 第二轮暂停检查拦下的 (调用处必须 `continue`: 原语义还要跳过循环尾部的 drop) */
+    bool bgSyncBackToMain(AgentType type, const char *tmpWeights);
 
     /*
      * ---- 行为克隆 (BC, 下拉框选老师) 的状态 (见上面那段说明) ----

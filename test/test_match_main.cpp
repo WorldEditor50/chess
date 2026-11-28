@@ -3055,6 +3055,22 @@ int main(int argc, char *argv[])
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         CHECK(board.isPlayWeightDivertOn(), "整场对弈进行中: 改道已打开");
+        /*
+           [2026-11-28] **排空"在途写"再取快照** —— 上面那段注释防的是"取早",
+           但它防不住另一种情况, 而这条断言之前正是因此**概率性假红**:
+
+             `RL::Net::save` 在**写入那一刻**问 `WeightIO::shouldDivert(path)`。
+             一次 save 若在改道打开**之前**就通过了这个检查 (拿到 false), 它的字节
+             会在改道打开**之后**才落到盘上 (`路径.tmp` -> 改名)。于是快照窗口里
+             凭空多出一个文件/改了一次大小, 而代码其实完全正确。
+
+           实测 (新工具 `probe_divert_race`, 重放本节窗口 6 次):
+             重构前 5 干净 / 1 变; 重构后两轮 4/2、5/1 —— **两版同率**,
+             所以它是这条断言的口径问题, 不是被测代码的问题。
+           修法: 改道打开后再排空 1 秒 (在途的 save 最长也就几十毫秒), 然后才取 snap1。
+           这样窗口里出现的任何变化就**只能**是"对弈期间新发生的写盘" —— 意图不变, 断言变确定。
+         */
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
         const std::string snap1 = transientWeightDirState();
         const int w1 = board.divertedWeightWrites();
         /* 跑一会儿: 一轮后台训练 (8 手) 在这段时间里必然跑完至少一次 */
