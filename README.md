@@ -1,4 +1,4 @@
-# 中国象棋 (Qt6 + C++17) — 带 AI Agent 与强化学习内核
+﻿# 中国象棋 (Qt6 + C++17) — 带 AI Agent 与强化学习内核
 
 一个用 Qt6 写的中国象棋程序：完整的棋规、可玩的界面、**7 个可选 AI Agent**（从
 Alpha-Beta 到 SAC + MCTS + AlphaZero）、一个**纯 C++ 的强化学习内核**（SIMD 加速、
@@ -369,6 +369,7 @@ ctest -L slow                 :: 5 个重型套件 (分钟级, [2026-11 O23] 起
 | `test_match` | arena 统计（交换先后手 / 比分归属 / 判和 / 中止）+ 每个 agent 的**训练损失上报** + **即时奖励符号约定** + **每手奖励进度与局末奖励同账** + **曲线"换一批线"不残留空线** + **必输局面仍返回合法走法** + 界面每个 agent 类型的自检（枚举里 19 个）+**两支 SAC 的权重文件名必须不同**（[2.11]）+ 五条后台训练支路（含 59e5233 版 SAC 的派生类 clone）+ **自动保存 × 后台训练并发**（[2.15]/[2.16]） |
 | `test_grad` | **有限差分核对 SIMD 之后的解析梯度** + MM 内核"累加 vs 覆盖"语义探针 |
 | `test_weights` | 权重格式：逐比特往返 / 坏文件拒绝 / 失败不改动网络 / 老格式兼容 |
+| `test_gpu` | **可选 GPU 后端**（`CHESS_ENABLE_OPENCL=ON`）的等价性与速率：gemv / 批量 GEMM / **权重梯度（kikj）** / **输入梯度（dX）** 对 double 参考（容差 2e-3）与 CPU(simdops) 成对读数；**无 GPU 型 OpenCL 设备时跳过（exit 0）** |
 | `test_sparse_moe` | 稀疏不变量 / 与上游 `MOE` 的等价性 / 反向有限差分 / 辅助损失 / `MOE` 的**专家模板参数**（默认 TB 保兼容、`MlpExpert`、`Layer<Fn>`）与 `copyTo` 是否真的复制专家 / **[11] 实时路由探针**（逐次核对、MLP 门控那一支、热度按时间衰减、**多线程读不撕裂**） |
 | `test_scaledconcat` | `ScaledConcat` 的结构不变量：**旧实现的门控上界 e¹ 与新实现的选择性**（有效路数）、门控与特征**逐位解耦**、参数与**输入梯度三条通路**的有限差分、三种专家模板参数、保维残差 / 存取往返 |
 | `test_sacaz` | 掩码 softmax 雅可比 / 走法合法性 / 软价值 α 恒等式 / 四种骨干 |
@@ -921,6 +922,233 @@ chess/
 **§12（同一份文档）＝ 同一套均衡落到 PPO 骨干上**（用户口径："目前 ppo agent 的 MOE 负载不均衡，先修复这个问题"）。此前 PPO 这条**只有辅助损失** —— `RL::PPO` 里没有任何偏置回路，`PPOMCTSAgent` 也没有门控结构开关，于是 §3b 那条"只靠辅助损失拉不动负载"的结论在它身上**完全没被处理**。新增：`RL::PPO::moeLossFreeBias` / `moeLossFreeBiasRate`、`finalizeMoeBatch()`（批边界 = "记训练侧计数 + 走一次偏置回路"，且**必须在 `addAuxGradient` 之前** —— 后者末尾会清批统计）、`applyMoeBiasUpdate()`、`moeUsageSplit()`、`moeBiasSnapshot()`、`enableMlpGate()`，三条学习路径（`learnFromReplay` / `learnSelfPlay` / `trainStep`）都接了 `finalizeMoeBatch()`；`PPOMCTSAgent` 上同名的转发（`setLossFreeBias` / `enableMlpGate`（含幂等守卫）/ `moeUsageSplit` / `moeBiasSnapshot` / `resetMoeBatchStats`）；界面侧 `chessboard.cpp` 的三个常量（`PPO_MOE_LOSSFREE` **默认开** / `PPO_MOE_LOSSFREE_RATE=0.01` / `PPO_MOE_MLP_GATE_HIDDEN` **默认关**）+ `applyPpoBalance()` 唯一一处写法，接在 **14 个** PPO 构造点上（两个预加载、工厂两个 case、决策路径兜底 ×4、按需建网 ×2、后台兜底 ×2、训练 clone ×2 —— 漏掉 clone 会让"训练用的那一支"与决策实例不是同一个东西，而权重往返**看不出来**）。新工具 `bench_ppo_moe_balance`（七个臂 = 线性/MLP 门控 × 两条均衡路都关 / `aux=0.1` / `aux=10` / `aux`+偏置）跑**真自对弈 + 真 `learnFromReplay`**，读数按**批边界**拆训练侧/推理侧。**实测（两种子 20240901/777，各 20 局 × 30 手 × 24 模拟采数据 + 200 次批学习；MaxVio 0 = 完美均衡，E=8 时理论最大 7）**：`none` 0.183/0.186、`aux`（**现状默认**）0.050/0.073、`auxStrong` 0.020/0.029、**`lossfree` 0.041/0.046（最小份额 12.1%/12.1%）**、`mlp` 0.265/0.331、**`mlpFree` 0.059/0.072**、`mlpNone` 0.364/0.516。⇒ ① **MLP 门控单独用反而更偏**（是线性对照的 2~3 倍，与 §3[2] 的预测同向），**配上偏置均衡后回到 0.06~0.07（改善 5~7 倍）**；② 偏置臂在两个种子上都优于现状默认。**明确没有得出的**：棋力结论（**本工具不测棋力**，只回答"负载平不平"）；也**不能**说"辅助损失没用" —— 本工具里 `aux=10` 同样把训练侧拉到 0.02~0.03（口径与 §3b 的"冻结数据、只优化门控"合成设定不同），偏置胜在"用 1/1000 的系数、且**不往主目标注入任何梯度**"。还复现了 SAC 支那条提醒：**"偏置均衡"不等于"到处都均衡"**（推理侧由门控初始化与状态分布主导 —— 种子 777 的 MLP 支采集期推理侧 MaxVio 直接是理论最大的 **3.000**，训练批的均衡拉不动它）。**同轮又一次栽在"读数会说谎"上**（这是该文档第三次）：第一版把训练侧按 `moeUsageSplit` 的逐批增量算，跑出"`none` 臂训练侧 158 万次前向、推理侧 0"与"另一臂训练侧 0、推理侧 22160 次"**两种都错**的读数 —— 根因是 `usageBatch` = "自上次复位以来**所有**前向"，采集期的推理前向被算进了第一个训练批；修法两条缺一不可：在"采集/学习"边界显式划一刀（`PPOMCTSAgent::resetMoeBatchStats()`，**不影响任何数值**）+ 逐批改用 `moeUsage` 增量。回归钉：`test_ppomcts` **§[14]** 四条断言（`setLossFreeBias` 必须落到 `ppo` 的真源、`enableMlpGate` 幂等（第二次调用后骨干逐位不变）、开偏置后 `biasGate` 必须被推动而关时无快照、同种子两次关偏置跑出的最大份额与前向数完全相同）。**顺带回答用户那条口径**（"参考 SAC agent 使用三层 MLP 作为 MoE 的 gate 网络"）：已落地（三层 `d_model -> hidden(tanh) -> E`，与 SAC 两支同一个接口）但**默认仍关** —— 它不是均衡手段（方向相反）、会让存量权重作废（形状变了 ⇒ `Net::load` 拒载）、棋力无结论；正确用法是**与偏置均衡配对**。要开就改一处：`PPO_MOE_MLP_GATE_HIDDEN = 0` → `64`，然后必须重训这两支 PPO 权重 | **§13 ＝ PPO 的 TB 专家与 top-k：4/1 → 8/2**（用户口径："增加 ppo agent 的 TB 专家与 top-k 数量"，与 §9 对 SAC 的要求同型）。改的是 `src/rl/ppo.h` 顶部两个**编译期常量**（`PPO_MOE_EXPERTS` 4→8、`PPO_MOE_TOPK` 1→2），所以存量 `weights/ppomcts_agent*` 全部作废（`Net::load` 的参数量守卫**明确拒绝**）。 **实测代价**（新工具 `bench_ppo_backbone_tb` + `tools/measure_peak_working_set.ps1`，§13.2）：参数量 **76 M → 207.8 M**（actor 104,141,772 / critic 103,615,337）、**20.1 ms/模拟**（界面 400 模拟 = **7.99 s/步**）、批学习（批 32）2.9 → **5.8 s**、峰值工作集 **3,301 MB**、权重 530 MB → **1,057 MB**、界面冷启动 **29.5~30.0 s → 40.0 s**（PPO 那一组 9.0 → 17.6 s）。 **负载：E 越大越偏，所以 §12 的偏置均衡是配套前提** —— 同一副新骨干上的 A/B（8 局 × 12 手 × 12 模拟，每局 8 次批学习）训练侧 MaxVio **0.900 → 0.120**（最小份额 8.7% → 11.2%），推理侧反而略差（0.674 → 0.852），又一次复现"训练侧均衡不能外推到推理侧"。 **§13.5 那个取舍必须说清楚**：top-k 那一半是拿**模拟次数**换容量，而模拟次数是本工程唯一测出过棋力的杠杆（40/64/120 → 42.2%/50.0%/62.5%）；`PPO_SIMS` **故意没跟着改** —— 400 模拟 = 8.0 s/步，降到 **160 ≈ 3.2 s/步**（深挖余量只剩 4× 分支数），想"又快又深"就换 `PPO+MCTS (MLP专家)` 那一支（0.22 ms/模拟，1600 模拟 ≈ 0.35 s/步）。 **明确没有得出的**：棋力（本工具不测棋力；§9 在 SAC 支上量过同型问题，32 局只分出 4 局胜负、两组 95% 区间全跨 50%）。 **§13.6 两个"不报错只是结果不对"的坑**：① `#include <windows.h>` 的 `wingdi.h` 有 `#define PLANES 14`，而 `ppomcts_agent.h` 有一个成员 `PLANES`（19 个平面）—— 一撞之后**报错点在 agent 头文件里**（`error C2059`），病灶却在测量工具的 include 上，所以内存改由外部采样器量；② `learnFromReplay` 的步数**必须封顶**（每步要为 64 条样本各跑一遍 actor+critic 的前向+反向，207.8 M 参数上是 GB 级权重流量），第一版工具"能学多少学多少"跑了 **16 分钟还没结束**，并补上 `setvbuf(_IONBF)`（块缓冲会让被 kill 的进程一个字节输出都不留）。 |
 
 | [`docs/sacmoetb_pos_reward_2026_09.md`](docs/sacmoetb_pos_reward_2026_09.md) | **按局面动态分配"吃子 / 杀将"两个奖励权重（`rewardShape = 3`）**：用户口径"前期加强吃子奖励、后期重杀将奖励，两者都不应忽视"，以及**第二轮的修正**——"分阶段太过思维定势，因为局势是反复变化的，参考棋子的**数量与价值**评估局面来动态调整比例"。做法：把单调的"阶段钟"换成**局面评估 e**（`f_值` 剩余价值 + `f_数` 剩余**个数** + `f_势` **相对**子力差，默认三因子等权），两个倍数 `m_mat = 1 + matBoost·(1−e)` / `m_mate = 1 + mateBoost·e` 在默认 0.5/0.5 下**之和恒为 2.5** —— 即"固定奖励预算按局面动态分配"；两条都**永不归零**。含：为什么"个数"是独立一维（同样 1.0 价值，两个车 vs 十个兵对杀棋难度不同）、为什么优势用**相对差**（局势反复时 e 会**回摆**）、量纲不变量（`matBoost < 1.857`，默认 0.5 → 0.525 < 1.0）、以及**已知代价**：终局加权与 γ=0.99 折现方向相反，"磨到残局再杀"在 `Δ < 100·ln(1+boost)` 手内折现价值更高（b=0.5 → 40 手）。工具：`bench_sacmoetb_train --reward-shape=3 --pos-mat-boost=.. --pos-mate-boost=.. --pos-score-mode=..`；回归：`test_sacaz` **[15b]** 的 39 条断言；默认路径与 9706e82 **逐行相同**（只多一行配置打印）。**实测四条臂（各 60 局自对弈 + 16 局/锚点）**：吃子那一半有作用（对 AB 材料差 −2.51 → −2.26、对 MCTS +0.19 → +0.51，得分率一正一负都在噪声里、**没有棋力结论**），**杀将那一半完全没作用**；根因是一条新发现 —— **训练里"终局通道"极稀疏（当时实测为 0，§10.4 已更正为"协议特定、0 ~ 0.14%"）**：`TrainDiag` 新增的 `doneSamples/decisiveSamples` 实测 12 局自对弈（11296 样本）**done 样本 = 0**（`trainSelfPlay` 走到 120 手截断、截断步 `done` 仍为 false），于是 `mateBoost` 从 0 开到 10 存下来的权重**逐字节相同**（同一口径下 `matBoost` 0 vs 0.5 权重立刻不同，是阳性对照；换到 MoE-MLP / 60 局热身那个协议上 done 有 53/37504 = 0.14%，同一对照下权重**不同**：`221FB956…` vs `D419EF76…`）。⇒ **"后期重杀将"在自对弈里的作用面极窄（信号在万分之一的样本上），不是加权不够**；出路四条：让自对弈打到真终局（残局课程/换陪练）、把杀将信号搬到**即时**通道（将军/威胁的每步塑形）、把评分蒸馏进 critic、或**走人机对弈那条终局通道**（**§11**：人把 AI 将死时也会交付终局样本，`TrainDiag::externalTerminals` 是它的读数）。 |
+
+---
+
+## 参考优化仓库（GPU / 张量内核）
+
+本工程的张量内核与 GPU 评估借鉴/对照过两个外部仓库。**只作参考，代码不是它们的拷贝**
+（例外是 `src/rl/simd/` 下那两对 SIMD 内核头文件 —— 它们从上游原样引入，来源在文件头已有标注）：
+
+| 仓库 | 用在哪 | 判定 |
+|------|--------|------|
+| [FluidX3D](https://github.com/ProjectPhysX/FluidX3D)（C++17 + OpenCL 的 LBM 求解器） | `src/rl/gpu/opencl_dyn.hpp` 的调用序列（枚举平台 → Context/Queue → 缓冲 → kernel）与 `src/rl/gpu/backend.*` 的"权重一次性上传、常驻设备"思路；逐项可行性评估见 `docs/gpu_opencl_port_feasibility_2026_11.md` | **只移植方法、不移植内核**（它的流-碰撞 stencil 与这里的 GEMV/GEMM 不是同一类问题）；许可证是 **non-commercial**（见其 LICENSE.md：禁止商用/军用），商用需重写封装 |
+| [N-spirits](https://github.com/WorldEditor50/N-spirits) | `src/rl/simd/` 的 SSE2/AVX2 张量内核与 `simd_ops.hpp` 的分派结构**原本就来自它**（`basic/simd/tensorsi.hpp` + `expt.hpp`）；其 `simcl/` 的 OpenCL 封装**评估后不采用**（每算子同步往返、`localWorkSize = {1}`、unary 路径用未初始化缓冲 —— 实测 `Exp` 直接访问冲突） | CPU SIMD 侧参考；GPU 侧只作反面教材 |
+| 本机探针（自写） | `.r1build/gpu_probe/gpu_probe.cpp`（临时目录，gitignored）：启动开销 / 上传带宽 / GEMV、GEMM 的成对读数 | 决定 GPU 方案取舍的实测基线 |
+
+对应交付物：
+
+* **可选 GPU 后端**：`-DCHESS_ENABLE_OPENCL=ON`（**默认开**）会编译 `src/rl/gpu/backend.cpp`；
+  运行时经 `LoadLibrary("OpenCL.dll")` / `dlopen("libOpenCL.so")` 加载，**不链接任何
+  OpenCL SDK/头文件**。没有 GPU 型 OpenCL 设备的机器上 `RL::gpu::probe().available == false`，
+  所有入口返回 false、调用方回退 CPU —— 不改变任何既有行为，也不改变任何既有逐位测试。
+* **验证**：`ctest -R test_gpu`（或直接跑 `build/.../test_gpu.exe`）；GPU 不可用时自动跳过
+  并 `exit 0`。
+* **实测**（`test_gpu`，本机 RTX 4060 / i5-10400F，同轮成对）：权重上传 11.15 MB ≈ 5.5 ms
+  （一次性）；GEMV 1710×1710 GPU **61.9 µs** vs CPU 684 µs（**~11×**）；批量 GEMM
+  64×1710×1710 GPU **807 µs** vs CPU 39.9 ms（**~50×**）；小批量 16×90×64 GPU 60 µs vs
+  CPU 6.8 µs —— **GPU 慢 8.8×**（启动开销主导）。等价性：与 double 参考的最大相对误差
+  ≤ 2e-5（容差 2e-3）。⚠ 读数会随负载漂（仓库纪律 `docs/seq_transformer_design.md` §8.4），
+  只作量级参考。
+* **训练批路径的验证**（生产路径未改动；读数见 `docs/gpu_acceleration_recommendations_2026_11.md` §3.2）：
+  `bench_ppo_backbone_tb --backbone=tb` 实测 `learnFromReplay(64, 1)` = **2784.6 ms/次**；
+  `probe_tb_fwd_bwd` 在真实 `RL::PPO(TbExperts)` 上量到单样本前向/反向 = **4.995 / 13.638 ms**
+  （actor；bwd/fwd = **2.73**）⇒ 前向+反向占更新的 **84%**，其余 16%（优化器/清零）是
+  "GEMM 变免费也存在的地板"。`test_gpu [3]` 按真实层形状（策略头是 **64→8100**，不是
+  8100→1710）测得 64 样本前向 actor **6.89 ms** / critic **4.93 ms** ⇒ 前向+反向的 GPU 估计
+  **~44 ms**：**只搬前向/反向 ≈ 5.7×（448 ms 地板），连同梯度/优化器一起留 GPU ≈ 23–47×**。
+  `test_gpu [4]`：CPU 逐样本→整批 GEMM 只有 **0.86–1.10×** ⇒ CPU 批量化省不出量级；
+  `test_gpu [5]`：200 MB 权重重传一次 **129.8 ms**（actor+critic 每步 +260 ms）⇒ 权重必须常驻。
+* **FP16 权重存储（P1'）的实测**（`probe_fp16`，真实形状）：1710² 的 CPU GEMV 带宽 15.7 → 12.8 GB/s
+  （**1.63×**），小形状只有 0.8–1.3×（L2 命中 / 短 K 反而更慢）；权重量化漂移 **1.5e-3–6.4e-3**
+  （half 的固有精度，是否可接受要 A/B 训练漂移验收）；529.7 MB 权重文件热读 1.3 GB/s（half 存储 ⇒
+  加载约减半）。⇒ **有条件落地**（与 P1/P2 乘性叠加，先有 GPU 路径再谈它）。
+* **验证矩阵**：24 个优化验证项（V1–V24）的汇总、读数与判定见
+  `docs/gpu_acceleration_recommendations_2026_11.md` §8。
+* **P1 最小切片（FC 层全设备训练步）**（`probe_gpu_train_step`）：1710²、batch=64、2 步含 RMSProp，
+  Y **2.1e-5** / dX **4.2e-4** / 两步后 W **7.6e-8**（容差 2e-3）**等价性通过**；CPU 198.1 ms vs
+  GPU **29.5 ms（含回读）= 6.7×**。链路 = `gemm_batch`(前向) → `gemm_batch_t`(梯度**留设备**) →
+  `gemm_batch_x`(输入梯度) → `rmsprop_update`(设备侧优化器)。⚠ RMSProp 冷启动 v=0 时更新量是
+  `lr·sign(g)`、g≈0 的格子会因末位差异翻转符号（不是内核错）——探针用 v0 播种规避。
+* **P1 层链（两层 + tanh + 两个 RMSProp）**（`probe_gpu_mlp_chain`）：FFN 形状 1710→360→1710、
+  batch=64、2 步，out **4.4e-5** / dH **3.4e-6** / dX **7.3e-5** / W1·W2 **~4e-8**（容差 2e-3）
+  **通过**；CPU 47.7 ms vs GPU **16.2 ms = 2.94×**（中间量仍经主机中转，直连后更快）。
+  ⚠ 验证时**不要**用 `dOut = out − target` 当上游梯度：量级相近时抵消会把 4e-5 的 out 误差放大到
+  dX 的 1.5e-2（`test_gpu [7]` 已把 `gemm_batch_x` 单独钉在 2e-6，证明那不是内核错）。
+* **设备侧 softmax（actor 头的 `Layer<Softmax>`）**（`probe_gpu_softmax`）：平坦版（8100/1710/64）
+  前向/反向误差 **4.2e-09 / 2.3e-09**（容差 2e-3）；**行式** `softmax_rows_forward/backward`
+  （64 行 × 8100，每行一个 workgroup、一次往返）与逐行平坦版**逐位相同**，fwd **2.0 ms** /
+  bwd **3.3 ms**，而逐行调用要 **31 ms/31 ms** ⇒ **每行 0.49 ms 的设备往返是主要成本**，
+  生产形态必须用行式接口（这条与 GEMM 的"批量 + 常驻"是同一条教训）。
+* **设备常驻链（零主机往返）**（`probe_gpu_chain_dev`）：新增 `GpuAct`（设备端 [rows][cols] 激活，
+  列补齐到 64）+ `gemm_batch_acc` / `gemm_batch_t_acc` / `gemm_batch_x_acc` / `tanh_act` /
+  `tanh_grad_act`，FFN 链只有入口 upload、出口 download 两个主机边界：out **3.8e-5** /
+  dX **5.6e-5** / W1·W2 **~4e-8**（容差 2e-3）**通过**，CPU 47.5 ms vs GPU **15.2 ms = 3.12×**
+  （主机中转版 16.2 ms）。⚠ **只省 ~6%**：大 GEMM 主导的链上，省往返不值钱 ——
+  收益要到"很多小层"（attention 头、TanhNorm、MoE 的小专家）才显现。
+* **设备侧 TanhNorm\<Sigmoid\>（高频小层）**（`probe_gpu_tanhnorm`）：对照**生产层**
+  `RL::TanhNorm<RL::Sigmoid>` 的 forward/backward（1710→360，batch=64）：o **6.6e-6** /
+  ei **1.3e-6** / g.w **9.3e-7** / g.b **3.4e-7**（容差 2e-3）**通过**，CPU 16.5 ms vs
+  GPU **5.0 ms = 3.30×**。设备侧 = `gemm_batch_acc` + `tanhnorm_act` + `tanhnorm_grad` +
+  `gemm_batch_x_acc` + `gemm_batch_t_acc` + `col_sum`，一个 360 维层只多 2 次元素级启动 + 1 次归约。
+  ⚠ `Sigmoid::f` 的斜率是 **1.702**（`df(o)=1.702·o·(1-o)`），内核逐字照抄。
+* **设备侧多头注意力（MHA 块，TB 专家 90.4% 的参数量所在）**（`probe_gpu_attention`）：
+  对照**生产层** `RL::MultiHeadAttention<15,true>`（d_model=1710 = 15 头 × d_k=114，z 是
+  12996 元素的**整块** softmax），batch=64：
+  * [A] 权重 ×0.05（训练量级）：max|Δ|/RMS ≤ **1.7e-05**，CPU 938.9 ms → GPU **78.2 ms（12.0×）**；
+  * [B] 权重 ×1.0（uniform(-1,1) 原值）：max|Δ|/RMS ≤ **6.2e-04**，CPU 3578.2 ms → GPU **76.8 ms（46.6×）**。
+  设备侧只用 6 类算子拼出整条 MHA（没有逐 head 往返）：`gemm_batch_acc`（q/k/v/o）、
+  `outer_device`（q·kᵀ、e·vᵀ）、`softmax_rows_act`（整块 softmax）、`matvec_device`/
+  `matvec_t_device`（z·v、dz·k、zᵀ·e、dzᵀ·q）、`copy_cols_device`（head↔拼接缓冲）、
+  `gemm_batch_x_acc`/`gemm_batch_t_acc`（ei 与各 W 梯度）；新增内核 `rl_small_outer` /
+  `rl_small_matvec` / `rl_small_matvec_t` / `rl_copy_cols`。⚠ 两个口径教训：① [B] 的**逐元素**
+  相对误差 2.6e-03 不是超标——softmax 近似 one-hot 时大量 `dz≈0`，`|Δ|/(1+|ref|)` 的分母是 0，
+  同组数据的尺度归一化误差只有 1.9e-04，所以判定一律用 `max|Δ|/RMS`；② 加速比随权重口径
+  在 12×↔46.6× 之间变，而 GPU 侧耗时几乎不变（78.2/76.8 ms）——**报加速比必须同时报 GPU 绝对耗时**。
+* **设备侧 MoE 路由 / gather-scatter（E=4, top-1）**（`probe_gpu_moe`）：对照**生产层**
+  `RL::SparseMoE<Layer<Linear>,4,1>`（d_model=1710，batch=64）：o **3.5e-6** / ei **7.8e-6** /
+  gate **7.3e-7** / g_wg **3.2e-6** / g_bg **1.7e-6** / g.w_e **1.7e-6** / g.b_e **1.2e-6**
+  （max|Δ|/RMS，容差 2e-3）**通过**，且**路由逐项一致**（每样本选中下标 + 每路负载计数：
+  CPU 16/18/10/20 = GPU 16/18/10/20）；CPU 221.8 ms vs GPU **37.5 ms = 5.91×**。
+  设备侧形态 = "**按专家 gather 成子批**"：`gemm_batch_acc`+`add_bias`+`softmax_rows_act`（cols=4）
+  → `moe_route`（argmax，并列取第一个，与生产 `gate[i] > bestV` 同口径）→ `moe_order`/`moe_slot`
+  （专家分组与反向映射，**不用原子** ⇒ 组内样本序确定）→ 每路 `moe_gather` → 专家前向 →
+  `moe_scatter`；反向 `row_dot`+`put_indexed`+`softmax_rows_bwd_act` 得门控梯度，专家侧
+  `moe_gather`（行缩放=gate）→ `gemm_batch_t_acc`/`gemm_batch_x_acc` → `moe_scatter` 归并 dX。
+  ⚠ 两个坑都记在文档里：① 下标/计数这类 `[S][1]` 小向量的**行跨距是补齐后的 64**，核里必须显式
+  收 `STRIDE`（第一版按平坦寻址，路由结果 20/0/0/0 而 gate 概率却一位不差 —— 这就是那个 bug 的指纹）；
+  ② E=4/top-1 下每路只有 ~16 个样本，但子批 GEMM 仍按 64 行补齐网格 ⇒ **每路算了 ~4 倍无效行**，
+  当前 5.91× 里含着这份浪费。
+* **设备侧完整 TransformerBlock 专家（TB<15,360>，前向+反向）**（`probe_gpu_tb`）：对照**生产层**
+  `RL::TransformerBlock<15,360,true>`，batch=64、生产初始化（`scaleExpertInit`）：o **1.4e-6** /
+  ei **1.3e-6** / LN 四个统计量 ≤ **7.1e-7** / 四个 LN 梯度 ≤ **7.9e-6** / FFN 两组梯度 ≤ **3.2e-6** /
+  `attn.g.wo` **1.0e-5** / 15 头 `g.wq` **1.7e-5**（max|Δ|/RMS，阈值 2e-3）**通过**；
+  CPU 逐样本 1080–1400 ms vs GPU 批量 **约 65–70 ms（前向 ~38 + 反向 ~28）= 16–21×**。
+  新增 `layernorm_forward/backward`（mu/var/sig 按行缓存 + gamma/beta 跨样本累加）、
+  `gelu_forward/backward`、`vec_add`（残差）。⚠ **一条关键口径教训**：`Layer<Gelu>` 是**特化类**
+  （`rl/layer.h:404`），把 pre-activation 缓存在 `op` 里、反向用 `Gelu::df(op)`；而**通用模板**
+  `Layer<Fn>` 用的是 `Fn::df(o)`（对**输出**）。第一版按通用模板写，整条 FFN 梯度差 2.7 倍 ——
+  探针里留了一个独立单层实验把这条钉死（生产 `g.w` 与 df(pre) 差 **3.2e-07**、与 df(out) 差 **2.3e+00**）。
+  `PROBE_TB_SCALE=0` 可跑"原值 uniform(-1,1)"的压力量级（不判定，理由同多头注意力那节的 ①）。
+* **设备侧层链调度器（`DeviceMLP`）**（`probe_gpu_mlp_net`）：`src/rl/gpu/mlp.hpp/.cpp` —— 给一张
+  形状表（in → out + 激活），设备侧自动分配缓冲、串前向/反向、权重梯度留设备、RMSProp 在设备侧跑
+  （偏置那一小段仍在主机，代码里标注了）。对照生产 `Layer` 链逐样本实现、2 步 RMSProp（v 两边同时播种）：
+  * [A] actor 头 1710→64(Tanh)→8100(Softmax)：o **4.3e-6** / dX **1.3e-5** / gW·gB ~1e-5 /
+    **2 步后权重 5.1e-11、偏置 0**；CPU 45.9 → GPU **16.6 ms（2.77×）**
+  * [B] 混合链 1710→360(GeLU)→360(Tanh)→64(Linear)：各项 ≤ **3.1e-6**；CPU 47.1 → GPU **10.6 ms（4.46×）**
+  ⚠ 这两条是**小头**，倍数被每次调用的固定开销摊薄（2.8–4.5×），**不能**当成"训练能加速多少"；
+  大 GEMM / MHA 才是 12–46× 那一档。两个踩过的坑：① `ei` 的形状必须是"这一层的输入维"
+  （拿上层输出缓冲复用会让 `MM::kikj` 越界 fail-fast）；② RMSProp 的 `v` 必须两边同时播种，
+  否则偏置那侧冷启动（v=0）首步更新变成 `lr·sign(g)/√(1-ρ)`，两步后偏差 1.3e+01。
+* **复合层（`src/rl/gpu/block.hpp/.cpp`）：TB 专家 + MoE**（`probe_gpu_moe_tb`）：
+  `DeviceTB`（TB 专家对象化）与生产 `TransformerBlock<15,360,true>` 对得上（全批 64 行 **1.5e-06**、
+  子批 15 行 **1.4e-06**，且**重复前向逐位相同**）；`DeviceMoE`（4 路 TB 专家 + top-1）与生产
+  `SparseMoE<TransformerBlock<15,360,true>,4,1>` 等价：o **2.2e-6** / ei **2.6e-6** / gate **8.2e-7** /
+  g_wg **3.1e-6** / 每专家 Wo·FfnUp·γ1·β1 ≤ **1.3e-5**、**1 步 RMSProp 后 γ1 与 FFN bias 逐位相同**；
+  路由与负载计数逐项一致；CPU 1247 → GPU **53.0 ms（稳态）= 23.5×**（冷启动那一步 257 ms，含首次缓冲分配）。
+  ⚠ **已知缺陷（已收口，2026-11）**：原先约 **1/3** 次运行里，某个专家的 **γ/β 梯度或门控梯度**会出现
+  单格离群（`max|Δ|/RMS` 0.09–2.5），其余量仍是 1e-6–1e-5，`probe_gpu_moe_tb` 因此偶发 exit 1。
+  **根因是"global size 补 64 引出的越界写"**：`softmax_rows_act` / `softmax_rows_bwd_act` / `moe_gather`
+  的 global size 取 `roundup(rows*cols,64)`，核里只算 `r = gid/COLS` 却没有 `gid >= rows*COLS` 的守卫，
+  多出的 <64 个 work-item 会算出 `r == ROWS`（越界一行），直接写到缓冲末尾之外，落到相邻分配
+  （正是 MoE 门控的 dW 缓冲）的头部 —— 于是 28 格被覆盖。三个核现已各加 `ROWS` 参数与守卫。
+  另外"偶发"其实是**数据/形状相关**：`RL::Random` 的线程引擎默认由 `thread::id` 播种，每次运行的
+  专家权重都不同；给探针加 `PROBE_SEED` 固定种子后即可确定性复现（修复前 20 个种子里稳定失败
+  **15/17/19**，修复后 1..20 全绿）。回归配方：`for s in $(seq 1 20); do PROBE_SEED=$s ./probe_gpu_moe_tb || exit 1; done`。
+  已排除（按排查顺序）：权重快照不同源、`preActivation` 访问器、生产层 forward 非纯函数、
+  新建缓冲未初始化（已补零填充）、读回时机/竞争（同快照重跑**逐位相同**）。
+  诊断手段留在代码里：`CHESS_GPU_DEBUG=1` 时 `gemm_batch_t_acc` 会把调用点参数与输入输出钉进
+  `gpu::dbg::gemmTLog()`，探针据此判定"设备看到的输入"是否等于事后回读到的输入
+  （详见 `docs/gpu_acceleration_recommendations_2026_11.md` §3.2 ㉘）。
+  ⚠ 这一块第一版**报过 5.0e+01**，是两个原因：① **探针**把"更新前的参考"与"更新后的设备权重"混着比
+  （跨后端对照必须显式管理**权重快照时刻**）；② **设备侧真 bug**：LN 的 γ/β 梯度原先只由 `update()`
+  发布，`backward()` 之后读会得到 0 —— 现在 `State::fetchVectorGrads()` 放在 backward 末尾。
+  另外新增 `probe_tb_state` 证明生产 TB 的 `forward` 是**纯函数**（连跑/穿插 backward 都逐位相同），
+  排除了"生产侧状态污染"的猜测。4.40× 偏低的原因是"子批补齐"：每路只 ~16 个样本却按 64 行网格算，
+  4 个专家各付一遍（约 4×）—— 已在本轮修掉（见下一条）。
+* **PPO 的 actor/critic 头（整条链）**（`probe_gpu_ppo_head`）：
+  `SparseMoE(4×TB<15,360>) → Tanh Linear(1710→64) → Softmax(64→8100)`（actor）/
+  `Linear(64→1)`（critic），设备侧由 `DeviceMoE` + `DeviceMLP` 拼成（`moe.forward → mlp.forward`，
+  反向 `mlp.backward → moe.backward`）。actor：tanh 输出 **7.6e-6**、头 logits **3.9e-6**、
+  **策略分布逐行 TV max 1.0e-5 / 平均 5.1e-6**、dX **3.2e-4**、头/ tanh / MoE 各组梯度 ≤ 7.3e-4；
+  critic：各项 ≤ **2.8e-5**；路由与负载计数逐项一致；CPU 1165–1286 → GPU **53–62 ms（稳态）= 20–22×**。
+  判定用 **L2 相对误差 ≤2e-3**（dX 是"15 头 × 3 个 Wᵀ·d 相加后大幅抵消"的量，max 指标对它不公平）。
+  ⚠ **偶发项（已解释并修复）**：4 次里约 1 次 actor 的 dX 出现**单格离群**（max|Δ|/RMS 0.16，L2rel 5.3e-3，
+  其余样本 ≤2e-5）。2026-11 定位到同一根因 —— `softmax_rows_*` / `moe_gather` 的 global size 补 64
+  后多出的 work-item 越界写到相邻缓冲（见上面 MoE 那条）。修复后 `PROBE_SEED=1..20` 全绿。
+  补充（2026-11）：**列维度必须按 64 对齐**（`cols_pad = roundup(cols,64)`，float4 与分块都靠它）；
+**行维度不需要对齐**，但 GEMM 的"一个线程 4 行"会让 `s0+3` 读出缓冲末尾 —— 已统一把行号夹到 `S-1`
+（消除越界读，语义不变）。
+  本轮"继续验证"的三件事：① **给探针加固定种子**（`PROBE_SEED` + `Random::seedCurrentThread`），
+  之前"偶发失败"因此可复现 —— 并由此查出下面那个**真正的越界写**；② **新建的设备缓冲一律清零**
+  （补齐列的残值会经 GEMM 的补齐列参与累加，实测让重复前向不再逐位相同，差异 4.8e-05 → ~1e-06）；
+  ③ **越界写已修**（`softmax_rows_*` / `moe_gather` 的 global size 守卫，见上一条）：修复后
+  `probe_gpu_moe_tb` 在 `PROBE_SEED=1..20` 上全绿，13 个 GPU 目标全部通过；③' 之前那条
+  "actor 链逐位相同、critic 链差 1.6e-06–1.2e-05"的设备噪声也一并消失（同一根因）。
+  探针把这类自检的护栏设在 2e-4 并打印实测值，不掩盖。
+  ⚠ 两条口径经验：① 策略头输出是**分布**，`max|Δ|/RMS` 在 8100 个桶上会失真（第一版 3.4e-3，
+  而 logits 只差 3.9e-6）——**概率输出要报逐行 TV**；② 头 logits 的 CPU 参考必须用
+  `mm_ikjk(x, W)`（右操作数按行取转置），写成 `mm_ikkj` 会差 6.6 倍（V20 也栽过同一处）。
+* **抹掉"子批补齐"浪费**（`pick_local_y`）：GEMM 的 work-group 在样本维上原先一律 `local=16`（覆盖 64 行），
+  而 MoE 子批只有约 16 行 ⇒ 每路都按 64 行算。改成按实际行数挑 `local_y ∈ {4,8,16}`、核内用
+  `get_local_size()` 之后：MoE 4 路前向 = 单专家全批的 **2.70×**（原约 4×），一步 **53.0 ms**。
+  ⚠ 同时更正了一个**计时口径**：之前报的 "4.4–4.9×" 是**冷启动**那一步（含首次缓冲分配 257–264 ms），
+  稳态是 **19.9–23.5×**（MoE / actor 头 / critic 头）。**报加速比必须写清"稳态"还是"冷启动"。**
+* **整批训练路径（`src/rl/gpu/ppo.hpp/.cpp`）**（`probe_gpu_learn_ab`）：把
+  "MoE 骨干 + 全连接头"的**前向+CE 梯度+反向**整批搬到设备（`HeadTrainer`），梯度回读后累加进生产层的
+  `g`，优化器仍用生产 `Net::RMSPropMode`（裁剪/衰减口径与 CPU 同源）。A/B（同数据同种子、每步同起点）：
+  **权重类梯度 L2rel 5.3e-06–8.1e-06**、**γ/β/bias（相消型）max|Δ| 1.7e-05–2.6e-05**（按混合判据）、
+  批 CE 差 **6e-6**、**一步 RMSProp 后权重漂移 5.9e-05**；`PROBE_SEED=1..8` 全通过。
+  ⚠ 三条踩过的口径：① CE 要喂 **`e=−t/p`**（复合版 `p·Σt−t` 会被头层的 softmax 雅可比再乘一次）；
+  ② `gemm_batch_t_acc` 是**覆盖**语义而向量梯度是**累加**语义 ⇒ 每批要显式 `zeroVectorGrads/zeroGrads()`；
+  ③ 本批 0 样本的专家没跑过 backward、梯度缓冲是 null，读回要**跳过**而不是报错。
+  ⚠ "主机持权重 + 每步两次 76 MB 搬运"这个切法**没有收益**（端到端 0.45–0.6×），于是补了
+  **设备常驻优化器**：`GpuMatrix::rmsprop_update(..., decay, clip)` 带**逐张量单位范数裁剪**
+  （两段归约核 `rl_norm2_part`/`rl_norm2_final`）与**权重衰减**（核 `rl_rmsprop_clip`），
+  `DeviceTB/DeviceMLP/DeviceMoE::update` 与 `HeadTrainer::applyUpdate` 一路透传；权重与 `v` 全程留设备，
+  **每步零搬运**，只在收尾/存档时 `downloadMoEWeights` 一次。实测（`PROBE_RESIDENT=1`）：
+  **优化器保真度 3.67e-08**（同一份梯度下与生产 `RMSPropMode` 的权重差，0 个张量超标）、
+  5 步末尾批 CE 相对差 **2.0e-06**；**B=64：设备 221.5 ms/步 vs CPU 1520 ms/步 = 6.86×**
+  （前反向 194.2 + 裁剪/衰减 RMSProp 27.3），B=16 时 3.64×。
+  ⚠ 还没到 23×，但**原因已由分项计时查清**（不是算子慢）：纯设备微基准 `benchMoe` 里
+  MoE 前向+反向只要 **17.5 + 7.8 ms**（含排空的真实吞吐 25.4 ms），而在训练环里同一段要
+  92.6 + 34.9 ms —— 差在 `DeviceMoE::forward` 里的 `countA.download(counts)`（子批要按行数分配），
+  在 in-order 队列上那是一次**全流水线刷**，把上一步 RMSProp（76 MB × 3 遍访存）的尾巴算进了这一步的前向。
+  头层（8100 softmax）只要 3.6+3.4 ms、关掉报 CE 墙钟不变 ⇒ 这两条猜测已排除；
+  "每次重建子批缓冲"也实测排除（改成复用后 92.2 → 92.6 ms，噪声内）。
+  再往下追（㉜）还发现**显存占用本身就是成本**：同一条链在训练前（只有 w+g 常驻 152 MB）是
+  **25.4 ms/次**，训练后（多一个优化器的 `v`，共 228 MB）变成 **57.1 ms/次**。
+  **已接进 chess 程序**（`PPOMCTSAgent` 构造函数，默认启用、`CHESS_GPU_TRAIN=0` 关掉；`CHESS_GPU_TRACE=1` 打印回退原因）。
+  程序级 `bench_ppo_backbone_tb`（64 局 / 8 手 / 16 模拟 / 批 64 / 4 次批学习）：批学习 **2901 → 2194 ms/次（1.32×）**，
+  自对弈那 55.5 s 两边一致（在 CPU 上）。孤立探针同配置是 3.86×，缺口待查（见 §3.2 ㊴）。  **已接进 `PPO::learnFromReplay`**（`enableGpuLearning(true)`，默认关闭）：结构探测（只认 MoE→Tanh→头三段，
+  其余 `sharedTrunk_`/别的骨干/维度不符一律回退 CPU）+ 攒批 + 多 epoch 设备累加 + 梯度回读进生产 `g`
+  + **原封不动**调 `applyGradients(lr)`。端到端验收（`PROBE_PPO=3`）：设备路径生效、3 步后权重 L2rel **1.94e-03**。
+  去掉两次 152 MB 搬运后（优化器上设备、设备为权威副本、权重下载按需）：
+  **`PROBE_PPO` B=64/epochs=2 实测 5243 → 1404 ms/步 = 3.73×**，末尾 `lastLoss` 相对差 **2.7e-03**（B=16 时 2.61×）；
+  推理侧 `predictBatchGpu` 用常驻权重，B=64 已验 **9.2×**。  **多 epoch 累加**也打通了（生产 `replayEpochs` 默认 **2**，而设备侧的 `gemm_batch_t_acc` 原本是覆盖语义）：
+  `rl_gemm_batch_t` 加 `ACC`、`GpuMatrix::gemm_batch_t_acc(..., accumulate)` + `zero_grad()`、
+  三层 `backward(..., accumulate)` + `zeroTensorGrads()`、`HeadTrainer::beginStep()`。
+  验收（`PROBE_EPOCHS=2`）：CPU 连做 2 次 vs 设备 `beginStep`+2 次（第 2 批 `+=`）——
+  **梯度 L2rel 7.35e-06、超标 0、CE 两侧同为 30.5999**。  **MoE 辅助负载损失（L_aux）**这个语义缺口也补上了（生产 `moeAuxCoef` 默认 0.1，原先设备路径没有）：
+  三个小核 `rl_aux_stats`/`rl_aux_dz`/`rl_aux_outer` + `DeviceMoE::addAuxGradient(coef)`，
+  与生产逐位对上（`dz` 与 `g_wg` 增量均为 **5.96e-08**）；`HeadTrainer::setMoeAuxCoef()` 按生产顺序
+  （MoE 反向之后、优化器之前）注入，`PROBE_AUX=0.1` 的 A/B 仍是 **7.35×**、保真度 3.67e-08。  借鉴 `MetaNN` 的两条设计（它只实现 CPU，但把设备维度做成了可插入接缝）已落地：
+  **①设备缓冲的分桶复用池**（对应它的 `Allocator<TDevice>`；`GpuAct`/`GpuMatrix` 内部缓冲都走池，
+  约定"块内容未定义 + in-order 队列保证复用安全"）⇒ 裁剪/衰减 RMSProp 27.3 → **21.7 ms/步**；
+  **②推理快路径 `HeadTrainer::predict()`**（权重常驻、一次批量前向、只回读头输出）实测：
+  B=1 **0.61×** / B=4 0.87× / B=16 **2.78×** / B=64 **9.63×**（TV ≤1.2e-5）——
+  ⇒ **推理要快就必须批量**：MCTS 的单叶子评估留在 CPU，只有"一次评一批叶子"才值得上设备。
+  训练常驻模式（B=64）**7.18×**（1505.7 → 209.7 ms/步；前向+反向 187.9 + RMSProp 21.7），
+  优化器保真度 3.67e-08、末尾 CE 相对差 3.5e-05；详见 §3.2 ㉝。  所以下一步按"①把裁剪用的 ‖g‖² 融进产生梯度的 GEMM 核（省掉一遍 76 MB 读 + 240 次发射）
+  ②让子批行数在设备侧消费（去掉每个前向一次的全流水线刷）③把 w/g/v 收进 arena，让 RMSProp
+  合成 3 次发射"的顺序做；详见 `docs/gpu_acceleration_recommendations_2026_11.md` §3.2 ㉛/㉜。
+* **结论与路线图**：`docs/gpu_acceleration_recommendations_2026_11.md`（P0–P3 优先级、执行
+  顺序与验收口径；本轮落地的是 P2 的基础件 + P1 的逐块层链接线验证 —— FC/链/激活/softmax/
+  TanhNorm/多头注意力/MoE 路由/TB 专家（LN+GeLU）/层链调度器/MoE+TB 复合层/PPO actor·critic 头/RMSProp 都已在设备侧对照过，
+  并且**整批训练路径（`HeadTrainer`）在 A/B 下已等价**、**设备常驻优化器**（逐张量裁剪 + 权重衰减）
+  也已落地并验到 3.7e-08；
+  剩下的接线（与 agent 的接线、`learnFromReplay` 里切到常驻路径）仍未做；
+  §4 末尾给出了按实测重排的后续顺序）。
 
 ---
 

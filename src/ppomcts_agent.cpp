@@ -121,6 +121,24 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
     ppo.moeLossFreeBias = lossFreeBias;
     ppo.moeLossFreeBiasRate = lossFreeBiasRate;
     ppo.exploringRate = 1.0f;
+    /*
+       [2026-11] **GPU 学习路径**（`rl/gpu/`）。默认尝试启用；`CHESS_GPU_TRAIN=0` 关掉。
+
+       生效条件与回退：设备可用 + 结构是 "TB-MoE 骨干 → Tanh → 输出头"（非共享 trunk、
+       非分层/思考头、维度自检通过）才走设备整批训练；任何不匹配都**自动回退**逐样本
+       CPU 路径，行为与接入前一致。`ppo.lastLearnUsedGpu()` 报告实际走了哪条。
+
+       ⚠ 为什么 `setGpuSyncEachStep(true)`：MCTS 推理在主机侧，学习步之后主机必须拿到
+       最新权重，所以每步把设备权重同步回主机（152 MB；实测 B=64 时整步仍快 3.5–4×）。
+       等"批量叶子评估"也上设备后，这次同步可以摊到存档/交接时再做。
+    */
+    {
+        const char *gpuEnv = std::getenv("CHESS_GPU_TRAIN");
+        if (gpuEnv == nullptr || std::atoi(gpuEnv) != 0) {
+            ppo.enableGpuLearning(true);
+            ppo.setGpuSyncEachStep(true);
+        }
+    }
     std::srand((unsigned int)std::time(nullptr));
 }
 

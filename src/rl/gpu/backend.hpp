@@ -1,0 +1,310 @@
+﻿#ifndef RL_GPU_BACKEND_HPP
+#define RL_GPU_BACKEND_HPP
+/*
+   ============================================================
+    [2026-11] GPU 张量后端的最小骨架（OpenCL，运行时加载，可选）
+   ============================================================
+   定位（见 docs/gpu_acceleration_recommendations_2026_11.md P2）:
+     * 这不是"把训练路径搬上 GPU"——那是 P1/P2 的接线工作，本轮**没有**做；
+       这里交付的是**被验证过的基础件**：
+         - 设备探测（opencl_dyn.hpp 运行时加载，无 SDK 依赖）
+         - 权重/激活的设备驻留缓冲（GpuMatrix，权重只上传一次）
+         - 两个与 RL 语义对齐的内核：GEMV（`gemv_ikkj` 的对应物）与
+           批量 GEMM（`mm_ikjk` 的对应物，批量维 = 样本/token）
+     * 语义与 `simdops` 一致：**累加到目标**（`+=`），不是覆盖；调用方先清零。
+     * 设备不可用（无 OpenCL 运行时 / 无 GPU / kernel 编译失败）时所有入口返回
+       false，调用方必须回退 CPU —— 与 `simdops` 的"不可用就返回 false"同一条纪律。
+     * 线程模型：**单线程使用**（与 RL 训练路径一致）。多线程调用同一 GpuMatrix
+       不在本层的承诺范围内（本工程训练路径是单线程的；测试/基准也是）。
+   ============================================================
+*/
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace RL {
+namespace gpu {
+
+struct DeviceInfo
+{
+    bool available = false;
+    std::string name;      /* 设备名（如 "NVIDIA GeForce RTX 4060"） */
+    std::string vendor;    /* 厂商字符串 */
+    std::string version;   /* OpenCL 设备版本（如 "OpenCL 3.0 CUDA"） */
+    std::uint32_t compute_units = 0;
+    std::uint32_t clock_mhz = 0;
+    std::uint32_t max_workgroup = 0;
+    std::uint64_t global_mem = 0;   /* 显存，字节 */
+    const char* error = nullptr;    /* available==false 时的原因（静态字符串） */
+};
+
+/* 探测一次并缓存（第一次调用会加载运行时、枚举设备、编译内核字符串）。 */
+const DeviceInfo& probe();
+
+/* GEMM 的 work-group 调优在个别情况下会被驱动拒绝（偶发 CL_OUT_OF_RESOURCES），
+   那时会**退回** 16×16 的老组合；这个计数就是"退回了几次"，0 表示一直走的调优路径。 */
+unsigned gemm_fallback_count();
+
+/* ---- 设备缓冲复用池的统计（诊断用；借鉴 MetaNN 的 Allocator<Device>）----
+   liveBytes = 当前取自池且未归还的字节数；peakBytes = 历史峰值；
+   hits/misses = 复用命中 / 真的 CreateBuffer 的次数。 */
+void pool_stats(std::size_t* liveBytes, std::size_t* peakBytes, std::size_t* hits,
+                std::size_t* misses);
+/* ---- 调用点自检（仅调试用，生产零开销）----
+   `CHESS_GPU_DEBUG=1` 时，gemm_batch_t_acc 每次调用都会把**当时的参数**与
+   "输入前 kCols 列 / 结果前 kCols 列"钉在设备回读出来的快照里，
+   供 probe 判定"设备看到的输入"是否等于事后回读到的输入（文档 ㉗ 的定位手段）。 */
+namespace dbg {
+constexpr std::size_t kCols = 28;
+struct Snapshot
+{
+    bool valid = false;
+    int M4 = 0, K4 = 0, M = 0, K = 0, KPAD = 0, S = 0, g0 = 0, g1 = 0;
+    std::size_t rows = 0, cols = 0, rpad = 0, kpad = 0;
+    std::vector<float> dY;   /* S × cols_pad */
+    std::vector<float> X;    /* S × kCols */
+    std::vector<float> dW;   /* rows × kCols */
+};
+std::vector<Snapshot> &gemmTLog();   /* 每次调用的现场快照（保留最近 64 次） */
+std::vector<float> &gateSnap();      /* 小矩阵（门控 wg）的**整块**梯度现场快照 */
+}  // namespace dbg
+
+/* 一个驻留设备端的激活矩阵 [rows][cols]（行主序，行补齐到 64 的倍数，补齐列为 0）。
+   GEMM 链的中间量放在这里：链内没有主机往返，只在链的入口 upload、出口 download。 */
+class GpuAct
+{
+public:
+    GpuAct();
+    ~GpuAct();
+    GpuAct(GpuAct&& other) noexcept;
+    GpuAct& operator=(GpuAct&& other) noexcept;
+    GpuAct(const GpuAct&) = delete;
+    GpuAct& operator=(const GpuAct&) = delete;
+
+    /* 分配 rows × ceil(cols/64)*64 的设备缓冲（**内容未定义**，通常随后 upload/zero）。 */
+    bool resize(std::size_t rows, std::size_t cols);
+    bool zero();                       /* 全零（含补齐列） */
+    bool upload(const float* x);       /* 主机 [rows][cols] 行主序 → 设备补齐布局 */
+    bool download(float* x) const;     /* 设备补齐布局 → 主机 [rows][cols] */
+    bool valid() const;
+    std::size_t rows() const;
+    std::size_t cols() const;
+    std::size_t cols_pad() const;
+    const char* last_error() const;
+
+    /* 设备缓冲句柄（仅供 RL::gpu 内部的自由算子使用，例如 attention 的小矩阵核）。
+       类型是 void*：本头文件刻意不暴露 OpenCL 的类型，调用方不要把它外传。 */
+    void* native_handle() const;
+
+private:
+    friend class GpuMatrix;
+    struct State;
+    std::unique_ptr<State> m_state;
+};
+
+/* 一个驻留设备端、行主序 float 矩阵 [m][k]（权重）。
+   行会按 64/float4 对齐补零，供 batch-GEMM 的 workgroup 分块使用；
+   内部缓冲常驻显存，重复 set() 相同形状时复用。 */
+class GpuMatrix
+{
+public:
+    GpuMatrix();
+    ~GpuMatrix();
+    GpuMatrix(GpuMatrix&& other) noexcept;
+    GpuMatrix& operator=(GpuMatrix&& other) noexcept;
+    GpuMatrix(const GpuMatrix&) = delete;
+    GpuMatrix& operator=(const GpuMatrix&) = delete;
+
+    /* 上传 w[m][k]（行主序）。返回 false 表示设备不可用（见 last_error()）。 */
+    bool set(const float* w, std::size_t m, std::size_t k);
+    bool valid() const { return m_state != nullptr; }
+    std::size_t rows() const;
+    std::size_t cols() const;
+
+    /* y[i] += sum_k w[i][k] * x[k]      （对应 simdops::gemv_ikkj，累计语义） */
+    bool gemv(const float* x, float* y);
+
+    /* y[s][m] += sum_k x[s][k] * w[m][k]  （对应 simdops::mm_ikjk 的批量版；
+       y 的布局是 [samples][rows] 行主序，行跨距 = rows()） */
+    bool gemm_batch(const float* x, std::size_t samples, float* y);
+
+    /* dW[m][k] += sum_s dY[s][m] * X[s][k]   （对应 simdops::mm_kikj 的批量版，
+       即 FC 反向的"权重梯度累加"；dY 布局 [samples][rows]，X 布局 [samples][cols]）。
+       dW == nullptr 时**不回读**（梯度留在设备端的梯度缓冲里，供 rmsprop_update 用）——
+       这是 P1 接线要的形态：梯度常驻，优化器在设备侧。 */
+    bool gemm_batch_t(const float* dY, std::size_t samples, const float* x, float* dW);
+
+    /* dX[s][k] += sum_m dY[s][m] * W[m][k]   （FC 反向的"输入梯度"；dY 布局
+       [samples][rows]，输出 dX 布局 [samples][cols] 行主序） */
+    bool gemm_batch_x(const float* dY, std::size_t samples, float* dX);
+
+    /* 把设备端的权重 / 梯度缓冲读回主机（行主序 [rows][cols]；内部是补齐布局）。
+       梯度缓冲只有在 gemm_batch_t(..., nullptr) 之后才有意义。 */
+    bool read_weights(float* w);
+    bool read_grad(float* g);
+
+    /* 设备侧 RMSProp：v = rho*v + (1-rho)*g^2；w -= lr*g/(sqrt(v)+eps)
+       （与 rl/optimize.h 的 RMSProp 同一公式；v 缓冲常驻设备，首次用 v0 初始化：
+       v0=0 就是标准的冷启动。验证时给一个与 |g| 同量级的 v0（例如 1e4）能让
+       "g≈0 的格子符号抖动" 不再是判定噪声——这是 RMSProp 冷启动的固有现象，
+       不是内核错误）。要求：先 gemm_batch_t(dY, S, X, nullptr) 写入梯度缓冲。 */
+    /* 生产口径可选的 **逐张量单位范数裁剪 + 权重衰减**：
+         Optimize::RMSProp(w, v, dw, lr, rho, gamma, clipGrad=true) 做的是
+           dw /= ‖dw‖ + 1e-8;  v = rho·v + (1-rho)·dw²;  w = (1-gamma)·w − lr·dw/(√v + eps)
+         裁剪开着时，设备上会先跑两段归约算本张量的 ‖dw‖²（pad 区是 0，不影响）。
+         默认(0,false) 就是原来的裸 RMSProp，老调用点行为不变。 */
+    bool rmsprop_update(float lr, float rho, float eps, float v0 = 0.0f, float decay = 0.0f,
+                        bool clip = false);
+
+    /* **辅助负载损失**的权重梯度：dW[m][k] += dz[m]·xBar[k]（累加进设备梯度缓冲）。
+       `dz` 形状 (rows,1)、`xBar` 形状 (1,cols)。要在 `gemm_batch_t_acc`（覆盖语义）**之后**调。 */
+    bool aux_outer_add(const GpuAct& dz, const GpuAct& xBar);
+
+    /* 逐元素激活（设备侧，P1 层链接线用）：y = tanh(x)；dy = g·(1 - y²)（y 是 tanh 之后）。
+       小数据（batch×hidden）按调用分配设备缓冲；失败返回 false。 */
+    bool tanh_forward(const float* x, float* y, std::size_t n);
+    bool tanh_backward(const float* y, const float* g, float* dy, std::size_t n);
+
+    /* 平坦 softmax（与 RL::Softmax::f 同一公式：max 减除后 exp/Σ）与其反向
+       （Softmax::jacobian_transpose_mul：out_i = y_i·(v_i − Σ_k y_k v_k)）。
+       N 个元素按**平坦**处理（与生产实现一致；attention 的 dk² 矩阵也是平坦的）。 */
+    bool softmax_forward(const float* x, float* y, std::size_t n);
+    bool softmax_backward(const float* y, const float* v, float* out, std::size_t n);
+
+    /* 行式 softmax（生产形态）：x/y/v 布局 [rows][cols]，**每行独立**归一化
+       （对应逐样本的 Layer<Softmax>）。rows 个 workgroup 各处理一行，一次往返；
+       比逐行调用 flat 版本少 rows 次上传/回读（probe 实测 64×8100：28 ms → 亚毫秒级）。 */
+    bool softmax_rows_forward(const float* x, float* y, std::size_t rows, std::size_t cols);
+    bool softmax_rows_backward(const float* y, const float* v, float* out,
+                               std::size_t rows, std::size_t cols);
+
+    /* ---- 设备常驻链（GpuAct 之间，无主机往返；语义仍是**累加**，调用方先 zero()）----
+       要求：x.cols() == cols()（GEMM 的 K），y.cols() == rows()（GEMM 的 M）。
+       布局由 GpuAct 统一补齐（列补齐到 64 的倍数），与权重缓冲的补齐口径一致。 */
+    bool gemm_batch_acc(const GpuAct& x, GpuAct& y);          /* y += x·Wᵀ */
+    /* dW = dYᵀ·X（覆盖语义）；`accumulate=true` 时改成 **+=**（多 epoch 逐批累加用）。 */
+    bool gemm_batch_t_acc(const GpuAct& dY, const GpuAct& x, bool accumulate = false);
+    /* 把设备梯度缓冲清零（配合 accumulate=true 使用；一次训练步开头调用一次）。 */
+    bool zero_grad();
+    bool gemm_batch_x_acc(const GpuAct& dY, GpuAct& dX);      /* dX += dY·W */
+
+    /* 设备常驻逐元素激活（形状必须一致；补齐列按 0 → tanh(0)=0，不污染后续 GEMM） */
+    bool tanh_act(const GpuAct& x, GpuAct& y);
+    bool tanh_grad_act(const GpuAct& y, const GpuAct& g, GpuAct& dy);
+
+    /* TanhNorm<Sigmoid>（rl/layer.h:911）的逐元素两段，与 W·x 的 GEMM 解耦：
+       x 是 W·x（由 gemm_batch_acc 算）的**未缩放**结果；r = 1 - 1/outputDim。
+         act: o2 = tanh(r·x)；o = sigmoid(o2 + bias)   （bias 逐列广播，长度 = x.cols()）
+         grad: d1 = 1.702·o·(1-o)·e（= bias 梯度）；dL = r·(1-o2²)·d1（= 权重/输入梯度的上游）
+       col_sum: acc_host[j] += Σ_r src[r][j]（bias 梯度跨样本累加，acc_host 由调用方清零） */
+    bool tanhnorm_act(const GpuAct& x, const float* bias, GpuAct& o2, GpuAct& o, float r);
+    bool tanhnorm_grad(const GpuAct& o2, const GpuAct& o, const GpuAct& e,
+                       GpuAct& dL, GpuAct& d1, float r);
+    bool col_sum(const GpuAct& src, float* acc_host);
+
+    const char* last_error() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> m_state;
+};
+
+/* ---- 小矩阵算子（attention 用；输入输出都是 GpuAct，布局 [S][cols]，列补齐到 64）----
+   每样本一个 N×N 切片（N = d_k，TB 专家是 114）和一个 N 维向量：
+     outer      : OUT[s][i·N+j] = scale·A[s][i]·B[s][j]         （q·kᵀ、e·vᵀ）
+     matvec     : OUT[s][i]     = scale·Σ_j M[s][i·N+j]·X[s][j] （z·v、dz·k）
+     matvec_t   : OUT[s][j]     = scale·Σ_i M[s][i·N+j]·X[s][i] （zᵀ·e、dzᵀ·q）
+     copy_cols  : DST[s][doff+c] = scale·SRC[s][soff+c]         （head 输出 ↔ 拼接缓冲）
+   所有这些都只启动内核、不做主机往返；配合 softmax_rows_act 就能一整条 attention 留在设备上。 */
+bool outer_device(const GpuAct& a, const GpuAct& b, GpuAct& out, float scale = 1.0f);
+bool matvec_device(const GpuAct& m, const GpuAct& x, GpuAct& out, float scale = 1.0f);
+bool matvec_t_device(const GpuAct& m, const GpuAct& x, GpuAct& out, float scale = 1.0f);
+bool copy_cols_device(const GpuAct& src, GpuAct& dst, std::size_t soff, std::size_t doff,
+                      std::size_t cols, float scale = 1.0f);
+
+/* 设备侧行式 softmax（GpuAct 版；每行独立归一化，行内元素数 = x.cols()）。
+   attention 的 z 是 d_k×d_k 的矩阵，按**整块**做 softmax（与 `RL::softmax(Tensor&)`
+   同口径）⇒ 直接把 z 当成 cols = d_k² 的一行。 */
+bool softmax_rows_act(const GpuAct& x, GpuAct& y);
+bool softmax_rows_bwd_act(const GpuAct& y, const GpuAct& v, GpuAct& out);
+
+/* tanh 的自由函数版（与权重无关；`GpuMatrix` 的同名成员只是转调它们）。
+   y = tanh(x)；dy = g·(1 − y²)，其中 y 是 **tanh 之后**的值。 */
+bool tanh_device(const GpuAct& x, GpuAct& y);
+bool tanh_grad_device(const GpuAct& y, const GpuAct& g, GpuAct& dy);
+
+/* ---- 训练用的两个小算子（PPO 的 CE 损失 + 目标降维）---- */
+/* out[r] = Σ_c x[r][c]（out 形状 (rows,1)；用来把稀疏目标降成"目标行和"） */
+bool row_sum(const GpuAct& x, GpuAct& out);
+/* d = p·(Σ_k t[r][k]) − t。
+   ⚠ 这是生产 `Loss::CrossEntropy::df`（`e = −t/p`）喂进 `Layer<Softmax>::backward`
+   的雅可比转置之后**复合出来的**结果；稀疏目标时 Σ_k t < 1，不是 p − t。 */
+bool ce_logit_grad(const GpuAct& p, const GpuAct& t, const GpuAct& sumT, GpuAct& d);
+/* d = −t/p（生产 `CrossEntropy::df` 的逐字口径）——喂给"最后一层是 Softmax"的头，
+   由那一层的雅可比转置再复合出 p·Σt − t。**不要**再传 ce_logit_grad 的复合结果。 */
+bool ce_raw_grad(const GpuAct& p, const GpuAct& t, GpuAct& d);
+/* out = a − b（逐元素，同形状） */
+bool sub_device(const GpuAct& a, const GpuAct& b, GpuAct& out);
+
+/* ---- MoE 辅助负载损失（Switch Transformer 的 L_aux）的梯度 ----
+   与生产 `SparseMoE::addAuxGradient` 同一口径（线性门控 + Softmax）：
+     pBar_i = Σ_{s: idx_s==i} gate[s][i] / S，  f_i = cnt_i / S，  dP_i = coef·E·f_i
+     dz_i   = pBar_i·(dP_i − ⟨pBar, dP⟩)        （Softmax 的雅可比转置）
+     wg 的梯度 += dz ⊗ xBar，其中 xBar = (Σ_s x_s)/S
+   `wg` 的梯度缓冲是**累加**（要在 gemm_batch_t_acc 的覆盖语义之后调）。
+   dzHost（可空）回读 dz 的 E 个数 —— 生产侧 g_bg 是主机数组。 */
+bool moe_aux_grad(GpuMatrix& wg, const GpuAct& gate, const GpuAct& idx, const GpuAct& counts,
+                  const GpuAct& xin, std::size_t experts, float coef, float* dzHost);
+
+/* ---- MoE 路由与 gather/scatter（每样本一行；E 个专家、top-1）----
+   与生产 `SparseMoE<Expert,E,1>` 同口径：gate = softmax(wg·x + bg)，
+   argmax 并列取**第一个**（`bestV=-1, gate[i] > bestV`）。
+   下标/计数一律用 **GpuAct 的 float 缓冲**（值是小整数，精确可表示），
+   不引入新的缓冲类型；需要"批大小"这类控制信息时才把它们回读主机（E+S 个数，不是激活）。
+
+   典型用法（前向）：
+     gl = wg·x + bg（gemm_batch_acc + add_bias）→ ga = softmax_rows_act(gl)（cols = E）
+     route(ga → idx, val) → order(idx → order, count) → slot(idx → slot)
+     每个专家 e：gather(x → subX) → expert(subX → subOut) → scatter(subOut → raw, EXPERT=e)
+     o = scale_rows(raw, val)
+   反向：
+     dgate = put_indexed(row_dot(e, raw)) → dlogit = softmax_rows_bwd_act(ga, dgate)
+     ei += wgᵀ·dlogit / g_wg += dlogit·xᵀ / g_bg += Σ_row dlogit
+     每个专家 e：gather(e → subGrad, rowScale=val) → expert 反向 → scatter(dX → ei) */
+bool add_bias(GpuAct& x, const float* bias);
+bool moe_route(const GpuAct& gate, GpuAct& idx, GpuAct& val, std::size_t experts);
+bool moe_order(const GpuAct& idx, GpuAct& order, GpuAct& count);
+bool moe_slot(const GpuAct& idx, GpuAct& slot);
+bool moe_gather(const GpuAct& src, GpuAct& dst, const GpuAct& order, std::size_t count,
+                std::size_t orderOffset, const GpuAct* rowScale = nullptr);
+bool moe_scatter(const GpuAct& src, GpuAct& dst, const GpuAct& slot, const GpuAct& idx,
+                 std::size_t expert, const GpuAct* rowScale = nullptr);
+bool scale_rows(const GpuAct& x, const GpuAct& rowScale, GpuAct& y);
+bool row_dot(const GpuAct& a, const GpuAct& b, GpuAct& out);
+bool put_indexed(GpuAct& out, const GpuAct& idx, const GpuAct& vals, std::size_t experts);
+
+/* ---- LayerNorm / GeLU / 逐元素相加（拼 TransformerBlock 用）----
+   LayerNorm 与 `rl/transformer.hpp` 里 `TransformerBlock::forward` 的内联实现同口径：
+   mu = Σx/N；var = Σ(x−mu)²/N（**有偏**）；sig = sqrt(var + 1e-9)；
+   y = gamma ⊙ (x−mu)/sig + beta。mu/sig 按行缓存（[S][1]），反向直接用。
+   反向：dx += gamma·inv_sig·(dNorm − mean(dNorm) − x_hat·mean(dNorm·x_hat))，
+         gGamma/gBeta 跨样本累加（形状 [1][cols]，调用方清零后累加）。
+
+   GeLU 反向 ⚠ 与生产 `Layer<Gelu>::backward` 一致：`Layer<Gelu>` 是**特化类**，它缓存
+   pre-activation（`op`）并求 `Gelu::df(op)` —— 所以 `gelu_backward` 的第一个参数是
+   **gelu 的输入**（W·x+b），不是 gelu 的输出。 */
+bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, GpuAct& y,
+                       GpuAct& mu, GpuAct& sig);
+bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma,
+                        const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
+                        GpuAct& gGammaAcc, GpuAct& gBetaAcc);
+bool gelu_forward(const GpuAct& x, GpuAct& y);
+bool gelu_backward(const GpuAct& xPre, const GpuAct& g, GpuAct& dx);
+bool vec_add(const GpuAct& src, GpuAct& dst);          /* dst += src（残差连接） */
+
+}  // namespace gpu
+}  // namespace RL
+
+#endif  // RL_GPU_BACKEND_HPP

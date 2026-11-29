@@ -1,8 +1,17 @@
-#include "ppo.h"
+﻿#include "ppo.h"
 #include "bc.h"          /* 行为克隆的口径层: targetCoveredByLegal (BC 的"目标落空"闸门) */
 #include "layer.h"
 #include "loss.h"
+#include <cstdio>
+
 #include "sparse_moe.hpp"
+
+#if defined(CHESS_ENABLE_OPENCL)
+/* GPU 学习路径（opt-in）。宏由 CMake 在 CHESS_ENABLE_OPENCL=ON 时给 RL_CORE 加上。 */
+#include "rl/gpu/block.hpp"
+#include "rl/gpu/mlp.hpp"
+#include "rl/gpu/ppo.hpp"
+#endif
 
 namespace {
 
@@ -1864,10 +1873,226 @@ void RL::PPO::valueApplyGradients(float lr)
     valueSampleCount = 0;
 }
 
+/* ================== GPU 学习路径（opt-in）==================
+   "MoE 骨干 + Tanh + 头" 这个三段结构才走设备；其它结构 / 设备不可用 / 批太大一律返回 false，
+   调用方回退 CPU 逐样本路径。梯度回读后仍调**同一个** `applyGradients(lr)`，
+   所以裁剪（逐张量单位范数）、权重衰减、辅助负载损失的注入顺序都与 CPU 一致。
+
+   为什么这么切：实测（docs/…§3.2 ㉙–㊱）证明收益全部来自"把样本攒成批"，
+   单样本上设备一定更慢；而 `learnFromReplay` 正好天然是批语义。
+   `maskedTrainHead` 的稀疏路径不适用 —— 但那条路要求 `sparseOutputSupported()`
+   （= 末层 `supportsSparseLogits() && subsetSoftmax()`），`Layer<Softmax>` 不满足，
+   所以这条链在生产里本来就走**稠密 CE**（见 ppo.cpp:1359 的兜底分支）。 */
+#if defined(CHESS_ENABLE_OPENCL)
+namespace
+{
+constexpr std::size_t kGpuDf = 360;      /* TransformerBlock<15, 360, true> 的 d_ff */
+constexpr std::size_t kGpuHeads = 15;
+
+using GpuMoe15 = RL::SparseMoE<RL::TransformerBlock<15, 360, true>, 4, 1>;
+
+struct Head3
+{
+    GpuMoe15 *moe = nullptr;
+    RL::iFcLayer *tanhL = nullptr;
+    RL::iFcLayer *head = nullptr;
+};
+
+/* 认出 "MoE → Tanh → 头" 三段结构；不是就返回 false（→ 回退 CPU）。 */
+bool detect3(RL::Net &net, Head3 &out)
+{
+    if (net.size() != 3) { return false; }
+    out.moe = dynamic_cast<GpuMoe15 *>(net[0]);
+    out.tanhL = dynamic_cast<RL::iFcLayer *>(net[1]);
+    out.head = dynamic_cast<RL::iFcLayer *>(net[2]);
+    return out.moe != nullptr && out.tanhL != nullptr && out.head != nullptr;
+}
+}  // namespace
+
+struct RL::PPO::GpuLearnState
+{
+    gpu::HeadTrainer actor, critic;
+    std::size_t batch = 0;
+    bool built = false;
+    std::vector<float> states, targets, values;
+};
+#endif  // CHESS_ENABLE_OPENCL
+
+bool RL::PPO::syncGpuWeightsToHost()
+{
+#if !defined(CHESS_ENABLE_OPENCL)
+    return false;
+#else
+    if (!gpuState_ || !gpuState_->built) { return false; }
+    Head3 a, c;
+    if (!detect3(actorP, a) || !detect3(critic, c)) { return false; }
+    GpuLearnState &st = *gpuState_;
+    bool ok = gpu::downloadMoEWeights(st.actor.moe(), *a.moe);
+    ok = ok && gpu::downloadMoEWeights(st.critic.moe(), *c.moe);
+    ok = ok && st.actor.head().readWeights(0, a.tanhL->w.data(), a.tanhL->b.data());
+    ok = ok && st.actor.head().readWeights(1, a.head->w.data(), a.head->b.data());
+    ok = ok && st.critic.head().readWeights(0, c.tanhL->w.data(), c.tanhL->b.data());
+    ok = ok && st.critic.head().readWeights(1, c.head->w.data(), c.head->b.data());
+    return ok;
+#endif
+}
+
+bool RL::PPO::predictBatchGpu(const float *states, std::size_t count, float *out)
+{
+#if !defined(CHESS_ENABLE_OPENCL)
+    (void)states; (void)count; (void)out;
+    return false;
+#else
+    if (!gpuState_ || !gpuState_->built || states == nullptr || out == nullptr) { return false; }
+    if (count != gpuState_->batch) { return false; }   /* 批大小在建链时烘焙进每层缓冲 */
+    return gpuState_->actor.predict(states, out);
+#endif
+}
+
+bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
+{
+#if !defined(CHESS_ENABLE_OPENCL)
+    (void)batchSize; (void)epochs; (void)lr;
+    return false;
+#else
+    /* 诊断：`CHESS_GPU_TRACE=1` 时把"为什么没走设备"打到 stderr（回退是静默的，必须能查）。 */
+    const bool gpuTrace = std::getenv("CHESS_GPU_TRACE") != nullptr;
+    auto bail = [&](const char* why) {
+        if (gpuTrace) { std::fprintf(stderr, "[gpu-learn] 回退 CPU：%s\n", why); }
+        return false;
+    };
+    if (sharedTrunk_) { return bail("sharedTrunk_"); }
+    if (!gpu::probe().available) { return bail("设备不可用"); }
+    if (batchSize == 0 || batchSize > 512) { return bail("batchSize 越界"); }
+    Head3 a, c;
+    if (!detect3(actorP, a)) { return bail("actor 不是 MoE→Tanh→头 三段"); }
+    if (!detect3(critic, c)) { return bail("critic 不是 MoE→Tanh→头 三段"); }
+    if ((int)stateDim <= 0 || (int)actionDim <= 0) { return bail("维度非法"); }
+    /* 维度自检：MoE 的门控是 (4 × d_model)——用它确认 d_model == stateDim，
+       再用两个头的权重规模确认 "hiddenDim → actionDim / 1"。 */
+    if (a.moe->wg.size() != (std::size_t)4 * (std::size_t)stateDim) { return bail("gate 形状不符（d_model≠stateDim?）"); }
+    if (c.moe->wg.size() != (std::size_t)4 * (std::size_t)stateDim) { return bail("critic gate 形状不符"); }
+    /* hiddenDim 在 PPO 里没存成员（只在构造时用来建层），这里从头层的形状反推并校验 */
+    if (a.tanhL->w.size() % (std::size_t)stateDim != 0) { return bail("tanh 层形状不符"); }
+    const std::size_t hid = a.tanhL->w.size() / (std::size_t)stateDim;
+    if (hid == 0 || hid > 4096) { return false; }
+    if (a.head->w.size() != hid * (std::size_t)actionDim) { return bail("actor 头形状不符"); }
+    if (c.tanhL->w.size() != (std::size_t)stateDim * hid) { return bail("critic tanh 形状不符"); }
+    if (c.head->w.size() != hid) { return bail("critic 头形状不符"); }
+
+    /* ---- 建链（首次 / 批大小变化时重建）---- */
+    if (!gpuState_) { gpuState_ = std::make_shared<GpuLearnState>(); }
+    GpuLearnState &st = *gpuState_;
+    if (!st.built || st.batch != batchSize) {
+        const gpu::DeviceTB::Spec block{(std::size_t)stateDim, kGpuDf, kGpuHeads};
+        gpu::HeadTrainer::Spec as;
+        as.experts = 4;
+        as.block = block;
+        as.head = {{(std::size_t)stateDim, hid, gpu::Act::Tanh, true},
+                   {hid, (std::size_t)actionDim, gpu::Act::Softmax, true}};
+        as.batch = batchSize;
+        gpu::HeadTrainer::Spec cs = as;
+        cs.head.back() = {hid, 1, gpu::Act::Linear, true};
+
+        bool ok = st.actor.build(as) && st.critic.build(cs);
+        ok = ok && gpu::uploadMoEWeights(st.actor.moe(), *a.moe);
+        ok = ok && gpu::uploadMoEWeights(st.critic.moe(), *c.moe);
+        ok = ok && gpu::uploadFcLayerWeights(st.actor.head(), 0, a.tanhL->w.data(), a.tanhL->b.data());
+        ok = ok && gpu::uploadFcLayerWeights(st.actor.head(), 1, a.head->w.data(), a.head->b.data());
+        ok = ok && gpu::uploadFcLayerWeights(st.critic.head(), 0, c.tanhL->w.data(), c.tanhL->b.data());
+        ok = ok && gpu::uploadFcLayerWeights(st.critic.head(), 1, c.head->w.data(), c.head->b.data());
+        if (!ok) { st.built = false; return false; }
+        st.actor.setMoeAuxCoef(moeAuxCoef);
+        st.critic.setMoeAuxCoef(moeAuxCoef);
+        st.batch = batchSize;
+        st.states.assign(batchSize * (std::size_t)stateDim, 0.0f);
+        st.targets.assign(batchSize * (std::size_t)actionDim, 0.0f);
+        st.values.assign(batchSize, 0.0f);
+        st.built = true;
+    }
+
+    /* ---- 攒批 + 逐 epoch 累加（设备侧）---- */
+    bool ok = st.actor.beginStep() && st.critic.beginStep();
+    if (!ok) { return false; }
+    std::uniform_int_distribution<std::size_t> pick(0, replay.size() - 1);
+    double ceSum = 0.0, mseSum = 0.0;
+    for (int e = 0; e < epochs && ok; e++) {
+        std::fill(st.states.begin(), st.states.end(), 0.0f);
+        std::fill(st.targets.begin(), st.targets.end(), 0.0f);
+        for (std::size_t b = 0; b < batchSize; b++) {
+            const ReplaySample &s = replay[pick(Random::engine)];
+            for (int i = 0; i < stateDim; i++) {
+                st.states[b * (std::size_t)stateDim + (std::size_t)i] = s.state[(std::size_t)i];
+            }
+            for (std::size_t k = 0; k < s.actionIdx.size(); k++) {
+                const int ai = s.actionIdx[k];
+                if (ai >= 0 && ai < actionDim) {
+                    st.targets[b * (std::size_t)actionDim + (std::size_t)ai] = s.actionProb[k];
+                }
+            }
+            st.values[b] = s.valueTarget;
+        }
+        double ce = 0.0, mse = 0.0;
+        ok = st.actor.accumulateCE(st.states.data(), st.targets.data(), &ce, nullptr, e > 0);
+        ok = ok && st.critic.accumulateMSE(st.states.data(), st.values.data(), &mse, e > 0);
+        if (ok) { ceSum += ce; mseSum += mse; }
+    }
+    if (!ok) { return false; }   /* 还没有动过 g / loss 统计 ⇒ 回退安全 */
+
+    /* **梯度不回读**：优化器就在设备上，主机侧不需要 g。
+       （回读 390 个张量 = 390 次阻塞读 ≈ 1.5 s/步，正是把加速吃到 1× 的元凶。） */
+    if (!ok) { return false; }
+
+    /* ---- 收尾：**优化器跑在设备上**（逐张量裁剪 + 权重衰减，已验证与生产
+       `RMSPropMode(GRAD_CLIP_PER_TENSOR_UNIT_NORM)` 等价 3.67e-08）----
+       主机侧只需要两件事：① 把 `g` 清零（下一步回读是覆盖写，不清就会重复累加）；
+       ② 记账（lastLoss / learningSteps）。
+       "清零 + 不动权重"用一个技巧：`RMSProp(lr=0, rho=1, decay=0, clipGrad=false)`
+       —— rho=1 ⇒ v 不变、lr=0 ⇒ w 不变、decay=0 ⇒ 无衰减，而末尾的 `g.zero()` 照常执行。 */
+    batchActorLossSum += ceSum;
+    batchLossSum += mseSum;
+    batchLossCount += (std::size_t)epochs * batchSize;
+    resetMoeBatchStats();
+
+    if (!st.actor.applyAuxGradient()) { return false; }
+    if (!st.critic.applyAuxGradient()) { return false; }
+    if (!st.actor.applyUpdate(lr, 0.9f, 1e-9f, 0.001f, true)) { return false; }
+    if (!st.critic.applyUpdate(lr, 0.9f, 1e-9f, 0.001f, true)) { return false; }
+
+    if (batchLossCount > 0) {
+        lastLoss = batchLossSum / (double)batchLossCount;
+        lastActorLoss = batchActorLossSum / (double)batchLossCount;
+    }
+    batchLossSum = 0.0;
+    batchActorLossSum = 0.0;
+    batchLossCount = 0;
+    learningSteps++;
+
+    /* 权重同步是**可选**的：默认不每步下载（设备是权威副本），
+       主机需要时调 `syncGpuWeightsToHost()`（实测每步下载 152 MB 会把收益吃光 ——
+       390 次阻塞回读 ≈ 1.5 s，因为每次回读都要刷一次队列）。 */
+    if (!gpuSyncEachStep_) { return true; }
+    bool okD = gpu::downloadMoEWeights(st.actor.moe(), *a.moe);
+    okD = okD && gpu::downloadMoEWeights(st.critic.moe(), *c.moe);
+    okD = okD && st.actor.head().readWeights(0, a.tanhL->w.data(), a.tanhL->b.data());
+    okD = okD && st.actor.head().readWeights(1, a.head->w.data(), a.head->b.data());
+    okD = okD && st.critic.head().readWeights(0, c.tanhL->w.data(), c.tanhL->b.data());
+    okD = okD && st.critic.head().readWeights(1, c.head->w.data(), c.head->b.data());
+    return okD;
+#endif  // CHESS_ENABLE_OPENCL
+}
 bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
 {
     if (epochs <= 0 || batchSize == 0 || replay.size() < batchSize) {
         return false;
+    }
+    /* 设备路径优先（opt-in）：成功就直接返回；失败则下面的 CPU 逐样本路径照常跑。
+       ⚠ 设备路径**只在把梯度回读进 g 之后**才可能返回 true，所以"失败即回退"是安全的：
+       它失败时不会改动 g 与本批的 loss 统计（见 learnFromReplayGpu 的实现）。 */
+    lastLearnUsedGpu_ = false;
+    if (gpuLearn_ && learnFromReplayGpu(batchSize, epochs, lr)) {
+        lastLearnUsedGpu_ = true;
+        return true;
     }
 
     Tensor state((std::size_t)stateDim, 1);

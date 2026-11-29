@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+﻿cmake_minimum_required(VERSION 3.16)
 
 project(chess LANGUAGES CXX)
 
@@ -26,6 +26,9 @@ option(CHESS_USE_PCH
        OFF)
 option(CHESS_ENABLE_AVX2
        "Compile the RL core with AVX2 so rl/simd_ops.hpp uses the AVX2 kernels"
+       ON)
+option(CHESS_ENABLE_OPENCL
+       "Build the optional OpenCL GPU tensor backend (runtime-loaded; no OpenCL SDK needed)"
        ON)
 
 # Lets `ctest` see the test executables declared at the bottom of this file.
@@ -72,10 +75,33 @@ set(RL_SOURCES
     ${SRC_DIR}/rl/ssm.cpp
     ${SRC_DIR}/rl/util.cpp
 )
+
+# ---------------------------------------------------------------------------
+# 可选: OpenCL GPU 张量后端 (src/rl/gpu/backend.cpp)。
+# 运行时经 LoadLibrary/dlopen 加载 OpenCL，**不链接任何 OpenCL 库/头文件** ——
+# 缺 GPU/驱动的机器上枚举不到设备，上层返回"不可用"并回退 CPU（见
+# docs/gpu_acceleration_recommendations_2026_11.md §3 P2）。默认 ON 只多编译
+# 一个 .cpp + 一个测试目标；-DCHESS_ENABLE_OPENCL=OFF 即回到旧构建。
+# ---------------------------------------------------------------------------
+if(CHESS_ENABLE_OPENCL)
+    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/backend.cpp)
+    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/mlp.cpp)
+    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/block.cpp)
+    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/ppo.cpp)
+endif()
 add_library(RL_CORE STATIC ${RL_SOURCES})
+if(CHESS_ENABLE_OPENCL)
+    # gpu/ 下的源文件只在开了这个选项时才编进去；其它 TU（如 rl/ppo.cpp 的 GPU 学习路径）
+    # 用这个宏决定要不要写相关代码。
+    target_compile_definitions(RL_CORE PUBLIC CHESS_ENABLE_OPENCL=1)
+endif()
 
 # PUBLIC so consumers may `#include "rl/xxx.h"` as well as `#include "xxx.h"`.
 target_include_directories(RL_CORE PUBLIC ${SRC_DIR})
+if(CHESS_ENABLE_OPENCL AND NOT WIN32)
+    # opencl_dyn.hpp 在 Linux 上用 dlopen 加载 libOpenCL.so
+    target_link_libraries(RL_CORE PUBLIC ${CMAKE_DL_LIBS})
+endif()
 set_target_properties(RL_CORE PROPERTIES
     AUTOMOC OFF
     AUTOUIC OFF
@@ -972,6 +998,26 @@ if(CHESS_BUILD_TESTS)
     chess_add_header_deps(test_grad)
     add_test(NAME test_grad COMMAND test_grad)
     set_tests_properties(test_grad PROPERTIES TIMEOUT 600)
+
+    # ------------------------------------------- OpenCL GPU 张量后端 (可选)
+    # 只在 CHESS_ENABLE_OPENCL=ON 时构建。没有 GPU 型 OpenCL 设备的机器上测试
+    # 自动跳过 (exit 0)；CPU 路径不受影响。等价性容差与 CPU/GPU 速率对比见
+    # test/test_gpu_main.cpp 的头注释与 docs/gpu_acceleration_recommendations_2026_11.md。
+    if(CHESS_ENABLE_OPENCL)
+        add_executable(test_gpu
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gpu_main.cpp)
+        target_include_directories(test_gpu PRIVATE ${SRC_DIR})
+        target_link_libraries(test_gpu PRIVATE RL_CORE ${CMAKE_DL_LIBS})
+        target_compile_options(test_gpu PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+        set_target_properties(test_gpu PROPERTIES
+            AUTOMOC OFF
+            AUTOUIC OFF
+            AUTORCC OFF)
+        chess_add_header_deps(test_gpu)
+        add_test(NAME test_gpu COMMAND test_gpu)
+        set_tests_properties(test_gpu PROPERTIES TIMEOUT 300)
+    endif()
 
     # ------------------------------------------- 权重文件格式
     # 权重文件是训练成果的唯一载体: 老格式是十进制文本 (有损! 存一次读回来权重就
@@ -2743,6 +2789,249 @@ if(CHESS_BUILD_TESTS)
         AUTOUIC OFF
         AUTORCC OFF)
     chess_add_header_deps(probe_seq_cost)
+
+    # ------------------- TB 骨干前向/反向的真实耗时 ([2026-11] P1/P2 验证)
+    # 为什么：suggestions §3.2 的 GPU 估计用了 "bwd≈2×fwd" 的粗因子；这个探针在
+    # **真实 PPO(TbExperts)** 上量 actor/critic 的前向与反向，并与同进程的
+    # learnFromReplay(64,1) 对照 —— 把"更新被 GEMM 卡住多少"变成读数。
+    # 运行: cmake --build <build> --target probe_tb_fwd_bwd && <build>\probe_tb_fwd_bwd.exe
+    add_executable(probe_tb_fwd_bwd
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_tb_fwd_bwd_main.cpp)
+    target_include_directories(probe_tb_fwd_bwd PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_tb_fwd_bwd PRIVATE RL_CORE)
+    target_compile_options(probe_tb_fwd_bwd PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_tb_fwd_bwd PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_tb_fwd_bwd)
+
+    # ------------------- FP16 权重存储的收益与代价 ([2026-11] P1' 验证)
+    # [1] fp32 vs fp16 存储的 GEMV 带宽（AVX2+F16C）  [2] 量化漂移  [3] 权重文件读取速率
+    # 运行: cmake --build <build> --target probe_fp16 && <build>\probe_fp16.exe（在仓库根目录跑，找 weights/）
+    add_executable(probe_fp16
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_fp16_main.cpp)
+    target_include_directories(probe_fp16 PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_fp16 PRIVATE RL_CORE)
+    target_compile_options(probe_fp16 PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_fp16 PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_fp16)
+
+    # ------------------- FC 层全设备训练步 ([2026-11] P1 最小可验证单元)
+    # forward(gemm_batch) -> dW 设备端 -> dX(gemm_batch_x) -> RMSProp(设备侧)，
+    # 与 CPU 参考逐步对照（Y/dX/W），并量两端耗时。
+    # 运行: cmake --build <build> --target probe_gpu_train_step && <build>\probe_gpu_train_step.exe
+    add_executable(probe_gpu_train_step
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_train_step_main.cpp)
+    target_include_directories(probe_gpu_train_step PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_train_step PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_train_step PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_train_step PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_train_step)
+
+    # ------------------- 两层 + tanh 的全设备训练步 ([2026-11] P1 层链接线)
+    # FFN 链 1710->360->1710：前向/反向/激活/优化器全在设备侧跑，与 CPU 参考逐步对照。
+    # 运行: cmake --build <build> --target probe_gpu_mlp_chain && <build>\probe_gpu_mlp_chain.exe
+    add_executable(probe_gpu_mlp_chain
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_mlp_chain_main.cpp)
+    target_include_directories(probe_gpu_mlp_chain PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_mlp_chain PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_mlp_chain PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_mlp_chain PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_mlp_chain)
+
+    # ------------------- 设备侧 softmax 前/反向 ([2026-11] P1 层链接线)
+    # actor 头的 Layer<Softmax>(64->8100)：与 RL::Softmax::f / jacobian_transpose_mul 对照。
+    # 运行: cmake --build <build> --target probe_gpu_softmax && <build>\probe_gpu_softmax.exe
+    add_executable(probe_gpu_softmax
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_softmax_main.cpp)
+    target_include_directories(probe_gpu_softmax PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_softmax PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_softmax PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_softmax PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_softmax)
+
+    # ------------------- 设备常驻链（零主机往返）([2026-11] P1)
+    # FFN 1710->360->1710：GpuAct 常驻 + gemm_batch_acc/_t_acc/_x_acc + tanh_act + RMSProp。
+    # 运行: cmake --build <build> --target probe_gpu_chain_dev && <build>\probe_gpu_chain_dev.exe
+    add_executable(probe_gpu_chain_dev
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_chain_dev_main.cpp)
+    target_include_directories(probe_gpu_chain_dev PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_chain_dev PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_chain_dev PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_chain_dev PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_chain_dev)
+
+    # ------------------- 设备侧 TanhNorm<Sigmoid> ([2026-11] P1 高频小层)
+    # 对照生产层 TanhNorm<Sigmoid> 的 forward/backward（含 g.w / g.b）。
+    # 运行: cmake --build <build> --target probe_gpu_tanhnorm && <build>\probe_gpu_tanhnorm.exe
+    add_executable(probe_gpu_tanhnorm
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_tanhnorm_main.cpp)
+    target_include_directories(probe_gpu_tanhnorm PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_tanhnorm PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_tanhnorm PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_tanhnorm PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_tanhnorm)
+
+    # ------------------- 设备侧多头注意力 ([2026-11] P1 attention 块)
+    # 对照生产层 MultiHeadAttention<15,true>（d_model=1710 = 15 头 × 114）的 forward/backward。
+    # 运行: cmake --build <build> --target probe_gpu_attention && <build>\probe_gpu_attention.exe
+    add_executable(probe_gpu_attention
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_attention_main.cpp)
+    target_include_directories(probe_gpu_attention PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_attention PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_attention PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_attention PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_attention)
+
+    # ------------------- 设备侧 MoE 路由 / gather-scatter ([2026-11] P1 MoE 块)
+    # 对照生产层 SparseMoE<Layer<Linear>,4,1>：gate softmax、top-1 路由、按专家 gather 成子批、
+    # 门控反向与负载统计（COUNT = usageBatch）。
+    # 运行: cmake --build <build> --target probe_gpu_moe && <build>\probe_gpu_moe.exe
+    add_executable(probe_gpu_moe
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_moe_main.cpp)
+    target_include_directories(probe_gpu_moe PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_moe PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_moe PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_moe PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_moe)
+
+    # ------------------- 设备侧完整 TransformerBlock 专家 ([2026-11] P1 TB 块)
+    # 对照生产层 TransformerBlock<15,360,true>：LN1→MHA→残差→LN2→FFN(GeLU)→残差 的前向与反向。
+    # 运行: cmake --build <build> --target probe_gpu_tb && <build>\probe_gpu_tb.exe
+    add_executable(probe_gpu_tb
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_tb_main.cpp)
+    target_include_directories(probe_gpu_tb PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_tb PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_tb PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_tb PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_tb)
+
+    # ------------------- 设备侧层链调度器（DeviceMLP）([2026-11] P1 接线)
+    # 对照生产 Layer 链：PPO actor 头（Tanh→Softmax）与混合激活链，含 2 步 RMSProp。
+    # 运行: cmake --build <build> --target probe_gpu_mlp_net && <build>\probe_gpu_mlp_net.exe
+    add_executable(probe_gpu_mlp_net
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_mlp_net_main.cpp)
+    target_include_directories(probe_gpu_mlp_net PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_mlp_net PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_mlp_net PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_mlp_net PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_mlp_net)
+
+    # ------------------- 设备侧复合层：MoE(4 路 TB<15,360> 专家) ([2026-11] P1 复合层)
+    # 对照生产层 SparseMoE<TransformerBlock<15,360,true>,4,1>：路由 + 专家前/反向 + 门控梯度。
+    # 运行: cmake --build <build> --target probe_gpu_moe_tb && <build>\probe_gpu_moe_tb.exe
+    add_executable(probe_gpu_moe_tb
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_moe_tb_main.cpp)
+    target_include_directories(probe_gpu_moe_tb PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_moe_tb PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_moe_tb PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_moe_tb PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_moe_tb)
+
+    # ------------------- 诊断：生产层 TB 的 forward 是否纯函数 ([2026-11] 状态污染排查)
+    # 运行: cmake --build <build> --target probe_tb_state && <build>\probe_tb_state.exe
+    add_executable(probe_tb_state
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_tb_state_main.cpp)
+    target_include_directories(probe_tb_state PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_tb_state PRIVATE RL_CORE)
+    target_compile_options(probe_tb_state PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_tb_state PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_tb_state)
+
+    # ------------------- 隔离验证：三个"按列对批次求和"的核 ([2026-11] 问题定位)
+    # gemm_batch_t_acc / col_sum / LayerNorm 的 γ/β 梯度；整数输入 ⇒ 必须逐位相同。
+    # 运行: cmake --build <build> --target probe_sum_kernels && <build>\probe_sum_kernels.exe
+    add_executable(probe_sum_kernels
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_sum_kernels_main.cpp)
+    target_include_directories(probe_sum_kernels PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_sum_kernels PRIVATE RL_CORE)
+    target_compile_options(probe_sum_kernels PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_sum_kernels PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_sum_kernels)
+
+    # ------------------- PPO actor/critic 头（整条链）设备版 ([2026-11] P1 组合)
+    # MoE(4×TB<15,360>) → Tanh Linear(1710→64) → Softmax(64→8100) / Linear(64→1)。
+    # 运行: cmake --build <build> --target probe_gpu_ppo_head && <build>\probe_gpu_ppo_head.exe
+    add_executable(probe_gpu_ppo_head
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_ppo_head_main.cpp)
+    target_include_directories(probe_gpu_ppo_head PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_ppo_head PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_ppo_head PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_ppo_head PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_ppo_head)
+
+    # ------------------- PPO 训练的 A/B 验收：CPU 逐样本 vs GPU 整批
+    # 同数据同优化器（Net::RMSPropMode），比较梯度与多步权重漂移，并报加速比。
+    # 运行: cmake --build <build> --target probe_gpu_learn_ab && <build>\probe_gpu_learn_ab.exe
+    add_executable(probe_gpu_learn_ab
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_learn_ab_main.cpp)
+    target_include_directories(probe_gpu_learn_ab PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gpu_learn_ab PRIVATE RL_CORE)
+    target_compile_options(probe_gpu_learn_ab PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gpu_learn_ab PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gpu_learn_ab)
 
     # ------------------- Tensor 构造的**堆分配次数**探针 ([2026-10] P3 验收 1)
     # 口径: 只数次数, 不数时间 (次数是结构事实, 跨机器可比; 计时口径见方案 §5.1)。

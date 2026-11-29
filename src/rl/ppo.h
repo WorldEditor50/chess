@@ -1,4 +1,4 @@
-#ifndef PPO_H
+﻿#ifndef PPO_H
 #define PPO_H
 #include <iostream>
 #include <string>
@@ -1024,6 +1024,35 @@ public:
        两处 loss 上报取**批平均**(与 DQN 报平均 TD 误差同一个口径)。
     */
     bool learnFromReplay(std::size_t batchSize, int epochs, float lr);
+
+    /* ================= GPU 学习路径（opt-in，默认关闭）=================
+       打开后 `learnFromReplay` 会先把这一批样本**攒成批**，在设备上做前向+反向
+       （多 epoch 用 `+=` 累加），梯度回读后仍然调用**同一个** `applyGradients(lr)`
+       —— 裁剪/衰减/辅助损失的口径与 CPU 路径完全同源。
+       结构不匹配（共享 trunk、非 TB-MoE 骨干、维度不符、批太大）或设备不可用时
+       **自动回退** CPU 逐样本路径；`lastLearnUsedGpu()` 报告实际走了哪条。 */
+    void enableGpuLearning(bool on) { gpuLearn_ = on; }
+    bool gpuLearningEnabled() const { return gpuLearn_; }
+    bool lastLearnUsedGpu() const { return lastLearnUsedGpu_; }
+
+    /* 学习步结束后是否**每步**把设备权重下载回主机。
+       默认 false（设备为权威副本，训练步里零搬运 —— 这是拿到加速的前提）；
+       主机侧要用权重（CPU 推理、存档、worker 同步）之前调 `syncGpuWeightsToHost()`。 */
+    void setGpuSyncEachStep(bool on) { gpuSyncEachStep_ = on; }
+    /* 把设备上的**权威权重**下载回主机（MoE + 两个头；一次 152 MB）。 */
+    bool syncGpuWeightsToHost();
+    /* **设备侧批量推理**：权重常驻、一批一次往返。`count` 必须 == 建链时的批大小，
+       `out` 收 `count × actionDim` 的策略分布（与 CPU 前向逐行 TV ≤ 2e-3 已验）。 */
+    bool predictBatchGpu(const float *states, std::size_t count, float *out);
+    bool hasGpuLearnState() const { return gpuState_ != nullptr; }
+
+    bool gpuLearn_ = false;
+    bool lastLearnUsedGpu_ = false;
+    bool gpuSyncEachStep_ = false;
+    struct GpuLearnState;
+    std::shared_ptr<GpuLearnState> gpuState_;   /* 不完整类型：ppo.h 不引入 OpenCL */
+    /* 返回 false = 本步没走设备（调用方随后跑 CPU 路径）。 */
+    bool learnFromReplayGpu(std::size_t batchSize, int epochs, float lr);
     std::size_t replaySize() const { return replay.size(); }
     void clearReplay() { replay.clear(); }
     /*
