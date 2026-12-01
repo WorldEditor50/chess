@@ -1,5 +1,6 @@
 #include "mcts.h"
 #include "agentbudget.h"
+#include "rl/util.hpp"   /* [2026-11 R1] Random::seedLegacySrand */
 #include <cmath>
 #include <cstdio>   /* selfCheckReport 的 snprintf */
 #include <cstdlib>
@@ -60,14 +61,12 @@ MCTS::MCTS(Chess &chess_, double explorationConstant)
        播种到同一秒的种子上 —— 回放/复现没有意义; 更糟的是自检 (getAgentSelfCheck
        会造一个临时 MCTS 来验证"返回值合法") 会在 GUI 线程重新播种, 而搜索线程可能
        正在另一个线程里用 `std::rand()` —— `std::srand` 不是线程安全的。
-       现在用一次性标志: 进程内第一次构造时播种 (行为与以前的第一步相同), 之后的
-       构造不再动全局随机流。
+       [2026-11 R1] 播种逻辑已收到 `RL::Random::seedLegacySrand()` 一处 (见 util.hpp):
+       设了环境变量 `CHESS_SEED` 就由它派生 (⇒ **跨进程可复现**), 没设则仍是墙钟
+       (⇒ 保持改动前口径)。"只播一次"的语义也一起搬进去了 —— 这条注释保留下来,
+       因为这正是"读代码看不出问题"的典型: 它不报错, 只让结论量到对手的随机流。
     */
-    static bool s_seeded = false;
-    if (!s_seeded) {
-        std::srand((unsigned int)std::time(nullptr));
-        s_seeded = true;
-    }
+    RL::Random::seedLegacySrand();
 }
 
 /* AgentBase interface */

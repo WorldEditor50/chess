@@ -371,6 +371,52 @@ public:
     }
 
     /*
+       ================================================================
+       [2026-11 M1] `AdamMode`: 与 `RMSPropMode` **同形状**的 Adam 更新入口
+       ================================================================
+       为什么需要一个 Mode 版本而不是直接用 `Adam()`:
+       `applyGradients` 走的是带裁剪口径的 `RMSPropMode(lr, rho, decay, mode, maxNorm)`,
+       若 Adam 只有不带口径的 `Adam(lr, alpha, beta, decay)`, 那么"A/B 两个优化器"就会
+       悄悄**同时差了一个裁剪口径** —— 那是本工程最恨的那类混淆。所以这里让两者
+       接受完全相同的 `(mode, maxNorm)`, 裁剪口径的代码路径也逐行对齐。
+
+       ⚠ 参数语义 (与 rl/optimize.h 的 `Optimize::Adam` 一致, 与论文的命名相反, 别记反):
+         * `alpha` = **一阶矩**的衰减系数 (论文里的 β1, 常取 0.9);
+         * `beta`  = **二阶矩**的衰减系数 (论文里的 β2, 常取 0.999)。
+         本工程 `Net::Adam` 的默认是 `alpha=0.99, beta=0.9` —— 即"长动量 + 短方差记忆",
+         对非平稳**方差侧友好、动量侧危险**。M1 的调用方显式传 0.9 / 0.95。
+       `alpha_ / beta_` 是偏置修正的幂 (从 1 开始, 每次 ×alpha / ×beta), 属于**本网络实例**
+       的状态 ⇒ 新建 clone 会从 t=1 重来 (这一条在 M1 的文档里要写明)。
+       ================================================================
+    */
+    void AdamMode(float lr, float alpha, float beta, float decay, int mode, float maxNorm,
+                  bool clipGrad = true)
+    {
+        if (mode == GRAD_CLIP_PER_TENSOR_UNIT_NORM) {
+            Adam(lr, alpha, beta, decay);
+            return;
+        }
+        if (mode == GRAD_CLIP_GLOBAL_NORM && maxNorm > 0.0f) {
+            const double n2 = gradNorm2();
+            if (n2 > 0.0) {
+                const double n = std::sqrt(n2);
+                if (n > (double)maxNorm) {
+                    scaleGrad((float)((double)maxNorm / n));
+                }
+            }
+        }
+        /* `Adam(lr, alpha, beta, decay)` 走的是 `Net::Adam` 的 clipGrad=true 硬编码路径;
+           Adam 自己已经逐坐标归一, 再叠一层逐张量单位范数会把"梯度大小"再次抹掉
+           (与 RMSProp 那条注释同一条理由)。所以这里用 alpha_/beta_ 直接调层。 */
+        (void)clipGrad;
+        alpha_ *= alpha;
+        beta_ *= beta;
+        for (std::size_t i = 0; i < layers.size(); i++) {
+            layers[i]->Adam(lr, alpha, beta, alpha_, beta_, decay, false);
+        }
+    }
+
+    /*
        全网梯度范数² (只统计实现了 `gradNorm2()` 的层; 见 ilayer.h 的说明)。
        用途: ① `GlobalNorm` 裁剪; ② 面板/报告里的"这一步的信号有多大"读数 ——
        本工程此前**没有**这个数, 于是"学习率要不要跟"只能靠试。

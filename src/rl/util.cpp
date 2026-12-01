@@ -1,4 +1,6 @@
 #include "util.hpp"
+#include <cstdlib>   /* std::getenv / std::atol / std::srand (R1) */
+#include <ctime>     /* std::time (R1 的墙钟兜底) */
 #include <functional>
 #include <thread>
 
@@ -64,6 +66,11 @@ void RL::Random::setSeed(unsigned s)
     baseSeed.store(s);
     seedCurrentThread(0u);
 }
+
+/*
+   [2026-11 R1] `envSeed` / `seedLegacySrand` 已在 rl/util.hpp 里以 inline 定义
+   (见那里的说明: 有十几个目标链接 mcts.cpp 却不链本文件)。
+*/
 
 void RL::zscore(Tensor &x)
 {

@@ -1,4 +1,4 @@
-﻿#include "ppo.h"
+#include "ppo.h"
 #include "bc.h"          /* 行为克隆的口径层: targetCoveredByLegal (BC 的"目标落空"闸门) */
 #include "layer.h"
 #include "loss.h"
@@ -586,15 +586,40 @@ bool RL::PPO::actionMasked(const Tensor &state,
     return true;
 }
 
+/* ------------------------------------------------------------------
+ *  [2026-11 M2b] 价值输出的**读侧**上界
+ *
+ *  为什么需要它 (本轮实测): 默认 RMSProp 口径下 `|V| 均值 1.27` 而训练目标 `|target| 均值 0.50`
+ *  —— **2.5 倍**。价值头是单层 Linear, 输出无界; 而 MCTS 的 PUCT 里 Q 与先验项**直接相加**,
+ *  所以"V 的尺度"会改变探索/利用的实际配比, 不只是好看不好看的问题。
+ *
+ *  做法: `V = L·tanh(raw/L)` —— 在 0 附近**导数恰为 1**(不改变小值的含义), 在 ±L 处饱和。
+ *  与 `L·tanh(raw)` 的区别就在这里: 后者的斜率是 1/L, 会把所有输出整体压小。
+ *
+ *  ⚠ 这是**读侧**约束 (只作用于 `value()` 这条出口: MCTS 叶子估值 / 自举 / 面板读数),
+ *    **训练前向不变** —— 权重文件不变、默认关掉时逐位相同。代价也在这里:
+ *    如果 raw 一路长出界, tanh 会饱和 ⇒ 读侧完全失去区分度。所以必须同时记
+ *    `valueBoundHits()`: "有多少次真的被压住了"。它≈0 时这个开关是惰性的 (无害),
+ *    很高时说明**训练侧没有约束**才是真问题 (那需要改输出层, 属于下一层的结构改动)。
+ * ------------------------------------------------------------------ */
+float RL::PPO::boundValue(float raw)
+{
+    if (valueBound <= 0.0f) { return raw; }
+    valueBoundSeen_++;
+    if (std::fabs(raw) > valueBound) { valueBoundHits_++; }
+    const float z = raw / valueBound;
+    return valueBound * std::tanh(z);
+}
+
 float RL::PPO::value(const Tensor &state)
 {
     /* [2026-11 O17] 共享口径: 骨干前向 + 价值头都经 `SharedTrunkNet` (计数器要如实) */
     if (sharedTrunk_) {
         sharedTrunk_->forwardTrunk(state);
-        return sharedTrunk_->valueFromTrunk();
+        return boundValue(sharedTrunk_->valueFromTrunk());
     }
     RL::Tensor &v = critic.forward(state);
-    return v[0];
+    return boundValue(v[0]);
 }
 
 /*
@@ -1023,11 +1048,18 @@ void RL::PPO::applyGradients(float lr)
             actorGradNorm = sharedTrunk_->actorGradNorm();
             criticGradNorm = sharedTrunk_->valueGradNorm();
         }
-        sharedTrunk_->RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+        /*
+           [2026-11 M1] 共享 trunk 口径**暂不支持 Adam** (`SharedTrunkNet` 只有 RMSPropMode)。
+           这里不静默: 打开 Adam 却走共享 trunk 时, 每一次更新都会把这个计数 +1,
+           面板与 `train_ppo` 都印出来 —— 于是"我开了 Adam 但没生效"是**可查的**,
+           而不是"读数看起来一样"。
+        */
+        if (useAdam) { adamSharedTrunkFallbacks_++; }
+        sharedTrunk_->RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
         if (freezeCritic) {
             sharedTrunk_->valueRMSPropMode(0.0f, 0.9f, 0.0f, gradClipMode, gradClipNorm);
         } else {
-            sharedTrunk_->valueRMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+            sharedTrunk_->valueRMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
         }
         learningSteps++;
         if (batchLossCount > 0) {
@@ -1043,7 +1075,21 @@ void RL::PPO::applyGradients(float lr)
         actorGradNorm = actorP.gradNorm();
         criticGradNorm = critic.gradNorm();
     }
-    actorP.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+    /*
+       [2026-11 M1] 优化器选择: RMSProp (默认, 逐位不变) / Adam。
+       理由 (一句话): RMSProp 在这里是**逐坐标归一** ⇒ 每个参数的每步位移恒等于 `lr`,
+       与梯度大小无关 (`optimize.h` 顶部 + O25 的 "V 冲到 +2.23 再振荡回 −0.70" 都在说这件事)。
+       信号在 1e-2 量级时, 这个固定位移会把它淹掉 —— critic 的"|Q| 趴在 0.035 常数 /
+       V 无区分度"正是"信号被淹"的形状。Adam 的一阶矩让持续同向的坐标走得更快、
+       噪声方向互相抵消, 偏置修正还顺带修掉 RMSProp 冷启动那一步 `lr/√(1−ρ) ≈ 3.16·lr`。
+       ⚠ 参数顺序与论文命名相反 (先一阶矩后二阶矩), 见 `Net::AdamMode` 的注释。
+       ⚠ `sharedTrunk_` 口径**暂不支持** (上面那个分支里是显式分支 + 面板读数, 不静默回退)。
+    */
+    if (useAdam) {
+        actorP.AdamMode(lr, adamBeta1, adamBeta2, weightDecay, gradClipMode, gradClipNorm);
+    } else {
+        actorP.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
     /*
        [2026-10 第五轮] **冻结 critic** (`freezeCritic`): 只清零梯度、不移动权重。
        为什么需要这个开关 (不是"多一个超参"): docs/token_moe_agent_2026_10.md §6.0.1 的
@@ -1060,10 +1106,25 @@ void RL::PPO::applyGradients(float lr)
          * 冻结时 critic 仍然**前向** (叶子估值要用它), 只是不更新。
        默认 `false` ⇒ 既有训练路径逐位不变 (这条 if 之外没有别的改动)。
     */
+    /*
+       [2026-11 M1 · Q3] **Adam 下不能沿用"lr=0 那一招"**:
+       `AdamMode(0.0f, …)` 虽然不动权重, 但它照样会更新 `m / v` 与偏置修正的幂
+       (`alpha_ / beta_`) —— 解冻之后那几步的有效步长就被冻结期的梯度污染了, 而且不报错。
+       所以 Adam 口径下冻结改成"只把梯度乘 0"(`scaleGrad(0)`), **完全不碰优化器状态**;
+       RMSProp 口径保持原样 (它那个 0.9/0.0 的调法已由 `test_ppomcts` 测试 17[a] 钉住)。
+    */
     if (freezeCritic) {
-        critic.RMSPropMode(0.0f, 0.9f, 0.0f, gradClipMode, gradClipNorm);
+        if (useAdam) {
+            critic.scaleGrad(0.0f);      /* 只清零梯度, 不碰 m/v/t */
+        } else {
+            critic.RMSPropMode(0.0f, 0.9f, 0.0f, gradClipMode, gradClipNorm);
+        }
     } else {
-        critic.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+        if (useAdam) {
+            critic.AdamMode(lr, adamBeta1, adamBeta2, weightDecay, gradClipMode, gradClipNorm);
+        } else {
+            critic.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+        }
     }
     learningSteps++;
 
@@ -1112,6 +1173,12 @@ void RL::PPO::addReplay(const Tensor &state,
         s.oldProb = oldProb;
     }
     s.valueTarget = valueTarget;
+    /* [2026-11 D0.1] 单调发号: 池年龄读数的唯一依据 (见 ReplaySample::addSerial) */
+    s.addSerial = ++replayAdds_;
+    /* [2026-11 Q5] 池内容的"口径画像": 设备学习路径靠这两个计数决定能不能接手
+       (设备路径不支持 masked 目标与信任域, 见 PPO::lastGpuBailReason 的说明)。 */
+    if (!s.legalIdx.empty()) { replayMasked_++; }
+    if (!s.oldProb.empty()) { replayWithRatio_++; }
     replay.push_back(std::move(s));
     /* FIFO: 满了丢最老的一条 (deque 的 pop_front 是 O(1)) */
     while (replay.size() > replayCapacity) {
@@ -1298,6 +1365,7 @@ void RL::PPO::policyDlogit(const std::vector<float> &probs,
     std::vector<float> k(n, 0.0f);
     const bool useRatio = (clipEps > 0.0f) && (oldProb.size() == n);
     if (useRatio) {
+        std::size_t nClipped = 0;
         for (std::size_t i = 0; i < n; i++) {
             const float po = (oldProb[i] > 1e-8f) ? oldProb[i] : 1e-8f;
             const float rho = probs[i] / po;
@@ -1306,8 +1374,22 @@ void RL::PPO::policyDlogit(const std::vector<float> &probs,
                                               1.0f + clipEps);
             /* 取 min 的那一支: 裁剪支更小时 (且继续朝原方向不会改善) 梯度记 0 */
             const bool clipped = (rhoClipped * adv) < (rho * adv);
+            if (clipped) { nClipped++; }
             k[i] = clipped ? 0.0f : (rho * adv);
         }
+        /*
+           [2026-11 D0.3] 信任域读数: 被裁掉的坐标份额。
+
+           为什么必须量出来: 这一项是"白花的复用"的唯一度量 —— 一条老样本被抽中,
+           前向+反向的钱都付了, 而 `oldProb` 是入库时的策略概率, rho 早已跑出
+           1±clipEps ⇒ 每个坐标都记 0 ⇒ **这一步没有任何梯度**。没有这个读数时,
+           "池子里的老样本到底有没有被用上"只能靠猜 (面板以前只有 loss 与 learnSteps)。
+           口径: 只在**真的走 ratio 分支**时计数 (纯交叉熵的样本不计入分母, 否则分母被稀释)。
+        */
+        clipCoords_ += (long long)nClipped;
+        clipTotalCoords_ += (long long)n;
+        clipSamples_++;
+        if (nClipped == n) { fullyClippedSamples_++; }
     } else {
         /* 纯交叉熵: dL/dz_i = p_i − t_i 正好是"k_i = t_i"这一支 */
         for (std::size_t i = 0; i < n; i++) {
@@ -1754,7 +1836,7 @@ void RL::PPO::bcApplyGradients(float lr)
     if (trackGradNorm || gradClipMode != GRAD_CLIP_PER_TENSOR_UNIT_NORM) {
         actorGradNorm = actorP.gradNorm();
     }
-    actorP.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+    actorP.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     bcSteps++;
 
     /*
@@ -1846,7 +1928,7 @@ void RL::PPO::valueApplyGradients(float lr)
 
     if (sharedTrunk_) {
         /* 只有价值头动 —— 骨干/策略头/from 头/思考头一个都不碰 */
-        sharedTrunk_->valueRMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+        sharedTrunk_->valueRMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     } else {
         /*
            MoE 辅助损失: **只注入 critic 自己的稀疏 MoE**。
@@ -1859,7 +1941,7 @@ void RL::PPO::valueApplyGradients(float lr)
                 criticMoes[i]->addAuxGradient(moeAuxCoef);
             }
         }
-        critic.RMSPropMode(lr, 0.9f, 0.001f, gradClipMode, gradClipNorm);
+        critic.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     }
     valueSteps++;
 
@@ -1959,8 +2041,26 @@ bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
     const bool gpuTrace = std::getenv("CHESS_GPU_TRACE") != nullptr;
     auto bail = [&](const char* why) {
         if (gpuTrace) { std::fprintf(stderr, "[gpu-learn] 回退 CPU：%s\n", why); }
+        /* [2026-11 Q5] 回退原因**必须留下读数**: 这条路径以前是静默的, 于是"为什么没变快"
+           无从查起; 而且回退意味着口径换了一套 (稠密 CE vs masked + 裁剪)。 */
+        gpuBailReason_ = why;
         return false;
     };
+    /*
+       ---- [2026-11 Q5] 口径闸门: 只在"设备路径与 CPU 路径学同一件事"时才走设备 ----
+       设备批训练的输入是 `state + 稠密 8100 维 target`, 没有 legalIdx / oldProb 的位置。
+       所以下面两条一旦成立, 走设备就等于**偷偷换了一个学习问题**:
+         * 池里有 masked 样本 (带 legalIdx) ⇒ CPU 走"合法列 softmax (Z≡1)", 设备只能走全量;
+         * 池里有带 oldProb 的样本 ⇒ CPU 走"裁剪代理目标", 设备只有纯交叉熵。
+       生产配置 (maskedTrainHead=true、采样时都存 oldProb) 两条都成立 ⇒ **回退 CPU**。
+       代价与取舍写在 ppo.h 的同一节里 (训练慢 ~1.9×, 但不再有口径分歧)。
+    */
+    if (maskedTrainHead && replayMasked_ > 0) {
+        return bail("池里有 masked 样本 (带 legalIdx) —— 设备路径只支持全量 8100 softmax");
+    }
+    if (clipEps > 0.0f && replayWithRatio_ > 0) {
+        return bail("池里有带 oldProb 的样本 (信任域) —— 设备路径不做 ratio 裁剪");
+    }
     if (sharedTrunk_) { return bail("sharedTrunk_"); }
     if (!gpu::probe().available) { return bail("设备不可用"); }
     if (batchSize == 0 || batchSize > 512) { return bail("batchSize 越界"); }
@@ -2020,7 +2120,9 @@ bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
         std::fill(st.states.begin(), st.states.end(), 0.0f);
         std::fill(st.targets.begin(), st.targets.end(), 0.0f);
         for (std::size_t b = 0; b < batchSize; b++) {
-            const ReplaySample &s = replay[pick(Random::engine)];
+            const ReplaySample &s = replay[nextReplayIndex(pick)];
+            /* [2026-11 D0.1] 设备路径也在抽样本 ⇒ 同一个计数入口 (见 PPO::noteDraw) */
+            noteDraw(s);
             for (int i = 0; i < stateDim; i++) {
                 st.states[b * (std::size_t)stateDim + (std::size_t)i] = s.state[(std::size_t)i];
             }
@@ -2067,6 +2169,8 @@ bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
     batchActorLossSum = 0.0;
     batchLossCount = 0;
     learningSteps++;
+    /* [2026-11 D0.1] 读数: 这一次更新真的走了设备路径 (供 R / 口径一致性判读) */
+    gpuLearnSteps_++;
 
     /* 权重同步是**可选**的：默认不每步下载（设备是权威副本），
        主机需要时调 `syncGpuWeightsToHost()`（实测每步下载 152 MB 会把收益吃光 ——
@@ -2081,6 +2185,77 @@ bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
     return okD;
 #endif  // CHESS_ENABLE_OPENCL
 }
+/* ------------------------------------------------------------------
+ *  [2026-11 D0.1] 池年龄分位数
+ *
+ *  直方图桶 b 的含义: 年龄 ∈ [2^(b-1), 2^b - 1] (b = 0 ⇒ 年龄恰好 0)。
+ *  所以分位数只能报**桶上界** `2^b - 1` —— 它是"不超过这么多条入池样本"的保守读数,
+ *  刻意不做线性插值: 插值会让这个数看起来比它实际的分辨力更精细 (桶宽是 2 倍关系),
+ *  而本工程的惯例是"读数宁可粗, 不许假装精确"。
+ * ------------------------------------------------------------------ */
+double RL::PPO::ageQuantile(double q) const
+{
+    long long total = 0;
+    for (int i = 0; i < kReplayAgeBuckets; i++) { total += ageHist_[i]; }
+    if (total <= 0) { return 0.0; }
+    if (q < 0.0) { q = 0.0; }
+    if (q > 1.0) { q = 1.0; }
+    const double target = q * (double)total;
+    long long cum = 0;
+    for (int b = 0; b < kReplayAgeBuckets; b++) {
+        cum += ageHist_[b];
+        if ((double)cum >= target) {
+            return (b == 0) ? 0.0 : (double)((1LL << b) - 1);
+        }
+    }
+    return (double)((1LL << (kReplayAgeBuckets - 1)) - 1);
+}
+
+/* ------------------------------------------------------------------
+ *  [2026-11 D3] 抽样下标的唯一入口
+ *
+ *  `pickAll` 由调用方在循环外构造好 (`uniform_int_distribution(0, replay.size()-1)`),
+ *  **默认路径原样用它** —— 于是"抽取次数 × 随机流消耗"与改动前完全一致, 同 seed 的
+ *  抽样序列逐位相同。两段抽样只在真的打开时才走, 且那时本来就换了分布 (不是回归)。
+ * ------------------------------------------------------------------ */
+std::size_t RL::PPO::nextReplayIndex(std::uniform_int_distribution<std::size_t> &pickAll)
+{
+    const std::size_t n = replay.size();
+    if (n == 0) { return 0; }
+    /* ---- 关闭态: 与改动前逐位相同 (一次 pickAll) ---- */
+    if (recentShare >= 1.0f || recentWindow == 0 || recentWindow >= n) {
+        return pickAll(Random::engine);
+    }
+    const std::size_t win = recentWindow;
+    std::uniform_real_distribution<float> coin(0.0f, 1.0f);
+    if (coin(Random::engine) < recentShare) {
+        std::uniform_int_distribution<std::size_t> pickWin(n - win, n - 1);
+        recentDraws_++;
+        return pickWin(Random::engine);
+    }
+    std::uniform_int_distribution<std::size_t> pickTail(0, n - win - 1);
+    return pickTail(Random::engine);
+}
+
+/* ------------------------------------------------------------------
+ *  [2026-11 D5] 用**当前** actor 重算一条样本的 p_old
+ *
+ *  口径必须与 `learnFromReplay` 里的 probs 完全一致 (`actionMasked`: 合法集上归一,
+ *  Z ≡ 1) —— 两边口径不同的话 ratio 会带一个常数因子, 裁剪阈值就失去意义
+ *  (本工程在 oldProb 的采集段记过同一条)。
+ *  取不到 (没有合法集 / 稀疏头不可用) 时**原样保留**: 宁可继续用旧的分母,
+ *  也不能写入一个长度/口径不符的东西 (那会把梯度方向弄反且不报错)。
+ * ------------------------------------------------------------------ */
+void RL::PPO::refreshOldProbOf(ReplaySample &s)
+{
+    if (s.legalIdx.empty()) { return; }
+    std::vector<float> p;
+    if (!actionMasked(s.state, s.legalIdx, p)) { return; }
+    if (p.size() != s.legalIdx.size()) { return; }
+    s.oldProb = p;
+    refreshes_++;
+}
+
 bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
 {
     if (epochs <= 0 || batchSize == 0 || replay.size() < batchSize) {
@@ -2111,7 +2286,15 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
     */
     for (int e = 0; e < epochs; e++) {
         for (std::size_t b = 0; b < batchSize; b++) {
-            const ReplaySample &s = replay[pick(Random::engine)];
+            ReplaySample &s = replay[nextReplayIndex(pick)];
+            /*
+               [2026-11 D5] 可选: 用当前 actor 刷新这条样本的 p_old。
+               ⚠ 位置必须是"采样之后、累积梯度之前": 累积那一步自己会做一次前向,
+               所以这里多出来的前向不会污染它要用的 cache。
+            */
+            if (refreshOldProb) { refreshOldProbOf(s); }
+            /* [2026-11 D0.1] 数据利用读数 (纯计数, 不改抽样; 与 GPU 路径共用一个入口) */
+            noteDraw(s);
             state = s.state;
             /*
                R2: 样本带完整合法集时走稀疏口径 (不建 8100 维稠密目标, 也不做全量
@@ -2213,6 +2396,39 @@ std::vector<float> RL::PPO::discountedReturnsFromRewards(const std::vector<float
     for (int i = (int)rewards.size() - 1; i >= 0; i--) {
         r = rewards[(std::size_t)i] - gamma * r;
         returns[(std::size_t)i] = r;
+    }
+    return returns;
+}
+
+/* ------------------------------------------------------------------
+ *  [2026-11 M2] λ-return: 与 `discountedReturns` 同一套视角/符号约定, 只把
+ *  "下一步的回报"换成 `(1−λ)·V(s_{t+1}) + λ·G_{t+1}`。
+ *
+ *  符号为什么是减号: `discountedReturnsFromRewards` 里是 `r = reward − γ·r`,
+ *  其中被减的那个 `r` 是**对手视角**的下一步回报 —— 走子方视角 = 减去对手视角。
+ *  这里 `valuesAtStep[t+1]` 是价值头在 s_{t+1} 对**该步走子方 (= 对手)** 的输出,
+ *  所以同样要减。二者一致, 不是随手写的符号。
+ * ------------------------------------------------------------------ */
+std::vector<float> RL::PPO::lambdaReturns(const std::vector<Step> &trajectory,
+                                          float finalOutcome,
+                                          const std::vector<float> &valuesAtStep) const
+{
+    const std::size_t n = trajectory.size();
+    std::vector<float> returns(n, 0.0f);
+    if (n == 0) { return returns; }
+    if (valuesAtStep.size() != n) {
+        /* 长度不符 ⇒ 退回纯 MC (调用方应当先确认); 宁可退化也不猜 */
+        return discountedReturns(trajectory, finalOutcome);
+    }
+    const float lam = (lambdaReturn < 0.0f) ? 0.0f : ((lambdaReturn > 1.0f) ? 1.0f : lambdaReturn);
+    /* 末步: 与纯 MC 完全一致 (终局/自举值就是它的目标) */
+    float g = finalOutcome;
+    returns[n - 1] = g;
+    for (int i = (int)n - 2; i >= 0; i--) {
+        const float vNext = valuesAtStep[(std::size_t)i + 1];
+        const float boot = (1.0f - lam) * vNext + lam * g;
+        g = trajectory[(std::size_t)i].reward - gamma * boot;
+        returns[(std::size_t)i] = g;
     }
     return returns;
 }

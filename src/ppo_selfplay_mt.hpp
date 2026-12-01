@@ -94,6 +94,9 @@ public:
         long long samples     = 0;    /* 产出的训练样本数 */
         long long learnRounds = 0;    /* learner 做的优化器更新轮数 */
         long long weightSyncs = 0;    /* worker 拉取权重的次数 */
+        /* [2026-11 Q1] 带信任域分母 (oldProb) 的样本数。恒等于 samples 才是对的;
+           少一条就说明"策略项退化成纯交叉熵"这条通道又漏了。 */
+        long long withOldProb = 0;
         double    seconds     = 0.0;
         double gamesPerSec()   const { return seconds > 0.0 ? (double)games / seconds : 0.0; }
         double samplesPerSec() const { return seconds > 0.0 ? (double)samples / seconds : 0.0; }
@@ -147,6 +150,7 @@ public:
         m_targetGames = totalGames;
         m_gamesDone.store(0);
         m_samplesProduced.store(0);
+        m_samplesWithOldProb.store(0);
         m_learnRounds.store(0);
         m_weightSyncs.store(0);
         m_stop.store(false);
@@ -180,6 +184,7 @@ public:
         Stats s;
         s.games       = m_gamesDone.load();
         s.samples     = m_samplesProduced.load();
+        s.withOldProb = m_samplesWithOldProb.load();
         s.learnRounds = m_learnRounds.load();
         s.weightSyncs = m_weightSyncs.load();
         s.seconds = std::chrono::duration_cast<std::chrono::duration<double> >(t1 - t0).count();
@@ -301,10 +306,25 @@ private:
             }
             for (std::size_t i = 0; i < batch.size(); i++) {
                 RL::PPO::ReplaySample &s = batch[i];
+                if (!s.oldProb.empty()) { m_samplesWithOldProb.fetch_add(1); }
                 /* R2: legalIdx 必须一起搬 —— 丢了它, learner 就会退回全量 8100 维口径,
-                   于是"worker 采的样本"和"master 学的口径"不是同一个学习问题。 */
+                   于是"worker 采的样本"和"master 学的口径"不是同一个学习问题。
+
+                   [2026-11 Q1] oldProb 同理, 而且更隐蔽: 少了它, `policyDlogit` 的
+                   `useRatio` 恒 false ⇒ 策略项退化成**纯交叉熵**, 而 worker 恰恰是
+                   用**旧策略**采的数据 (`publishEveryLearnRounds` 允许权重落后) ——
+                   那正是最需要信任域的场景。这条曾经让 MT 路径与单线程路径成为
+                   **两个不同的学习问题**, 而两边都不会报错。
+                   决策字段 (isDecision/rawReward/phiBeforeScaled) 一并搬: 它们今天在
+                   MT 路里不可达, 但 `notifyGameResult` 靠 `isDecision` 找"这一局最后
+                   一步", 缺了它那条通道就是死的 (见 Q2)。 */
                 m_masterAgent.ppo.addReplay(s.state, s.actionIdx, s.actionProb,
-                                            s.valueTarget, s.legalIdx);
+                                            s.valueTarget, s.legalIdx, s.oldProb);
+                RL::PPO::ReplaySample &slot = m_masterAgent.ppo.replay.back();
+                slot.isDecision       = s.isDecision;
+                slot.done             = s.done;
+                slot.rawReward        = s.rawReward;
+                slot.phiBeforeScaled  = s.phiBeforeScaled;
             }
 
             /*
@@ -355,6 +375,7 @@ private:
     std::atomic<long long> m_targetGames{ 0 };
     std::atomic<long long> m_gamesDone{ 0 };
     std::atomic<long long> m_samplesProduced{ 0 };
+    std::atomic<long long> m_samplesWithOldProb{ 0 };
     std::atomic<long long> m_learnRounds{ 0 };
     std::atomic<long long> m_weightSyncs{ 0 };
     bool m_running = false;

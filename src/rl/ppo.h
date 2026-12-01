@@ -1,4 +1,4 @@
-﻿#ifndef PPO_H
+#ifndef PPO_H
 #define PPO_H
 #include <iostream>
 #include <string>
@@ -683,6 +683,56 @@ public:
     std::vector<float> discountedReturnsFromRewards(const std::vector<float> &rewards,
                                                     float finalOutcome) const;
 
+    /*
+       ================================================================
+       [2026-11 M2] λ-return (TD(λ) 混合): 把 MC 目标的方差换一点偏差
+       ================================================================
+       问题 (本轮实测): 默认目标 `|target| 均值 0.50`, 而 critic 输出的 `|V| 均值 1.27`
+       —— **2.5×**, 也就是 critic 的输出尺度远超它被要求拟合的量。
+       同一批读数里还有: 87% 和棋 + 60 ply 截断 ⇒ 大头目标的末项是 critic 自己的自举值
+       (自指), 而纯 MC 会把整条轨迹的噪声一路累加进去 (方差 ∝ 剩余步数)。
+
+       做法 (与 `truncationBootstrap` / `valueMixSearch` **同一处**, 不新开第二条价值通路):
+           G_{T-1} = finalOutcome                     (与今天一致)
+           G_t     = r_t − γ·[ (1−λ)·V(s_{t+1}) + λ·G_{t+1} ]
+       `V(s_{t+1})` 直接从**轨迹里存好的 state** 前向取 (不需要棋盘), 而且它天然是
+       "对手视角" —— 负号就是视角翻转 (与 `discountedReturnsFromRewards` 里
+       `r = reward − γ·r` 同一套符号约定)。
+       λ=0 ⇒ 纯 MC (**与改动前逐位相同**); λ=1 ⇒ 纯自举; 常用 0.9~0.95。
+
+       ⚠ 代价: 每局多 T 次前向 (T=步数, 60 手约 0.1~0.3 s)。
+       ⚠ 诚实标注: 这是**换学习问题** (方差↓、偏差↑, 且目标里含 V 本身), 只能用
+         读数 (|V|/|target| 比率、目标方差) 与对局验收, 不能用"逐位相同"。
+    */
+    std::vector<float> lambdaReturns(const std::vector<Step> &trajectory,
+                                     float finalOutcome,
+                                     const std::vector<float> &valuesAtStep) const;
+    float lambdaReturn = 0.0f;
+
+    /*
+       ================================================================
+       [2026-11 M2b] 价值输出的读侧上界 `V = L·tanh(raw/L)` (0 = 关 = 逐位不变)
+       ================================================================
+       动机见 `ppo.cpp` 里 `boundValue` 的注释: 默认口径下 `|V|` 是 `|target|` 的 **2.5 倍**,
+       而 PUCT 把 Q 与先验项直接相加 ⇒ 价值尺度会改变探索/利用的实际配比。
+       * `valueBound <= 0` ⇒ 关闭, `value()` 原样返回 (**与改动前逐位相同**);
+       * 打开后**只影响读侧** (MCTS 叶子估值 / 自举 / 面板), 训练前向一字未动。
+       ⚠ `valueBoundHits()` / `valueBoundSeen()` 是这条开关的**唯一判据**:
+         hits≈0 ⇒ 惰性 (无害, 也说明"输出超界"不是当前症状);
+         hits 很高 ⇒ tanh 已饱和 ⇒ 读侧在丢区分度, 真正的修法是改输出层 (M2b 的下一层)。
+    */
+    float valueBound = 0.0f;
+    long long valueBoundHits() const { return valueBoundHits_; }
+    long long valueBoundSeen() const { return valueBoundSeen_; }
+    double valueBoundHitShare() const
+    {
+        return (valueBoundSeen_ > 0)
+                   ? ((double)valueBoundHits_ / (double)valueBoundSeen_) : 0.0;
+    }
+    float boundValue(float raw);
+    long long valueBoundHits_ = 0;
+    long long valueBoundSeen_ = 0;
+
     /* ================================================================
      *  梯度累积 (P3) + 回放池 (P4), 2026-09
      * ----------------------------------------------------------------
@@ -761,6 +811,13 @@ public:
         bool done = false;
         float rawReward = 0.0f;
         float phiBeforeScaled = 0.0f;
+        /*
+           [2026-11 D0.1] 入池序号 (单调递增, 由 RL::PPO::replayAdds_ 发号)。
+           用途只有一件: 算"这条样本被抽到时已经多老了" —— `age = replayAdds_ - addSerial`,
+           单位是**入池条数**而不是"轮", 所以改 batch/learning cadence 时这个读数的口径不变。
+           刻意不用时间戳: 时间戳会把"学习节拍"与"墙钟"混在一起, 而我们要量的是节拍。
+        */
+        long long addSerial = 0;
     };
 
     /* 池容量 (条数)。20000 x 1440 x 4B ≈ 115 MB —— 这是稠密状态存储的代价。
@@ -768,6 +825,235 @@ public:
        几十个非零格; 一局 32 个子 + 威胁平面 ≈ 200 项), 那是后续项。 */
     std::size_t replayCapacity = 20000;
     std::deque<ReplaySample> replay;
+
+    /*
+       ================================================================
+       [2026-11 D0.1] 数据利用读数: 复用因子 R 与池年龄
+       ================================================================
+       背景 (本工程的实测口径): "一条样本被学了几次"这个量在代码里**根本不存在** ——
+       它只是 `batchSize × epochs × learnSteps / 每轮新增样本` 这个商, 而三条路径上
+       它分别是 ~1.07 (后台自对弈) / ~128 (在线对弈) / ~1~2 (多线程), 相差两个数量级,
+       面板上一个数都不印。于是"提高数据利用效率"这件事既无法对账也无法归因。
+
+       这里只做**计数**, 不改变任何抽样/更新行为:
+         * `replayAdds_` : 入池条数 (单调发号器, 同时给 ReplaySample::addSerial 用);
+         * `replayDraws_`: 被抽出来参与梯度累积的条数 (batchSize × epochs, 逐 draw 累加);
+         * `reuseFactor()` = draws / adds —— **目标口径**下它就等于"每条样本被学几次";
+         * 年龄直方图: 每次 draw 记 `age = replayAdds_ - addSerial` 的 log2 桶,
+           用来回答"这些复用发生在样本多大岁数上" (池容量只影响这一条, 不影响 R)。
+
+       ⚠ 口径边界: 这些计数**只覆盖 CPU 抽样路径** (`learnFromReplay` 的逐样本循环)。
+         opt-in 的 GPU 学习路径 (`gpuLearn_`) 走设备侧样本副本, 不喂这两个计数 ——
+         用它的时候 `replayDraws_` 会是 0, 那是"没测", 不是"没学"。
+    */
+    static constexpr int kReplayAgeBuckets = 24;   /* 覆盖到 2^23 ≈ 8.4M 条年龄 */
+    long long replayAdds() const { return replayAdds_; }
+    long long replayDraws() const { return replayDraws_; }
+    double reuseFactor() const
+    {
+        return (replayAdds_ > 0) ? ((double)replayDraws_ / (double)replayAdds_) : 0.0;
+    }
+    /* 年龄分位数 (q ∈ [0,1]): 返回的是**桶上界** (2^b - 1), 见 .cpp 的说明 */
+    double ageQuantile(double q) const;
+    /*
+       [2026-11 D0.1] 记一次 draw —— R 与年龄直方图的**唯一**更新点。
+
+       为什么必须抽成函数: CPU 逐样本路径与 GPU 整批路径**都在抽样本**, 但它们各自
+       维护一个循环。两个循环各写一份计数, 迟早只剩一份是对的 (本工程在 actionMasked /
+       稀疏头那条线上吃过同一个亏)。走设备路径时真正被学到的样本数**不会**变少,
+       变的只是"在哪算" —— 所以计数必须在两边都记, 否则 R 会凭空少掉一个量级。
+    */
+    void noteDraw(const ReplaySample &s)
+    {
+        replayDraws_++;
+        const long long age = replayAdds_ - s.addSerial;
+        int bucket = 0;
+        long long a = age;
+        while (a > 0 && bucket < kReplayAgeBuckets - 1) { a >>= 1; bucket++; }
+        ageHist_[bucket]++;
+    }
+    /* 走了设备整批路径的更新次数 (0 = 全部走 CPU; 与 lastLearnUsedGpu() 一起看) */
+    long long gpuLearnSteps() const { return gpuLearnSteps_; }
+
+    /*
+       ================================================================
+       [2026-11 D0.3] 信任域读数: 被裁掉的坐标份额 / 整条被裁的样本份额
+       ================================================================
+       `policyDlogit` 里被裁剪的坐标梯度**直接记 0** (rl/ppo.cpp 的 ratio 分支),
+       于是"抽到一条老样本"与"付了前向+反向的钱却什么都没更新"是同一件事。
+       这两个数就是那条通道的度量:
+         * `clipFraction()`        = 被裁坐标 / 参与 ratio 的坐标总数;
+         * `fullyClippedShare()`   = 所有坐标全被裁的样本 / 参与 ratio 的样本数;
+       判据: D5 (draw 时刷新 p_old) 打开后 `fullyClippedShare()` 必须下降, 否则
+       说明"老样本还能用"这条假设不成立 —— 那时应当改口径, 而不是继续加 epochs。
+       ⚠ 分母只算**真的走了 ratio 分支**的样本 (纯交叉熵的样本不进分母)。
+    */
+    double clipFraction() const
+    {
+        return (clipTotalCoords_ > 0)
+                   ? ((double)clipCoords_ / (double)clipTotalCoords_) : 0.0;
+    }
+    double fullyClippedShare() const
+    {
+        return (clipSamples_ > 0)
+                   ? ((double)fullyClippedSamples_ / (double)clipSamples_) : 0.0;
+    }
+    long long ratioSamples() const { return clipSamples_; }
+    long long clipCoords_ = 0;
+    long long clipTotalCoords_ = 0;
+    long long fullyClippedSamples_ = 0;
+    long long clipSamples_ = 0;
+
+    /*
+       ================================================================
+       [2026-11 Q5] 设备学习路径的**口径闸门**
+       ================================================================
+       事实 (本轮实测, 不是推断): `learnFromReplayGpu` 把样本按 `state + 稠密 8100 维
+       target` 上传, **既不读 `legalIdx` 也不读 `oldProb`** ⇒ 它学的是
+           "全量 8100 softmax (Z<1, 概率质量漏给非法手) + 纯交叉熵 (无信任域)"
+       而 CPU 路径学的是
+           "合法列 masked softmax (Z≡1) + 裁剪代理目标"
+       —— 两个不同的学习问题, 而界面默认就走设备那条 (CHESS_GPU_TRAIN 未设时)。
+
+       实测代价 (`train_ppo --games=16 --sims=8`, 同种子):
+           默认(设备)  : 设备批 15/16 步, 参与 ratio 128 条, clip 0.0%
+           CHESS_GPU_TRAIN=0: 设备批 0 步,   参与 ratio 2048 条, clip 30.4%
+       ⇒ 同一个实验里"经过信任域的样本"差 16 倍。
+
+       这里的处置 (最小且可信的一条): **只在口径真的等价时才走设备**, 即
+         * `maskedTrainHead == true` 且池里存在带 `legalIdx` 的样本 ⇒ 回退 CPU;
+         * `clipEps > 0` 且池里存在带 `oldProb` 的样本 ⇒ 回退 CPU;
+       两条都不成立时 (纯稠密口径: `maskedTrainHead=false` 且 `clipEps=0`, 例如
+       BC/蒸馏那类调用) 设备路径仍然可用。
+       ⚠ 代价 (如实记): 生产配置下**设备路径等于被关掉**, 训练慢约 1.9×
+         (B=64 实测 579 vs 1112 ms/步)。但这 1.9× 之前买的是**另一个学习问题** ——
+         按本工程的惯例 (静默口径分歧是头号 bug 类), 宁可先统一再谈加速。
+         要真正拿回这 1.9×, 得让设备路径支持"合法列 + 裁剪" (那是独立一轮的工作)。
+       回退原因**必须可读**: `lastGpuBailReason()` 由面板与 train_ppo 打印。
+    */
+    long long replayMasked() const { return replayMasked_; }
+    long long replayWithRatio() const { return replayWithRatio_; }
+    const std::string &lastGpuBailReason() const { return gpuBailReason_; }
+    long long replayMasked_ = 0;      /* 池里带 legalIdx 的样本数 */
+    long long replayWithRatio_ = 0;   /* 池里带 oldProb 的样本数 */
+    std::string gpuBailReason_;       /* 最近一次"为什么没走设备" */
+
+    /*
+       ================================================================
+       [2026-11 D3] 年龄加权采样 (保鲜): "近期窗口 + 历史尾部"两段抽
+       ================================================================
+       问题 (D0.1/D0.3 量出来的): 抽样是**全池均匀**, 而信任域分母 `p_old` 是入库时算的
+       ⇒ 一条老样本的 rho 早已跑出 `1±clipEps`, 每个坐标都被裁成 0 ⇒
+       **抽到它 ≠ 用上它** (实测 `R=4.27` 时 clip 坐标 38.4%)。
+       与 D1 叠加时更严重: 跨轮保池会让"更老"的样本进池 (D1 的已知风险)。
+
+       为什么不逐 draw 重算权重: 那是 O(pool) 的热路径。这里改成两段:
+         * 以 `recentShare` 的概率在**近期窗口** `[n-recentWindow, n)` 里均匀抽;
+         * 其余概率在**历史尾部** `[0, n-recentWindow)` 里均匀抽。
+       两个量都是常量 (没有 λ), 所以"抽到哪儿"可以直接数出来 (`recentDrawShare()`),
+       而且不依赖池大小 —— 换容量不会偷偷改变抽样分布的形状。
+
+       **默认口径 = 关闭, 且与改动前逐位相同**: `recentShare >= 1.0` 或 `recentWindow == 0`
+       时走**原来那一次** `pickAll(Random::engine)` —— 连随机流的消耗次数都不变,
+       所以同一 seed 下的抽样序列逐位一致 (可以由 `--recent-share=1` 与改动前的读数对账)。
+       打开它属于**换抽样分布**, 只能用读数验收 (clip / 年龄分位 / 等墙钟强度), 不能用"逐位相同"。
+    */
+    float recentShare = 1.0f;          /* 1.0 = 关 (逐位同旧); 0.8 = 80% 走近期窗口 */
+    std::size_t recentWindow = 0;      /* 0 = 窗口 = 全池 (等价于关) */
+    long long recentDraws() const { return recentDraws_; }
+    double recentDrawShare() const
+    {
+        return (replayDraws_ > 0) ? ((double)recentDraws_ / (double)replayDraws_) : 0.0;
+    }
+    long long recentDraws_ = 0;
+    /* 抽样下标的**唯一**入口 (CPU / GPU 两条路共用): 默认配置与改动前逐位相同。 */
+    std::size_t nextReplayIndex(std::uniform_int_distribution<std::size_t> &pickAll);
+
+    /*
+       ================================================================
+       [2026-11 D5] draw 时刷新 `p_old` (默认关; A/B 臂)
+       ================================================================
+       问题: `oldProb` 是**入库时**算的 (见 ppomcts_agent.cpp 的采集段)。于是池里的样本
+       一旦变旧, `rho = p_new / p_old` 就跑到 `1±clipEps` 之外 ⇒ 每个坐标被裁成 0 ⇒
+       这条 draw 付了前向+反向的钱却什么都没更新 (D0.3 的 `clipFraction` / `全裁样本`)。
+       D3 把"抽到老样本的概率"降下来了 (clip 28.2% → 17.7%), 它降的是**剩余部分**。
+
+       做法: 打开后在**采样之后、累积梯度之前**用当前 actor 重算该样本在其 `legalIdx`
+       上的概率并写回槽位。rho 于是只反映"本批之内/最近一次使用以来"的漂移。
+
+       ⚠ **一条必须写下来的数学后果**: `learnFromReplay` 无论抽多少批都**只做一次**
+       优化器更新 (rl/ppo.cpp 的 applyGradients), 而刷新之后 `p_old ≡ p_new` ⇒
+       `rho ≡ 1` ⇒ 裁剪项**永不触发** ⇒ 策略项退化成纯交叉熵。
+       也就是说: **在当前"每批一步"的设定下, 刷新 p_old 等价于关掉信任域**。
+       所以这一项的真实含义不是"优化", 而是"把'老样本 → 零梯度'换成'老样本 → 全速 CE'"
+       —— 到底哪个好只能用对局验收, 不能用读数; 读数只能证明"它确实这么做了"
+       (判据: `clipFraction` → ≈0% 且 `全裁样本` → ≈0%)。
+       成本: 每条 draw 多一次 forward (D0.2 实测一条重放 ≈41 ms, 前向约占其中一小半)。
+    */
+    bool refreshOldProb = false;
+    long long refreshes() const { return refreshes_; }
+    long long refreshes_ = 0;
+    /* 用当前 actor 重算一条样本的 p_old (只在 refreshOldProb 打开时被调用) */
+    void refreshOldProbOf(ReplaySample &s);
+
+    /*
+       ================================================================
+       [2026-11 M1] 优化器: RMSProp (默认) / Adam
+       ================================================================
+       默认 `false` ⇒ 与改动前**逐位相同** (走的还是 `RMSPropMode`, 参数一个没动)。
+       打开之后 actor 与 critic 都改走 `Net::AdamMode` —— 它与 `RMSPropMode` 接受
+       **同一套裁剪口径参数**, 所以两个优化器的差别只剩下更新规则本身 (不掺裁剪差异)。
+
+       参数 (与论文命名相反, 见 `Net::AdamMode`):
+         * `adamBeta1` = **一阶矩**衰减 (论文 β1), 默认 0.9;
+         * `adamBeta2` = **二阶矩**衰减 (论文 β2), 默认 **0.95** —— 刻意取比 0.999 短:
+           方差记忆 ~20 步而不是 ~1000 步, 于是目标尺度变化时跟得上 (本工程是**非平稳**
+           任务: 自对弈目标一直在动, 还有塑形 α 退火)。长动量 (β1) 才是这段要小心的地方。
+       ⚠ `sharedTrunk_` 口径暂不支持 —— 那个分支里保留了显式分支与读数, 不做静默回退。
+       ⚠ 优化器状态 (`m / v / alpha_ / beta_`) 是**每张网络实例**的: 后台训练每轮新建 clone
+         就会从 t=1 重来 (与 D1 的池不同, 这些状态目前**不跨轮**)。
+       ⚠ 验收提醒: |ΔV| 这类**位移**读数对步数不单调 (实测 12→24→48→96 步给
+         0.119→0.253→0.152→0.174, V 会穿零) ⇒ 判断 Adam 好坏必须看**方向/多探针/对局**,
+         不能只看位移大小。
+    */
+    bool useAdam = false;
+    float adamBeta1 = 0.9f;
+    float adamBeta2 = 0.95f;
+    /*
+       ================================================================
+       [2026-11 M1b] 权重衰减系数 (默认 0.001 = 与改动前**逐位相同**)
+       ================================================================
+       先把一件事说清, 否则"要不要上 AdamW"这个问题会被问错方向:
+       `Optimize` 里所有更新式都是 `w = (1−gamma)·w − <自适应步>` —— 衰减**乘在权重上、
+       不参与梯度**。这正是 **AdamW 的"解耦衰减"** 形式, 而**不是** AdamL2
+       (`g += wd·w` 会被逐坐标归一重新缩放, 那是 AdamW 要修的病)。
+       也就是说: **本工程结构上已经是 AdamW**, 换名字不会有任何变化。
+
+       真正的差别在**系数的口径**, 两者差两个数量级:
+         * 本工程: `gamma` 是**每步绝对收缩率** (0.001 = 每步 0.1%), 与 lr 无关;
+         * 官方 AdamW: `lr · lambda` (例如 1e-3 × 0.01 ≈ 1e-5 每步)。
+       而且本工程的归一化步长**恰好也是 ~lr = 0.001** ⇒ 衰减与学习在**同一量级**竞争,
+       这是本工程独有的性质 (标准 AdamW 里衰减比步长小 100 倍)。
+
+       所以值得测的不是"换 AdamW", 而是"**0.001 这个衰减是不是太大**"。
+       `test_ppomcts` 测试 17[a] 记过一个直接后果: 冻结 critic 时若不把 decay 也归零,
+       权重每步缩 0.1% ⇒ 12 步后 V(s) 就能测出差。
+    */
+    float weightDecay = 0.001f;
+    /* 打开了 Adam 却走了共享 trunk (暂不支持) 的次数 —— 必须可读, 不许静默回退 */
+    long long adamSharedTrunkFallbacks() const { return adamSharedTrunkFallbacks_; }
+    long long adamSharedTrunkFallbacks_ = 0;
+    void resetUtilizationCounters()
+    {
+        replayAdds_ = 0;
+        replayDraws_ = 0;
+        gpuLearnSteps_ = 0;
+        for (int i = 0; i < kReplayAgeBuckets; i++) { ageHist_[i] = 0; }
+    }
+    long long replayAdds_ = 0;
+    long long replayDraws_ = 0;
+    long long gpuLearnSteps_ = 0;
+    long long ageHist_[kReplayAgeBuckets] = { 0 };
 
     /* 清掉 MoE 门控批统计, 让负载均衡辅助损失只反映本批的训练前向 */
     void resetMoeBatchStats();
@@ -1054,7 +1340,12 @@ public:
     /* 返回 false = 本步没走设备（调用方随后跑 CPU 路径）。 */
     bool learnFromReplayGpu(std::size_t batchSize, int epochs, float lr);
     std::size_t replaySize() const { return replay.size(); }
-    void clearReplay() { replay.clear(); }
+    void clearReplay()
+    {
+        replay.clear();
+        replayMasked_ = 0;
+        replayWithRatio_ = 0;
+    }
     /*
        取走整个回放池并把自己清空 (deque 的 swap 是 O(1))。
 
@@ -1066,7 +1357,41 @@ public:
     {
         std::deque<ReplaySample> out;
         out.swap(replay);
+        /* [2026-11 Q5] 池被搬空 ⇒ 池内容相关的计数一起归零 (否则设备路径会误判"池里还有 masked 样本") */
+        replayMasked_ = 0;
+        replayWithRatio_ = 0;
         return out;
+    }
+
+    /*
+       ================================================================
+       [2026-11 D1] `adoptReplay`: 把**外部持有**的池内容接进来 (swap 语义, O(1))
+       ================================================================
+       为什么需要它: 后台训练每轮新建一个 `PPOMCTSAgent clone` (`chessboard_bgtrain.cpp`),
+       而回放池是 `RL::PPO` 的实例成员 ⇒ **一轮结束池随 clone 析构** —— 一轮 ≈89 s 的
+       搜索产物只被学 1.07 次就被扔掉 (见 docs/optimization_master_plan_2026_11.md D1)。
+       把池的载体提到 `ChessBoard`, 每轮"交出去 → 训练 → 收回来"即可跨轮复用。
+
+       ⚠ 三件事必须在接管的**同一处**做完, 否则读数是错的 (本工程的头号 bug 类是静默错口径):
+         1. **口径画像计数** (`replayMasked_ / replayWithRatio_`) 要按实际内容**重算** ——
+            它们描述"池里有什么", 换了一批样本就必须跟着变 (Q5 的设备闸门靠它们决策);
+         2. **发号器 `replayAdds_` 要推到 ≥ 池内最大 `addSerial`** —— 否则年龄算出负数,
+            会被压进桶 0, 于是"池年龄"读数会假装一切都是新鲜的;
+         3. `replayDraws_` 不归零 (它是**累计**的"被学了几次", 跨轮才有意义)。
+    */
+    void adoptReplay(std::deque<ReplaySample> &ext)
+    {
+        replay.clear();
+        replay.swap(ext);
+        replayMasked_ = 0;
+        replayWithRatio_ = 0;
+        long long maxSerial = 0;
+        for (std::size_t i = 0; i < replay.size(); i++) {
+            if (!replay[i].legalIdx.empty()) { replayMasked_++; }
+            if (!replay[i].oldProb.empty()) { replayWithRatio_++; }
+            if (replay[i].addSerial > maxSerial) { maxSerial = replay[i].addSerial; }
+        }
+        if (maxSerial > replayAdds_) { replayAdds_ = maxSerial; }
     }
 
     /*

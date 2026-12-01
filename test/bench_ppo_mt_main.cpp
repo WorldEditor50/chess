@@ -292,6 +292,12 @@ int trainAndSave(int workers, const RL::Tensor &probe)
 
     std::printf("  训练完成: %lld 局 / %.1f s (%.3f 局/s), 样本 %lld, 学习轮数 %lld\n",
                 s.games, dt, s.gamesPerSec(), s.samples, s.learnRounds);
+    /* [2026-11 Q1] 信任域覆盖率: 少了 oldProb, 策略项会**静默**退化成纯交叉熵
+       (rl/ppo.cpp 的 policyDlogit: useRatio 恒 false), 而 worker 恰恰用旧策略采数据。
+       判据: 这一行应当是 100.0% —— 不到就说明某条搬运路径又漏了。 */
+    std::printf("  信任域覆盖: 带 oldProb 的样本 %lld / %lld (%.1f%%)\n",
+                s.withOldProb, s.samples,
+                (s.samples > 0) ? (100.0 * (double)s.withOldProb / (double)s.samples) : 0.0);
     std::printf("  权重变化: V(固定局面) %.4f -> %.4f, |dpi|_1 见扫描表\n", v0, v1);
 
     const bool ok = mt.master().saveModel(g_cfg.savePrefix);

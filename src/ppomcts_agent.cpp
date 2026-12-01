@@ -6,6 +6,7 @@
 #include "rl/mixed_opponents.hpp"   /* [2026-10 第六轮] PFSP 重排 (纯头文件, 不引入链接面) */
 #include "agentrollout.hpp"
 #include "rl/util.hpp"
+#include "rl/gpudevice.hpp"   /* [2026-11 Q6] deviceAvailable / deviceSummary */
 
 #include <cstdio>         /* selfCheckReport / printSortedRoot: std::snprintf */
 #include <random>         /* P0.1: 随机开局 (playRandomOpening) */
@@ -122,11 +123,24 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
     ppo.moeLossFreeBiasRate = lossFreeBiasRate;
     ppo.exploringRate = 1.0f;
     /*
-       [2026-11] **GPU 学习路径**（`rl/gpu/`）。默认尝试启用；`CHESS_GPU_TRAIN=0` 关掉。
+       [2026-11 Q6] **GPU 学习路径**（`rl/gpu/`）: 先探测设备, 有设备才启用。
 
-       生效条件与回退：设备可用 + 结构是 "TB-MoE 骨干 → Tanh → 输出头"（非共享 trunk、
-       非分层/思考头、维度自检通过）才走设备整批训练；任何不匹配都**自动回退**逐样本
-       CPU 路径，行为与接入前一致。`ppo.lastLearnUsedGpu()` 报告实际走了哪条。
+       三种输入决定这一次到底走哪条路 (优先级从上到下):
+         1. `CHESS_GPU_TRAIN=0`  ⇒ **强制 CPU**(A/B 与"CPU 口径基线"用它);
+         2. `CHESS_GPU_TRAIN=1`  ⇒ 强制尝试设备, 但**设备不存在时仍然回落 CPU**
+            (显式要求不等于设备存在; 回落会打印原因, 不静默);
+         3. 未设 ⇒ 探测: 有 GPU 型 OpenCL 设备就启用, 没有就**不启用**
+            (改动前是"无条件启用、靠 learnFromReplayGpu 每次 bail" —— 结果一样,
+             但每步白跑一次探测分支, 而且面板上看不出这一支到底学的是哪套口径)。
+
+       生效条件与回退: 设备可用 + 结构是 "TB-MoE 骨干 → Tanh → 输出头"(非共享 trunk、
+       非分层/思考头、维度自检通过) 才走设备整批训练; 任何不匹配都**自动回退**逐样本
+       CPU 路径。`ppo.lastLearnUsedGpu()` 报告实际走了哪条。
+
+       ⚠ 口径警告 (Q5): 设备路径**不读 legalIdx 也不读 oldProb** ⇒ 它学的是
+       "全量 8100 softmax + 纯交叉熵", 与 CPU 路径不是同一个学习问题。
+       所以"本次走的是哪条"必须能被打印出来 —— `gpuDevice()` / `gpuLearningActive()`
+       两个读数就是为这件事存在的 (面板与 train_ppo 都会印)。
 
        ⚠ 为什么 `setGpuSyncEachStep(true)`：MCTS 推理在主机侧，学习步之后主机必须拿到
        最新权重，所以每步把设备权重同步回主机（152 MB；实测 B=64 时整步仍快 3.5–4×）。
@@ -134,12 +148,28 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
     */
     {
         const char *gpuEnv = std::getenv("CHESS_GPU_TRAIN");
-        if (gpuEnv == nullptr || std::atoi(gpuEnv) != 0) {
+        const bool forcedOff = (gpuEnv != nullptr) && (std::atoi(gpuEnv) == 0);
+        const bool forcedOn  = (gpuEnv != nullptr) && (std::atoi(gpuEnv) != 0);
+        const bool haveDev   = RL::gpu::deviceAvailable();
+
+        if (forcedOff) {
+            m_gpuDevice = RL::gpu::deviceSummary() + " | 设备学习: 关 (CHESS_GPU_TRAIN=0)";
+        } else if (haveDev) {
             ppo.enableGpuLearning(true);
             ppo.setGpuSyncEachStep(true);
+            m_gpuDevice = RL::gpu::deviceSummary() + " | 设备学习: 开";
+        } else {
+            /* 没有设备: 不启用。forcedOn 时额外说明"显式要求了但本机没有" —— 这条
+               分支以前只会在 learnFromReplayGpu 里静默 bail, 查起来就是"为什么没快"。 */
+            ppo.enableGpuLearning(false);
+            m_gpuDevice = RL::gpu::deviceSummary()
+                          + (forcedOn ? " | 设备学习: 回落 CPU (CHESS_GPU_TRAIN=1 但本机无可用设备)"
+                                      : " | 设备学习: 关 (无可用设备 ⇒ 走 CPU)");
         }
     }
-    std::srand((unsigned int)std::time(nullptr));
+    /* [2026-11 R1] 播种的唯一来源 (见 rl/util.hpp 的 envSeed/seedLegacySrand):
+       设 CHESS_SEED ⇒ 跨进程可复现; 没设 ⇒ 改动前的墙钟口径。 */
+    RL::Random::seedLegacySrand();
 }
 
 /*
@@ -1992,10 +2022,84 @@ std::string PPOMCTSAgent::selfCheckReport() const
     /* ================= 3. 训练 / 规格口径 ============ */
     std::snprintf(buf, sizeof(buf),
                   "训练口径: c_puct=%.3f | gamma=%.3f | lr=%.4g | 回放 %d/批 x %d epoch"
-                  " | 镜像增广=%s | 稀疏策略头=%s\n",
+                  " | 镜像增广=%s | 稀疏策略头=%s | 优化器=%s\n",
                   (double)c_puct, (double)gamma, (double)learningRate,
                   replayBatchSize, replayEpochs,
-                  mirrorAugment ? "开" : "关", sparsePolicyHead ? "开" : "关");
+                  mirrorAugment ? "开" : "关", sparsePolicyHead ? "开" : "关",
+                  ppo.useAdam ? "Adam(b1=0.9,b2=0.95)" : "RMSProp");
+    out += buf;
+    /* [2026-11 M1] 打开了 Adam 却走共享 trunk ⇒ 那几步实际是 RMSProp, 必须可见 */
+    if (ppo.useAdam && ppo.adamSharedTrunkFallbacks() > 0) {
+        std::snprintf(buf, sizeof(buf),
+                      "  ⚠ 优化器: 已开 Adam, 但有 %lld 步走**共享 trunk**(暂不支持) ⇒ 实际 RMSProp\n",
+                      ppo.adamSharedTrunkFallbacks());
+        out += buf;
+    }
+    /*
+       ---- [2026-11 D0.1] 数据利用: R 与池年龄 ----
+       为什么必须印出来: "一条样本被学了几次"= `batch × epochs × learnSteps / 每轮新增`，
+       而三条路径上它分别是 ~1.07 / ~128 / ~1~2，相差两个数量级。这个数以前**完全不显示**，
+       于是"加高数据利用效率"的改动既无法对账、也无法归因。
+       判读: R≈1 表示每份数据只被看一次（当前后台训练的口径），R≥4 才谈得上"复用"；
+       年龄是"抽到它时它已经多老了"（单位=入池条数），桶宽 2 倍 ⇒ 只给上界。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "数据利用: 入池 %lld 条 / 抽取 %lld 次 ⇒ R=%.2f | 池 %zu/%zu"
+                  " | 年龄(入池条数) 中位<=%.0f, 90%%<=%.0f | 设备批 %lld 次 | 近窗 %.1f%%\n",
+                  ppo.replayAdds(), ppo.replayDraws(), ppo.reuseFactor(),
+                  ppo.replaySize(), ppo.replayCapacity,
+                  ppo.ageQuantile(0.5), ppo.ageQuantile(0.9), ppo.gpuLearnSteps(),
+                  ppo.recentDrawShare() * 100.0);
+    out += buf;
+    if (ppo.gpuLearnSteps() > 0) {
+        /*
+           [2026-11 Q5] 设备批路径的口径警告 —— 这一条是**读代码看出来的**, 不是猜:
+           `learnFromReplayGpu` (rl/ppo.cpp) 把样本按 `state + 稠密 8100 维 target` 上传,
+           **从不读 `legalIdx` 也从不读 `oldProb`** ⇒ 它学的是"全量 softmax + 纯交叉熵"
+           (R2 之前的老口径), 而 CPU 路径学的是"合法列 masked softmax (Z≡1) + 裁剪代理目标"。
+           两者是**两个不同的学习问题**, 而界面默认就走设备那条 (`CHESS_GPU_TRAIN` 未设时开)。
+           所以: 面板上这一行不是优化建议, 是"这次的读数属于哪一套口径"的判据。
+        */
+        out += "  ⚠ 口径: 本次有更新走了**设备批**路径 ⇒ 那几步没有 legalIdx 掩码也没有信任域"
+               "（全量 8100 softmax + 纯交叉熵）。与 CPU 路径的读数不可直接比较，见 Q5\n";
+    }
+    if (ppo.replayDraws() > 0 && ppo.reuseFactor() < 2.0) {
+        out += "  判读: R<2 ⇒ 每份数据平均只被学一次（回放池在当队列用）。"
+               "加 `reuseTarget`/`learnStepsPerEpisode` 是唯一能改变它的阀门"
+               "（见 docs/optimization_master_plan_2026_11.md D2）\n";
+    }
+    /*
+       ---- [2026-11 Q6] 设备与口径 ----
+       一行说明"这次在哪算"。判读: 只要有 `设备批 N 次 > 0`, 那 N 次就是**另一套口径**
+       (全量 8100 softmax + 纯交叉熵), 与 CPU 路径的 loss / 信任域读数不可混比。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "设备: %s | 设备学习=%s | 已走设备批 %lld 次\n",
+                  m_gpuDevice.c_str(), ppo.gpuLearningEnabled() ? "开" : "关",
+                  ppo.gpuLearnSteps());
+    out += buf;
+    /*
+       [2026-11 Q5] 打开了设备学习却一次都没走设备 —— 必须说出原因。
+       以前这条回退是**静默**的 ("设备不可用"只在 CHESS_GPU_TRACE 时打到 stderr),
+       于是"为什么这一支没变快"只能靠猜; 更糟的是它同时意味着**口径换了一套**。
+    */
+    if (ppo.gpuLearningEnabled() && ppo.gpuLearnSteps() == 0) {
+        out += "  回退原因: ";
+        out += ppo.lastGpuBailReason().empty() ? std::string("(还没学过, 无记录)")
+                                               : ppo.lastGpuBailReason();
+        out += "  ⇒ 本次走 CPU 口径 (合法列 masked softmax + 信任域)\n";
+    } else if (ppo.gpuLearnSteps() > 0) {
+        out += "  ⚠ 那些设备批学的是**稠密 8100 softmax + 纯交叉熵**, 与 CPU 口径不同 (见 Q5)\n";
+    }
+    /*
+       ---- [2026-11 D0.3] 信任域: 被裁掉的坐标/样本 ----
+       判读: `全裁样本` > 0 就是"这些 draw 只付了前向+反向的钱"。它是 R 的**另一端**：
+       把 R 提上去、却让一半 draw 被裁成零梯度，收益会互相抵消。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "信任域: clip 坐标 %.1f%% | 全裁样本 %.1f%%（参与 ratio 的样本 %lld 条）\n",
+                  ppo.clipFraction() * 100.0, ppo.fullyClippedShare() * 100.0,
+                  ppo.ratioSamples());
     out += buf;
     if (sparsePolicyHead) {
         out += "  判读: 稀疏策略头=开 -> 先验是\"合法集上归一\"的概率, 比全量 p_full 大 1/Z 倍;"
@@ -2478,6 +2582,8 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
         return;
     }
     m_commitCalls++;      /* [2026-11 O5] 读数: 与 totalEpisodes 的比值应当 ≈ 1.00 */
+    /* [2026-11 D2] 本局入池条数的起点 —— 收尾算 "steps = ceil(reuseTarget × adds / 批)" 用 */
+    const long long addsBefore = ppo.replayAdds();
     /*
        [2026-11 防黑客] 和棋口径**只有这一处**: 调用方只说"这是和棋", 值由
        `drawTerminalValue()` 给 (默认 0.0f ⇒ 与改动前逐位相同)。这样"和棋惩罚"
@@ -2565,7 +2671,22 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
         if (beta > 1.0f) { beta = 1.0f; }
         valueTarget = (1.0f - beta) * shiftedOutcome + beta * searchValueRoot;
     }
-    const std::vector<float> returns = ppo.discountedReturns(trajectory, valueTarget);
+    /*
+       [2026-11 M2] λ-return 开关: `lambdaReturn <= 0` ⇒ 纯 MC, **与改动前逐位相同**
+       (走的还是原来那一行 `discountedReturns`)。
+       打开后每局多 T 次前向 (T = 本局步数): 取 V(s_t) 只为给 t-1 那一步做自举。
+       判读用 `|V| 均值 / |target| 均值` 这个比率 (面板的 critic 读数里有), 不要只看 loss。
+    */
+    std::vector<float> returns;
+    if (ppo.lambdaReturn > 0.0f) {
+        std::vector<float> valuesAtStep(trajectory.size(), 0.0f);
+        for (std::size_t t = 0; t < trajectory.size(); t++) {
+            valuesAtStep[t] = (float)ppo.value(trajectory[t].state);
+        }
+        returns = ppo.lambdaReturns(trajectory, valueTarget, valuesAtStep);
+    } else {
+        returns = ppo.discountedReturns(trajectory, valueTarget);
+    }
 
     std::vector<int> idx;
     std::vector<float> prob;
@@ -2697,7 +2818,38 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        设成 K 就是"每局把池子里的经验过 K 个批" (每批都重新抽样), 用来做 A/B。
     */
     if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
-        const int steps = (learnStepsPerEpisode > 0) ? learnStepsPerEpisode : 1;
+        /*
+           [2026-11 D2] 节拍与产出解耦: `reuseTarget` 是"每新增一条样本要被学几次"。
+
+           为什么需要它 (本轮实测): 默认 `learnStepsPerEpisode = 1` 与"这一局入了多少
+           样本"无关 ⇒ R = (batch × epochs × steps) / adds ≈ 128/120 = **1.07**, 也就是
+           "每份数据平均只被看一次, 池子在当队列用"。而实测经济学支持更高的 R:
+           生产 400 sims 下生成一条 **1101 ms**, 重放一条只要 **41 ms**(26.9×)。
+
+           算式 (与 D0.1 的读数同一口径):
+             steps = ceil(reuseTarget × 本局入池条数 / (batchSize × epochs))
+           `reuseTarget = 1` 且本局 120 条时 ceil(120/128) = 1 ⇒ **与改动前逐位相同**
+           (这就是本项的"默认不变"保证)。
+           算式与**优先级** (三档, 从上到下):
+             1. `learnStepsPerEpisode > 1` ⇒ 显式步数覆盖 (既有语义, A/B 用);
+             2. `reuseTarget > 1`        ⇒ 按本局产出算: ceil(reuseTarget × adds / (批 × epoch));
+             3. 两者都是默认值           ⇒ **1 步** (= 与改动前逐位相同)。
+           ⚠ 为什么第 1 档写成 `> 1` 而不是 `> 0`: 它的**默认值就是 1**。
+             第一版写成 `> 0` 优先, 于是 `--reuse-target=4` 永远走不到 (实测: R 仍是 1.07),
+             这是个"旋钮看起来接上了、其实被另一条默认值短路"的典型 —— 必须用"非默认值"
+             而不是"非零值"来表达"显式覆盖"。
+        */
+        int steps = 1;
+        if (learnStepsPerEpisode > 1) {
+            steps = learnStepsPerEpisode;
+        } else if (reuseTarget > 1) {
+            const long long adds = ppo.replayAdds() - addsBefore;
+            const long long denom = (long long)replayBatchSize * (long long)((replayEpochs > 0) ? replayEpochs : 1);
+            if (adds > 0 && denom > 0) {
+                const long long want = ((long long)reuseTarget * adds + denom - 1) / denom;
+                if (want > (long long)steps) { steps = (int)want; }
+            }
+        }
         for (int i = 0; i < steps; i++) {
             if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
                 learnSteps++;    /* 决策收尾的上报判据 (见头文件 learnSteps) */
@@ -2990,7 +3142,7 @@ void PPOMCTSAgent::applyRootNoise(int rootID, int color, int ply)
  *      信任域 (见 rl/ppo.h 的 oldProb 说明)。
  * ------------------------------------------------------------------ */
 bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &step,
-                                       const RL::Tensor &piVisit)
+                                       const RL::Tensor &piVisit, bool learn)
 {
     (void)actionIdx;          /* 同一套编码下的选中动作; 软目标样本不需要单独存它 */
     ppoTrainTrace("[lfs] step enter valid=%d color=%d\n", (int)step.valid, color);
@@ -3073,7 +3225,9 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
         oldProb.clear();              /* 取不到就退化 (与 commitEpisode 同一做法) */
     }
 
-    /* 7) 入池 + 池子够一个批时学一次 (与 commitEpisode 的同一条约定) */
+    /* 7) 入池 + 池子够一个批时学一次 (与 commitEpisode 的同一条约定)
+       [2026-11 Q2] `learn=false` = 只记录不更新 (recordDecisionSamples 那条路):
+       样本照常带 isDecision/终局回填所需的字段, 但不触发优化器。 */
     ppo.addReplay(state, piIdx, piProb, valueTarget, legalIdx, oldProb);
     {
         RL::PPO::ReplaySample &slot = ppo.replay.back();
@@ -3082,7 +3236,7 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
         slot.rawReward = rawReward;
         slot.phiBeforeScaled = phiBeforeScaled;
     }
-    if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
+    if (learn && replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
         ppoTrainTrace("[lfs] step batch 达到 (pool=%zu >= %d), 调 learnFromReplay\n",
                       ppo.replaySize(), replayBatchSize);
         if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
@@ -3811,13 +3965,19 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
            都还在 —— 于是这一步不需要重新搜索, 代价只有"试走一手再退回 + 一次重放批"。
            对局 / 评测 / 自对弈 (temp>0) 都走这里, 所以三种场景的口径一致。
         */
-        if (learnFromSearch && nodes[(std::size_t)chosenID].parentAction >= 0) {
-            ppoTrainTrace("[lfs] hook enter chosen=%d parentAction=%d\n",
-                          chosenID, nodes[(std::size_t)chosenID].parentAction);
+        if ((learnFromSearch || recordDecisionSamples) &&
+            nodes[(std::size_t)chosenID].parentAction >= 0) {
+            ppoTrainTrace("[lfs] hook enter chosen=%d parentAction=%d learn=%d record=%d\n",
+                          chosenID, nodes[(std::size_t)chosenID].parentAction,
+                          (int)learnFromSearch, (int)recordDecisionSamples);
             RL::Tensor piVisit(ACTION_DIM, 1);
             if (visitDistribution(rootID, piVisit)) {
+                /* [2026-11 Q2] 第 5 个参数 = 要不要真的更新:
+                   勾选框开着时只记录 (交给 rollout 那条路学), 关着时记录 + 学一次。
+                   两条路都只**入池一条**, 不存在"同一步入两次"的问题。 */
                 const bool upd = learnFromSearchStep(color, nodes[(std::size_t)chosenID].parentAction,
-                                                     nodes[(std::size_t)chosenID].step, piVisit);
+                                                     nodes[(std::size_t)chosenID].step, piVisit,
+                                                     learnFromSearch);
                 ppoTrainTrace("[lfs] hook done upd=%d learnSteps=%d pool=%zu\n",
                               (int)upd, learnSteps, ppo.replaySize());
             } else {

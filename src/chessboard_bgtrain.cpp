@@ -225,6 +225,52 @@ static void bgTrainRound_DQN(BgRoundCtx &c)
     return;
 }
 
+/* ============================================================
+ *  [2026-11 D1] 跨轮回放池的交接守卫
+ * ============================================================
+ *  构造: 把 ChessBoard 持有的池**交给**本轮的 clone (swap, O(1));
+ *  析构: **无条件收回来** —— 于是"载入失败 / 训练中途 return / 抛异常不让抛"这些
+ *        早退路径都不会把一轮的样本弄丢。手写"每个 return 前收一次"是本工程
+ *        反复栽的形态 (某条分支漏一处, 静默丢数据)。
+ *  `enabled == false` 时两处都是空操作 ⇒ 与改动前逐位相同。
+ */
+namespace {
+class BgPoolGuard
+{
+public:
+    BgPoolGuard(std::deque<RL::PPO::ReplaySample> &pool, RL::PPO &ppo, bool enabled,
+                const char *tag)
+        : m_pool(pool), m_ppo(ppo), m_enabled(enabled), m_tag(tag)
+    {
+        if (!m_enabled) { return; }
+        m_adopted = (long long)m_pool.size();
+        m_ppo.adoptReplay(m_pool);
+        qInfo().noquote() << QStringLiteral("[train] D1 跨轮池(%1): 接管 %2 条")
+                                 .arg(QString::fromUtf8(m_tag)).arg(m_adopted);
+    }
+    ~BgPoolGuard()
+    {
+        if (!m_enabled) { return; }
+        const long long kept = (long long)m_ppo.replaySize();
+        m_pool = m_ppo.takeReplay();
+        /*
+           读数放在析构里而不是各分支的 return 之前: 收回必须发生在**所有**退出路径上,
+           而打印只是它的副产品。把两件事写在一处, 就不可能出现"收了但没印/印了但没收"。
+        */
+        qInfo().noquote() << QStringLiteral("[train] D1 跨轮池(%1): 本轮结束 %2 条 (接管 %3)")
+                                 .arg(QString::fromUtf8(m_tag)).arg(kept).arg(m_adopted);
+    }
+    BgPoolGuard(const BgPoolGuard &) = delete;
+    BgPoolGuard &operator=(const BgPoolGuard &) = delete;
+private:
+    std::deque<RL::PPO::ReplaySample> &m_pool;
+    RL::PPO &m_ppo;
+    bool m_enabled;
+    const char *m_tag;
+    long long m_adopted = 0;
+};
+} // namespace
+
 /* AGENT_PPOMCTS — 从 backgroundTrainLoop 的训练轮 switch 逐字抽出 (2026-11 阶段 0.4) */
 static void bgTrainRound_PPOMCTS(BgRoundCtx &c)
 {
@@ -266,6 +312,13 @@ static void bgTrainRound_PPOMCTS(BgRoundCtx &c)
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
         return;
     }
+    /*
+       [2026-11 D1] 跨轮回放池: **载入成功之后**才接管 —— 载入失败时池还在 ChessBoard 里,
+       这一轮什么都没发生, 不该把它挪来挪去。守卫的析构负责收回 (含早退路径)。
+       读数: 交接前后各印一次条数, 这是"池到底有没有活过一轮"的唯一证据。
+    */
+    /* [2026-11 D1] 跨轮回放池: 守卫在构造时接管、析构时收回 (含早退路径), 读数也在里面印。 */
+    BgPoolGuard poolGuard(self.bgTrainPool(), clone.ppo, self.bgTrainCarryPool(), "ppomcts");
     /*
        [2026-10 第二轮] 后台训练**刻意不用** PPO_SIMS(1600), 仍走
        BG_TRAIN_SIMS(400): 决策预算是"一步等多久", 训练预算是"一轮多久"。
@@ -313,6 +366,7 @@ static void bgTrainRound_PPOMCTS_MLP(BgRoundCtx &c)
        (`enableMlpGate` 还必须在 loadModel **之前** —— 门控形状不同的话
        权重文件读侧会明确拒绝, 而不是静默错位)。 */
     applyPpoBalance(clone);
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone.ppo, c.self.bgTrainCarryPool(), "mlp");
     if (!clone.loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS-MLP clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -353,6 +407,7 @@ static void bgTrainRound_PPOMCTS_MLP_COT(BgRoundCtx &c)
     /* 与上面两支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel
        之前 (偏置是非参数缓冲, 不进权重文件 —— 漏掉在读数上看不出来) */
     applyPpoBalance(*clone);
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "mlp-cot");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (MLP专家+思维链) clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -388,6 +443,7 @@ static void bgTrainRound_PPOMCTS_TOKMOE_KILL(BgRoundCtx &c)
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsTokMoeKillAgent(trainChess));
     /* 与上面几支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel 之前 */
     applyPpoBalance(*clone);
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "tokmoe-kill");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (token级MoE+贪婪杀敌) clone 载入种子权重失败,"
                    << "本轮丢弃 (临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -427,6 +483,7 @@ static void bgTrainRound_PPOMCTS_MLP_KILL(BgRoundCtx &c)
     /* 与上面几支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel
        之前 (偏置是非参数缓冲, 不进权重文件 —— 漏掉在读数上看不出来) */
     applyPpoBalance(*clone);
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "mlp-kill");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (MLP专家+贪婪杀敌) clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -473,6 +530,7 @@ static void bgTrainRound_PPOMCTS_CONV(BgRoundCtx &c)
                                            self.getMixedOpponentMctsSims(),
                                            self.getMixedOpponentAbDepth());
     }
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "conv");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (深卷积残差,无MoE) clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -519,6 +577,7 @@ static void bgTrainRound_PPOMCTS_SEQMLP(BgRoundCtx &c)
                                            self.getMixedOpponentMctsSims(),
                                            self.getMixedOpponentAbDepth());
     }
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "seqmlp");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (seq提特征+摘要适配+MLP专家) clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -564,6 +623,7 @@ static void bgTrainRound_PPOMCTS_TOKMOE(BgRoundCtx &c)
                                            self.getMixedOpponentMctsSims(),
                                            self.getMixedOpponentAbDepth());
     }
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "tokmoe");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (seq+token级MoE) clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -611,6 +671,7 @@ static void bgTrainRound_PPOMCTS_TOKMOE_SHARED(BgRoundCtx &c)
                                            self.getMixedOpponentMctsSims(),
                                            self.getMixedOpponentAbDepth());
     }
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "tokmoe-shared");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (token级MoE/共享trunk) clone 载入种子权重失败,"
                    << "本轮丢弃 (临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -655,6 +716,7 @@ static void bgTrainRound_PPOMCTS_SEQPLAIN(BgRoundCtx &c)
                                            self.getMixedOpponentMctsSims(),
                                            self.getMixedOpponentAbDepth());
     }
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "seqplain");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (seq主干/无路由) clone 载入种子权重失败, 本轮丢弃"
                    << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
@@ -976,6 +1038,36 @@ static void bgTrainRound_DQNMCTS_MOE(BgRoundCtx &c)
 /* 分发: 一轮训练交给对应那一支。加一支 agent 要在 spec 表之外再补这两行。 */
 static void bgTrainRoundDispatch(ChessBoard::AgentType type, BgRoundCtx &c)
 {
+    /*
+       [2026-11 D1] 跨轮池现在接在**全部 10 个 PPO 分支**上 (ppomcts / mlp / mlp-cot /
+       mlp-kill / tokmoe / tokmoe-kill / tokmoe-shared / conv / seqmlp / seqplain)。
+       其余分支 (PG / DQN / DQN+MCTS / DQNAB / EVAB / SAC 系列) 用的是**别的 agent 类**,
+       它们的回放池不是 `RL::PPO` 的池 —— 那些支路不适用本机制, 但也不能"静默无效":
+       请求了跨轮池却选了它们时必须说出来 (本工程头号 bug 类: 开关看着生效、其实没接)。
+    */
+    bool isPpo = false;
+    switch (type) {
+    case ChessBoard::AGENT_PPOMCTS:
+    case ChessBoard::AGENT_PPOMCTS_MLP:
+    case ChessBoard::AGENT_PPOMCTS_MLP_COT:
+    case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE:
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
+    case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
+    case ChessBoard::AGENT_PPOMCTS_CONV:
+    case ChessBoard::AGENT_PPOMCTS_SEQMLP:
+    case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+        isPpo = true;
+        break;
+    default:
+        break;
+    }
+    if (c.self.bgTrainCarryPool() && !isPpo) {
+        qWarning().noquote()
+            << QStringLiteral("[train] D1: 跨轮回放池只对 PPO 系列生效 (它的池是 RL::PPO 的), "
+                              "当前分支 (%1) 用的是别的 agent 类 ⇒ 本轮池不会跨轮保留")
+                   .arg(ChessBoard::agentDisplayNameOf(type));
+    }
     switch (type) {
     case ChessBoard::AGENT_PG:
         bgTrainRound_PG(c);

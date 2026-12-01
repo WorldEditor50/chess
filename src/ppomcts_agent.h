@@ -1201,6 +1201,29 @@ public:
        (每个批都重新抽样), 用来做 A/B; 判据见 docs/train_ppo_optimization_2026_09.md。
     */
     int learnStepsPerEpisode = 1;
+    /*
+       ================================================================
+       [2026-11 D2] `reuseTarget`: 每新增一条样本要被学几次 (节拍与产出解耦)
+       ================================================================
+       与 `learnStepsPerEpisode` 的分工 (三档优先级, 从上到下):
+         1. `learnStepsPerEpisode > 1` ⇒ 显式步数覆盖 (既有语义, 手工 A/B 用);
+         2. `reuseTarget > 1`         ⇒ 按本局产出算 ceil(reuseTarget × adds / (批 × epoch));
+         3. 两者都是默认值            ⇒ 1 步 (**与改动前逐位相同**)。
+       ⚠ 判据是 `> 1` 不是 `> 0`: 前者的默认值就是 1, 用"非零"表达"显式覆盖"会让本项
+         永远被短路 (第一版就是这么错的, 实测 `--reuse-target=4` 时 R 仍是 1.07)。
+
+       为什么需要这个量 (本轮实测): 默认配置下
+           R = (64 × 2 × 1) / 120 = **1.07**    ← 每份数据平均只被看一次
+       而生成/重放的实测成本是 **1101 ms/条 vs 41 ms/draw = 26.9×** (D0.2, 400 sims 口径),
+       所以把 R 抬到 4~8 是"用 4%~17% 的墙钟换 3.7 倍复用"。
+
+       两条必须一起看的代价:
+         * `R=4.27` 时 **clip 坐标 38.4%** (D0.3) ⇒ 提高复用与信任域互相抵消, 要配 D5;
+         * steps 同时是"优化器步数" ⇒ 它也是唯一能改变"一次会话走多远"的杠杆
+           (逐张量 L2 归一化让每步位移恒为 ~lr), 所以这一项一次买到两件事。
+       默认 1 = 与改动前逐位相同 (120 条入池时 ceil(120/128) = 1)。
+    */
+    int reuseTarget = 1;
 
     /*
        左右镜像数据增广 (P6, 见上面 mirrorCell 的说明): 每一条样本进池时, 顺手把
@@ -1803,10 +1826,33 @@ public:
        commitEpisode 的同一条约定 (不做"1 条样本学一次"的旁路)。
     */
     bool learnFromSearch = false;
+    /*
+       ================================================================
+       [2026-11 Q2] recordDecisionSamples —— 只**记录**真实决策样本, 不立刻学
+       ================================================================
+       现象 (与 SACAZ 那一支 2026-10 修过的是同一条事故): `notifyGameResult` 只认
+       `isDecision` 样本 (`ppomcts_agent.cpp` 的终局回填段), 而那个标记**只有**
+       `learnFromSearchStep` 会置位。于是界面把"走子前先探索+预训练"勾上时
+       (`finishDecisionSearchPPO` 的闸门含 `!m_preTrainEnabled`), 池里一条决策样本都没有
+       ⇒ 人机对弈的输赢**整局被丢掉**, 而日志只会说"没有可挂的真实决策样本"。
+
+       做法 (照 SACAZ 的 `recordDecisionSamples`, 同一条解耦): 把"记录"与"学一次"分开 ——
+       打开它之后每步决策照样入池一条 (含 π_MCTS 软目标 + legalIdx + oldProb),
+       但**不调 learnFromReplay**。代价 = 一次编码 + 一次 π 拷贝。
+
+       默认 false = 与改动前逐位相同 (直接调 selectMove 的测试/工具不受影响)。
+       界面在 `finishDecisionSearchPPO` 里按 `searchLearningEnabled()` 打开 —— 那意味着
+       池里会多出"每手一条"的决策样本 (池内容因此变化, 这是本项的预期行为, 不是副作用)。
+       ⚠ 记录而不学的时候, 那些样本要等**下一次**真正的批学习才会被训练;
+       若整个会话都没有别的学习触发点, 它们只是在池里躺着 (受容量限制) —— 那仍比丢掉好,
+       但别误以为在学 (面板的 `数据利用` 行会显示入池却没有 draws 增长)。
+    */
+    bool recordDecisionSamples = false;
     /* 一个真实决策 -> 一条软目标样本 (+ 池子够大时一次批更新)。
+       `learn = false` 时只入池、不更新 (见 `recordDecisionSamples`)。
        返回 true = 这次真的发生了一次优化器更新 (界面据此上报损失)。 */
     bool learnFromSearchStep(int color, int actionIdx, const Step &step,
-                             const RL::Tensor &piVisit);
+                             const RL::Tensor &piVisit, bool learn = true);
     /*
        终局回填 (与 SAC 的 notifyGameResult 同一条通道): 把"这一局的结果"挂到
        **最后一条真实决策样本**上 (改它的价值目标, 并触发一次回放批更新)。
@@ -1847,6 +1893,25 @@ public:
     long long keptSampleCount() const { return keptSamples; }
     long long filteredSampleCount() const { return filteredSamples; }
     void resetSampleCounters() { keptSamples = 0; filteredSamples = 0; }
+
+    /*
+       ================================================================
+       [2026-11 Q6] 设备/口径读数: "这次到底在 GPU 上算, 还是在 CPU 上算"
+       ================================================================
+       为什么必须是个**可打印的字符串**而不是一个 bool: 这台机器上"有设备"和
+       "走设备路径"是两件事 (后者还要求骨干是 TB-MoE 三段结构、非共享 trunk、
+       非分层/思考头 —— 见 `rl/gpu/ppo.hpp` 的 detect3)。而且设备路径与 CPU 路径
+       **学的不是同一个问题** (设备路径不读 legalIdx/oldProb, 见 Q5):
+       全量 8100 softmax + 纯交叉熵 vs 合法列 masked softmax + 裁剪代理目标。
+       所以面板/日志里唯一能解释"这批读数属于哪套口径"的证据就是这一行。
+         * `gpuDevice()`        —— 设备摘要 + 本 agent 的设备学习开关 (构造时定下);
+         * `gpuLearningActive()` —— PPO 里 `gpuLearn_` 的真值 (可能就是 false);
+         * `gpuLearnSteps()`    —— 真正走了设备整批路径的更新次数 (运行期累计)。
+    */
+    const std::string& gpuDevice() const { return m_gpuDevice; }
+    bool gpuLearningActive() const { return ppo.gpuLearningEnabled(); }
+    long long gpuLearnSteps() const { return ppo.gpuLearnSteps(); }
+    std::string m_gpuDevice;
 };
 
 #endif // PPOMCTS_AGENT_H

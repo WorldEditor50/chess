@@ -880,13 +880,27 @@ public:
     void Adam(float lr, float alpha, float beta, float alpha_, float beta_,
               float decay, bool clipGrad) override
     {
-        Optimize::Adam(wg, v_wg, m_wg, g_wg, lr, alpha, beta, alpha_, beta_, decay, clipGrad);
-        Optimize::Adam(bg, v_bg, m_bg, g_bg, lr, alpha, beta, alpha_, beta_, decay, clipGrad);
+        /*
+           [2026-11 Q4 · 修错] 这 6 行的参数**曾经是轮换的**:
+           原来传给 `Optimize::Adam(w, v, m, dw, alpha_, beta_, lr, alpha, beta, γ, clip)`
+           的是 `(lr, alpha, beta, alpha_, beta_)` —— 位置对不上, 于是
+             `alpha_ ← lr`(0.001), `beta_ ← alpha`(0.9), `lr ← beta`(0.999/0.95),
+             `alpha ← alpha_`(≈1), `beta ← beta_`(≈1)
+           也就是: **学习率变成了 β₂ 系数、动量系数变成 ≈1(永不遗忘)、方差估计恒为 0**。
+           后果不是崩溃, 而是"门控按一个没有任何含义的规则更新" —— 本工程头号 bug 类的形状。
+
+           为什么以前没有暴露: 生产路径只走 RMSProp, 这 6 行**根本不可达**;
+           直到 M1 把 Adam 接上之后它才变成真问题 (`Net::AdamMode` → `iLayer::Adam` →
+           这里)。与 `layer.h:236` 的正确写法逐字对齐:
+             `Optimize::Adam(w, v, m, dw, alpha_, beta_, lr, alpha, beta, γ, clip)`
+        */
+        Optimize::Adam(wg, v_wg, m_wg, g_wg, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
+        Optimize::Adam(bg, v_bg, m_bg, g_bg, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
         if (gateStruct == GateStructure::Mlp) {
-            Optimize::Adam(wg1, v_wg1, m_wg1, g_wg1, lr, alpha, beta, alpha_, beta_, decay, clipGrad);
-            Optimize::Adam(bg1, v_bg1, m_bg1, g_bg1, lr, alpha, beta, alpha_, beta_, decay, clipGrad);
-            Optimize::Adam(wg2, v_wg2, m_wg2, g_wg2, lr, alpha, beta, alpha_, beta_, decay, clipGrad);
-            Optimize::Adam(bg2, v_bg2, m_bg2, g_bg2, lr, alpha, beta, alpha_, beta_, decay, clipGrad);
+            Optimize::Adam(wg1, v_wg1, m_wg1, g_wg1, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
+            Optimize::Adam(bg1, v_bg1, m_bg1, g_bg1, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
+            Optimize::Adam(wg2, v_wg2, m_wg2, g_wg2, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
+            Optimize::Adam(bg2, v_bg2, m_bg2, g_bg2, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
             g_wg1.zero(); g_bg1.zero(); g_wg2.zero(); g_bg2.zero();
         }
         for (int i = 0; i < NumExperts; i++) {

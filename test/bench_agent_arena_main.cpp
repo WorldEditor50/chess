@@ -119,6 +119,14 @@ static void mark(const char *what)
 /* ============================================================
  *  配置
  * ============================================================ */
+/*
+   [2026-11 R4] SPRT 的两类错误上限 (固定为 0.05, 与 BayesElo/ cutechess 的默认同一口径)。
+   写成常量而不是开关: 它的取值会改变"停在哪一局", 一旦可配, 不同报告之间就没法对账了 ——
+   真要改, 改这里并回填台账。
+*/
+constexpr double kSprtAlpha = 0.05;   /* 假阳 (H0 为真却接受 H1) */
+constexpr double kSprtBeta  = 0.05;   /* 假阴 (H1 为真却接受 H0) */
+
 enum class Kind { SAC, PPO, MCTS, AB, NONE };
 
 struct Cfg {
@@ -242,6 +250,14 @@ struct Cfg {
            `std::srand(time(nullptr))` (**一次/进程**, 见 mcts.cpp 的构造函数) ⇒ 基线
            本身跨运行不可复现。打开它 = 用 `--seed` 显式播种, 于是同一命令**逐位可复现**。
     */
+    /*
+       [2026-11 R4] SPRT 的开关与目标。
+       `sprtP1` = H1 下的得分率 (默认 0.55 ≈ +35 Elo); `sprt` 默认关 ——
+       固定局数的历史读数全部按"跑完 games 局"得到的, 打开 SPRT 会改变"跑到哪停",
+       于是 **局数不再可比**。所以它必须是显式 opt-in, 且报告里写清停在第几局。
+    */
+    bool  sprt = false;
+    float sprtP1 = 0.55f;
     bool pairedOpenings = false;
     bool seedPlainRng = false;
     std::vector<Opening> book;
@@ -329,6 +345,44 @@ static bool parseSacBackbone(const std::string &s, sacazx::Variant &out)
  * ============================================================ */
 struct ScoreStat {
     int wins = 0, losses = 0, draws = 0, broken = 0;
+    /*
+       [2026-11 R2] 把"无信息对局"从统计里摘出来的分桶。
+
+       为什么要分: 本工程的训练局 87% 和棋, 而纯 MCTS 回放 85% 以和棋收尾返回 0.0
+       (`docs/mcts_sims_scaling.md` §4) —— 那些对局对"谁更强"这个问题的**互信息≈0**,
+       却都按 0.5 计进了得分率, 把 50% 附近的动态范围压扁。所以:
+         * `truncated`  = 走到 `--plies` 上限 (台架截断, **不是**棋力结论);
+         * `drawRule`   = 规则判和 (重复/60 回合无吃子);
+         * `mate`       = 将杀/困毙 (唯一"真"胜负来源)。
+       另给一份**排除截断局**的得分率: 它与"全量得分率"并存, 不互相替代 ——
+       全量那份是历史读数的口径, 排除那份是分辨力更高的口径。
+    */
+    int truncated = 0;
+    int drawRule = 0;
+    int mate = 0;
+    /* 只累计未截断局 (用三个裸计数而不是嵌套 ScoreStat: C++ 里结构体不能包含自身完整类型) */
+    int ntrWins = 0, ntrLosses = 0, ntrDraws = 0;
+    int ntrN() const { return ntrWins + ntrLosses + ntrDraws; }
+    double ntrRate() const
+    {
+        const int m = ntrN();
+        if (m == 0) { return 0.0; }
+        return ((double)ntrWins + 0.5 * (double)ntrDraws) / (double)m;
+    }
+    void ntrInterval(double &lo, double &hi) const
+    {
+        const int m = ntrN();
+        if (m == 0) { lo = 0.0; hi = 1.0; return; }
+        const double z = 1.959963984540054;
+        const double p = ntrRate();
+        const double denom = 1.0 + z * z / (double)m;
+        const double centre = (p + z * z / (2.0 * (double)m)) / denom;
+        const double half = (z / denom)
+                            * std::sqrt(p * (1.0 - p) / (double)m
+                                        + z * z / (4.0 * (double)m * (double)m));
+        lo = (centre - half < 0.0) ? 0.0 : (centre - half);
+        hi = (centre + half > 1.0) ? 1.0 : (centre + half);
+    }
     int n() const { return wins + losses + draws; }
     double rate() const {
         const int m = n();
@@ -1062,6 +1116,12 @@ static void parseArgs(int argc, char **argv)
                  || std::strcmp(a, "--paired-openings=1") == 0) { g_cfg.pairedOpenings = true; }
         else if (std::strcmp(a, "--seed-mcts-rng") == 0
                  || std::strcmp(a, "--seed-mcts-rng=1") == 0) { g_cfg.seedPlainRng = true; }
+        /* [2026-11 R4] SPRT */
+        else if (std::strcmp(a, "--sprt") == 0 || std::strncmp(a, "--sprt=", 7) == 0) {
+            g_cfg.sprt = true;
+            if (std::strncmp(a, "--sprt=", 7) == 0) { g_cfg.sprtP1 = (float)std::atof(a + 7); }
+        }
+        else if (const char *v = val("--sprt-p1")) { g_cfg.sprtP1 = (float)std::atof(v); }
         else if (const char *v = val("--sac-hidden"))   { g_cfg.sacHidden = std::atoi(v); }
         else if (const char *v = val("--sac-cpuct"))    { g_cfg.sacCpuct = (float)std::atof(v); }
         else if (const char *v = val("--sac-value-scale")) { g_cfg.sacValueScale = (float)std::atof(v); }
@@ -1428,6 +1488,48 @@ int main(int argc, char **argv)
     double aMatDiffSqAcc = 0.0;
     long long aMatDiffN = 0;
     bool anyBroken = false;
+    /*
+       ================================================================
+       [2026-11 R3] 配对开局: 每**对**样本 (2j / 2j+1, 同开局、换先) 的 A 得分和 ∈ {0,0.5,1,1.5,2}
+       ================================================================
+       为什么必须配对: 中国象棋先手优势大, 一个开局只下一次等于在测"谁执红";
+       而且池化 Wilson 把"同一开局两局"的相关性当成独立样本, **同样局数下分辨力差一截**
+       (本文件 :270-272 的注释已经写过这一点, 但那时它只是工具, 没进汇总)。
+       这里把配对做成**主统计量**:
+         * 每对得分和 S_i ∈ [0,2], H0 下 E[S_i] = 1;
+         * `t = (mean(S) - 1) / (sd(S) / sqrt(n_pairs))`;
+         * `n_pairs >= 30` 时用正态近似给双侧 p 值, 更少时**只报 t 并明确说不能给 p**
+           (本工程的纪律: 读数宁可粗, 不许假装精确)。
+       ================================================================ */
+    std::vector<double> pairScores;
+    double pairAccum = 0.0;      /* 当前这一对的累加 (见循环里的合并逻辑) */
+    int pairCount = 0;
+    /*
+       ================================================================
+       [2026-11 R6] 代理指标标定的原始数据: 每局 (材料差, 得分, 是否截断)
+       ================================================================
+       位置: 这是 R6 的**唯一**数据源。没有它, "材料差能替代得分率"就只是一句经验之谈
+       (本工程在 docs/mcts_sims_scaling.md §3 用它在 7 局上给过方向, 但那不是标定)。
+       ================================================================ */
+    std::vector<double> gMatDiff;
+    std::vector<int>    gScore;
+    std::vector<bool>   gTrunc;
+    /*
+       ================================================================
+       [2026-11 R4] SPRT (序贯停止): H0 p=0.5 / H1 p=`--sprt-p1` (默认 0.55)
+       ================================================================
+       为什么需要它: 固定局数的实验在"效应很大"和"效应为零"两种情形下都在浪费对局。
+       SPRT 按**信息量**停 —— 同样结论省 30~50% 对局 (这是 R4 存在的全部理由)。
+       用**三项式** (胜/和/负) 的似然比, 和棋率用当前观测到的比例估计 (BayesElo 的做法):
+         P(s) : 胜 p_w = p - d/2, 和 d, 负 1 - p - d/2, 其中 d = 观测和棋率
+       边界 (alpha = beta = 0.05): 上界 ln((1-beta)/alpha) ≈ 2.944, 下界 ln(beta/(1-alpha)) ≈ -2.944
+       ⚠ 它是**看序贯数据的**, 所以"跑到哪一局停"本身是随机的 —— 报告里必须写清停在第几局。
+       ================================================================ */
+    double sprtLLR = 0.0;
+    int sprtStoppedAt = -1;      /* -1 = 没停 (跑完固定局数) */
+    const double sprtUpper = std::log((1.0 - kSprtBeta) / kSprtAlpha);
+    const double sprtLower = std::log(kSprtBeta / (1.0 - kSprtAlpha));
+
 
     const double tStart = nowMs();
     /*
@@ -1438,7 +1540,7 @@ int main(int argc, char **argv)
     if (!g_cfg.gamesCsvPath.empty()) {
         gamesCsv = std::fopen(g_cfg.gamesCsvPath.c_str(), "w");
         if (gamesCsv != nullptr) {
-            std::fprintf(gamesCsv, "game,opening,a_color,a_score,plies,end_reason,broken\n");
+            std::fprintf(gamesCsv, "game,opening,a_color,a_score,plies,end_reason,broken,mat_diff,truncated\n");
         } else {
             std::printf("[警告] 逐局 CSV 打不开: %s (配对检验将不可用)\n",
                         g_cfg.gamesCsvPath.c_str());
@@ -1463,15 +1565,91 @@ int main(int argc, char **argv)
 
         const bool bad = g.aIllegal || g.bIllegal;
         if (gamesCsv != nullptr) {
-            std::fprintf(gamesCsv, "%d,%d,%d,%d,%d,%s,%d\n", i + 1, i / 2,
+            /* [2026-11 R6] 每局多写 `mat_diff` 与 `truncated`: 前者是代理指标标定的自变量,
+               后者用来把"无信息对局"从标定里剔掉 (与 R2 的分桶同一口径)。 */
+            const double rowMat = (aIsRed ? (g.redMaterial - g.blackMaterial)
+                                          : (g.blackMaterial - g.redMaterial));
+            const bool rowTrunc = (g.endReason != nullptr)
+                                  && (std::strcmp(g.endReason, "ply limit") == 0);
+            std::fprintf(gamesCsv, "%d,%d,%d,%d,%d,%s,%d,%.3f,%d\n", i + 1, i / 2,
                          aIsRed ? 1 : 0, g.score, g.plies,
-                         g.endReason != nullptr ? g.endReason : "", bad ? 1 : 0);
+                         g.endReason != nullptr ? g.endReason : "", bad ? 1 : 0,
+                         rowMat, rowTrunc ? 1 : 0);
             std::fflush(gamesCsv);   /* 中途被打断时保留已下完的局 */
         }
         if (bad)            { st.broken++; anyBroken = true; }
         else if (g.score > 0) { st.wins++; }
         else if (g.score < 0) { st.losses++; }
         else                { st.draws++; }
+
+        /* [2026-11 R2] 结束方式分桶 + "排除截断局"的平行统计 */
+        {
+            const bool isTrunc = (g.endReason != nullptr)
+                                 && (std::strcmp(g.endReason, "ply limit") == 0);
+            const bool isRuleDraw = (g.endReason != nullptr)
+                                    && (std::strcmp(g.endReason, "repetition/60-move") == 0);
+            if (isTrunc)       { st.truncated++; }
+            else if (isRuleDraw){ st.drawRule++; }
+            else if (!bad)     { st.mate++; }
+            if (!bad && !isTrunc) {
+                if (g.score > 0)      { st.ntrWins++; }
+                else if (g.score < 0) { st.ntrLosses++; }
+                else                  { st.ntrDraws++; }
+            }
+        }
+
+        /* [2026-11 R6] 收集代理标定用的原始数据 (bad 局不进) */
+        if (!bad) {
+            const double md = (aColor == Stone::COLOR_RED)
+                                  ? (g.redMaterial - g.blackMaterial)
+                                  : (g.blackMaterial - g.redMaterial);
+            gMatDiff.push_back(md);
+            gScore.push_back(g.score);
+            gTrunc.push_back((g.endReason != nullptr)
+                             && (std::strcmp(g.endReason, "ply limit") == 0));
+        }
+
+        /* [2026-11 R3] 配对样本: 每两局 (同开局、换先) 合成一对, 记 A 的得分和 ∈ [0,2]
+           ⚠ 换算陷阱: `g.score` 是 A 视角的 **±1/0** (和棋 = 0), 而"得分"里和棋是 **0.5**。
+           第一版直接累加 `g.score`, 于是 6 对全和棋得到"均值 0.000"而不是 1.000 ——
+           读数一眼就不对, 但也可能被当成"一方被打爆"读过去。所以这里显式换算。 */
+        if (!bad && g_cfg.pairedOpenings) {
+            pairAccum += (g.score > 0) ? 1.0 : ((g.score < 0) ? 0.0 : 0.5);
+            pairCount++;
+            if (pairCount >= 2) {
+                pairScores.push_back(pairAccum);
+                pairAccum = 0.0;
+                pairCount = 0;
+            }
+        }
+        /* [2026-11 R4] SPRT: 三项式似然比 (和棋率按当前观测比例估) + 边界判定 */
+        if (!bad && g_cfg.sprt) {
+            const double nNow  = (double)st.n();
+            const double drawR = (nNow > 0.0) ? ((double)st.draws / nNow) : 0.0;
+            const double p0    = 0.5;
+            const double p1    = g_cfg.sprtP1;
+            /*
+               ⚠ 概率下限是必须的, 不是为了"数值稳定"好看:
+               开局若前几局全是和棋, 累计和棋率 = 1.0 ⇒ `pw = p - d/2 = 0`, `pl = 0`
+               ⇒ 一旦出现第一个胜负, 似然比会是 `log(0.05) - log(0)` 这种**无穷大**。
+               第一版用一个 -1e9 哨兵代替 log(0), 结果实测打印出
+               `LLR = -999999995.415` —— 数值上"越界了", 但那个数没有任何统计含义。
+               现在把和棋率夹到 [1e-6, 0.98]、三个概率各自夹到 >= 1e-6:
+               每条对局的 LLR 增量因此有界 (|log(0.55/0.5)| ≈ 0.095 量级), 读数可解释。
+            */
+            const double d  = std::min(std::max(drawR, 1e-6), 0.98);
+            auto lg = [](double v) { return std::log((v > 1e-6) ? v : 1e-6); };
+            auto logLike = [&](double p, int score) {
+                const double pw = std::max(p - d / 2.0, 1e-6);
+                const double pl = std::max(1.0 - p - d / 2.0, 1e-6);
+                if (score > 0) { return lg(pw); }
+                if (score < 0) { return lg(pl); }
+                return lg(d);
+            };
+            sprtLLR += logLike(p1, g.score) - logLike(p0, g.score);
+            if (sprtLLR >= sprtUpper) { sprtStoppedAt = i + 1; }
+            else if (sprtLLR <= sprtLower) { sprtStoppedAt = i + 1; }
+        }
 
         pliesTotal   += g.plies;
         aNodesTotal  += g.aNodes;
@@ -1508,6 +1686,14 @@ int main(int argc, char **argv)
                         g.endReason, g.aMsPerMove, g.aReported, g.bMsPerMove, g.bReported,
                         g.redMaterial, g.blackMaterial);
         }
+        /* [2026-11 R4] SPRT 越界 ⇒ 立刻停 (这就是"省 30~50% 局数"的来源) */
+        if (sprtStoppedAt >= 0) {
+            if (!g_cfg.quiet) {
+                std::printf("  **SPRT 在第 %d 局越界 (LLR=%.3f) ⇒ 提前停止**\n",
+                            sprtStoppedAt, sprtLLR);
+            }
+            break;
+        }
     }
     const double elapsedSec = (nowMs() - tStart) / 1000.0;
     if (gamesCsv != nullptr) {
@@ -1529,6 +1715,187 @@ int main(int argc, char **argv)
         std::printf("\n");
         std::printf("  得分率    : %.1f%%   95%% Wilson 区间 [%.1f%%, %.1f%%]  -> %s\n",
                     100.0 * rate, 100.0 * lo, 100.0 * hi, st.verdict().c_str());
+        /*
+           [2026-11 R2] 结束方式与"排除截断局"的得分率 —— 分辨力的第一道改造。
+           判读: 截断率越高, 上面那行"全量得分率"就越接近 50% (与棋力无关); 真正该看的是
+           下面那行 (排除截断) 加上终局材料差。两行并存 —— 不拿新的替换旧的, 否则历史读数
+           全部失去可比性 (与 O18 "不换标尺"是同一条纪律)。
+        */
+        if (st.n() > 0) {
+            const double truncPct = 100.0 * (double)st.truncated / (double)st.n();
+            std::printf("  结束方式  : 将杀 %d | 规则判和 %d | **台架截断 %d (%.1f%%)** | 非法 %d\n",
+                        st.mate, st.drawRule, st.truncated, truncPct, st.broken);
+            if (st.ntrN() > 0) {
+                double lo2 = 0.0, hi2 = 1.0;
+                st.ntrInterval(lo2, hi2);
+                const bool decisive = (lo2 > 0.5) || (hi2 < 0.5);
+                std::printf("  得分率(排除截断): %.1f%%   95%% Wilson [%.1f%%, %.1f%%]  -> %s  (n=%d)\n",
+                            100.0 * st.ntrRate(), 100.0 * lo2, 100.0 * hi2,
+                            decisive ? "decisive" : "inconclusive", st.ntrN());
+            } else {
+                std::printf("  得分率(排除截断): **没有可用局** (全部被截断/非法) —— "
+                            "这一轮的得分率对棋力没有信息量\n");
+            }
+            if (truncPct > 50.0) {
+                std::printf("  判读: 截断率 > 50%% ⇒ 提高 --plies 或降低 --sims 才能让得分率有分辨力;"
+                            " 有截断时终局材料差比得分率更可信\n");
+            }
+        }
+        /*
+           ================================================================
+           [2026-11 R3] 配对检验: 每对 (同开局、换先) 的 A 得分和 vs H0 期望 1.0
+           ================================================================
+           判读: 这是本工具里**分辨力最高**的胜负统计 —— 它把"同一开局两局"的相关性消掉,
+           而池化 Wilson 把那些当成独立样本。同样局数下区间通常窄一截 (数字见本条输出)。
+           n_pairs < 30 时**不报 p 值** (正态近似不成立), 只报 t 并给出临界值。
+        */
+        if (g_cfg.pairedOpenings && pairScores.size() >= 2) {
+            const double np = (double)pairScores.size();
+            double mean = 0.0;
+            for (std::size_t k = 0; k < pairScores.size(); k++) { mean += pairScores[k]; }
+            mean /= np;
+            double var = 0.0;
+            for (std::size_t k = 0; k < pairScores.size(); k++) {
+                const double dv = pairScores[k] - mean;
+                var += dv * dv;
+            }
+            var = (np > 1.0) ? (var / (np - 1.0)) : 0.0;
+            const double se = std::sqrt(var / np);
+            const double tStat = (se > 1e-12) ? ((mean - 1.0) / se) : 0.0;
+            /*
+               ⚠ 换算到**与 Wilson 同一量纲** (每局得分 0..1) 才能直接比"区间窄不窄":
+               配对统计量的单位是"两局之和" (0..2), 除以 2 就是每局得分, 标准误同样除以 2。
+               临界值: n_pairs >= 30 用 1.96 (正态), 更少用 2.04 (t 的双侧 0.05, 约 n=30) ——
+               后者偏保守, 但它至少不会假装精确。
+            */
+            const double meanPerGame = mean / 2.0;
+            const double sePerGame   = se / 2.0;
+            const double zc = (np >= 30.0) ? 1.959963984540054 : 2.04;
+            const double pLo = meanPerGame - zc * sePerGame;
+            const double pHi = meanPerGame + zc * sePerGame;
+            const double pWidth = 2.0 * zc * sePerGame;
+            const double wWidth = hi - lo;
+            if (np >= 30.0) {
+                const double p2 = 2.0 * (1.0 - 0.5 * (1.0 + std::erf(std::fabs(tStat) / std::sqrt(2.0))));
+                std::printf("  配对检验  : %zu 对 | 每对得分均值 %.3f (H0=1.000) | t=%+.2f | p=%.4f %s\n",
+                            pairScores.size(), mean, tStat, p2,
+                            (p2 < 0.05) ? "**显著**" : "不显著");
+            } else {
+                std::printf("  配对检验  : %zu 对 | 每对得分均值 %.3f (H0=1.000) | t=%+.2f | "
+                            "n<30 不给 p (|t|>2.04 才够 0.05, 当前 %s)\n",
+                            pairScores.size(), mean, tStat,
+                            (std::fabs(tStat) > 2.04) ? "**够**" : "不够");
+            }
+            std::printf("             每局得分 %.1f%%  配对 CI [%.1f%%, %.1f%%] (宽 %.1f 点) "
+                        "vs Wilson 宽 %.1f 点 ⇒ %s\n",
+                        100.0 * meanPerGame, 100.0 * pLo, 100.0 * pHi,
+                        100.0 * pWidth, 100.0 * wWidth,
+                        (pWidth < wWidth) ? "**配对更窄 (分辨力更高)**"
+                                          : "配对未更窄 (样本太小或开局间无相关)");
+        } else if (!g_cfg.pairedOpenings) {
+            std::printf("  配对检验  : **未开配对开局** ⇒ 只有池化 Wilson (分辨力差一截)。"
+                        "对比实验请加 --paired-openings\n");
+        }
+        /*
+           ================================================================
+           [2026-11 R6] 代理校准表: "材料差"能不能当"胜负"的廉价替代
+           ================================================================
+           为什么需要它: 胜负读数的分辨力被和棋吃光 (200 局里 69~77% 和棋),
+           而"终局材料差"是同一批对局里天然带出的**连续**读数。但**代理指标必须先标定**,
+           否则"材料差改善"会被当成"棋力提升"直接写进结论 —— 本工程的纪律是:
+           **未标定的代理指标不许当结论**。这里给出三件事:
+             ① 各结局下的材料差均值 (单调性: 胜 > 和 > 负 才有资格当代理);
+             ② AUC = P(胜局材料差 > 负局材料差) (0.5 = 无信息, 1.0 = 完美分离);
+             ③ Spearman ρ(材料差, 得分) 与它的显著性 (n≥30 才给 p)。
+           计算时**剔除截断局** (与 R2 同一口径): 截断局的结局是台架给的, 不是棋力给的。
+           ================================================================ */
+        {
+            double sumW = 0.0, sumD = 0.0, sumL = 0.0;
+            int nW = 0, nD = 0, nL = 0;
+            std::vector<double> xs, ys;      /* 非截断局的 (材料差, 得分) */
+            for (std::size_t k = 0; k < gMatDiff.size(); k++) {
+                if (gScore[k] > 0)      { sumW += gMatDiff[k]; nW++; }
+                else if (gScore[k] < 0) { sumL += gMatDiff[k]; nL++; }
+                else                    { sumD += gMatDiff[k]; nD++; }
+                if (!gTrunc[k]) { xs.push_back(gMatDiff[k]); ys.push_back((double)gScore[k]); }
+            }
+            if (nW + nD + nL > 0) {
+                std::printf("  代理校准  : 材料差均值 胜 %+.2f (n=%d) | 和 %+.2f (n=%d) | 负 %+.2f (n=%d)"
+                            " ⇒ %s\n",
+                            nW > 0 ? sumW / nW : 0.0, nW,
+                            nD > 0 ? sumD / nD : 0.0, nD,
+                            nL > 0 ? sumL / nL : 0.0, nL,
+                            ((nW > 0 && nL > 0) && (sumW / nW > sumL / nL))
+                                ? "**单调 (胜>负)** ⇒ 有资格当代理"
+                                : "不单调 ⇒ **不能当代理** (缺一侧或反向)");
+            }
+            /* ② AUC: 穷举 胜×负 对 (n≤几百时 O(n²) 可接受) */
+            if (nW > 0 && nL > 0) {
+                long long better = 0, ties = 0, total = 0;
+                for (std::size_t i = 0; i < gMatDiff.size(); i++) {
+                    if (gScore[i] <= 0) { continue; }
+                    for (std::size_t j = 0; j < gMatDiff.size(); j++) {
+                        if (gScore[j] >= 0) { continue; }
+                        total++;
+                        if (gMatDiff[i] > gMatDiff[j])      { better++; }
+                        else if (gMatDiff[i] == gMatDiff[j]) { ties++; }
+                    }
+                }
+                const double auc = (total > 0)
+                                       ? (((double)better + 0.5 * (double)ties) / (double)total) : 0.5;
+                std::printf("  AUC(胜>负): %.3f  (0.5=无信息, 1.0=完美分离; %lld 对)\n",
+                            auc, total);
+            }
+            /* ③ Spearman ρ (秩变换后算 Pearson) + 显著性 */
+            if (xs.size() >= 8) {
+                auto ranks = [](const std::vector<double> &v) {
+                    std::vector<std::size_t> idx(v.size());
+                    for (std::size_t i = 0; i < idx.size(); i++) { idx[i] = i; }
+                    std::sort(idx.begin(), idx.end(),
+                              [&](std::size_t a, std::size_t b) { return v[a] < v[b]; });
+                    std::vector<double> r(v.size(), 0.0);
+                    for (std::size_t k = 0; k < idx.size(); k++) { r[idx[k]] = (double)k + 1.0; }
+                    return r;
+                };
+                const std::vector<double> rx = ranks(xs), ry = ranks(ys);
+                const double n = (double)rx.size();
+                double mx = 0.0, my = 0.0;
+                for (std::size_t k = 0; k < rx.size(); k++) { mx += rx[k]; my += ry[k]; }
+                mx /= n; my /= n;
+                double sxy = 0.0, sxx = 0.0, syy = 0.0;
+                for (std::size_t k = 0; k < rx.size(); k++) {
+                    sxy += (rx[k] - mx) * (ry[k] - my);
+                    sxx += (rx[k] - mx) * (rx[k] - mx);
+                    syy += (ry[k] - my) * (ry[k] - my);
+                }
+                const double rho = (sxx > 1e-12 && syy > 1e-12) ? (sxy / std::sqrt(sxx * syy)) : 0.0;
+                if (n >= 30.0) {
+                    const double z = 0.5 * std::log((1.0 + rho) / (1.0 - rho + 1e-12));
+                    const double zc = z * std::sqrt(n - 3.0);
+                    const double p2 = 2.0 * (1.0 - 0.5 * (1.0 + std::erf(std::fabs(zc) / std::sqrt(2.0))));
+                    std::printf("  Spearman  : ρ=%+.3f (n=%zu, 非截断局) | p=%.5f %s\n",
+                                rho, xs.size(), p2, (p2 < 0.05) ? "**显著**" : "不显著");
+                } else {
+                    std::printf("  Spearman  : ρ=%+.3f (n=%zu, 非截断局) | n<30 不给 p\n",
+                                rho, xs.size());
+                }
+            } else {
+                std::printf("  Spearman  : 非截断局只有 %zu 局, 不足 8 ⇒ 不做标定 "
+                            "(先提高 --plies 或 --sims 让对局分得出胜负)\n", xs.size());
+            }
+        }
+        /*
+           [2026-11 R4] SPRT 结论。`停在第 N 局` 必须写出来 —— 序贯停止的"局数"本身是随机量,
+           拿它跟固定局数的实验比"谁省"时, 分子分母都得是同一个口径。
+        */
+        if (g_cfg.sprt) {
+            const char *sv = (sprtLLR >= sprtUpper) ? "accept_H1 (A 更强)"
+                           : (sprtLLR <= sprtLower) ? "accept_H0 (未测出差别)"
+                                                    : "continue (未越界)";
+            std::printf("  SPRT      : %s | LLR=%+.3f (边界 %+.3f / %+.3f) | H1 p=%.3f | "
+                        "跑到第 %d 局\n",
+                        sv, sprtLLR, sprtLower, sprtUpper, (double)g_cfg.sprtP1, st.n());
+        }
         std::printf("  Elo 差    : %+.0f (A 相对 B)\n", st.eloDiff());
         std::printf("  平均手数  : %.1f\n", st.n() > 0 ? (double)pliesTotal / (double)st.n() : 0.0);
         std::printf("  思考时间  : A %.1f ms/步, B %.1f ms/步  -> B 是 A 的 %.2fx\n",

@@ -1,6 +1,7 @@
 #ifndef UTIL_HPP
 #define UTIL_HPP
 #include <atomic>
+#include <cstdlib>   /* [2026-11 R1] std::getenv / std::atol / std::srand (见 seedLegacySrand) */
 #include <vector>
 #include <random>
 #include <ctime>
@@ -44,6 +45,50 @@ struct Random {
     static void setSeed(unsigned s);
     /* worker 线程入口调用: 用 (baseSeed, index) 确定性地播种本线程 */
     static void seedCurrentThread(unsigned index);
+    /*
+       ================================================================
+       [2026-11 R1] 进程级种子的唯一来源 (给还在用 std::rand() 的老代码用)
+       ================================================================
+       背景 (本工程实测过的一次事故): `MCTS` 与 `PPOMCTSAgent` 的构造函数里都有一句
+       `std::srand((unsigned)std::time(nullptr))`。种子取**墙钟** ⇒ 同进程内可复现,
+       **跨进程不可复现** —— `docs/mcts_sims_scaling.md` §4 记的 `800 次选点 vs 800 次
+       重跑 = 0/12 相同` 就是它 (两次运行 = 两个进程)。而 `dev_sacmoetb_strength_2026_09.md`
+       §5.0 记过更狠的后果: 锚点随机流不一致把一条不存在的单调趋势"量"了出来。
+
+       做法: 环境变量 `CHESS_SEED` 是唯一入口。
+         * 设了 (例如 `CHESS_SEED=12345`) ⇒ 所有随机源都由它派生 ⇒ **跨进程可复现**;
+         * 没设 ⇒ 保持改动前口径 (墙钟播种), GUI 的"每局都不一样"不受影响。
+       这样"默认逐位不变"与"CI/对局可复现"两件事同时成立。
+       ⚠ 只覆盖 std::rand() 那一路; `RL::Random` 自己那条路仍然要显式 `setSeed()`
+         (工具已经都这么做了)。
+    */
+    /*
+       ⚠ 这两个函数刻意是 **header-only inline**: `mcts.cpp` 被十几个目标直接链接,
+       而那些目标里有一半**不含** `rl/util.cpp`(例如 test_mcts 只链 mcts.cpp + chess.cpp)。
+       放在 .cpp 里会让它们全部 LNK2019 —— 第一次构建就是这样炸的。
+       函数内的 `static bool` 在 inline 语义下全进程只有一份, 所以"只播一次"仍然成立。
+    */
+    static bool envSeed(unsigned *out)
+    {
+        const char *s = std::getenv("CHESS_SEED");
+        if (s == nullptr || s[0] == '\0') { return false; }
+        const long v = std::atol(s);
+        if (v <= 0) { return false; }
+        if (out != nullptr) { *out = (unsigned)v; }
+        return true;
+    }
+    static void seedLegacySrand()
+    {
+        static bool seeded = false;
+        if (seeded) { return; }
+        seeded = true;
+        unsigned s = 0u;
+        if (envSeed(&s)) {
+            std::srand(s);
+            return;
+        }
+        std::srand((unsigned int)std::time(nullptr));
+    }
 
     inline static int categorical(const Tensor& p)
     {

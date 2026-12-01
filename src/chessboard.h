@@ -1298,6 +1298,23 @@ signals:
 public slots:
     void checkGameOver(int result);
     void reset();
+public:
+    /*
+       [2026-11 Q2] **只给测试**的一个 public 转发入口。
+
+       为什么需要: `aiThink` / `aiThinkForAgent` / `aiThinkForAgentRaw` 全在 private 段,
+       而界面级测试必须能触发 `finishDecisionSearchPPO` 那道闸门 (它决定什么时候把
+       `recordDecisionSamples` 打开 —— 闸门错了, 单元测试全绿而界面那条通道仍然是死的)。
+       本工程对这类需求的既有做法就是"把入口放到 public 段并写明只给测试用"
+       (见本文件 :775 的同一条纪律: 放在 private 段里测试会报 C2248)。
+
+       它**只是转发**, 一行额外逻辑都没有 —— 于是"测试跑的那条路"与"界面跑的那条路"
+       是同一条, 不存在"测试通过但线上不生效"的缝隙。
+    */
+    Step aiThinkForTest(int color, ChessBoard::AgentType agentType)
+    {
+        return aiThinkForAgent(color, agentType);
+    }
 private:
     Pos getStonePos(const QPoint &pos);
     QPoint getStoneCenter(int x, int y);
@@ -1760,8 +1777,28 @@ private:
         agent->learnFromSearch = searchLearningEnabled()
                                  && !m_preTrainEnabled.load()
                                  && m_preTrainSteps.load() > 0;
+        /*
+           [2026-11 Q2] "记录"与"学习"解耦 —— 但两者的闸门**不是同一条**:
+             * 学习 (`learnFromSearch`) 的判据是 `searchLearningEnabled()`
+               (模式 × 角色 × 是否在问对手, 见 updateEnabledForSide);
+             * 记录 (`recordDecisionSamples`) 的判据只有两条:
+               ① **不在问对手**（问对手时那一步不是学习方的决策）;
+               ② **不是 MATCH_NO_LEARN**（那个模式的契约是"只对弈不学习",
+                  连样本都不该积攒, 否则"纯对照"就不纯了）。
+
+           为什么记录要比学习宽一档（照 SACAZ 那一支的口径, 见
+           chessboard_agentfactory.cpp:209-218）:
+             * `MATCH_EVAL` 下 AI 那一侧是 SIDE_FROZEN ⇒ `searchLearningEnabled()` 为假,
+               但**样本仍然要记** —— 否则人机对局在评估模式下结束, 输赢又被丢掉;
+             * 记录本身**不碰优化器**（只多一次编码 + 一次 π 拷贝）, 所以它不会让
+               评估比分失去可比性, 也不会让"冻结"失效。
+        */
+        const bool beforeRecord = agent->recordDecisionSamples;
+        agent->recordDecisionSamples = (m_opponentQueryDepth == 0)
+                                       && (m_matchMode.load() != MATCH_NO_LEARN);
         Step s = decide();
         agent->learnFromSearch = before;
+        agent->recordDecisionSamples = beforeRecord;
         reportLearnedLoss(agent, stepsBefore);
         return s;
     }
@@ -2742,6 +2779,35 @@ private:
     std::atomic<int> m_mixedMctsSims{800};
     std::atomic<int> m_mixedAbDepth{4};    std::atomic<int> m_bgTrainEpisodes{1};
     std::atomic<int> m_bgTrainMaxMoves{60};
+    /*
+       ================================================================
+       [2026-11 D1] 后台训练的**跨轮回放池** (默认关 = 每轮新池 = 改动前行为)
+       ================================================================
+       现象 (本轮实测): `bgTrainRound_PPOMCTS` 每轮新建一个 `PPOMCTSAgent clone`,
+       而回放池是 `RL::PPO` 的实例成员 ⇒ 一轮结束池随 clone 析构 ⇒ **一轮 ≈89 s 的搜索
+       产物只被学 1.07 次就扔掉** (R 读数见 D0.1)。
+
+       做法: 池的载体从 agent 提到这里, 每轮"交出去 → 训练 → 收回来"。
+       ⚠ 三条纪律 (细节见 `RL::PPO::adoptReplay` 的注释):
+         1. 交接必须是 swap (O(1)), 不是逐条拷贝;
+         2. 接管后**口径画像计数要按内容重算** (Q5 的设备闸门靠 `replayMasked_` 决策);
+         3. 早退路径 (载入失败等) 也必须把池收回来 —— 用 `BgPoolGuard` 的析构做,
+            而不是在每个 return 前手写一遍 (本工程吃过"某条路径漏一处"的亏)。
+
+       ⚠ 风险 (与 D3 是一对): 跨轮之后样本带的是**上一轮的 `p_old`** ⇒ ρ 会跑飞、
+       被裁成零梯度。所以本项默认关, 且必须与 D3 (年龄加权采样) 同轮验收 ——
+       否则只会得到"池变大了, 但抽到的样本更没用"。
+    */
+    bool m_bgTrainCarryPool = false;
+    std::deque<RL::PPO::ReplaySample> m_bgTrainPool;
+public:
+    void setBgTrainCarryPool(bool on) { m_bgTrainCarryPool = on; }
+    bool bgTrainCarryPool() const { return m_bgTrainCarryPool; }
+    /* 面板/日志读数: 跨轮池里现在有多少条 (D1 的验收判据之一) */
+    std::size_t bgTrainPoolSize() const { return m_bgTrainPool.size(); }
+    std::deque<RL::PPO::ReplaySample> &bgTrainPool() { return m_bgTrainPool; }
+private:
+
     /*
      * mutable: 自检 (const 方法) 要读常驻 agent 的内部状态, 而那与"决策中的搜索"和
      * "后台训练的载入/保存"是同一批数据 —— 必须进同一把锁

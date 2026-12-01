@@ -63,6 +63,37 @@ struct Cfg {
     float tempFinal = 0.1f;
     int replayBatch = 64;        /* 回放池触发学习的批大小 (0 = 只入池不学习) */
     /*
+       [2026-11 D4 验证] 回放池容量 (0 = 不改, 用 RL::PPO 的默认 20000)。
+       存在的唯一理由: 把"D4 的推论"变成可复现的 A/B ——
+       复用因子 `R = 抽取次数 / 入池条数` 与**容量无关**, 容量只改变"复用发生在样本
+       多大岁数上"(见 docs/optimization_master_plan_2026_11.md §D4)。
+       所以同一 seed、同样局数下改容量, R 必须**逐位相同**, 而年龄分位数必须变。
+       这两条只要有一条不成立, D4 的前提就错了, 缩小池子这条改动也就不该做。
+    */
+    int replayCapacity = 0;
+    /* [2026-11 Q5 验证] 训练头口径: -1 = 不改 (默认合法列 masked); 0 = 全量 8100 (R2 之前) */
+    int maskedTrainHead = -1;
+    /* [2026-11 D2] 每新增一条样本被学几次 (-1 = 不改, 用类默认 1) */
+    int reuseTarget = -1;
+    /* [2026-11 D3] 年龄加权采样: recentShare >= 1.0 或 window = 0 时关闭 (逐位同改动前) */
+    float recentShare = 1.0f;
+    int recentWindow = 0;
+    /* [2026-11 D5] draw 时刷新 p_old (-1 = 不改; 0/1 = 关/开) */
+    int refreshOldProb = -1;
+    /* [2026-11 M1] 优化器 (-1 = 不改用 RMSProp; 1 = Adam) */
+    int useAdam = -1;
+    /*
+       [2026-11 M1b] 权重衰减 (-1 = 不改, 用 0.001)。
+       注意本工程的衰减是**解耦**的 (`w = (1−γ)w − …`, 与 AdamW 同形), 而 γ 是**每步绝对
+       收缩率**, 不是官方 AdamW 的 `lr·λ` —— 两者差约两个数量级 (0.001 vs 1e-5)。
+       所以真正要测的是"0.001 是不是太大", 不是"要不要换 AdamW"。
+    */
+    float weightDecay = -1.0f;
+    /* [2026-11 M2] λ-return (0 = 纯 MC = 改动前; 0.9~0.95 是常用值) */
+    float lambdaReturn = -1.0f;
+    /* [2026-11 M2b] 价值输出的读侧上界 (-1 = 不改 = 关) */
+    float valueBound = -1.0f;
+    /*
        网络宽度 (默认与 GUI 一致: 64/64)。留出来是为 P1.1 的消融: 一次 A/B 要跑很多局面,
        用 hidden=16/expert=16 的小骨干能把单局时间压下来 (与 bench_diag 的 --hidden/--expert
        同一约定)。**注意**: 宽度是权重文件架构的一部分, 小骨干存的权重不能被 64 的
@@ -244,6 +275,7 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--save")  { g_cfg.savePrefix = v; }
         else if (k == "--csv")   { g_cfg.csvPrefix = v; }
         else if (k == "--replay") { g_cfg.replayBatch = std::atoi(v.c_str()); }
+    else if (k == "--replay-capacity") { g_cfg.replayCapacity = std::atoi(v.c_str()); }
         else if (k == "--hidden") { g_cfg.hidden = std::atoi(v.c_str()); }
         else if (k == "--expert") { g_cfg.expert = std::atoi(v.c_str()); }
         else if (k == "--temp-root")  { g_cfg.tempRoot = (float)std::atof(v.c_str()); }
@@ -271,6 +303,15 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--lr") { g_cfg.learningRate = (float)std::atof(v.c_str()); }
         else if (k == "--clamp") { g_cfg.clampValue = (float)std::atof(v.c_str()); }
         else if (k == "--clip-eps") { g_cfg.clipEps = (float)std::atof(v.c_str()); }
+    else if (k == "--masked") { g_cfg.maskedTrainHead = std::atoi(v.c_str()); }
+    else if (k == "--reuse-target") { g_cfg.reuseTarget = std::atoi(v.c_str()); }
+    else if (k == "--recent-share") { g_cfg.recentShare = (float)std::atof(v.c_str()); }
+    else if (k == "--recent-window") { g_cfg.recentWindow = std::atoi(v.c_str()); }
+    else if (k == "--refresh-old-prob") { g_cfg.refreshOldProb = std::atoi(v.c_str()); }
+    else if (k == "--adam") { g_cfg.useAdam = std::atoi(v.c_str()); }
+    else if (k == "--decay") { g_cfg.weightDecay = (float)std::atof(v.c_str()); }
+    else if (k == "--lambda") { g_cfg.lambdaReturn = (float)std::atof(v.c_str()); }
+    else if (k == "--value-bound") { g_cfg.valueBound = (float)std::atof(v.c_str()); }
         else if (k == "--entropy") { g_cfg.entropyCoef = (float)std::atof(v.c_str()); }
         else if (k == "--lossfree-bias") { g_cfg.lossFreeBias = (std::atoi(v.c_str()) != 0); }
         else if (k == "--lossfree-bias-rate") {
@@ -339,6 +380,8 @@ bool parseArgs(int argc, char **argv)
                 "                 [--no-bootstrap] [--no-root-noise] [--quiet]\n"
                 "                 [--no-az-cache] [--mixed-material-delta]\n"
                 "                 [--learn-per-episode=K] 每局几次批学习 (默认 1; 见头文件)\n"
+                "                 [--replay-capacity=N]   回放池容量 (0=默认 20000; D4 的 A/B 用)\n"
+                "                 [--reuse-target=K]      每新增一条样本学几次 (默认 1 = 改动前; D2)\n"
                 "                 [--lr=F]                学习率 (默认类内值 0.001; 现在**真的**生效)\n"
                 "                 [--clamp=F] [--clip-eps=F] [--entropy=F]\n"
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
@@ -552,14 +595,115 @@ int main(int argc, char **argv)
     ag.openingPlies = g_cfg.opening;
     ag.openingSeed = g_cfg.seed;
     ag.replayBatchSize = g_cfg.replayBatch;
+    if (g_cfg.replayCapacity > 0) {
+        /* 下界钳到批大小: 容量 < 一批时 learnFromReplay 永远失败, 那是死锁而不是"小池"。 */
+        const std::size_t cap = (std::size_t)g_cfg.replayCapacity;
+        ag.ppo.replayCapacity = (cap < (std::size_t)g_cfg.replayBatch)
+                                    ? (std::size_t)g_cfg.replayBatch : cap;
+        std::printf("[配置] 回放池容量 = %zu (D4 A/B: R 必须与容量无关)\n",
+                    ag.ppo.replayCapacity);
+    }
     /*
        [2026-09] 三个新旋钮 + 学习节拍 (见 Cfg 的说明)。
        `learnStepsPerEpisode` 是**唯一**能改变"一次会话走多远"的杠杆 (逐张量归一化让
        "把损失乘常数"完全无效), 所以 A/B 的第一件事就是把它的实际步数打出来对数。
     */
     ag.learnStepsPerEpisode = g_cfg.learnPerEpisode;
-    if (g_cfg.clampValue >= 0.0f)  { ag.ppo.clampValue = g_cfg.clampValue; }
+    /*
+       [2026-11 D2] `--reuse-target=K`: 每新增一条样本被学几次 (节拍与产出解耦)。
+       与 `--learn-per-episode` 的分工: 后者是"每局固定几次", 前者按本局入池条数算。
+       默认 1 ⇒ ceil(1×120/128)=1 ⇒ **与改动前逐位相同**; 设 4 时实测 R≈4.27。
+    */
+    if (g_cfg.reuseTarget >= 0) {
+        ag.reuseTarget = g_cfg.reuseTarget;
+        std::printf("[配置] reuseTarget=%d (%s)\n", ag.reuseTarget,
+                    (ag.reuseTarget <= 1) ? "默认: 与改动前逐位相同"
+                                          : "按本局入池条数提高复用与优化器步数");
+    }
+    /*
+       [2026-11 D3] 年龄加权采样 (保鲜): 以 recentShare 的概率只在最近 recentWindow 条里抽。
+       默认 (1.0 / 0) = 关, 抽样序列与改动前**逐位相同**。
+       打开它属于换抽样分布 ⇒ 用读数验收: `近窗抽取` 份额、`clip 坐标`、池年龄分位。
+    */
+    if (g_cfg.recentShare < 1.0f || g_cfg.recentWindow > 0) {
+        ag.ppo.recentShare = g_cfg.recentShare;
+        ag.ppo.recentWindow = (g_cfg.recentWindow > 0) ? (std::size_t)g_cfg.recentWindow : 0;
+        std::printf("[配置] 年龄加权采样: recentShare=%.2f, window=%d (%s)\n",
+                    (double)ag.ppo.recentShare, (int)ag.ppo.recentWindow,
+                    (ag.ppo.recentShare >= 1.0f || ag.ppo.recentWindow == 0)
+                        ? "参数无效 ⇒ 实际仍为全池均匀" : "已开启");
+    }
+    /*
+       [2026-11 D5] draw 时刷新 p_old。⚠ 它的数学后果 (写在 rl/ppo.h 同一节):
+       刷新后 rho ≡ 1 ⇒ 裁剪永不触发 ⇒ 策略项退化成纯交叉熵。
+       所以打开它 = "用关掉信任域换'老样本也能产生梯度'"。读数只能证明它这么做了,
+       好不好只能靠对局。
+    */
+    if (g_cfg.refreshOldProb >= 0) {
+        ag.ppo.refreshOldProb = (g_cfg.refreshOldProb != 0);
+        std::printf("[配置] p_old 刷新 = %s (%s)\n",
+                    ag.ppo.refreshOldProb ? "开" : "关",
+                    ag.ppo.refreshOldProb ? "rho≡1 ⇒ 裁剪失效, 策略项退化为纯 CE"
+                                          : "改动前口径 (按入库时策略做信任域)");
+    }
+    /*
+       [2026-11 M1] 优化器。默认 RMSProp (与改动前逐位相同)。
+       Adam 的意思见 `rl/ppo.h` 的同一节: 治"逐坐标步长恒等于 lr ⇒ 小信号被淹"。
+       验收提醒: 位移读数 (|ΔV|) 对步数不单调, 必须配方向/多探针/对局看。
+    */
+    if (g_cfg.useAdam >= 0) {
+        ag.ppo.useAdam = (g_cfg.useAdam != 0);
+        std::printf("[配置] 优化器 = %s\n",
+                    ag.ppo.useAdam ? "Adam (beta1=0.9 一阶矩 / beta2=0.95 二阶矩)"
+                                   : "RMSProp (改动前口径)");
+    }
+    /*
+       [2026-11 M1b] 权重衰减。**注意它不是 L2-in-gradient** —— `Optimize` 的更新式是
+       `w = (1−γ)·w − 自适应步`, 衰减乘在权重上、不参与梯度 ⇒ 结构上等同 AdamW 的
+       解耦衰减。所以这里调的是"每步收缩多少", 不是"要不要上 AdamW"。
+       参考刻度: 官方 AdamW 的 `lr·λ` ≈ 1e-5/步, 而本工程默认 0.001 = **100 倍**;
+       同时归一化步长也≈lr=1e-3 ⇒ 默认配置下**衰减与学习在同一量级竞争**。
+    */
+    if (g_cfg.weightDecay >= 0.0f) {
+        ag.ppo.weightDecay = g_cfg.weightDecay;
+        std::printf("[配置] 权重衰减 = %.6g/步 (解耦口径; 官方 AdamW 量级 ≈1e-5)\n",
+                    (double)ag.ppo.weightDecay);
+    }
+    /*
+       [2026-11 M2] λ-return: 0 = 纯 MC (改动前逐位相同); >0 时目标 = MC 与自举的混合。
+       代价是每局多 T 次前向; 判读看 `|V| 均值 / |target| 均值` 这个比率。
+    */
+    if (g_cfg.lambdaReturn >= 0.0f) {
+        ag.ppo.lambdaReturn = g_cfg.lambdaReturn;
+        std::printf("[配置] λ-return = %.3f (%s)\n", (double)ag.ppo.lambdaReturn,
+                    (ag.ppo.lambdaReturn <= 0.0f) ? "纯 MC, 与改动前逐位相同"
+                                                  : "MC 与自举混合 (方差↓偏差↑)");
+    }
+    /*
+       [2026-11 M2b] 价值输出的读侧上界 `V = L·tanh(raw/L)`。
+       0/负数 = 关 (**与改动前逐位相同**)。判据是 `valueBoundHits` 的占比:
+       它≈0 说明"输出超界"不是当前症状; 很高说明 tanh 已饱和、读侧在丢区分度。
+    */
+    if (g_cfg.valueBound >= 0.0f) {
+        ag.ppo.valueBound = g_cfg.valueBound;
+        std::printf("[配置] 价值输出上界 = %s\n",
+                    (ag.ppo.valueBound > 0.0f)
+                        ? (std::to_string((double)ag.ppo.valueBound) + " (读侧 tanh 压缩)").c_str()
+                        : "关 (逐位同改动前)");
+    }    if (g_cfg.clampValue >= 0.0f)  { ag.ppo.clampValue = g_cfg.clampValue; }
     if (g_cfg.clipEps >= 0.0f)     { ag.ppo.clipEps = g_cfg.clipEps; }
+    /*
+       [2026-11 Q5 验证] `--masked=0` 把训练侧退回**全量 8100 维 softmax** (R2 之前的
+       学习问题)。它存在的唯一理由是给 Q5 的口径闸门做**正向对照**:
+       只要 maskedTrainHead=false 且 clipEps=0, 设备路径与 CPU 路径学的是同一件事,
+       闸门就应当放行 (设备批 > 0); 否则说明闸门把功能删掉了。
+    */
+    if (g_cfg.maskedTrainHead >= 0) {
+        ag.ppo.maskedTrainHead = (g_cfg.maskedTrainHead != 0);
+        std::printf("[配置] 训练头口径: %s\n",
+                    ag.ppo.maskedTrainHead ? "合法列 masked (Z≡1)"
+                                           : "全量 8100 (R2 之前口径)");
+    }
     if (g_cfg.entropyCoef >= 0.0f) { ag.ppo.entropyCoef = g_cfg.entropyCoef; }
     /*
        ---- [2026-10] MoE 负载均衡的两条路 (可以同时开, 也可以只开一条) ----
@@ -581,6 +725,13 @@ int main(int argc, char **argv)
                 (g_cfg.learningRate > 0.0f) ? "" : " (类默认)",
                 (int)ag.ppo.freezeCritic);
     /*
+       [2026-11 Q6] 设备与口径: "这次在 GPU 还是 CPU 上算"必须打印。
+       设备路径不读 legalIdx/oldProb ⇒ 它学的是全量 8100 softmax + 纯交叉熵,
+       与 CPU 路径不是同一个学习问题; 不打印的话, 两次运行的 loss 曲线差异
+       可能只是"换了口径", 而不是"改了参数"。
+    */
+    std::printf("[配置] 设备: %s\n", ag.gpuDevice().c_str());
+    /*
        [2026-10 第五轮] 冻结 critic: 直接写 `ppo` 的成员 (单一真源, 与 clipEps/entropy
        同一种做法; 它没有 agent 级的镜像成员, 不需要 setter)。打印一行, 否则"这次到底
        冻没冻"在读数上完全看不出来 (critic 的损失曲线在冻结时照样有值)。
@@ -590,6 +741,21 @@ int main(int argc, char **argv)
         std::printf("[配置] critic 已冻结 (只更新 actor; 叶子估值仍走 critic 的前向)\n");
     }
     const int stepsBefore = ag.ppo.learningSteps;
+    /*
+       [2026-11 验证] **探针 V**: 训练前后的权重位移读数。
+       为什么需要它: 本工程最核心的一条机制论断是"逐张量 L2 归一化把每步位移定死成 ~lr,
+       所以**步数是唯一能改变一次会话走多远的杠杆**"(O25)。这句话此前只有间接证据
+       (test_ppomcts 里那条 25 轮的价值头实验)。这里给一个**端到端**的读数:
+       同一 seed、同样局数、只改 `--reuse-target`, 看 V(固定探针) 的位移是否随之放大。
+       探针输入用固定模式 (任何与权重相关的固定输入都行, 关键是**每次运行都同一个**),
+       所以 V 的差值只反映权重变了多少。
+    */
+    RL::Tensor probeState(PPOMCTSAgent::STATE_DIM, 1);
+    for (std::size_t i = 0; i < probeState.size(); i++) {
+        probeState[i] = (float)(((i * 37u) % 101u) / 101.0);
+    }
+    const double vBefore = ag.ppo.value(probeState);
+    std::printf("[配置] 探针 V(训练前) = %.6f\n", vBefore);
     std::printf("[配置] 每局批学习 %d 次 (批 %d x %d epoch) | clampValue=%.2f clipEps=%.2f "
                 "entropyCoef=%.3f\n",
                 ag.learnStepsPerEpisode, ag.replayBatchSize, ag.replayEpochs,
@@ -840,6 +1006,63 @@ int main(int argc, char **argv)
         std::printf("  优化器步数: 本轮 %d 步 (每局 %d 次批学习) | "
                     "critic/actor 的位移被逐张量 L2 归一化定死成 ~lr, 所以步数是唯一杠杆\n",
                     steps, ag.learnStepsPerEpisode);
+        /* [2026-11 验证] 探针 V 的位移: "步数是唯一杠杆"的端到端读数 */
+        {
+            const double vAfter = ag.ppo.value(probeState);
+            std::printf("  探针 V    : %.6f -> %.6f (|dV|=%.6f) | 步数 %d ⇒ 每步平均 |dV|/步 = %.6f\n",
+                        vBefore, vAfter, std::fabs(vAfter - vBefore), steps,
+                        (steps > 0) ? (std::fabs(vAfter - vBefore) / (double)steps) : 0.0);
+        }
+        /*
+           ---- [2026-11 D0.1] 数据利用: 复用因子 R 与池年龄 ----
+           R = 抽取次数 / 入池条数。它必须与手算一致: 默认配置（批 64 x 2 epoch、
+           每局 1 次批学习、一局 ~120 条样本）= 128/120 ≈ 1.07。
+           **如果对不上, 说明"一条样本被学几次"这个口径本身错了**（例如某条路径
+           又在别处调了 learnFromReplay / learnSelfPlay）, 应当先查口径再动任何节拍。
+           年龄单位是"入池条数"（桶宽 2 倍, 只给上界）: 池 20000 + 每局 120 条时,
+           一条样本平均在池里活 ~167 轮 ⇒ 90% 分位会很大, 这正是"复用发生在它很老的时候"。
+        */
+        std::printf("  数据利用: 入池 %lld 条 / 抽取 %lld 次 => R=%.2f | 池 %zu/%zu | "
+                    "年龄(入池条数) 中位<=%.0f, 90%%<=%.0f | 设备批 %lld 次\n",
+                    ag.ppo.replayAdds(), ag.ppo.replayDraws(), ag.ppo.reuseFactor(),
+                    ag.ppo.replaySize(), ag.ppo.replayCapacity,
+                    ag.ppo.ageQuantile(0.5), ag.ppo.ageQuantile(0.9),
+                    ag.ppo.gpuLearnSteps());
+        /* [2026-11 D3] 近窗抽取份额: 打开保鲜后它应当 ≈ recentShare (这就是"它真的生效了"的证据) */
+        std::printf("  抽样      : 近窗抽取 %.1f%% (%lld/%lld)\n",
+                    ag.ppo.recentDrawShare() * 100.0, ag.ppo.recentDraws(), ag.ppo.replayDraws());
+        /* [2026-11 D5] 刷新次数: 打开时必须 ≈ 参与 ratio 的 draw 数 (否则说明某条路没走刷新) */
+        if (ag.ppo.refreshOldProb || ag.ppo.refreshes() > 0) {
+            std::printf("  p_old 刷新: %lld 次 (refreshOldProb=%d)\n",
+                        ag.ppo.refreshes(), (int)ag.ppo.refreshOldProb);
+        }
+        if (ag.ppo.gpuLearnSteps() > 0) {
+            std::printf("              ⚠ 设备批路径没有 legalIdx 掩码、也没有 oldProb ⇒ "
+                        "那几步学的是全量 8100 softmax + 纯交叉熵（Q5）\n");
+        } else if (ag.ppo.gpuLearningEnabled()) {
+            /* [2026-11 Q5] 打开了设备学习却一次都没走设备: 把回退原因打出来。
+               生产配置下这是**预期**的（池里有 masked 样本 + oldProb, 设备路径不支持),
+               代价是训练慢约 1.9×, 换来的是"两条路学同一件事"。 */
+            std::printf("              设备学习已开但 0 次走设备 ⇒ 回退原因: %s\n",
+                        ag.ppo.lastGpuBailReason().empty()
+                            ? "(没有学习调用)" : ag.ppo.lastGpuBailReason().c_str());
+        }
+        /* [2026-11 M1] 版本一行的读数: 优化器真的用上了吗 */
+        if (ag.ppo.useAdam && ag.ppo.adamSharedTrunkFallbacks() > 0) {
+            std::printf("              ⚠ 打开 Adam 但有 %lld 步走了**共享 trunk** (该口径暂不支持 Adam)"
+                        " ⇒ 那几步实际是 RMSProp\n",
+                        ag.ppo.adamSharedTrunkFallbacks());
+        }
+        /* [2026-11 M2b] 读侧上界的判据: 有多少次真的被压住了 */
+        if (ag.ppo.valueBound > 0.0f) {
+            std::printf("  价值上界  : %.3f | 被压住 %lld/%lld = **%.1f%%**\n",
+                        (double)ag.ppo.valueBound, ag.ppo.valueBoundHits(),
+                        ag.ppo.valueBoundSeen(), ag.ppo.valueBoundHitShare() * 100.0);
+        }
+        /* [2026-11 D0.3] 信任域: 被裁坐标 / 全裁样本 —— "白花的复用"的唯一度量 */
+        std::printf("  信任域   : clip 坐标 %.1f%% | 全裁样本 %.1f%% (参与 ratio %lld 条)\n",
+                    ag.ppo.clipFraction() * 100.0, ag.ppo.fullyClippedShare() * 100.0,
+                    ag.ppo.ratioSamples());
     }
 
     agg.print("train_ppo");

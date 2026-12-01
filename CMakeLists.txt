@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.16)
 
 project(chess LANGUAGES CXX)
 
@@ -1037,6 +1037,81 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_weights COMMAND test_weights)
     set_tests_properties(test_weights PROPERTIES TIMEOUT 300)
 
+    # ------------------------------------------- 设备探测契约 (2026-11 Q6)
+    # 钉 API 契约 (available ⇔ summary 前缀 / 非空 / 重复调用不变), **不**断言
+    # "这台机器有没有 GPU" —— 后者会在 CI 机与开发机之间产生环境噪声。
+    # 只需要头文件 (rl/gpudevice.hpp 是 header-only), 但链 RL_CORE 以拿到
+    # 与生产一致的 CHESS_ENABLE_OPENCL 编译定义。
+    add_executable(test_gpudevice
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gpudevice_main.cpp)
+    target_include_directories(test_gpudevice PRIVATE ${SRC_DIR})
+    target_link_libraries(test_gpudevice PRIVATE RL_CORE)
+    target_compile_options(test_gpudevice PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_gpudevice PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(test_gpudevice)
+    add_test(NAME test_gpudevice COMMAND test_gpudevice)
+    set_tests_properties(test_gpudevice PROPERTIES TIMEOUT 120)
+
+    # ------------------------------------------- 决策样本通道 (2026-11 Q2)
+    # 钉"人机对弈的输赢能不能进学习回路"这条唯一通道:
+    #   selectMove --recordDecisionSamples--> 池里 isDecision 样本 --notifyGameResult--> 挂上终局
+    # 三段: 记录开/学关 ⇒ 入池 1 条且能挂; 全关 ⇒ 不入池且挂不上(改动前对照臂);
+    #       记录开/学开 ⇒ 真发生优化器更新 (learn 标志没有把学习一起关掉)。
+    add_executable(test_decision_channel
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_decision_channel_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    target_include_directories(test_decision_channel PRIVATE ${SRC_DIR})
+    target_link_libraries(test_decision_channel PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(test_decision_channel PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_decision_channel PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(test_decision_channel)
+    add_test(NAME test_decision_channel COMMAND test_decision_channel)
+    set_tests_properties(test_decision_channel PROPERTIES TIMEOUT 300)
+
+    # ------------------------------------------- 跨进程可复现性 (2026-11 R1)
+    # 同一条命令跑两次(两个进程), MCTS 走法必须逐字节相同。
+    # 为什么必须跨进程: 事故形态就是 `std::srand(std::time(nullptr))` —— 同进程内
+    # 看着"可复现", 两个进程之间必然不同 (mcts_sims_scaling §4: 0/12 相同;
+    # dev_sacmoetb_strength §5.0: 造出过一条不存在的单调趋势)。
+    # 程序自己当子进程跑两遍并比较 (子进程 CHESS_SEED 由父进程设, 见源文件说明)。
+    add_executable(test_seed_determinism
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_seed_determinism_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/mcts.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    target_include_directories(test_seed_determinism PRIVATE ${SRC_DIR})
+    target_link_libraries(test_seed_determinism PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(test_seed_determinism PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_seed_determinism PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(test_seed_determinism)
+    add_test(NAME test_seed_determinism COMMAND test_seed_determinism)
+    set_tests_properties(test_seed_determinism PROPERTIES TIMEOUT 300)
+
     # ------------------------------------------- 稀疏路由 MoE    # 上游 moe.hpp 是稠密的 (全算 E 个专家), 在 d_model=1260 上不可用;
     # sparse_moe.hpp 只算门控选中的 top-k 个。这个测试盯四件事:
     #   * 前向真的跳过了未选中的专家 (改它们的权重输出要逐位不变)
@@ -1828,6 +1903,33 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(bench_ppo_mt)
 
+    # ------------------------------------------- 单样本成本 (2026-11 D0.2)
+    # **不进 ctest**: 跑真实自对弈, 耗时以分钟计; 输出是"尺子"不是断言。
+    # 手动跑:
+    #   cmake --build <build> --target bench_ppo_replay
+    #   <build>/bench_ppo_replay --games=2 --sims=8 --batch=32 --epochs=2 --reps=4
+    # 它量: A 段(自对弈只入池) ms/条样本, B 段(learnFromReplay) ms/draw, 以及二者之比
+    # —— "复用一次便宜几倍"的唯一依据, 也是 reuseTarget(D2) 该设多少的上界。
+    add_executable(bench_ppo_replay
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_ppo_replay_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    target_include_directories(bench_ppo_replay PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_ppo_replay PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_ppo_replay PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_ppo_replay PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(bench_ppo_replay)
+
     # ------------------------------------------- 奖励/学习目标 诊断 (Phase 0)
     # **不进 ctest**: 它跑真实自对弈并打印统计量, 数字本身会随奖励公式一起变,
     # 是"改动前后对比"的尺子, 不是"通过/失败"的断言。手动跑:
@@ -2137,6 +2239,33 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(test_gui_seq_wiring)
     add_test(NAME test_gui_seq_wiring COMMAND test_gui_seq_wiring)
+
+    # ------------------- 界面级决策样本通道 (2026-11 Q2)
+    # 与 test_decision_channel 的分工: 那个测 agent 侧通道, 这个测**界面闸门**
+    # (`finishDecisionSearchPPO` 什么时候把 recordDecisionSamples 打开)。
+    # 闸门写错时单元测试全绿、界面那条通道仍然是死的 —— 所以这一层必须单独钉。
+    # 用 QT_QPA_PLATFORM=offscreen 起无头 QApplication (所以它能进 ctest)。
+    add_executable(test_gui_decision_channel
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gui_decision_channel_main.cpp)
+    target_include_directories(test_gui_decision_channel PRIVATE ${SRC_DIR})
+    target_link_libraries(test_gui_decision_channel PRIVATE
+        CHESS_CORE_SEQ
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Widgets
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(test_gui_decision_channel PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_gui_decision_channel PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(test_gui_decision_channel)
+    add_test(NAME test_gui_decision_channel COMMAND test_gui_decision_channel)
+    set_tests_properties(test_gui_decision_channel PROPERTIES TIMEOUT 600)
+    # 同一支程序的另一半: D1 跨轮回放池的界面级验证 (跑两轮后台训练, 对照 carry 开/关)。
+    # 判据: carry=开 ⇒ 一轮结束后 `bgTrainPoolSize() > 0`; carry=关 ⇒ 恒为 0。
+    add_test(NAME test_gui_pool_carry COMMAND test_gui_decision_channel --d1)
+    set_tests_properties(test_gui_pool_carry PROPERTIES TIMEOUT 600)
 
     # ------------------- 行为克隆 (BC) 的回归测试 (进 ctest)
     # 盯的是"BC 的口径与承诺", 而不是棋力:
