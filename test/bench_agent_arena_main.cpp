@@ -614,8 +614,8 @@ static GameStat playGame(Chess &c, Agent &A, Agent &B, int aColor, int sims,
         const Step s = mover.move(turn, sims);
         const double ms = nowMs() - t0;
 
-        if (aTurn) { aMsSum += ms; aMoves++; g.aNodes += sims; }
-        else       { bMsSum += ms; bMoves++; g.bNodes += sims; }
+        if (aTurn) { aMsSum += ms; aMoves++; g.aNodes += (mover.simsOverride > 0) ? mover.simsOverride : sims; }
+        else       { bMsSum += ms; bMoves++; g.bNodes += (mover.simsOverride > 0) ? mover.simsOverride : sims; }
         mover.pollLoss(aTurn ? g.aReported : g.bReported,
                        aTurn ? aFirst : bFirst,
                        aTurn ? aLast : bLast);

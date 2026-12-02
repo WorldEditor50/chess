@@ -253,5 +253,145 @@ int main(int argc, char *argv[])
                     "        不校正时 %zu 次比较的期望假阳就是 %.1f 个, 挑出来的多半是噪声。\n",
                     m, m, 0.05 * (double)m);
     }
+
+    /*
+       ================================================================
+       [2026-11 R7] 阶梯单调性 (ladder): 裁决工具本身的**标定**
+       ================================================================
+       为什么必须做这一条: 本工程前几轮所有"某开关有没有用"的结论, 全部建立在
+       "对局 + 统计"这套裁决工具上; 而那套工具**从没被标定过** ——
+       如果它连一个**已知单调**的阶梯 (模拟次数 8 < 32 < 128) 都排不对,
+       那么它对"两臂之差"的判读就没有意义。这是仪器的阳性对照。
+       做法: `--ladder=s0,s1,...` 给每支臂一个**已知强度序** (越大越强, 允许缺省 -1 = 不参与),
+       然后报三件事:
+         1. Spearman ρ (BT 拟合出的 Elo vs 已知强度) + t 近似 p 值;
+         2. 相邻档位之间 Elo 是否**严格递增** (违例逐个列出 —— 它们就是"仪器分辨不了");
+         3. 相邻档位的 Elo 间隔与各自的 CI 宽度对比 ⇒ "这套协议能不能分辨该档差"。
+       ⚠ 这是**元读数**: 它评的是协议的信息量, 不是任何一支棋力。
+    */
+    std::vector<double> ladder;
+    for (int a = 1; a < argc; a++) {
+        const std::string s = argv[a];
+        if (s.rfind("--ladder=", 0) != 0) { continue; }
+        const std::string body = s.substr(9);
+        std::string cur;
+        for (std::size_t k = 0; k <= body.size(); k++) {
+            if (k == body.size() || body[k] == ',') {
+                ladder.push_back(cur.empty() ? -1.0 : std::atof(cur.c_str()));
+                cur.clear();
+            } else {
+                cur.push_back(body[k]);
+            }
+        }
+    }
+    if (!ladder.empty()) {
+        if ((int)ladder.size() != n) {
+            std::printf("\n  [R7] --ladder 给了 %zu 个数, 但数据里有 %d 支 ⇒ 跳过阶梯检验\n",
+                        ladder.size(), n);
+        } else {
+            std::vector<int> idx;
+            for (int i = 0; i < n; i++) {
+                if (ladder[(std::size_t)i] >= 0.0) { idx.push_back(i); }
+            }
+            const std::size_t L = idx.size();
+            std::printf("\n  ---- [R7] 阶梯单调性 (手段 = 裁决工具的阳性对照) ----\n");
+            if (L < 3) {
+                std::printf("  参评臂只有 %zu 支 ⇒ 至少 3 支才能谈单调性\n", L);
+            } else {
+                /* 强度升序 (同强度按 Elo 排, 只为了让表格好读) */
+                std::sort(idx.begin(), idx.end(), [&](int a2, int b2) {
+                    if (ladder[(std::size_t)a2] != ladder[(std::size_t)b2]) {
+                        return ladder[(std::size_t)a2] < ladder[(std::size_t)b2];
+                    }
+                    return elo[(std::size_t)a2] < elo[(std::size_t)b2];
+                });
+                /* 1) Spearman: 秩 = 已知强度的秩 (直接就是名次, 因为已升序且要求互不相同) */
+                bool ties = false;
+                for (std::size_t k = 1; k < L; k++) {
+                    if (ladder[(std::size_t)idx[k]] == ladder[(std::size_t)idx[k - 1]]) {
+                        ties = true;
+                    }
+                }
+                /* 1) Spearman: **带并列修正**的秩相关 (Pearson on average ranks)。
+                   第一版直接用排名差算 ρ, 于是"四档 Elo 全相等"时会得到 ρ=1.0 ——
+                   那是把“完全不可分辨”读成了“完美单调”。并列必须取平均秩,
+                   全相等时 ρ 就是 0 (与"没有信息"一致)。 */
+                int inv = 0;      /* 严格逆序: 强度更高但 Elo 更低 */
+                int flat = 0;     /* 并档: Elo 间隔 ≈ 0 ⇒ 该档差不可分辨 */
+                std::printf("  %-18s %8s %8s %10s %14s\n", "臂(按已知强度升序)", "已知强度",
+                            "Elo", "与下档差", "≈95% 区间宽");
+                for (std::size_t k = 0; k < L; k++) {
+                    const int i = idx[k];
+                    const double gap = (k + 1 < L)
+                                           ? (elo[(std::size_t)idx[k + 1]] - elo[(std::size_t)i])
+                                           : 0.0;
+                    if (k + 1 < L) {
+                        if (gap < -1e-9) { inv++; }
+                        else if (gap <= 1e-9) { flat++; }
+                    }
+                    char gapBuf[32];
+                    if (k + 1 < L) { std::snprintf(gapBuf, sizeof(gapBuf), "%+.1f", gap); }
+                    else           { std::snprintf(gapBuf, sizeof(gapBuf), "%s", "—"); }
+                    std::printf("  %-18s %8.0f %8.1f %10s %14.1f\n",
+                                names[(std::size_t)i].c_str(), ladder[(std::size_t)i],
+                                elo[(std::size_t)i], gapBuf,
+                                2.0 * 1.96 * seElo[(std::size_t)i]);
+                }
+                auto avgRanks = [](const std::vector<double> &v) {
+                    const std::size_t m2 = v.size();
+                    std::vector<std::size_t> o(m2);
+                    for (std::size_t k = 0; k < m2; k++) { o[k] = k; }
+                    std::sort(o.begin(), o.end(), [&](std::size_t a2, std::size_t b2) {
+                        return v[a2] < v[b2];
+                    });
+                    std::vector<double> r(m2, 0.0);
+                    std::size_t k = 0;
+                    while (k < m2) {
+                        std::size_t j = k;
+                        while (j + 1 < m2 && v[o[j + 1]] == v[o[k]]) { j++; }
+                        const double avg = (double)(k + j + 2) / 2.0;   /* 1-based 平均秩 */
+                        for (std::size_t q = k; q <= j; q++) { r[o[q]] = avg; }
+                        k = j + 1;
+                    }
+                    return r;
+                };
+                std::vector<double> vElo((std::size_t)L, 0.0), vLad((std::size_t)L, 0.0);
+                for (std::size_t k = 0; k < L; k++) {
+                    vElo[k] = elo[(std::size_t)idx[k]];
+                    vLad[k] = ladder[(std::size_t)idx[k]];
+                }
+                const std::vector<double> rE = avgRanks(vElo), rL = avgRanks(vLad);
+                double mE = 0.0, mL = 0.0;
+                for (std::size_t k = 0; k < L; k++) { mE += rE[k]; mL += rL[k]; }
+                mE /= (double)L;
+                mL /= (double)L;
+                double sxy = 0.0, sxx = 0.0, syy = 0.0;
+                for (std::size_t k = 0; k < L; k++) {
+                    sxy += (rE[k] - mE) * (rL[k] - mL);
+                    sxx += (rE[k] - mE) * (rE[k] - mE);
+                    syy += (rL[k] - mL) * (rL[k] - mL);
+                }
+                const double rho = (sxx > 1e-12 && syy > 1e-12) ? (sxy / std::sqrt(sxx * syy)) : 0.0;
+                /* t 近似: t = rho·sqrt((L-2)/(1-rho²)), 自由度 L-2 (L≥3) */
+                const double denom = 1.0 - rho * rho;
+                const double tStat = (denom > 1e-12) ? (rho * std::sqrt((double)(L - 2) / denom)) : 0.0;
+                const double p2 = 2.0 * (1.0 - 0.5 * (1.0 + std::erf(std::fabs(tStat) / std::sqrt(2.0))));
+                std::printf("  Spearman ρ = %+.3f (t=%.2f, p=%.4f, n=%zu%s)\n", rho, tStat, p2, L,
+                            ties ? ", 有并列强度" : "");
+                std::printf("  相邻档位: 严格逆序 **%d**, 并档(间隔≈0) %d, 共 %zu 处\n",
+                            inv, flat, L - 1);
+                if (inv == 0 && flat == 0 && rho >= 0.9) {
+                    std::printf("  判读: 阶梯**单调成立** ⇒ 这套协议能分辨该档差, 其对两臂之差的判读有意义。\n");
+                } else if (inv == 0 && flat > 0) {
+                    std::printf("  判读: 无逆序但有 **%d 处并档** ⇒ 排序对、间距被压缩; 该档差在本协议下不可分辨。\n",
+                                flat);
+                } else {
+                    std::printf("  判读: **阶梯排不对 (严格逆序 %d 处)** ⇒ 该协议在这个档差上分辨力不足,\n"
+                                "        此后凡是用它做\"某开关有没有用\"的结论都要打折 (R8 已见 Elo 全重叠)。\n",
+                                inv);
+                }
+            }
+        }
+    }
     return 0;
 }
