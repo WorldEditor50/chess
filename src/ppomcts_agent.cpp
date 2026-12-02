@@ -2053,6 +2053,21 @@ std::string PPOMCTSAgent::selfCheckReport() const
                   ppo.ageQuantile(0.5), ppo.ageQuantile(0.9), ppo.gpuLearnSteps(),
                   ppo.recentDrawShare() * 100.0);
     out += buf;
+    /*
+       [2026-11 D6/D7/S1] 抽样与池的口径 —— 三件事一起印, 因为它们的读法互相牵连:
+         * 局面重复率 (S1): 池里有多少条是同一局面的复本。它同时回答
+           "D6 的加权能不能分散开"与"S2 的书值不值得做"（实测 1.8% ⇒ 不做）;
+         * 信息量拒绝 (D6): 0% ⇒ 要么没开（界面默认关），要么权重恒等（等价于没做）;
+         * 封顶跳过 (D7): 0 ⇒ 池里没有样本被抽到上限 ⇒ 上限没起作用（正常池就该是 0）;
+           忽然很大 ⇒ 池相对 draws 太小（正是要防的小池过拟合），同时说明"上限真的在拦"。
+    */
+    std::snprintf(buf, sizeof(buf),
+                  "  抽样口径: 局面重复率 %.1f%% (不同 %lld/%lld) | 信息量拒绝 %.1f%%"
+                  " | 封顶跳过 %lld 次 (上限 %d, %s)\n",
+                  ppo.duplicateShare() * 100.0, ppo.distinctStates(), ppo.replayAdds(),
+                  ppo.infoRejectShare() * 100.0, ppo.capSkips(), ppo.reuseCap,
+                  (ppo.reuseCap > 0) ? "启用" : "关");
+    out += buf;
     if (ppo.gpuLearnSteps() > 0) {
         /*
            [2026-11 Q5] 设备批路径的口径警告 —— 这一条是**读代码看出来的**, 不是猜:

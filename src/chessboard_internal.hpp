@@ -108,6 +108,36 @@ static constexpr float PPO_MOE_LOSSFREE_RATE = 0.01f;
 static constexpr int   PPO_MOE_MLP_GATE_HIDDEN = 0;
 
 /*
+   ================================================================
+   [2026-11] PPO 回放池的**界面口径** (D4/D7/D6/D8 的落点)
+   ================================================================
+   为什么放在界面层而不是类默认值: 本工程的纪律是"类默认 = 逐位不变"
+   （test/bench/历史读数都靠它可比）。界面这一层才是"我们决定实际怎么跑"的地方 ——
+   与 `PPO_MOE_LOSSFREE`（类默认 false、界面开 true）同一条纪律。
+
+   * **D4 `PPO_POOL_AUTO`**: 池容量按"复用窗口"对齐
+     `capacity = clamp(reuseTarget × 128 × 16, 240, 20000)`。
+     实测（`train_ppo --pool-auto=1`）: 容量 20000 → **2048**、state 内存 ≈130 MB → **13 MB**，
+     而训练读数**逐位相同**（R=1.07、探针 |ΔV|=0.209312）。界面同时最多 10 个 PPO 实例
+     ⇒ 这条省的是**百 MB 级常驻内存**，不是"提效率"。因为界面在线路径每手只入池 1 条，
+     2048 条 ≈ 30 局以上的在线样本，远不会触顶。
+   * **D7 `PPO_REUSE_CAP`**: 每样本抽取上限。界面在线路径的 R 是 **~128**（每手 1 条样本、
+     每局多次批学习），而池可能只有几十条 ⇒ "同一条被学上百次"就是小池过拟合。
+     cap=8 的含义: 正常池（≥ 128/8 = 16 条）**根本不会触发**；只有池小到"每条都要被看
+     >8 次"时才封顶 —— 这正是它要防的那个场景。**可达性边界**: `cap ≥ draws/池大小`
+     才可能被真正守住，否则抽样器按设计退回无约束（见 rl/ppo.h 的 pickReplayIndex）。
+   * **D6 `PPO_INFO_WEIGHT`**: 信息量加权抽样。**界面默认 0（关）** —— 它换的是抽样分布，
+     而 2400 局 round-robin 给出的是"无可测棋力差异"（Elo ±21 全重叠）。等有更好的裁决力再谈。
+   * **D8 `PPO_SAMPLE_BANK`**: 样本库落盘（空 = 关）。界面里它会引入"每轮写盘"的新 I/O 面，
+     且文件格式的口径指纹只覆盖训练口径 —— 默认关，留一个常量当开关。
+   ================================================================
+ */
+static constexpr bool  PPO_POOL_AUTO = true;
+static constexpr int   PPO_REUSE_CAP = 8;
+static constexpr float PPO_INFO_WEIGHT = 0.0f;
+static constexpr const char *PPO_SAMPLE_BANK = "";
+
+/*
    ---- 调试打印 (CHESS_DEBUG_LOCKS=1 打开; 默认关闭) ----
    这几个原来是 chessboard.cpp 里的**嵌套匿名 namespace**, 逐字搬到这里只为让
    拆分后的每个 TU 都能用 (决策链 / 渲染 / 训练都会打这几行)。
@@ -432,6 +462,20 @@ inline void applyPpoBalance(A &a)
     if (PPO_MOE_MLP_GATE_HIDDEN > 0) {
         a.enableMlpGate(PPO_MOE_MLP_GATE_HIDDEN);
     }
+    /*
+       ---- [2026-11 D4/D7/D6] 回放池口径 (与上面同一处写法, 所以 60 个构造点全都拿到) ----
+       为什么放在这里: `applyPpoBalance` 已经是**所有** PPO 构造点（决策实例 / 后台 clone /
+       预加载 / 兜底建网）的唯一接线处。池策略漏掉 clone 的后果比门控漏掉更直接:
+       训练用的那一支会保留 20000 容量与无上限抽样，而面板/决策实例用新口径 ——
+       读数会"看起来生效了"，实际训练那一支没变。
+    */
+    if (PPO_POOL_AUTO) {
+        /* 界面没有 reuseTarget 的概念（在线路径每手入池 1 条），按 rt=1 对齐即可 */
+        const int rt = (a.reuseTarget > 0) ? a.reuseTarget : 1;
+        a.ppo.replayCapacity = a.ppo.capacityForReuse(rt, 128);
+    }
+    a.ppo.reuseCap = PPO_REUSE_CAP;
+    a.ppo.infoWeight = PPO_INFO_WEIGHT;
 }
 
 
