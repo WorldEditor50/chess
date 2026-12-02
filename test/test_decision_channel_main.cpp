@@ -1,8 +1,10 @@
+#include <cmath>
 #include <cstdio>
 #include <string>
 
 #include "chess.h"
 #include "ppomcts_agent.h"
+#include "rl/samplebank.hpp"
 
 /*
    ================================================================
@@ -155,6 +157,79 @@ int main()
               "[4] 发号器 >= 池内最大 addSerial (否则年龄会算成负数)");
         /* 年龄分位数必须可用且非负 (发号器与 addSerial 在同一坐标系里) */
         check(next.ppo.ageQuantile(0.5) >= 0.0, "[4] 年龄分位数可用");
+    }
+
+    /* ---------- [5] D8: 样本库往返 ---------- */
+    {
+        Chess env;
+        PPOMCTSAgent ag(env);
+        makeAgent(env, ag, /*record=*/true, /*learn=*/false, /*batch=*/0);
+        for (int i = 0; i < 3; i++) {
+            const Step s = ag.selectMove(Stone::COLOR_RED, 8, 0.0f);
+            if (!s.valid) { break; }
+        }
+        RL::SampleBank::Meta meta;
+        meta.stateDim = PPOMCTSAgent::STATE_DIM;
+        meta.actionDim = PPOMCTSAgent::ACTION_DIM;
+        meta.sims = 8;
+        meta.shapingAlpha = 0.5f;
+        meta.tempRoot = 1.0f;
+        meta.tempFinal = 0.1f;
+        meta.maskedTrainHead = 1;
+        meta.mirrorAugment = 1;
+        meta.opponentKind = 0;
+        const std::size_t n = ag.ppo.replaySize();
+        std::string err;
+        const char *path = "samplebank_selftest.bin";
+        const bool okSave = RL::SampleBank::save(path, ag.ppo.replay, meta, &err);
+        std::printf("  [5] 存 %zu 条 -> %s%s\n", n, okSave ? "成功" : "失败",
+                    err.empty() ? "" : (" (" + err + ")").c_str());
+        check(okSave, "[5] 保存成功");
+
+        /* 往返: 逐字段比 */
+        std::deque<RL::PPO::ReplaySample> back;
+        err.clear();
+        const bool okLoad = RL::SampleBank::load(path, back, meta, &err);
+        check(okLoad, "[5] 加载成功 (指纹与当前口径一致)");
+        check(back.size() == n, "[5] 条数完整");
+        if (okLoad && back.size() == n) {
+            double maxStateDiff = 0.0, maxTargetDiff = 0.0;
+            bool idxSame = true, legalSame = true, oldSame = true;
+            for (std::size_t k = 0; k < n; k++) {
+                const RL::PPO::ReplaySample &a = ag.ppo.replay[k];
+                const RL::PPO::ReplaySample &b = back[k];
+                for (std::size_t i = 0; i < a.state.size(); i++) {
+                    maxStateDiff = std::max(maxStateDiff,
+                                            (double)std::fabs(a.state[i] - b.state[i]));
+                }
+                for (std::size_t i = 0; i < a.actionProb.size() && i < b.actionProb.size(); i++) {
+                    maxTargetDiff = std::max(maxTargetDiff,
+                                             (double)std::fabs(a.actionProb[i] - b.actionProb[i]));
+                }
+                idxSame   = idxSame   && (a.actionIdx == b.actionIdx);
+                legalSame = legalSame && (a.legalIdx == b.legalIdx);
+                oldSame   = oldSame   && (a.oldProb == b.oldProb);
+            }
+            std::printf("  [5] 往返: |dstate|max=%.1e |dtarget|max=%.1e 动作同=%d 合法集同=%d oldProb同=%d\n",
+                        maxStateDiff, maxTargetDiff, (int)idxSame, (int)legalSame, (int)oldSame);
+            check(maxStateDiff == 0.0, "[5] state 往返逐位相同");
+            check(maxTargetDiff == 0.0, "[5] π 目标往返逐位相同");
+            check(idxSame, "[5] actionIdx 往返相同");
+            check(legalSame, "[5] legalIdx 往返相同");
+            check(oldSame, "[5] oldProb 往返相同");
+        }
+
+        /* 口径不符 ⇒ 必须拒绝 (不是"差不多就用") */
+        RL::SampleBank::Meta wrong = meta;
+        wrong.shapingAlpha = 0.51f;      /* 塑形 alpha 变一点就该拒 */
+        std::deque<RL::PPO::ReplaySample> bad;
+        err.clear();
+        const bool okWrong = RL::SampleBank::load(path, bad, wrong, &err);
+        std::printf("  [5] 改 alpha 0.50->0.51 后加载: %s\n",
+                    okWrong ? "**居然通过了 (缺陷)**" : "正确拒绝");
+        check(!okWrong, "[5] 口径指纹不符时拒绝加载");
+        check(!err.empty(), "[5] 拒绝时给出原因");
+        std::remove(path);
     }
 
     std::printf("%s: %d 项断言 / %d 失败\n", (g_fail == 0) ? "PASS" : "FAIL", g_checks, g_fail);

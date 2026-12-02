@@ -43,6 +43,7 @@
 
 #include "chess.h"
 #include "ppomcts_agent.h"
+#include "rl/samplebank.hpp"
 #include "rl/util.hpp"
 
 namespace {
@@ -93,6 +94,16 @@ struct Cfg {
     float lambdaReturn = -1.0f;
     /* [2026-11 M2b] 价值输出的读侧上界 (-1 = 不改 = 关) */
     float valueBound = -1.0f;
+    /*
+       [2026-11 D8] 样本库落盘/读入。空 = 不存也不读 (逐位同改动前)。
+
+       为什么必须带**口径指纹**: 池里的样本不是自洽的 —— 同一条 state 配上
+       "800 sims 采出来的 π" 和 "50 sims 采出来的 π" 是两个不同的监督信号,
+       混在一个池里学, 读数就没法归因 (见 docs/optimization_master_plan_2026_11.md D8)。
+       指纹不符一律**拒绝加载**并打印两边, 不做"差不多就用"。
+    */
+    std::string bankSave;
+    std::string bankLoad;
     /*
        网络宽度 (默认与 GUI 一致: 64/64)。留出来是为 P1.1 的消融: 一次 A/B 要跑很多局面,
        用 hidden=16/expert=16 的小骨干能把单局时间压下来 (与 bench_diag 的 --hidden/--expert
@@ -312,6 +323,8 @@ bool parseArgs(int argc, char **argv)
     else if (k == "--decay") { g_cfg.weightDecay = (float)std::atof(v.c_str()); }
     else if (k == "--lambda") { g_cfg.lambdaReturn = (float)std::atof(v.c_str()); }
     else if (k == "--value-bound") { g_cfg.valueBound = (float)std::atof(v.c_str()); }
+    else if (k == "--sample-bank") { g_cfg.bankSave = v; }
+    else if (k == "--load-bank") { g_cfg.bankLoad = v; }
         else if (k == "--entropy") { g_cfg.entropyCoef = (float)std::atof(v.c_str()); }
         else if (k == "--lossfree-bias") { g_cfg.lossFreeBias = (std::atoi(v.c_str()) != 0); }
         else if (k == "--lossfree-bias-rate") {
@@ -382,6 +395,8 @@ bool parseArgs(int argc, char **argv)
                 "                 [--learn-per-episode=K] 每局几次批学习 (默认 1; 见头文件)\n"
                 "                 [--replay-capacity=N]   回放池容量 (0=默认 20000; D4 的 A/B 用)\n"
                 "                 [--reuse-target=K]      每新增一条样本学几次 (默认 1 = 改动前; D2)\n"
+                "                 [--sample-bank=FILE]    训练结束把回放池**落盘** (D8; 带口径指纹)\n"
+                "                 [--load-bank=FILE]      训练开始把样本库读进池 (D8; 指纹不符即拒载)\n"
                 "                 [--lr=F]                学习率 (默认类内值 0.001; 现在**真的**生效)\n"
                 "                 [--clamp=F] [--clip-eps=F] [--entropy=F]\n"
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
@@ -910,6 +925,53 @@ int main(int argc, char **argv)
     }
 
     /* ============================================================
+     *  [2026-11 D8] 样本库: 口径指纹 + (可选) 读入
+     *  ------------------------------------------------------------
+     *  必须在训练循环**之前**: 读进来的样本要和本进程新采的样本同池竞争,
+     *  池里有什么口径就决定了报告里"数据利用"那几行该怎么读。
+     * ============================================================ */
+    RL::SampleBank::Meta bankMeta;
+    bankMeta.stateDim        = ag.ppo.stateDim;
+    bankMeta.actionDim       = ag.ppo.actionDim;
+    bankMeta.sims            = g_cfg.sims;
+    bankMeta.shapingAlpha    = ag.potentialShaping ? ag.shapingAlphaEffective() : 0.0f;
+    bankMeta.tempRoot        = g_cfg.tempRoot;
+    bankMeta.tempFinal       = g_cfg.tempFinal;
+    bankMeta.maskedTrainHead = ag.ppo.maskedTrainHead ? 1 : 0;
+    bankMeta.mirrorAugment   = ag.mirrorAugment ? 1 : 0;
+    bankMeta.opponentKind    = 0;   /* trainSelfPlay 固定自对弈 */
+    std::printf("[配置] 样本库口径: dim=%d/%d sims=%d alpha=%.2f%s temp=%.2f/%.2f"
+                " masked=%d mirror=%d | fp=%016llx\n",
+                bankMeta.stateDim, bankMeta.actionDim, bankMeta.sims,
+                (double)bankMeta.shapingAlpha, ag.potentialShaping ? "" : "(塑形关)",
+                (double)bankMeta.tempRoot, (double)bankMeta.tempFinal,
+                bankMeta.maskedTrainHead, bankMeta.mirrorAugment,
+                (unsigned long long)RL::SampleBank::fingerprintOf(bankMeta));
+    if (!g_cfg.bankLoad.empty()) {
+        std::string err;
+        std::deque<RL::PPO::ReplaySample> ext;
+        if (!RL::SampleBank::load(g_cfg.bankLoad, ext, bankMeta, &err)) {
+            std::printf("  [错误] 样本库读取失败: %s\n  路径: %s\n",
+                        err.c_str(), g_cfg.bankLoad.c_str());
+            return 1;
+        }
+        /*
+           发号: 池内按文件顺序补成 1..n, 再交给 adoptReplay ——
+           它会把 `replayAdds_` 推到 max(addSerial) 并重算 masked/ratio 画像。
+           于是"这批样本比本进程新采的**老**"这件事在年龄直方图里是可见的,
+           而不是被压进桶 0 假装新鲜 (那是本工程反复踩的静默错口径)。
+        */
+        for (std::size_t i = 0; i < ext.size(); i++) {
+            ext[i].addSerial = (long long)(i + 1);
+        }
+        const std::size_t n = ext.size();
+        ag.ppo.adoptReplay(ext);
+        std::printf("  样本库读入: %zu 条 <- %s\n  (池内 masked %lld / 有信任域分母 %lld)\n",
+                    n, g_cfg.bankLoad.c_str(),
+                    ag.ppo.replayMasked(), ag.ppo.replayWithRatio());
+    }
+
+    /* ============================================================
      *  训练循环: 每局一次 trainSelfPlay(1, ...) —— 进程常驻, 零磁盘往返
      * ============================================================ */
     const auto t0 = std::chrono::steady_clock::now();
@@ -1231,6 +1293,36 @@ int main(int argc, char **argv)
                             100.0 * (double)bins[4] / (double)n,
                             (double)(ag.keptTop1ShareSum / (double)n), n);
             }
+        }
+    }
+
+    if (!g_cfg.bankSave.empty()) {
+        std::string err;
+        if (!RL::SampleBank::save(g_cfg.bankSave, ag.ppo.replay, bankMeta, &err)) {
+            std::printf("  [错误] 样本库保存失败: %s\n  路径: %s\n",
+                        err.c_str(), g_cfg.bankSave.c_str());
+            return 1;
+        }
+        /*
+           体积读数: 稀疏编码的**唯一**验收方式就是"和稠密口径比一比"。
+           稠密口径 = 条数 × stateDim × 4B (state 本身), 再加上动作/合法集的开销
+           只会更大 —— 所以这里只报下界, 不假装是完整对比。
+        */
+        long long bytes = -1;
+        if (std::FILE *f = std::fopen(g_cfg.bankSave.c_str(), "rb")) {
+            if (std::fseek(f, 0, SEEK_END) == 0) { bytes = (long long)std::ftell(f); }
+            std::fclose(f);
+        }
+        const double denseMB = (double)ag.ppo.replay.size()
+                             * (double)bankMeta.stateDim * 4.0 / 1048576.0;
+        const double fileMB = (bytes >= 0) ? (double)bytes / 1048576.0 : -1.0;
+        if (bytes >= 0 && denseMB > 0.0) {
+            std::printf("  样本库已保存: %s | %zu 条 | %.2f MB | 稠密 state 口径 %.2f MB"
+                        " | %.2fx\n", g_cfg.bankSave.c_str(), ag.ppo.replay.size(),
+                        fileMB, denseMB, denseMB / fileMB);
+        } else {
+            std::printf("  样本库已保存: %s | %zu 条 | %lld 字节\n",
+                        g_cfg.bankSave.c_str(), ag.ppo.replay.size(), bytes);
         }
     }
 
