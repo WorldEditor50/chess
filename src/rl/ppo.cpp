@@ -1190,6 +1190,19 @@ void RL::PPO::addReplay(const Tensor &state,
     s.valueTarget = valueTarget;
     /* [2026-11 D0.1] 单调发号: 池年龄读数的唯一依据 (见 ReplaySample::addSerial) */
     s.addSerial = ++replayAdds_;
+    /*
+       [2026-11 S1] 池内局面重复率: 只记"不同 state 哈希数", 不回收 (读数是上界)。
+       它决定 S2 (跨会话局面缓存) 值不值得做 —— 重复率高 = 缓存能省搜索。
+    */
+    /* [2026-11 S1] 封顶插入: 超过 kMaxHashTracked 之后读数变下界 (只会高估重复率) */
+    if (stateHashes_.size() < kMaxHashTracked) {
+        stateHashes_.insert(hashState(s.state));
+    }
+    /* [2026-11 D6] 池内 |target| 的跑动最大值 (信息量权重的归一化分母; 只增不减) */
+    {
+        const float at = std::fabs(valueTarget);
+        if (at > infoMaxAbsTarget_) { infoMaxAbsTarget_ = at; }
+    }
     /* [2026-11 Q5] 池内容的"口径画像": 设备学习路径靠这两个计数决定能不能接手
        (设备路径不支持 masked 目标与信任域, 见 PPO::lastGpuBailReason 的说明)。 */
     if (!s.legalIdx.empty()) { replayMasked_++; }
@@ -2135,7 +2148,11 @@ bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
         std::fill(st.states.begin(), st.states.end(), 0.0f);
         std::fill(st.targets.begin(), st.targets.end(), 0.0f);
         for (std::size_t b = 0; b < batchSize; b++) {
-            const ReplaySample &s = replay[nextReplayIndex(pick)];
+            const std::size_t drawIdx = pickReplayIndex(pick);
+        const ReplaySample &s = replay[drawIdx];
+        /* [2026-11 D7] 每样本抽取次数 (只在 reuseCap>0 时被抽样器读取) */
+        replay[drawIdx].drawCount =
+            (std::uint16_t)std::min<int>(65535, (int)replay[drawIdx].drawCount + 1);
             /* [2026-11 D0.1] 设备路径也在抽样本 ⇒ 同一个计数入口 (见 PPO::noteDraw) */
             noteDraw(s);
             for (int i = 0; i < stateDim; i++) {
@@ -2252,6 +2269,54 @@ std::size_t RL::PPO::nextReplayIndex(std::uniform_int_distribution<std::size_t> 
     return pickTail(Random::engine);
 }
 
+std::size_t RL::PPO::pickReplayIndex(std::uniform_int_distribution<std::size_t> &pickAll)
+{
+    /*
+       默认口径 (infoWeight==0 且 reuseCap==0): 第一次尝试就返回, **一次额外随机数都不消耗**
+       ⇒ 与改动前的 nextReplayIndex 逐位相同 (可以由同一 seed 的读数对账)。
+    */
+    if (infoWeight <= 0.0f && reuseCap <= 0) {
+        return nextReplayIndex(pickAll);
+    }
+    const std::size_t n = replay.size();
+    if (n == 0) { return 0; }
+    const float wMax = 1.0f + infoWeight;
+    std::uniform_real_distribution<float> coin(0.0f, 1.0f);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        const std::size_t i = nextReplayIndex(pickAll);
+        if (i >= n) { return i; }          /* 防御: 抽样器不该越界 */
+        if (infoWeight > 0.0f) {
+            infoPickAttempts_++;
+            /*
+               ⚠ 两件事都必须对, 否则这个开关会"看起来在动、其实没效果":
+               1. 权重在**抽取时**按槽位里当前的 `valueTarget` 算 (入库时目标还没回填);
+               2. 归一化用**池内 |target| 的跑动最大值**, 而不是 1+W —— 本工程的
+                  |target| 只有 0.1~0.3 量级, 用 1+W 当分母会让权重几乎恒等于 1
+                  (实测: 拒绝 43.1% 之后抽样均值 0.116 → 0.106, 等于白扔预算)。
+            */
+            const float denom = (infoMaxAbsTarget_ > 1e-6f) ? infoMaxAbsTarget_ : 1.0f;
+            const float w = 1.0f + infoWeight * std::fabs(replay[i].valueTarget) / denom;
+            if (w < wMax) {
+                const float u = coin(Random::engine);
+                if (u * wMax >= w) {       /* 拒绝概率 = 1 − w/wMax */
+                    infoRejects_++;
+                    continue;
+                }
+            }
+        }
+        if (reuseCap > 0 && replay[i].drawCount >= (std::uint16_t)reuseCap) {
+            capSkips_++;
+            continue;
+        }
+        return i;
+    }
+    /*
+       重试 8 次仍被拒 ⇒ 约束太紧 (池太小 / 上限太低)。退回**无约束**抽样:
+       宁可少守一条约束, 也不要让训练看起来"卡住" (那比报错更难查)。
+    */
+    return nextReplayIndex(pickAll);
+}
+
 /* ------------------------------------------------------------------
  *  [2026-11 D5] 用**当前** actor 重算一条样本的 p_old
  *
@@ -2301,7 +2366,10 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
     */
     for (int e = 0; e < epochs; e++) {
         for (std::size_t b = 0; b < batchSize; b++) {
-            ReplaySample &s = replay[nextReplayIndex(pick)];
+            const std::size_t drawIdx2 = pickReplayIndex(pick);
+        ReplaySample &s = replay[drawIdx2];
+        /* [2026-11 D7] 同上: 逐样本抽取次数 (默认口径下两个计数器都不参与决策) */
+        s.drawCount = (std::uint16_t)std::min<int>(65535, (int)s.drawCount + 1);
             /*
                [2026-11 D5] 可选: 用当前 actor 刷新这条样本的 p_old。
                ⚠ 位置必须是"采样之后、累积梯度之前": 累积那一步自己会做一次前向,

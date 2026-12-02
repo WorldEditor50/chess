@@ -145,6 +145,15 @@ public:
         }
         return total;
     }
+    /* [2026-11 Q3] 优化器状态的 L1 规模 (Σ|v|+Σ|m|) —— 用来证明冻结期间状态没动 */
+    double momentL1() const
+    {
+        double s = 0.0;
+        for (std::size_t i = 0; i < layers.size(); i++) {
+            s += layers[i]->momentL1();
+        }
+        return s;
+    }
 
     Tensor &forward(const Tensor &x, bool inference=false)
     {

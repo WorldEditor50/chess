@@ -10,6 +10,10 @@
 #include <ctime>
 #include <cstdlib>
 #include <limits>
+/* [2026-11 S1] 池内局面重复率读数用 (不同 state 哈希的集合) */
+#include <unordered_set>
+#include <cstring>
+#include <algorithm>
 #include "net.hpp"
 #include "rl_basic.h"
 #include "parameter.hpp"
@@ -855,6 +859,34 @@ public:
            刻意不用时间戳: 时间戳会把"学习节拍"与"墙钟"混在一起, 而我们要量的是节拍。
         */
         long long addSerial = 0;
+        /*
+           ================================================================
+           [2026-11 D7] 在线路径的**每样本抽取次数** (`drawCount`)
+           ================================================================
+           在线对弈路径的复用因子是 **~128**（RL::Step 轨迹每步入池、每局结束反复批学习），
+           而池里可能只有几百条 —— 于是"同一条样本被学上百次"就是过拟合小池。
+           D7 给它一个上限: `PPO::reuseCap > 0` 时, 已被抽满 `reuseCap` 次的样本在抽样时
+           被跳过（抽样入口 `pickReplayIndex`, CPU/GPU 共用）。
+           默认 `reuseCap = 0` ⇒ 不读也不写这个计数器 ⇒ 与改动前**逐位相同**。
+           ================================================================ */
+        std::uint16_t drawCount = 0;
+
+        /*
+           ================================================================
+           [2026-11 D6] 信息量加权 (`infoWeight`, 抽取时按槽位里的 valueTarget 现算)
+           ================================================================
+           D3 是"按**年龄**加权"(保鲜), D6 是"按**信息量**加权"。入库时能拿到的最强信息量
+           代理是 |价值目标| —— 和棋/截断局的目标接近 0, "有明确胜负"的局面目标大。
+           `PPO::infoWeight > 0` 时接受概率 = (1 + W·|valueTarget|) / (1 + W) (拒绝采样),
+           于是预算从"无差别样本"移向"目标更有内容"的样本。
+           ⚠ 权重**必须在抽取时算**: 价值目标要到局末才回填 (`notifyGameResult`),
+             入库时算的权重与"实际教的东西"几乎无关 (实测反例: 拒绝 45.6% 之后批内
+             |target| 均值反而 0.153 → 0.127, 那就是口径错位的证据)。
+           ⚠ 这是**换抽样分布**: 只能用读数（clip / 年龄 / 等墙钟强度）验收, 不能用"逐位相同"。
+           默认 `infoWeight = 0` ⇒ 这一步**不消耗任何随机数** ⇒ 逐位相同。
+           ================================================================
+        */
+        float sampleWeight = 1.0f;   /* 预留: 目前权重在抽取时现算, 此字段不参与决策 */
     };
 
     /* 池容量 (条数)。20000 x 1440 x 4B ≈ 115 MB —— 这是稠密状态存储的代价。
@@ -862,6 +894,85 @@ public:
        几十个非零格; 一局 32 个子 + 威胁平面 ≈ 200 项), 那是后续项。 */
     std::size_t replayCapacity = 20000;
     std::deque<ReplaySample> replay;
+
+    /*
+       ================================================================
+       [2026-11 D4] 池容量与复用目标**对齐** (capacityForReuse)
+       ================================================================
+       实测前提 (台账 D4 前提验证): 容量 20000 与 240 的 **R 完全一样 (1.07)** —— 容量
+       在"每轮只学 1 遍"的节拍下对复用没有贡献, 它只决定**样本能活多久** (年龄中位 255→127)
+       与内存 (20000 × 1440 × 4B ≈ 115 MB / 1710 维更多)。
+       正确的对齐方式: 池只要**装得下"复用窗口"里会产生的样本**即可
+           capacity ≈ reuseTarget × 每局样本数 × 常数
+       常量取 16 (≈16 局的滚动窗口): 这样 R=1 时容量 ≈ 1920 (内存 −90%), R=8 时 ≈15360。
+       默认**不改** (`replayCapacity` 仍是 20000): 存量配置的年龄读数因此保持可比。
+       打开方式: `train_ppo --pool-auto=1`（走 `applyAutoCapacity`）。
+       ================================================================ */
+    std::size_t capacityForReuse(int reuseTarget_, int samplesPerEpisode) const
+    {
+        const long long win = (long long)std::max(1, reuseTarget_)
+                            * (long long)std::max(1, samplesPerEpisode) * kPoolWindowEpisodes;
+        /* 下界 240 = D4 前提验证里用的那一档 (>= 批大小×epochs, 否则池比一批还小) */
+        long long cap = std::max<long long>(kPoolFloorSamples, win);
+        if (cap > 20000) { cap = 20000; }
+        return (std::size_t)cap;
+    }
+    static constexpr int kPoolWindowEpisodes = 16;
+    static constexpr long long kPoolFloorSamples = 240;
+    /* 返回旧容量, 便于调用方打印"从多少改到多少" */
+    std::size_t applyAutoCapacity(int reuseTarget_, int samplesPerEpisode)
+    {
+        const std::size_t old = replayCapacity;
+        replayCapacity = capacityForReuse(reuseTarget_, samplesPerEpisode);
+        return old;
+    }
+
+    /*
+       ================================================================
+       [2026-11 S1] 池内局面重复率读数 (决定 S2 做不做)
+       ================================================================
+       为什么先量它: S2 要建"跨会话局面缓存", 前提是**同一局面会被重复生成**。
+       象棋没有随机性, 自对弈若对同一开局集反复跑 (R3 的配对开局就是如此),
+       重复率可能极高 —— 那说明"缓存局面"确实能省掉搜索; 也可能很低 (前 4 手随机
+       开局就把局面打散了) —— 那 S2 的收益就只值 1/(重复率) 的折扣。
+       做法: 入池时对 state 做 FNV-1a(逐浮点位模式) 哈希, 记"不同哈希数"; 丢样本时
+       **不**回收计数 (代价是读数是"上界", 宁可高估重复率也不低估)。
+       默认就在记 (只增两个计数器, 不改任何数值); 判据是 `duplicateShare()`。
+       ================================================================ */
+    long long distinctStates() const { return (long long)stateHashes_.size(); }
+    /*
+       [2026-11 S1 生产防护] 这个集合只**增**不删 (为了不低估重复率), 而 `replayAdds_`
+       在长会话里可以到百万级 ⇒ 不封顶就是内存泄漏 (每项 ≈32 B, 100 万条 ≈32 MB)。
+       封顶后读数含义变成**下界**: 超过 kMaxHashTracked 之后不再插入, 于是
+       `duplicateShare()` 会把新出现的局面也算成"已见过" —— 它只会**高估**重复率,
+       不会低估, 与这条读数的用途 (决定 S2 做不做) 方向一致。
+    */
+    static constexpr std::size_t kMaxHashTracked = 200000;
+    bool hashTrackingSaturated() const
+    {
+        return stateHashes_.size() >= kMaxHashTracked;
+    }
+    double duplicateShare() const
+    {
+        const long long adds = replayAdds_;
+        if (adds <= 0) { return 0.0; }
+        const double d = 1.0 - (double)stateHashes_.size() / (double)adds;
+        return (d < 0.0) ? 0.0 : d;
+    }
+    std::unordered_set<std::uint64_t> stateHashes_;
+    /* FNV-1a over the raw float bit patterns (不用 (int) 截断: 0.001 与 0.0010001 要分得开) */
+    static std::uint64_t hashState(const Tensor &state)
+    {
+        std::uint64_t h = 1469598103934665603ull;
+        for (std::size_t i = 0; i < state.size(); i++) {
+            std::uint32_t u = 0;
+            const float v = state[i];
+            std::memcpy(&u, &v, sizeof(u));
+            h ^= (std::uint64_t)u;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
 
     /*
        ================================================================
@@ -1005,6 +1116,41 @@ public:
     long long recentDraws_ = 0;
     /* 抽样下标的**唯一**入口 (CPU / GPU 两条路共用): 默认配置与改动前逐位相同。 */
     std::size_t nextReplayIndex(std::uniform_int_distribution<std::size_t> &pickAll);
+
+    /*
+       ================================================================
+       [2026-11 D6 / D7] 在 `nextReplayIndex` 之上加两层**可选**约束
+       ================================================================
+       为什么必须包在同一个函数里: 池有**五个**抽样点 (CPU 学习 / GPU 学习 / 在线 / MT / BC),
+       每个点各写一份"跳过哪些样本"的判据 ⇒ 迟早只有一份是对的。这里只留一个入口,
+       两个覆盖面广的学习路径 (CPU/GPU 的 learnFromReplay) 都走它。
+
+       * D6 `infoWeight` : 拒绝采样, 接受概率 = w / (1 + infoWeight), w = 1 + infoWeight·|target|
+                            ← 默认 0 ⇒ 不消耗随机数, 逐位同旧。判据: `infoRejectShare()`。
+       * D7 `reuseCap`   : `drawCount >= reuseCap` 的样本跳过 ← 默认 0 ⇒ 同旧。判据: `capSkips()`。
+       两者同时打开时的顺序是"先信息量、再上限", 且**重试次数封顶 8** —— 池小/约束紧时
+       宁可退回无约束抽样, 也不要让抽样卡死 (那会表现为"训练卡住"而不是报错)。
+       ================================================================ */
+    std::size_t pickReplayIndex(std::uniform_int_distribution<std::size_t> &pickAll);
+    float infoWeight = 0.0f;              /* 0 = 关 (逐位同旧); 1.0 = 权重 1..2 */
+    long long infoRejects() const { return infoRejects_; }
+    long long infoPickAttempts() const { return infoPickAttempts_; }
+    double infoRejectShare() const
+    {
+        return (infoPickAttempts_ > 0)
+                   ? ((double)infoRejects_ / (double)infoPickAttempts_) : 0.0;
+    }
+    int reuseCap = 0;                     /* 0 = 关 (逐位同旧); k>0 = 每条最多被抽 k 次 */
+    long long capSkips() const { return capSkips_; }
+    long long infoRejects_ = 0;
+    long long infoPickAttempts_ = 0;
+    long long capSkips_ = 0;
+    /* 权重的归一化分母 (池内 |target| 的最大值, 只增不减 ⇒ 迟滞是安全的: 只在分母偏小时
+       权重被截到 1, 方向仍然正确) */
+    float infoMaxAbsTarget_ = 0.0f;
+    float infoMaxAbsTarget() const { return infoMaxAbsTarget_; }
+    /* [2026-11 Q3] critic 优化器状态规模 (冻结期间必须恒定) */
+    double criticMomentL1() const { return critic.momentL1(); }
 
     /*
        ================================================================

@@ -100,6 +100,23 @@ struct Cfg {
     */
     int boundedHead = -1;
     /*
+       [2026-11 D6/D7/D4] 抽样与容量的三个开关 (-1 = 不改 ⇒ 逐位同旧; 0 = 显式关)。
+         * infoWeight : D6 信息量加权抽样, 权重 = 1 + w·|valueTarget| (0 = 关)
+         * reuseCap   : D7 每条样本最多被抽几次 (0 = 不限)
+         * poolAuto   : D4 池容量按 reuseTarget × 每局样本数 × 16 对齐 (1 = 开)
+    */
+    float infoWeight = -1.0f;
+    int reuseCap = -1;
+    int poolAuto = -1;
+    /*
+       [2026-11 Q3 验证] `--freeze-games=K`: 前 K 局冻结 critic, 之后解冻。
+       它存在的理由只有一个 —— 让"Adam 的 m/v 有没有被冻结期的梯度污染"变成**可测**的:
+       冻结 3 局再学 1 局的最终 V, 必须等于"只学 1 局"的最终 V (因为冻结期权重没动
+       且优化器状态不该动); 若 m/v 被污染, 那一步的有效步长就会偏大/偏小。
+       默认 -1 = 不接管 `--freeze-critic` 的语义 (逐位同改动前)。
+    */
+    int freezeGames = -1;
+    /*
        [2026-11 D8] 样本库落盘/读入。空 = 不存也不读 (逐位同改动前)。
 
        为什么必须带**口径指纹**: 池里的样本不是自洽的 —— 同一条 state 配上
@@ -329,6 +346,10 @@ bool parseArgs(int argc, char **argv)
     else if (k == "--lambda") { g_cfg.lambdaReturn = (float)std::atof(v.c_str()); }
     else if (k == "--value-bound") { g_cfg.valueBound = (float)std::atof(v.c_str()); }
     else if (k == "--bounded-head") { g_cfg.boundedHead = std::atoi(v.c_str()); }
+    else if (k == "--info-weight") { g_cfg.infoWeight = (float)std::atof(v.c_str()); }
+    else if (k == "--reuse-cap") { g_cfg.reuseCap = std::atoi(v.c_str()); }
+    else if (k == "--pool-auto") { g_cfg.poolAuto = std::atoi(v.c_str()); }
+    else if (k == "--freeze-games") { g_cfg.freezeGames = std::atoi(v.c_str()); }
     else if (k == "--sample-bank") { g_cfg.bankSave = v; }
     else if (k == "--load-bank") { g_cfg.bankLoad = v; }
         else if (k == "--entropy") { g_cfg.entropyCoef = (float)std::atof(v.c_str()); }
@@ -407,6 +428,10 @@ bool parseArgs(int argc, char **argv)
                 "                 [--refresh-old-prob=0|1] [--adam=0|1] [--decay=F] [--lambda=F]\n"
                 "                 [--value-bound=F]       读侧上界 V=L·tanh(raw/L) (0=关; M2b)\n"
                 "                 [--bounded-head=0|1]    critic 输出层换 Tanh (结构性 |V|<1; M2c)\n"
+                "                 [--info-weight=W]       信息量加权抽样 w=1+W·|target| (0=关; D6)\n"
+                "                 [--reuse-cap=K]         每条样本最多被抽 K 次 (0=不限; D7)\n"
+                "                 [--pool-auto=0|1]       池容量按 reuseTarget 对齐 (1=开; D4)\n"
+                "                 [--freeze-games=K]      前 K 局冻结 critic (Q3 的 Adam 污染检验)\n"
                 "                 [--lr=F]                学习率 (默认类内值 0.001; 现在**真的**生效)\n"
                 "                 [--clamp=F] [--clip-eps=F] [--entropy=F]\n"
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
@@ -651,6 +676,36 @@ int main(int argc, char **argv)
         std::printf("[配置] reuseTarget=%d (%s)\n", ag.reuseTarget,
                     (ag.reuseTarget <= 1) ? "默认: 与改动前逐位相同"
                                           : "按本局入池条数提高复用与优化器步数");
+    }
+    /*
+       [2026-11 D6/D7/D4] 三个"抽样/容量"开关。都要在**训练循环之前**落好:
+         * D6 infoWeight : 拒绝采样加权 ⇒ 判据是 infoRejectShare() (被拒份额);
+         * D7 reuseCap   : 每样本抽取上限 ⇒ 判据是 capSkips() 与年龄分位;
+         * D4 poolAuto   : 容量按 reuseTarget × 每局样本数 × 16 对齐 ⇒ 判据是容量与内存。
+       `每局样本数` 用 128 (一局 60 手 × 双方 ≈ 本工程的常见产出) —— 它只影响容量下界的
+       乐观/保守, 不影响 R 的定义。
+    */
+    if (g_cfg.infoWeight >= 0.0f) {
+        ag.ppo.infoWeight = g_cfg.infoWeight;
+        std::printf("[配置] 信息量加权抽样: w = 1 + %.2f·|target| (%s)\n",
+                    (double)ag.ppo.infoWeight,
+                    (ag.ppo.infoWeight > 0.0f) ? "已开启 (换抽样分布)"
+                                               : "关 (逐位同改动前)");
+    }
+    if (g_cfg.reuseCap >= 0) {
+        ag.ppo.reuseCap = g_cfg.reuseCap;
+        std::printf("[配置] 复用封顶: 每条样本最多被抽 %d 次 (%s)\n", ag.ppo.reuseCap,
+                    (ag.ppo.reuseCap > 0) ? "已开启" : "关 (逐位同改动前)");
+    }
+    if (g_cfg.poolAuto > 0) {
+        const int rt = (ag.reuseTarget > 0) ? ag.reuseTarget : 1;
+        const std::size_t oldCap = ag.ppo.applyAutoCapacity(rt, 128);
+        const double mbPerSample = 4.0 * (double)ag.ppo.stateDim / 1048576.0;
+        std::printf("[配置] 池容量对齐 (D4): reuseTarget=%d ⇒ %zu 条 (原 %zu) | "
+                    "≈%.0f MB state (原 ≈%.0f MB)\n",
+                    rt, ag.ppo.replayCapacity, oldCap,
+                    (double)ag.ppo.replayCapacity * mbPerSample,
+                    (double)oldCap * mbPerSample);
     }
     /*
        [2026-11 D3] 年龄加权采样 (保鲜): 以 recentShare 的概率只在最近 recentWindow 条里抽。
@@ -1005,6 +1060,13 @@ int main(int argc, char **argv)
              * 每局的计时能分开 (吞吐是 P0.1 的验收指标)。
            行为与一次跑 N 局等价: trainSelfPlay 每局都会 reset 棋盘 + 清搜索树。
         */
+        /*
+           [2026-11 Q3 验证] 前 K 局冻结 critic (用于检验 Adam 的 m/v 是否被污染):
+           冻结期权重不动, 所以"冻结 K 局 + 学 1 局"的结果必须等于"只学 1 局"。
+        */
+        if (g_cfg.freezeGames >= 0) {
+            ag.ppo.freezeCritic = (g < g_cfg.freezeGames);
+        }
         ag.trainSelfPlay(1, g_cfg.sims, g_cfg.moves, false,
                          g_cfg.tempRoot, g_cfg.tempFinal);
         const double sec = std::chrono::duration<double>(
@@ -1106,6 +1168,15 @@ int main(int argc, char **argv)
             std::printf("  探针 V    : %.6f -> %.6f (|dV|=%.6f) | 步数 %d ⇒ 每步平均 |dV|/步 = %.6f\n",
                         vBefore, vAfter, std::fabs(vAfter - vBefore), steps,
                         (steps > 0) ? (std::fabs(vAfter - vBefore) / (double)steps) : 0.0);
+            /*
+               [2026-11 Q3] critic **优化器状态**规模 Σ|v|+Σ|m|。
+               冻结 critic 期间它必须一动不动: 旧实现 (Adam 下把 lr 设成 0) 会让 m/v
+               继续被真实梯度推动, 而权重与 |ΔV| 都看不出来 —— 这正是 Q3 钉的那条静默污染。
+            */
+            std::printf("  critic 优化器状态 Σ|v|+Σ|m| = %.6f%s\n",
+                        ag.ppo.criticMomentL1(),
+                        (g_cfg.freezeGames >= 0 && g_cfg.freezeGames >= g_cfg.games)
+                            ? "  (全程冻结 ⇒ 应当 ≈ 0)" : "");
         }
         /*
            ---- [2026-11 D0.1] 数据利用: 复用因子 R 与池年龄 ----
@@ -1125,6 +1196,18 @@ int main(int argc, char **argv)
         /* [2026-11 D3] 近窗抽取份额: 打开保鲜后它应当 ≈ recentShare (这就是"它真的生效了"的证据) */
         std::printf("  抽样      : 近窗抽取 %.1f%% (%lld/%lld)\n",
                     ag.ppo.recentDrawShare() * 100.0, ag.ppo.recentDraws(), ag.ppo.replayDraws());
+        /*
+           [2026-11 S1/D6/D7] 三个新读数一起打, 因为它们的**含义互相牵连**:
+             * 局面重复率 (S1): 池里有 % 的样本是同一局面的复本 —— 它同时是 D6 的
+               "加权能不能分散开"与 S2 的"缓存值不值得"的判据;
+             * 加权拒绝份额 (D6): 0% ⇒ 要么没开, 要么权重恒等 (那时它等价于没做);
+             * 封顶跳过次数 (D7): 0 ⇒ 池里没有样本被抽到上限 ⇒ 上限没起作用。
+        */
+        std::printf("  池口径    : 局面重复率 %.1f%% (不同 %lld / 入池 %lld) | "
+                    "信息量拒绝 %.1f%% (%lld/%lld) | 封顶跳过 %lld 次\n",
+                    ag.ppo.duplicateShare() * 100.0, ag.ppo.distinctStates(),
+                    ag.ppo.replayAdds(), ag.ppo.infoRejectShare() * 100.0,
+                    ag.ppo.infoRejects(), ag.ppo.infoPickAttempts(), ag.ppo.capSkips());
         /* [2026-11 D5] 刷新次数: 打开时必须 ≈ 参与 ratio 的 draw 数 (否则说明某条路没走刷新) */
         if (ag.ppo.refreshOldProb || ag.ppo.refreshes() > 0) {
             std::printf("  p_old 刷新: %lld 次 (refreshOldProb=%d)\n",

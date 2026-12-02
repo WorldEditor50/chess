@@ -49,6 +49,16 @@ public:
     {
         return (long long)w.size() + (long long)b.size();
     }
+    /* [2026-11 Q3] 优化器状态的规模: RMSProp 用 v, Adam 用 v+m (两者都算, 与开哪个无关) */
+    double momentL1() const override
+    {
+        double s = 0.0;
+        for (std::size_t i = 0; i < v.w.size(); i++) { s += std::fabs((double)v.w[i]); }
+        for (std::size_t i = 0; i < v.b.size(); i++) { s += std::fabs((double)v.b[i]); }
+        for (std::size_t i = 0; i < m.w.size(); i++) { s += std::fabs((double)m.w[i]); }
+        for (std::size_t i = 0; i < m.b.size(); i++) { s += std::fabs((double)m.b[i]); }
+        return s;
+    }
 
     /*
        [2026-11 O9a] 报告权重形状 (rows = outputDim, cols = inputDim)。
