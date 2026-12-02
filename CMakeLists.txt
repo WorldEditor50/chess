@@ -2267,6 +2267,23 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_gui_pool_carry COMMAND test_gui_decision_channel --d1)
     set_tests_properties(test_gui_pool_carry PROPERTIES TIMEOUT 600)
 
+    # ------------------- Bradley-Terry 拟合 (2026-11 R8)
+    # **不进 ctest**: 它是"读文件 → 打印排序"的小工具, 不进对局循环。
+    # 用法: bench_bt_fit --in=pairs.txt --name=base --name=D2 ...
+    #   文件每行: <i> <j> <i胜> <j胜> <和>   (和棋按半胜计入)
+    # 存在理由: 单点裁决是"一次 1 小时判一个开关"; R8 把 N 支候选两两互打后
+    # **一次拟合**出全部相对强度 (每局同时约束两个参数), 把成本摊薄。
+    add_executable(bench_bt_fit
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_bt_fit_main.cpp)
+    target_include_directories(bench_bt_fit PRIVATE ${SRC_DIR})
+    target_compile_options(bench_bt_fit PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_bt_fit PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(bench_bt_fit)
+
     # ------------------- 行为克隆 (BC) 的回归测试 (进 ctest)
     # 盯的是"BC 的口径与承诺", 而不是棋力:
     #   [1] 掩码交叉熵的解析梯度 == π − t (与 maskedSoftmaxBackward 的等价形式对照)
