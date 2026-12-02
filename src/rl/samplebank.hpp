@@ -65,6 +65,9 @@ struct Meta {
     int maskedTrainHead = 1;      /* R2 口径: 合法列 masked */
     int mirrorAugment = 0;
     int opponentKind = 0;         /* 0=self 1=mcts 2=ab 3=mixed */
+    /* [2026-11 M2c] critic 头类型 (0=Linear 1=Tanh) —— 它决定样本的 valueTarget
+       是在"无界 V"还是"有界 V"下算出来的, 混池就是混口径 ⇒ 必须进指纹 */
+    int boundedHead = 0;
 };
 
 /* 64 位口径指纹 (FNV-1a 混合所有字段; **带浮点**, 因为 alpha 是决定性的) */
@@ -90,6 +93,7 @@ inline std::uint64_t fingerprintOf(const Meta &m)
     mix64((std::uint64_t)m.maskedTrainHead);
     mix64((std::uint64_t)m.mirrorAugment);
     mix64((std::uint64_t)m.opponentKind);
+    mix64((std::uint64_t)m.boundedHead);
     return h;
 }
 

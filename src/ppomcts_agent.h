@@ -1644,7 +1644,12 @@ public:
                       thinkingHead_ : 增一个思考头, 输出两个 (0,1) 控制信号。
                  */
                  bool hierPolicy_ = false,
-                 bool thinkingHead_ = false);
+                 bool thinkingHead_ = false,
+                 /*
+                    [2026-11 M2c] 有界 critic 头 (Tanh 输出层)。必须在构造时给,
+                    否则就等于"设了一个已经建好层的开关" (静默 no-op)。默认 false。
+                 */
+                 bool boundedCriticHead_ = false);
 
     ~PPOMCTSAgent() = default;
 

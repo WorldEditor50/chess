@@ -95,6 +95,11 @@ struct Cfg {
     /* [2026-11 M2b] 价值输出的读侧上界 (-1 = 不改 = 关) */
     float valueBound = -1.0f;
     /*
+       [2026-11 M2c] 有界 critic 头 (输出层 Linear -> Tanh)。-1 = 不改 (关)。
+       它**必须在构造 agent 时给**, 所以是 Cfg 里少数几个"早于一切成员设置"的开关。
+    */
+    int boundedHead = -1;
+    /*
        [2026-11 D8] 样本库落盘/读入。空 = 不存也不读 (逐位同改动前)。
 
        为什么必须带**口径指纹**: 池里的样本不是自洽的 —— 同一条 state 配上
@@ -323,6 +328,7 @@ bool parseArgs(int argc, char **argv)
     else if (k == "--decay") { g_cfg.weightDecay = (float)std::atof(v.c_str()); }
     else if (k == "--lambda") { g_cfg.lambdaReturn = (float)std::atof(v.c_str()); }
     else if (k == "--value-bound") { g_cfg.valueBound = (float)std::atof(v.c_str()); }
+    else if (k == "--bounded-head") { g_cfg.boundedHead = std::atoi(v.c_str()); }
     else if (k == "--sample-bank") { g_cfg.bankSave = v; }
     else if (k == "--load-bank") { g_cfg.bankLoad = v; }
         else if (k == "--entropy") { g_cfg.entropyCoef = (float)std::atof(v.c_str()); }
@@ -397,6 +403,10 @@ bool parseArgs(int argc, char **argv)
                 "                 [--reuse-target=K]      每新增一条样本学几次 (默认 1 = 改动前; D2)\n"
                 "                 [--sample-bank=FILE]    训练结束把回放池**落盘** (D8; 带口径指纹)\n"
                 "                 [--load-bank=FILE]      训练开始把样本库读进池 (D8; 指纹不符即拒载)\n"
+                "                 [--masked=0|1] [--recent-share=F] [--recent-window=N]\n"
+                "                 [--refresh-old-prob=0|1] [--adam=0|1] [--decay=F] [--lambda=F]\n"
+                "                 [--value-bound=F]       读侧上界 V=L·tanh(raw/L) (0=关; M2b)\n"
+                "                 [--bounded-head=0|1]    critic 输出层换 Tanh (结构性 |V|<1; M2c)\n"
                 "                 [--lr=F]                学习率 (默认类内值 0.001; 现在**真的**生效)\n"
                 "                 [--clamp=F] [--clip-eps=F] [--entropy=F]\n"
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
@@ -545,7 +555,14 @@ int main(int argc, char **argv)
                     0, true, g_cfg.seqTok, g_cfg.seqAdapt,
                     g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly, g_cfg.tokenAux,
                     /*hierPolicy=*/isSharedBb && g_cfg.hierPolicy,
-                    /*thinkingHead=*/isSharedBb && g_cfg.thinkingHead);
+                    /*thinkingHead=*/isSharedBb && g_cfg.thinkingHead,
+                    /*boundedCriticHead=*/(g_cfg.boundedHead > 0));
+    if (g_cfg.boundedHead >= 0) {
+        std::printf("[配置] critic 头: %s\n",
+                    ag.ppo.boundedCriticHead
+                        ? "有界 (Tanh 输出层, |V|<1; 换学习问题, 旧权重不可直接续训)"
+                        : "线性 (改动前口径)");
+    }
     ag.fuseLeafEval = (isSharedBb && g_cfg.fuseLeaf);
     if (g_cfg.hierPolicy || g_cfg.thinkingHead || g_cfg.fuseLeaf) {
         std::printf("  [C4/C5] hier=%d think=%d fuse=%d | 参数量 %lld\n",
@@ -940,12 +957,15 @@ int main(int argc, char **argv)
     bankMeta.maskedTrainHead = ag.ppo.maskedTrainHead ? 1 : 0;
     bankMeta.mirrorAugment   = ag.mirrorAugment ? 1 : 0;
     bankMeta.opponentKind    = 0;   /* trainSelfPlay 固定自对弈 */
+    /* [2026-11 M2c] critic 头口径也进指纹: 有界/无界头的 valueTarget 含义不同 */
+    bankMeta.boundedHead     = ag.ppo.boundedCriticHead ? 1 : 0;
     std::printf("[配置] 样本库口径: dim=%d/%d sims=%d alpha=%.2f%s temp=%.2f/%.2f"
-                " masked=%d mirror=%d | fp=%016llx\n",
+                " masked=%d mirror=%d head=%s | fp=%016llx\n",
                 bankMeta.stateDim, bankMeta.actionDim, bankMeta.sims,
                 (double)bankMeta.shapingAlpha, ag.potentialShaping ? "" : "(塑形关)",
                 (double)bankMeta.tempRoot, (double)bankMeta.tempFinal,
                 bankMeta.maskedTrainHead, bankMeta.mirrorAugment,
+                bankMeta.boundedHead ? "tanh" : "linear",
                 (unsigned long long)RL::SampleBank::fingerprintOf(bankMeta));
     if (!g_cfg.bankLoad.empty()) {
         std::string err;
@@ -1064,6 +1084,18 @@ int main(int argc, char **argv)
                         "(夹住 = 该样本的目标退化成常数)\n",
                         (double)ag.ppo.clampValue, d.clamped, d.total,
                         100.0 * (double)d.clamped / (double)d.total);
+            /*
+               [2026-11 M2c] |V| 侧的两个读数。`sat` 的**含义随口径变**:
+                 无界头 ⇒ 输出超出价值应有量程的比例 (与 M2b 的 44.1% 同义);
+                 有界头 ⇒ tanh 饱和比例 (饱和处梯度 = 1−V², 会变小)。
+               同一个数字在两种口径下读法不同, 所以两行一起打印, 不留猜的空间。
+            */
+            std::printf("              |V| 最大 %.4f | %s %lld/%lld = **%.1f%%**\n",
+                        d.valueAbsMax,
+                        ag.ppo.boundedCriticHead ? "tanh 饱和(|V|>0.99)"
+                                                 : "输出超量程(|V|>0.99)",
+                        d.satCount, d.total,
+                        100.0 * (double)d.satCount / (double)d.total);
         }
         std::printf("  优化器步数: 本轮 %d 步 (每局 %d 次批学习) | "
                     "critic/actor 的位移被逐张量 L2 归一化定死成 ~lr, 所以步数是唯一杠杆\n",

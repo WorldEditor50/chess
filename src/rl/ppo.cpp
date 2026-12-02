@@ -253,7 +253,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              int seqTokDim_, bool seqAdaptive_,
              int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
              float tokenMoeAuxCoef_,
-             bool hierPolicy__, bool thinkingHead__)
+             bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -262,6 +262,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      tokenMoeE(tokenMoeE_), tokenMoeK(tokenMoeK_),
      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
      hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
+     boundedCriticHead(boundedCriticHead__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -397,7 +398,16 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
         policyL.push_back(Layer<Softmax>::_(hiddenDim, actionDim, true, withGrad));
 
         Net::Layers valueL;
-        valueL.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
+        /*
+           [2026-11 M2c] 有界头: 同为 hidden -> 1 的一层, 只把激活从 Linear 换成 Tanh
+           ⇒ 形状/参数量完全一致 (旧权重能装进来), 但输出被结构性限制在 (-1, 1)。
+           默认 `boundedCriticHead=false` ⇒ 与改动前**逐位相同**。
+        */
+        if (boundedCriticHead) {
+            valueL.push_back(Layer<Tanh>::_(hiddenDim, 1, true, withGrad));
+        } else {
+            valueL.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
+        }
 
         /*
            [2026-11 C4/C5] 两个**可选**小头 (只有共享口径才建; 默认都不建 ⇒ 与
@@ -459,11 +469,15 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
         actorLayers.push_back(Layer<Softmax>::_(hiddenDim, actionDim, true, withGrad));
         actorP = Net(actorLayers);
 
-        /* Critic: 同样的骨干 + Linear(1) 标量价值头 */
+        /* Critic: 同样的骨干 + Linear(1) 标量价值头 ([2026-11 M2c] 可换成 Tanh 有界头) */
         Net::Layers criticLayers;
         pushBackbone(criticLayers);
         criticLayers.push_back(Layer<Tanh>::_(stateDim, hiddenDim, true, withGrad));
-        criticLayers.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
+        if (boundedCriticHead) {
+            criticLayers.push_back(Layer<Tanh>::_(hiddenDim, 1, true, withGrad));
+        } else {
+            criticLayers.push_back(Layer<Linear>::_(hiddenDim, 1, true, withGrad));
+        }
         critic = Net(criticLayers);
 
         scaleLayerInit(actorP);
@@ -938,7 +952,8 @@ void RL::PPO::accumulateGrad(const Tensor &state,
             criticDiag.clamped++;
         }
         const float vvS = sharedTrunk_->valueFromTrunk();
-        criticDiag.valueAbsSum += std::fabs((double)vvS);
+        /* [2026-11 M2c] 走统一入口: 均值/最大值/饱和计数必须同源 */
+        noteValueMag(std::fabs((double)vvS));
         const double errS = (double)vvS - vtS;
 
         sharedTrunk_->backwardDualDense(state, ceLossS, (float)vtS);
@@ -983,7 +998,7 @@ void RL::PPO::accumulateGrad(const Tensor &state,
     }
     Tensor &v = critic.forward(state);
     const double err = (double)v[0] - vt;   /* backward 之前读 */
-    criticDiag.valueAbsSum += std::fabs((double)v[0]);
+    noteValueMag(std::fabs((double)v[0]));
     Tensor valueTargetTensor(1, 1);
     valueTargetTensor[0] = (float)vt;
     Tensor mseLoss = Loss::MSE::df(v, valueTargetTensor);
@@ -1557,7 +1572,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
             if (clampValue > 0.0f && std::fabs((double)valueTarget) > (double)clampValue) {
                 criticDiag.clamped++;
             }
-            criticDiag.valueAbsSum += std::fabs((double)vvH);
+            noteValueMag(std::fabs((double)vvH));
             batchLossSum += errH * errH;
             batchActorLossSum += ceH;
             batchLossCount++;
@@ -1629,7 +1644,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
         if (clampValue > 0.0f && std::fabs((double)valueTarget) > (double)clampValue) {
             criticDiag.clamped++;
         }
-        criticDiag.valueAbsSum += std::fabs((double)vv);
+        noteValueMag(std::fabs((double)vv));
         const double err = (double)vv - vtS;
 
         /*
@@ -1676,7 +1691,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
     }
     Tensor &v = critic.forward(state);
     const double err = (double)v[0] - vt;
-    criticDiag.valueAbsSum += std::fabs((double)v[0]);
+    noteValueMag(std::fabs((double)v[0]));
     Tensor valueTargetTensor(1, 1);
     valueTargetTensor[0] = (float)vt;
     Tensor mseLoss = Loss::MSE::df(v, valueTargetTensor);
@@ -2458,6 +2473,18 @@ bool RL::PPO::save(const std::string &actorPara, const std::string &criticPara)
 
 bool RL::PPO::load(const std::string &actorPara, const std::string &criticPara)
 {
+    /*
+       [2026-11 M2c] 有界头的**已知缺口**: 权重文件只记形状 (元素个数), 不记
+       "最后一层用的是 Linear 还是 Tanh" —— 两者形状完全相同 (hidden -> 1),
+       所以把线性头的权重装进有界头 (或反过来) 都会**静默成功**。
+       前者 = 输出被 tanh 压缩 (一份 |V|≈1.3 的线性头会立刻变成 ≈0.87),
+       后者 = 本该有界的头退化回无界。两种都不会报错, 只会让读数悄悄变味。
+       因此: 只要这个开关开着, 载入时就**必须**提醒 (无法自动判定, 只能说出来)。
+    */
+    if (boundedCriticHead) {
+        std::cerr << "[weights] 注意: 已启用有界 critic 头 (Tanh); 若权重来自线性头,"
+                     " 其价值输出会被 tanh 压缩 —— 权重文件不记录该口径 (见 M2c)" << std::endl;
+    }
     /* 同上: 不短路, 两个都尝试 */
     /*
        [2026-11 O17] 共享口径分两次载入 (骨干+策略头 / 价值头)。`Net::load` 是

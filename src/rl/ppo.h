@@ -570,7 +570,14 @@ public:
                     ================================================================
                  */
                  bool hierPolicy = false,
-                 bool thinkingHead = false);
+                 bool thinkingHead = false,
+                 /*
+                    [2026-11 M2c] 有界 critic 头 (Tanh 输出层)。**必须在构造时给**:
+                    它决定建网时最后一层用 `Layer<Tanh>` 还是 `Layer<Linear>`,
+                    构造完再设成员不会改变已经建好的层 (那才是静默 no-op)。
+                    默认 false ⇒ 与改动前逐位相同。
+                 */
+                 bool boundedCriticHead = false);
     virtual ~PPO(){}
 
     /* Forward - returns policy (Softmax) probabilities */
@@ -732,6 +739,36 @@ public:
     float boundValue(float raw);
     long long valueBoundHits_ = 0;
     long long valueBoundSeen_ = 0;
+
+    /*
+       ================================================================
+       [2026-11 M2c] 有界 critic **头** (输出层换成 Tanh, 默认关 = 逐位不变)
+       ================================================================
+       M2b 把问题量成了数: `--value-bound=1.0` 时 **2544/5773 = 44.1%** 的读侧输出
+       超过 ±1 —— 也就是"超界"不是个别样本, 而是**输出层的整体尺度**。
+       读侧 tanh (M2b) 只能把症状压住, 而且饱和就丢区分度; 真正的修法在**结构**上。
+
+       做法: 分离口径下 critic 的最后两层是
+           Tanh(stateDim → hidden) -> Linear(hidden → 1)
+       把最后一个 `Linear` 换成 `Layer<Tanh>` —— 层形状**完全不变** (hidden → 1, 带偏置),
+       变的只有激活: 输出天然落在 (-1, 1)。共享 trunk 口径下换的是 `valueL.back()`。
+
+       ⚠ 三件必须说清的事:
+         1. **默认 `false`** ⇒ 建网与改动前**逐位相同** (仍是 Linear 输出);
+         2. 打开后**权重文件形状兼容** (hidden→1 不变), 但**数值含义不同** —
+            旧权重读进来会立刻被 tanh 压缩 (一份训到 |V|≈1.3 的线性头装进 tanh 头,
+            输出会被压到 ≈0.87)。所以它**不是热开关**, 是"换学习问题", 必须重训;
+         3. tanh 饱和区的梯度 = 1−V² ⇒ 当目标靠近 ±1 时梯度会**变小**。
+            这就是它和 M2b 的本质区别: M2b 在**读数**处饱和, M2c 在**训练**处饱和。
+            用 `criticDiag.satCount / total` (|V| > 0.99) 判断"饱和是不是又成了新的瓶颈"。
+    */
+    bool boundedCriticHead = false;
+    long long criticHeadSaturated() const { return criticDiag.satCount; }
+    double criticHeadSatShare() const
+    {
+        return (criticDiag.total > 0)
+                   ? ((double)criticDiag.satCount / (double)criticDiag.total) : 0.0;
+    }
 
     /* ================================================================
      *  梯度累积 (P3) + 回放池 (P4), 2026-09
@@ -1667,9 +1704,24 @@ public:
         double targetAbsSum = 0.0, targetAbsMax = 0.0;
         double valueAbsSum = 0.0;
         double targetSum = 0.0;
+        /*
+           [2026-11 M2c] |V| 侧的两个读数 (只增字段, 不改任何既有累计量):
+             satCount   : |V| > 0.99 的条数 ⇒ 有界头下 = tanh **饱和**比例;
+                          无界头下 = "输出超出价值该有的量程"比例 (与 M2b 的 44.1% 同义)。
+             valueAbsMax: |V| 的历史最大值 —— 单看均值会掩盖"少数样本爆掉"。
+        */
+        long long satCount = 0;
+        double valueAbsMax = 0.0;
     };
     CriticDiag criticDiag;
     void resetCriticDiag() { criticDiag = CriticDiag(); }
+    /* [2026-11 M2c] 五处 valueAbsSum 累加点统一走这里, 保证 sat 与 max 与均值同源 */
+    void noteValueMag(double a)
+    {
+        criticDiag.valueAbsSum += a;
+        if (a > criticDiag.valueAbsMax) { criticDiag.valueAbsMax = a; }
+        if (a > 0.99) { criticDiag.satCount++; }
+    }
 
     /*
        诊断钩子 (默认 nullptr = 零开销): 非空时 `accumulateGradSparse` 会把
