@@ -2127,28 +2127,98 @@ struct AVX2 {
                          const float* __restrict x, std::size_t xRow, std::size_t xCol,
                          const float* __restrict y, std::size_t yRow, std::size_t yCol)
         {
-            /* z = x^T * y */
+            /*
+                z = x^T * y :  z(i, j) += sum_k x(k, i) * y(k, j),  k in [0, xRow)
+
+                [2026-12 R1.25 · 重建 R1.7] **4 行 x 16 列**分块 (8 个累加器)。
+                原来每 (k, j 块) 都要 `load z -> fma -> store z` 一遍, 于是 z 被
+                读写 xRow 次; 而且只有一条累加链, 每次 fma 都要等 4~5 拍延迟。
+
+                这里把 8 个输出 (4 行 x 2 个 j 寄存器) 并排放进 8 个累加器:
+                  * z 在整段 k 循环里**只读写一次**;
+                  * 8 条**独立**的 fma 链 ⇒ 延迟被填满;
+                  * 一次 x 广播同时喂两个 j 寄存器 (16 列)。
+
+                逐位相同: 每个输出元素仍是"从初始的 z 出发、k 递增、逐条 fma"的
+                同一条值链 —— 旧实现中间的 load/store 只是把同一个 float 存回去,
+                不改变值。判据仍是 probe_matmul64_bitexact 的字节级 memcmp。
+                寄存器: 8 累加器 + 2 个 y 向量 + 1 个 x 广播 = 11 ymm。
+            */
             const float *x_ = x;
             const float *y_ = y;
             float *z_ = z;
-            std::size_t r = zCol%8;
+            const std::size_t r = zCol % 8;
+            const std::size_t jEnd8 = zCol - r;               /* 列的 8 对齐上界 */
+            const std::size_t jEnd16 = jEnd8 - (jEnd8 % 16);  /* 列的 16 对齐上界 */
+            const std::size_t iEnd4 = zRow - (zRow % 4);      /* 行的 4 对齐上界 */
+
+            /* ================= 主路径: 4 行 x 16 列 ================= */
+            for (std::size_t i = 0; i < iEnd4; i += 4) {
+                float *z0 = z_ + (i + 0) * zCol;
+                float *z1 = z_ + (i + 1) * zCol;
+                float *z2 = z_ + (i + 2) * zCol;
+                float *z3 = z_ + (i + 3) * zCol;
+                for (std::size_t j = 0; j < jEnd16; j += 16) {
+                    /* 起点是**已存在的 z** —— 逐位相同的前提 */
+                    __m256 a0 = _mm256_loadu_ps(z0 + j), b0 = _mm256_loadu_ps(z0 + j + 8);
+                    __m256 a1 = _mm256_loadu_ps(z1 + j), b1 = _mm256_loadu_ps(z1 + j + 8);
+                    __m256 a2 = _mm256_loadu_ps(z2 + j), b2 = _mm256_loadu_ps(z2 + j + 8);
+                    __m256 a3 = _mm256_loadu_ps(z3 + j), b3 = _mm256_loadu_ps(z3 + j + 8);
+                    for (std::size_t k = 0; k < xRow; k++) {
+                        const float *yp = y_ + k * yCol + j;
+                        const __m256 yl = _mm256_loadu_ps(yp);
+                        const __m256 yh = _mm256_loadu_ps(yp + 8);
+                        const float *xp = x_ + k * xCol + i;
+                        __m256 xb;
+                        xb = _mm256_broadcast_ss(xp + 0); a0 = _mm256_fmadd_ps(xb, yl, a0); b0 = _mm256_fmadd_ps(xb, yh, b0);
+                        xb = _mm256_broadcast_ss(xp + 1); a1 = _mm256_fmadd_ps(xb, yl, a1); b1 = _mm256_fmadd_ps(xb, yh, b1);
+                        xb = _mm256_broadcast_ss(xp + 2); a2 = _mm256_fmadd_ps(xb, yl, a2); b2 = _mm256_fmadd_ps(xb, yh, b2);
+                        xb = _mm256_broadcast_ss(xp + 3); a3 = _mm256_fmadd_ps(xb, yl, a3); b3 = _mm256_fmadd_ps(xb, yh, b3);
+                    }
+                    _mm256_storeu_ps(z0 + j, a0); _mm256_storeu_ps(z0 + j + 8, b0);
+                    _mm256_storeu_ps(z1 + j, a1); _mm256_storeu_ps(z1 + j + 8, b1);
+                    _mm256_storeu_ps(z2 + j, a2); _mm256_storeu_ps(z2 + j + 8, b2);
+                    _mm256_storeu_ps(z3 + j, a3); _mm256_storeu_ps(z3 + j + 8, b3);
+                }
+                /* 8 宽列余 [jEnd16, jEnd8): 与旧实现逐字相同的 load->fma->store */
+                for (std::size_t j = jEnd16; j < jEnd8; j += 8) {
+                    for (std::size_t k = 0; k < xRow; k++) {
+                        const __m256 vecy = _mm256_loadu_ps(y_ + k * yCol + j);
+                        const float *xp = x_ + k * xCol + i;
+                        for (int row = 0; row < 4; row++) {
+                            float *zp = z_ + (i + (std::size_t)row) * zCol + j;
+                            __m256 vecz = _mm256_loadu_ps(zp);
+                            vecz = _mm256_fmadd_ps(_mm256_broadcast_ss(xp + row), vecy, vecz);
+                            _mm256_storeu_ps(zp, vecz);
+                        }
+                    }
+                }
+                /* 标量列余 [jEnd8, zCol): 与旧实现同一条语句 */
+                for (std::size_t j = jEnd8; j < zCol; j++) {
+                    for (std::size_t k = 0; k < xRow; k++) {
+                        for (int row = 0; row < 4; row++) {
+                            const float xki = x_[k * xCol + i + (std::size_t)row];
+                            z_[(i + (std::size_t)row) * zCol + j] += xki * y_[k * yCol + j];
+                        }
+                    }
+                }
+            }
+
+            /* ================= 行余数 [iEnd4, zRow): 旧实现逐字保留 ================= */
             __m256 vecx;
             __m256 vecy;
             __m256 vecz;
-            for (std::size_t i = 0; i < zRow; i++) {
+            for (std::size_t i = iEnd4; i < zRow; i++) {
                 for (std::size_t k = 0; k < xRow; k++) {
                     float xki = x_[k*xCol + i];
                     vecx = _mm256_set1_ps(xki);
-                    for (std::size_t j = 0; j < zCol - r; j+=8) {
-                        /* put 8 float into __m256 */
+                    for (std::size_t j = 0; j < jEnd8; j+=8) {
                         vecy = _mm256_loadu_ps(y_ + k*yCol + j);
                         vecz = _mm256_loadu_ps(z_ + i*zCol + j);
-                        /* _mm256_fmadd_ps(a, b, c): a*b + c */
                         vecz = _mm256_fmadd_ps(vecx, vecy, vecz);
-                        /* store result */
                         _mm256_storeu_ps(z_ + i*zCol + j, vecz);
                     }
-                    for (std::size_t j = zCol - r; j < zCol; j++) {
+                    for (std::size_t j = jEnd8; j < zCol; j++) {
                         z_[i*zCol + j] += xki * y_[k*yCol + j];
                     }
                 }
@@ -2172,10 +2242,100 @@ struct AVX2 {
                 had xCol == 1 (the SIMD dispatch needs every dimension >= one
                 vector), but a correctness bug the moment anyone feeds a
                 multi-column batch.  See test_grad part C.
+
+                [2026-12 R1.25 · 重建 R1.7] **2 行 x 4 列 = 8 个输出一起算**。
+                原来每个输出元素各调一次 `dot()`: 那条路径里 k 链只有**一条**
+                累加器, 每次 fma 都要等 4~5 拍延迟 (Part 18 [H] 量到 kdim=64 时
+                0.66 ns/MAC, 而同样的数据整批跑只要 0.12)。这里把 8 个输出
+                并排放进 8 个累加器 ⇒ 8 条**独立**的 fma 链, 延迟被填满。
+
+                逐位相同: 每个输出的链仍是
+                    acc=0; k 以 8 步长 fma; s = reduce(acc); 尾部标量顺序累加
+                —— 与 `dot()` 一字不差 (包括 reduce 的 hadd 顺序与尾部顺序),
+                所以对拍仍是字节级 memcmp。
             */
             (void)xRow;
             (void)yRow;
-            for (std::size_t i = 0; i < zRow; i++) {
+            const std::size_t N = xCol;
+            const std::size_t r = N % 8;
+            const std::size_t nv = N - r;
+            std::size_t i = 0;
+            for (; i + 2 <= zRow; i += 2) {
+                const float *xa = x + i * xCol;
+                const float *xc = x + (i + 1) * xCol;
+                float *za = z + i * zCol;
+                float *zc = z + (i + 1) * zCol;
+                std::size_t j = 0;
+                for (; j + 4 <= zCol; j += 4) {
+                    const float *yj0 = y + (j + 0) * yCol;
+                    const float *yj1 = y + (j + 1) * yCol;
+                    const float *yj2 = y + (j + 2) * yCol;
+                    const float *yj3 = y + (j + 3) * yCol;
+                    __m256 a0 = _mm256_setzero_ps();
+                    __m256 a1 = _mm256_setzero_ps();
+                    __m256 a2 = _mm256_setzero_ps();
+                    __m256 a3 = _mm256_setzero_ps();
+                    __m256 c0 = _mm256_setzero_ps();
+                    __m256 c1 = _mm256_setzero_ps();
+                    __m256 c2 = _mm256_setzero_ps();
+                    __m256 c3 = _mm256_setzero_ps();
+                    for (std::size_t k = 0; k < nv; k += 8) {
+                        const __m256 vxa = _mm256_loadu_ps(xa + k);
+                        const __m256 vxc = _mm256_loadu_ps(xc + k);
+                        const __m256 vy0 = _mm256_loadu_ps(yj0 + k);
+                        const __m256 vy1 = _mm256_loadu_ps(yj1 + k);
+                        const __m256 vy2 = _mm256_loadu_ps(yj2 + k);
+                        const __m256 vy3 = _mm256_loadu_ps(yj3 + k);
+                        a0 = _mm256_fmadd_ps(vxa, vy0, a0);
+                        a1 = _mm256_fmadd_ps(vxa, vy1, a1);
+                        a2 = _mm256_fmadd_ps(vxa, vy2, a2);
+                        a3 = _mm256_fmadd_ps(vxa, vy3, a3);
+                        c0 = _mm256_fmadd_ps(vxc, vy0, c0);
+                        c1 = _mm256_fmadd_ps(vxc, vy1, c1);
+                        c2 = _mm256_fmadd_ps(vxc, vy2, c2);
+                        c3 = _mm256_fmadd_ps(vxc, vy3, c3);
+                    }
+                    /* ⚠ reduce 的形参是非 const 引用 (会就地 hadd), 所以累加器必须是
+                       可写的左值, 且调用顺序不影响结果 (8 个互相独立) */
+                    float s0 = reduce(a0);
+                    float s1 = reduce(a1);
+                    float s2 = reduce(a2);
+                    float s3 = reduce(a3);
+                    float t0 = reduce(c0);
+                    float t1 = reduce(c1);
+                    float t2 = reduce(c2);
+                    float t3 = reduce(c3);
+                    /* 尾部 (N%8): 与 dot() 同一条语句、同一顺序 */
+                    for (std::size_t k = nv; k < N; k++) {
+                        const float vxa = xa[k];
+                        const float vxc = xc[k];
+                        s0 += vxa * yj0[k];
+                        s1 += vxa * yj1[k];
+                        s2 += vxa * yj2[k];
+                        s3 += vxa * yj3[k];
+                        t0 += vxc * yj0[k];
+                        t1 += vxc * yj1[k];
+                        t2 += vxc * yj2[k];
+                        t3 += vxc * yj3[k];
+                    }
+                    za[j + 0] += s0;
+                    za[j + 1] += s1;
+                    za[j + 2] += s2;
+                    za[j + 3] += s3;
+                    zc[j + 0] += t0;
+                    zc[j + 1] += t1;
+                    zc[j + 2] += t2;
+                    zc[j + 3] += t3;
+                }
+                /* 列余数 (<4 列): 逐字用 dot(), 保证逐位相同 */
+                for (; j < zCol; j++) {
+                    const float *yj = y + j * yCol;
+                    za[j] += dot(xa, yj, N);
+                    zc[j] += dot(xc, yj, N);
+                }
+            }
+            /* 行余数 (zRow%2 行): 逐字保留旧实现 */
+            for (; i < zRow; i++) {
                 for (std::size_t j = 0; j < zCol; j++) {
                     z[i*zCol + j] += dot(x + i*xCol, y + j*yCol, xCol);
                 }
