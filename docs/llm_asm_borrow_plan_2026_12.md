@@ -2016,3 +2016,98 @@ bench_ms([&]{ ag.getLegalActionsBare(turn, legal, legalIdx); }, 200);   // 200 �
 
 **剩下值得做的只剩两件**：`A4`（量化覆盖，收尾几个百分点）与 `C1a`（fp32 `dot` 4 累加器，
 要单独一轮重基线 + 训练 A/B）。其余全部有实测结论"不做"。
+---
+
+## Part 24 · ⚠️ 一次**不可恢复**的误操作与完整重建（2026-12 R1.23–R1.25）
+
+### 24.0 事故
+
+给 `src/rl/simd/avx2func.hpp` 插入内核时，用了一段 PowerShell 行拼接脚本：
+
+```powershell
+$i = $t.IndexOf($anchor)          # 锚点没匹配（该文件 CRLF/LF 混用）-> -1
+$new = $t.Substring(0,$i) + ...   # 抛异常, 但 PowerShell 默认 ErrorActionPreference=Continue
+[IO.File]::WriteAllText($p, $new) # $new 是 $null -> 文件被写成 0 字节
+```
+
+**损失**：R1.6–R1.20 在这个文件里的 **623 行**内核全部消失（`matMul64` 6×16、
+`MatMul::kikj`/`ikjk` 分块、fp16、Q8_0、向量化 tanh/Gelu）。
+
+**为什么找不回来**：这些工作一直是**未提交状态**。排查过的途径全部无果 ——
+`git checkout` 只能回到 R1.6 之前；`git fsck --dangling` 的 23 个悬空 commit +
+3 个 blob 逐个查 `avx2func.hpp` 都是 1757–1877 行的旧版；4 个 worktree
+（`chess_base_59e5233` / `chess_r2base` / `.r1build/prep1`）全是旧基线；
+VS Code Local History（204 项）与 Qt Creator 本地历史无命中；
+`vssadmin list shadows` 需管理员权限；全盘内容搜索 `gemvQ8`/`q8RowStride` 只剩**调用方**。
+
+> **未提交的成果 = 不存在。** 这是 AGENTS.md 规则 2 的来源。
+
+### 24.1 换语言不等于安全（实测）
+
+同一份仓库里做过三种写法的对照（锚点故意找不到）：
+
+| 写法 | 结果 |
+|---|---|
+| `t.index(anchor)` | `ValueError` → 脚本在写盘前中止，文件**原样未动** ✅ |
+| `t.find(anchor)` 返回 `-1`，而 `t[:-1]` 是**合法切片** | 不抛异常，静默改写、无报错 ❌ |
+| `open(p,'w')` 之后才出错 | **`open` 那一刻就已截断**，文件 **0 字节** ❌ |
+
+⇒ 病灶是**"读全文 → 内存里改 → 原地截断写回"这个模式**，不是语言。
+现在的三条允许路径与两个工具见 AGENTS.md 规则 1：
+`tools/safe_replace.py`（锚点必须恰好 1 次 / `.tmp` + 回读自检 + `os.replace` 原子替换 /
+默认 dry-run / `--must-contain` 校验 / `--newline auto` 对齐换行）与
+`tools/extract_fragment.py`（按函数边界抽字节级精确片段，供 `--old-file` 用）。
+
+### 24.2 重建靠的是**三道已有的 oracle**，不是记忆
+
+调用点、探针、文档全都完好 —— 所以每一块重建都有独立的判据：
+
+| 重建内容 | 判据 | 结果 |
+|---|---|---|
+| fp16 转换 + `gemvHalf` | `probe_gemv_bits` 的带宽/ns-per-MAC | **21.34 GB/s**（文档记录 22.06） |
+| Q8_0（`q8BlockI32`/`quantizeQ8`/`q8RowStride`/`gemvQ8`） | 同上 | **23.47 GB/s**（记录 22.30）、0.0426 ns/MAC（记录 0.0448） |
+| `matMul64` 6×16 | `probe_matmul64_bitexact` 字节级 memcmp | **34/34 bit-exact**；1.28–2.13× |
+| `kikj` / `ikjk` 分块 | 同上 | **34/34 bit-exact**；ikjk 1.63–2.70×、kikj 1.74–3.75× |
+| 向量化 `tanh`/`geluF`/`geluDf` | `probe_seq_cost [I2]` 精度闸门 | `geluF` ≤4.8e-7、`geluDf` ≤2.0e-6 |
+
+**关键**：`probe_matmul64_bitexact` 里**逐字保留着** `matMul64_old`/`kikj_old`/`ikjk_old`
+三份旧实现 —— 它本来是当年给 R1.6/R1.7 做位级对拍的，这次变成了重建的**黄金参照**。
+> 教训：把"旧的参考实现"留在探针里，等于给未来留了一条后悔药。
+
+`gemvQ8` 第一次重建只有 **9.46 GB/s**（应为 22+）：原因是我每个 32 元素块都做一次横向
+归约（`storeu` + 7 次标量加）。改成 8 条 lane 各自累加、整行只归约一次才是 23.47。
+**perf 数字本身就是一种正确性检查** —— 与记录值差 2.4 倍时，先怀疑实现。
+
+### 24.3 一次**基线拿错**的记账（差点误判重建无效）
+
+R1.6+R1.7 重建完成后，`probe_seq_cost` 显示 FC 正向 0.420 ms、fwd+bwd 1.940 ms，
+与 R1.20 那次的 0.411 / 1.899「几乎没变」，我一度以为重建没生效、要去查 CMake 依赖（D1）。
+
+真相：**R1.20 那次的读数本来就是带着 R1.7 的**（事故发生在 R1.20 之后），所以"没变"
+恰恰说明重建**回到了原始水平**。
+
+> 判据应该是**绝对值**而非比值：`probe_seq_cost [F]` 的「整批 `MM::ikjk`」重建后是
+> **0.0179 ms**，与事故前一字不差。当"与某个基线的比值"不变时，先确认那个基线
+> 是不是同一个代码状态，再看绝对值。
+
+同一天我还犯过反向的错：行分块版 `matMul64` 量到「+46% 回归」就回退了 ——
+那一轮的**对照通道跨度是 35%**，读数根本不可信；后来 6×16 版一测就是 1.46–2.13×。
+**规则 3（只认同轮比值 + 必须报对照通道跨度）在这两件事上各救了一次。**
+
+### 24.4 对台账的影响
+
+| 项 | 状态 |
+|---|---|
+| R1.6 / R1.7 | ✅ **已复原并重新验证**（Part 11/12 的读数仍然成立） |
+| fp16 / Q8_0 / tanh-Gelu | ✅ 已复原并重新验证 |
+| 台账里的收益结论 | **不需要改** —— 复原后每个 oracle 都过 |
+| 工具链 | 新增 `tools/safe_replace.py` / `tools/extract_fragment.py`；AGENTS.md 8 条规则 |
+| **C1a** | 仍未做，但已解除阻塞（要点见 Part 23.7 之后的记录） |
+
+### 24.5 还在的前置结论（C1a 用得上）
+
+`Tensor::norm2()` → `simdops::dot` 确实在**训练热路径**上：`ppo.h:1783` 的默认
+`gradClipMode = GRAD_CLIP_PER_TENSOR_UNIT_NORM` 走 `optimize.h:83` 的
+`dw /= dw.norm2() + 1e-8`，即**每个参数张量每次更新**都要对整个张量做一次范数。
+所以 C1a 的做法仍然是：默认关的 `CHESS_DOT4` 先量 A/B，值得才翻默认、才付那次
+全局重基线（C3）。
