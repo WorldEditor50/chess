@@ -267,6 +267,57 @@ int main()
         _aligned_free(W16); _aligned_free(WQ8); _aligned_free(xq); _aligned_free(xs);
         (void)names;
     }
+    /*
+       ================================================================
+       [2026-12 R1.26 / Part 25 C1a] `dot()` 单累加器 vs 4 累加器
+
+       为什么单独量这一段: `Tensor::norm2()` 走的就是 `simdops::dot`, 而
+       `ppo.h:1783` 的默认 `gradClipMode = GRAD_CLIP_PER_TENSOR_UNIT_NORM` 会走
+       `optimize.h:83` 的 `dw /= dw.norm2() + 1e-8` —— 即**每个参数张量每次更新**
+       都要整体做一次范数。整网 ~52M 参数的规模决定了这个函数是否值得动。
+       形状按"每层张量的实际大小"扫一遍, 并报有效带宽 (GB/s): 一旦贴到
+       20 GB/s 量级, 就是带宽受限, 4 累加器不可能有帮助。
+       ================================================================
+    */
+    {
+        volatile double sink = 0.0;
+        const std::size_t nList[] = { 1710u, 8100u, 442368u, 2949120u, 52428800u };
+        std::printf("\n[dot] 单累加器 vs 4 累加器（同批数据、交替、best-of-5）\n");
+        std::printf("    %12s %12s %12s %10s %10s %10s\n",
+                    "n", "1acc ms", "4acc ms", "倍数", "1acc GB/s", "4acc GB/s");
+        for (std::size_t n : nList) {
+            float *a = (float *)_aligned_malloc(n * sizeof(float), 64);
+            float *b = (float *)_aligned_malloc(n * sizeof(float), 64);
+            for (std::size_t i = 0; i < n; i++) {
+                a[i] = (float)((int)(i % 17) - 8) * 0.125f;
+                b[i] = (float)((int)(i % 13) - 6) * 0.25f;
+            }
+            /* 让每次迭代的输入都略变, 防止被优化成常量 */
+            const int reps = (n > 4000000u) ? 3 : 20;
+            double best1 = 1e30, best4 = 1e30;
+            for (int r = 0; r < 5; r++) {
+                double t0 = now_ms();
+                for (int i = 0; i < reps; i++) { sink += (double)simd::AVX2::dot(a, b, n); }
+                const double d1 = (now_ms() - t0) / (double)reps;
+                if (d1 < best1) { best1 = d1; }
+                t0 = now_ms();
+                for (int i = 0; i < reps; i++) { sink += (double)simd::AVX2::dot4(a, b, n); }
+                const double d4 = (now_ms() - t0) / (double)reps;
+                if (d4 < best4) { best4 = d4; }
+            }
+            /* 一次 dot 读两个数组 */
+            const double gb1 = (double)n * 2.0 * 4.0 / (best1 * 1e-3) / 1e9;
+            const double gb4 = (double)n * 2.0 * 4.0 / (best4 * 1e-3) / 1e9;
+            std::printf("    %12zu %12.4f %12.4f %9.2fx %10.2f %10.2f\n",
+                        n, best1, best4, (best4 > 0.0) ? best1 / best4 : 0.0, gb1, gb4);
+            _aligned_free(a);
+            _aligned_free(b);
+        }
+        std::printf("    读法: 一旦 GB/s 贴着同一个量级(带宽受限), 4 累加器就只能拿到 ~1.0x ——\n");
+        std::printf("          只有**缓存驻留**的小 n 才会看到 1.4x+ 的收益。\n");
+        std::printf("          注意整网一次梯度范数的规模是 52.4M (上行最后一行)。\n");
+    }
+
     std::printf("\n注: fp32-4acc 会改舍入（Part 17 C3）；fp16/q8 的误差都是相对 fp32 单累加器参考。\n");
     return 0;
 }

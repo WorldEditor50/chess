@@ -425,11 +425,35 @@ inline T minValue(const T *x, std::size_t n)
     return v;
 }
 
+/* [2026-12 R1.26 / Part 25 C1a] `dot` 的 4 累加器开关。**默认关** ——
+   它改累加的**分组顺序** ⇒ 结果与单累加器不逐位相同, 属于 C3 的情形
+   (存量 golden 指纹会变)。打开方式: `CHESS_DOT4=1` 或 `simdops::setDot4(true)`。
+   判据见 Part 25: 只有**缓存驻留**的小 n 有收益; 整网范数(52M 元素)是带宽受限,
+   4 累加器拿不到东西。 */
+inline bool& dot4Ref()
+{
+    static bool on = false;
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
+        const char *s = std::getenv("CHESS_DOT4");
+        if (s != nullptr && s[0] != '\0' && s[0] != '0') { on = true; }
+    }
+    return on;
+}
+inline bool dot4() { return dot4Ref(); }
+inline void setDot4(bool on) { dot4Ref() = on; }
+
 template<typename T>
 inline T dot(const T *x1, const T *x2, std::size_t n)
 {
     if constexpr (hasKernel<T>()) {
         if (ok<T>(n)) {
+            if constexpr (std::is_same<T, float>::value) {
+#if defined(__AVX2__)
+                if (dot4Ref()) { return (T)Instruct::dot4(x1, x2, n); }
+#endif
+            }
             return (T)Instruct::dot(x1, x2, n);
         }
     }

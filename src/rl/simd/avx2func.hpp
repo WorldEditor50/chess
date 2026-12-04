@@ -1096,6 +1096,45 @@ struct AVX2 {
         return s;
     }
 
+    /*
+       ================================================================
+       [2026-12 R1.26 / Part 25 C1a] `dot` 的 **4 累加器**版本
+
+       原 `dot` 是单累加器: `vecy = fmadd(x1, x2, vecy)` 是一条**串行依赖链**,
+       每 8 个元素都要等一次 FMA 延迟 (4~5 拍); 4 条独立链之后变成吞吐受限。
+
+       ⚠ **会改舍入**: 累加被分成 4 组、最后合并, 所以与单累加器**不逐位相同**
+         —— 这是 C3 的典型情形, 因此由 `simdops::dot4()` 开关控制, **默认关**
+         (存量 golden 指纹一律不动); 打开方式 `CHESS_DOT4=1`。
+       ⚠ 尾部 (N%8) 仍是标量顺序累加, 与旧实现同序。
+       ================================================================
+    */
+    inline static float dot4(const float* __restrict x1,
+                             const float* __restrict x2,
+                             std::size_t N)
+    {
+        const std::size_t r = N % 8;
+        const std::size_t nv = N - r;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        std::size_t i = 0;
+        for (; i + 32 <= nv; i += 32) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i),      _mm256_loadu_ps(x2 + i),      a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i + 8),  _mm256_loadu_ps(x2 + i + 8),  a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i + 16), _mm256_loadu_ps(x2 + i + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i + 24), _mm256_loadu_ps(x2 + i + 24), a3);
+        }
+        for (; i < nv; i += 8) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i), _mm256_loadu_ps(x2 + i), a0);
+        }
+        __m256 v = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        float s = reduce(v);
+        for (std::size_t k = nv; k < N; k++) { s += x1[k] * x2[k]; }
+        return s;
+    }
+
     inline static double norm2s(const double* __restrict x1, const double* x2, std::size_t N)
     {
         const double *px1 = x1;
