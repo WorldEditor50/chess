@@ -2,6 +2,30 @@ cmake_minimum_required(VERSION 3.16)
 
 project(chess LANGUAGES CXX)
 
+# ---------------------------------------------------------------------------
+# [2026-12 D1] MSVC 的 /showIncludes 前缀在中文 locale 下是 "注意: 包含文件: "，
+# 而 CMake 探测它时按**错误编码**记录，于是 ninja 里存成了乱码
+#    set(CMAKE_CXX_CL_SHOWINCLUDES_PREFIX "娉ㄦ剰: 鍖呭惈鏂囦欢:  ")
+# ⇒ 编译器每一行 /showIncludes 输出都匹配不上这个前缀 ⇒ ninja 认为**所有 obj
+#   都没有任何头文件依赖**（实测 612 个 obj 全是 `#deps 0`）。
+# 后果非常阴险: 改了 src/rl/simd/*.hpp 之后 ninja 报 "no work to do"，你以为改动
+# 生效了，量到的其实是**旧二进制**。R1.6b 当年只加了 OBJECT_DEPENDS 的 glob 兜底
+# （见下面的 chess_add_header_deps），根因一直在这里。
+#
+# 修法: 在 project() **之后**（即编译器探测已经跑完之后）把这个前缀钉成本文件里的
+# UTF-8 字面量 —— 也就是 cl.exe 在本机 locale 下**实际打印**的那串。
+# ⚠ 不要改设 VSLANG=1033: 那会让探测期拿到英文前缀，而构建期 cl.exe 仍出中文，
+#   两边反而对不上（本轮试过，会把 612 个 obj 重新变回 #deps 0）。
+# 验证: `cmake --build` 后 `ninja -t deps <obj>` 里必须能看到头文件；
+#       改任意 src/rl/simd/*.hpp 后必须触发重建（见 Part 26）。
+# ---------------------------------------------------------------------------
+if(MSVC)
+    set(CMAKE_CXX_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX     "注意: 包含文件:  ")
+endif()
+
+set(CMAKE_INCLUDE_CURRENT_DIR ON)
+
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
 set(CMAKE_CXX_STANDARD 17)

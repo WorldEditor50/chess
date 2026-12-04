@@ -2195,3 +2195,106 @@ R1.6+R1.7 重建完成后，`probe_seq_cost` 显示 FC 正向 0.420 ms、fwd+bwd
   （见 Part 24.3 的基线误判），所以它是 D 类里最该做的一条；
 * **D2** 常驻副本内存记账（Q8 每 agent +13 MB、fp16 +26 MB）；
 * **D3** `probe_sim_cost` 用随机权重（量化开关对它无效），已在探针里注明。
+---
+
+## Part 26 · ✅ D 类收口：构建依赖的**根因**（D1）、常驻内存记账（D2）、探针口径（D3）
+
+### 26.0 一句话
+
+**D1 修好了根因，而且它是这一整轮里最"值钱"的一修** —— 不是因为它快了几毫秒，
+而是因为**它决定你量到的是新代码还是旧二进制**。这一轮我因为相关症状误判过两次
+（Part 24.3 的基线拿错、以及回归/噪声之辨）。
+
+### 26.1 D1：`/showIncludes` 前缀乱码 —— 根因与修法
+
+**症状**：改了 `src/rl/simd/*.hpp` 之后 ninja 报 `ninja: no work to do`，
+量到的是**旧二进制**；612 个 obj 的 `#deps` 全是 0。
+
+**根因**：MSVC 在中文 locale 下把 `#include` 报告成 `注意: 包含文件: <path>`，
+而 CMake 探测这个前缀时按**错误编码**记录，于是 `CMakeCXXCompiler.cmake` 里存成：
+
+```cmake
+set(CMAKE_CXX_CL_SHOWINCLUDES_PREFIX "娉ㄦ剰: 鍖呭惈鏂囦欢:  ")   # ← 乱码
+```
+
+生成到 `CMakeFiles/rules.ninja` 的 `msvc_deps_prefix` 同样是乱码 ⇒ ninja 拿它去匹配
+cl.exe 的每一行依赖输出，**一条也匹配不上** ⇒ 依赖数据库全空。
+R1.6b 当年只在 `CMakeLists.txt` 里加了 `OBJECT_DEPENDS` 的 glob 兜底
+（`chess_add_header_deps`），让"改头文件"碰巧还能触发重建 —— 根因一直在。
+
+**修法**（`CMakeLists.txt`，**`project()` 之后**）：
+
+```cmake
+if(MSVC)
+    set(CMAKE_CXX_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX     "注意: 包含文件:  ")
+endif()
+```
+
+必须放在 `project()` **之后** —— 编译器探测模块会重写这个变量。
+本文件是 UTF-8，cl.exe 在本机 locale 下打印的就是这串 UTF-8，两边对得上。
+
+> ⚠ **不要**改设 `VSLANG=1033`（我试过）：那让探测期拿到英文前缀
+> `Note: including file: `，而构建期 cl.exe 仍打印中文 ⇒ 两边反而更对不上，
+> 会让 612 个 obj 重新变回 `#deps 0`。
+
+**【实测】验证**：
+
+| 检查 | 结果 |
+|---|---|
+| `CMakeFiles/rules.ninja` 的 `msvc_deps_prefix` | 修前 `娉ㄦ剰: 鍖呭惈鏂囦欢:` → 修后 **`注意: 包含文件:`** |
+| `ninja -t deps CMakeFiles/RL_CORE.dir/src/rl/ppo.cpp.obj` | 修前空 → 修后列出 **`src/rl/simd/avx2func.hpp`、`src/rl/simd_ops.hpp`、`src/rl/tensor.hpp`** |
+| 全量重建 | 737 条边，EXIT=0 |
+
+`chess_add_header_deps` 的 glob 兜底**保留**（双保险：万一换到别的 locale，
+OBJECT_DEPENDS 仍能让"改头文件"触发重建）。但它不再是唯一防线。
+
+> 记账：验证过程中我直接用裸 `ninja`（没走 vcvars64）跑了一次，报
+> `qlstm.h(3): fatal error C1083: 无法打开包括文件: "deque"` —— 那是**我的调用方式**
+> 缺 `INCLUDE` 环境，不是仓库的问题。这个仓库的构建入口是带 vcvars 的那条。
+
+### 26.2 D2：常驻副本的内存记账
+
+每个 agent 在 `CHESS_Q8` / `CHESS_FP16` 打开时会多驻留一份权重：
+
+| 口径 | 每参数字节 | TB 专家（12.94M 参数） | 说明 |
+|---|---|---|---|
+| fp32（基线） | 4 | 51.7 MB | 权重文件里的原始副本 |
+| **fp16 常驻** | **2** | **≈ 25.9 MB** | `wHalf`（`vector<uint16_t>`） |
+| **Q8_0 常驻** | **1 + 4/32 = 1.125** | **≈ 14.6 MB** | `wQ8`：`[Kpad int8][Kpad/32 float scale]`，加 64 B 行对齐的余量 |
+
+* 两者**可以同时**存在（`buildQ8()` 与 `buildHalf()` 互不清除），所以两个开关都打开时
+  额外驻留 ≈ 40.5 MB/agent；Q8 优先被使用（`forwardQ8Acc` 在前）。
+* 多 agent 场景（`bench_ppo_sims` 的 A/B 对打、`probe_fp16_parity` 的三方对比）会**成倍
+  放大**：本仓库的对打探针同时驻留 2–3 个 agent，峰值可以到 +80~120 MB。
+* 记账口径的坑：这两份副本**不计入** `paramCount()`，所以 `probe_alloc` 之类的
+  "参数量/权重字节"读数**看不见它们** —— 必须按上表的公式另算。
+
+### 26.3 D3：`probe_sim_cost` 的随机权重局限 —— 保持"注明"，不加 `--load`
+
+`probe_sim_cost` 用的是随机初始化的网络（不载权重），所以 `CHESS_Q8` / `CHESS_FP16`
+对它**无效**（副本根本不会被构建）。这一轮的所有 `probe_sim_cost` 读数都是 fp32 口径。
+
+改为加 `--load` 的话，需要给探针里**每一处** `PPOMCTSAgent` 构造都接上 `loadModel()`，
+而它已经在 [E]/[F]/[L] 三处各建一个 agent。收益是"能在这个探针里量量化"，
+但 `probe_fp16_parity` 已经覆盖了那件事（而且它是同进程 A/B，口径更好）。
+
+⇒ **D3 收口：保持注明。** 探针头部与 Part 13/17 都已写明这一点。
+
+### 26.4 台账最终状态（Part 17.2 全部有结论）
+
+| 类别 | 项 | 状态 |
+|---|---|---|
+| A | A1 / A2 / A3 / A4 / A5 / A6 | ✅ 全部收口（Part 18–21、25） |
+| B | B1 / B2 / B3 | ✅ 全部"不做"（Part 23：4.0% / 0.15% / 0.1%） |
+| C | C1a / C1b | ✅ C1a 不做（Part 25）；C1b 完成（Part 22） |
+| D | **D1 / D2 / D3** | ✅ **全部收口（本 Part）** |
+
+**未做但已登记**（都是口径/算法问题，不是内核问题，且都需要单独一轮训练 A/B）：
+
+* `PerTensorUnitNorm` 那趟**整网范数 26 ms/网络/更新**该不该存在（Part 25.2）；
+* `gradNorm2Of` 是**标量 double** 循环（`ilayer.h:326`），同样在整网规模上跑 ——
+  与上一条一起看。
+
+**这一轮之后的搜索路径成本结论不变**（Part 23.4）：
+每模拟 = 一次 critic 前向 × 1.0（93.6%）+ 策略前向 2.3% + 全部树操作 4.0%。
