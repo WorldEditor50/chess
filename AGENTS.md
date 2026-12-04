@@ -5,24 +5,50 @@
 
 ---
 
-## 规则 1 · 改文件只用 `edit` / `write` 工具，禁止用 PowerShell/shell 拼接改写
+## 规则 1 · 改文件只走三条允许的路径
 
-**为什么**：2026-12 R1.22 轮，一次 `avx2func.hpp` 的"插入一段内核"操作是用 PowerShell
+**为什么**：2026-12 R1.23 轮，一次 `avx2func.hpp` 的"插入一段内核"操作是用 PowerShell
 行拼接做的。锚点 `IndexOf()` 返回 `-1`（锚点没匹配），`$t.Substring(0,-1)` 抛异常；
-但 PowerShell 默认 `ErrorActionPreference = 'Continue`，**脚本没有中断**，下一行
+但 PowerShell 默认 `ErrorActionPreference = 'Continue'`，**脚本没有中断**，下一行
 `[System.IO.File]::WriteAllText($p, $null, ...)` 照样执行 —— 把文件写成 **0 字节**。
 
 损失：`src/rl/simd/avx2func.hpp` 里 R1.6–R1.20 的 **623 行**内核工作全部消失
 （`matMul64` 6×16、`MatMul::kikj`/`ikjk`、fp16、Q8_0、向量化 tanh/Gelu），
 且**没有任何可恢复的副本**（git 未提交、无 stash、无悬空对象、无编辑器历史）。
 
-**规则**：
-- 文本文件一律用 `edit`（定点替换）或 `write`（整文件覆写）工具。
-- `edit` 工具自带"文件已被外部改动 ⇒ 先重读再改"的保护，且异常会中止而不是写入。
-- 确需脚本处理（例如批量重写几十个文件）时，必须同时设
-  `Set-StrictMode -Version Latest` 与 `$ErrorActionPreference = 'Stop'`，
-  并且**先用 `Test-Path` + 长度断言**确认结果，再落盘。
-- 大文件（>50 KB 或含二进制）改之前先 `Get-FileHash` 记下哈希，改完比对。
+### 换语言**不等于**安全（实测，三种写法，锚点故意找不到）
+
+| 写法 | 结果 |
+|---|---|
+| `t.index(anchor)` | `ValueError` → 脚本在写盘前中止，文件**原样未动** ✅ |
+| `t.find(anchor)` → `-1`，而 `t[:-1]` 是**合法切片** | 不抛异常，静默改写、无报错 ❌ |
+| `open(p,'w')` 之后才出错 | **`open` 那一刻就已截断**，文件 **0 字节** ❌ |
+
+⇒ 病灶不是语言，是**"读全文 → 内存里改 → 原地截断写回"这个模式**。
+
+### 允许的三条路径
+
+1. **`edit` 工具**（定点替换）—— 首选。锚点不匹配就报错，失败不落盘。
+2. **`write` 工具**（整文件覆写）—— 新建文件或本来就是全文重写时用。
+3. **`python tools/safe_replace.py`** —— 需要脚本化时**唯一**允许的入口。
+   它把三条硬约束做进了代码，任何一条不满足就非零退出、原文件一个字节不动：
+   * 锚点必须**恰好出现 1 次**（`--expect-count`）；
+   * **绝不原地写**：先写 `.tmp` → 回读自检 → `os.replace` **原子**替换；
+   * 替换后**重新读回**核对，并可用 `--must-contain` 校验关键标记仍在。
+   默认 dry-run，必须显式加 `--apply`。
+
+```bash
+# 先看（不落盘）
+python tools/safe_replace.py --file src/rl/foo.hpp --old-file /tmp/o.txt --new-file /tmp/n.txt
+# 确认后落盘
+python tools/safe_replace.py --file src/rl/foo.hpp --old-file /tmp/o.txt --new-file /tmp/n.txt --apply
+```
+
+**禁止**：`sed -i`、`perl -i`、`Set-Content`、`[IO.File]::WriteAllText`、`Out-File`
+以及任何"原地截断再写"的自制拼接脚本。
+
+**锚点匹配不上时**：先查换行符（本仓库 CRLF/LF 混用，规则 8），用 `--old-file`
+从文件里取锚点最可靠 —— **不要**因为 `edit` 拒绝匹配就换更危险的手段。
 
 ---
 

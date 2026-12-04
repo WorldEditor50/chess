@@ -1622,17 +1622,134 @@ struct AVX2 {
                                 const float* __restrict x, std::size_t xRow, std::size_t xCol,
                                 const float* __restrict y, std::size_t yRow, std::size_t yCol)
     {
+        /*
+           [2026-12 R1.24 · 重建 R1.6] **6 行 x 16 列**分块（12 个累加器）。
+
+           旧实现每个输出元素都是: load z -> 依次 fma k=0..xCol-1 -> store; 但它每处理
+           一个 (i, j 块) 就把 y 的 8 个 k 行**重新加载**一遍, 而且每 8 个 FMA 就要一次
+           `_mm256_set1_ps` 广播 x —— 即**每次 FMA 摊到一次广播**。
+
+           这里只改分块, 不动算术: 12 个累加器从 z 出发, k 递增、每条 fma 一条链,
+           于是每个输出元素的值链与旧实现**逐位相同**(判据: probe_matmul64_bitexact
+           的字节级 memcmp, 34 个形状)。
+           收益来自: 一次 x 广播同时喂两个 j 寄存器(16 列), 广播/FMA 比从 1.0 降到 0.5。
+
+           寄存器预算: 12 累加器 + 2 个 y 向量 + 1 个 x 广播 = 15 个 ymm。
+           边缘(行余数 / 8 宽列余 / 标量列余 / k 余数)一律走与旧实现**逐字相同**的语句。
+        */
         const float *x_ = x;
         const float *y_ = y;
         float *z_ = z;
-        std::size_t r1 = xCol%8;
-        std::size_t r2 = zCol%8;
-        float xik[8];
-        __m256 vecx[8];
-        __m256 vecy[8];
-        __m256 vecz;
-        for (std::size_t i = 0; i < zRow; i++) {
-            for (std::size_t k = 0; k < xCol - r1; k+=8) {
+        const std::size_t r1 = xCol % 8;
+        const std::size_t r2 = zCol % 8;
+        const std::size_t kEnd = xCol - r1;              /* k 的 8 对齐上界 */
+        const std::size_t jEnd8 = zCol - r2;             /* 列的 8 对齐上界 */
+        const std::size_t jEnd16 = jEnd8 - (jEnd8 % 16); /* 列的 16 对齐上界 */
+        const std::size_t iEnd6 = zRow - (zRow % 6);     /* 行的 6 对齐上界 */
+
+        /* ================= 主路径: 6 行 x 16 列 ================= */
+        for (std::size_t i = 0; i < iEnd6; i += 6) {
+            const float *x0 = x_ + (i + 0) * xCol;
+            const float *x1 = x_ + (i + 1) * xCol;
+            const float *x2 = x_ + (i + 2) * xCol;
+            const float *x3 = x_ + (i + 3) * xCol;
+            const float *x4 = x_ + (i + 4) * xCol;
+            const float *x5 = x_ + (i + 5) * xCol;
+            float *z0 = z_ + (i + 0) * zCol;
+            float *z1 = z_ + (i + 1) * zCol;
+            float *z2 = z_ + (i + 2) * zCol;
+            float *z3 = z_ + (i + 3) * zCol;
+            float *z4 = z_ + (i + 4) * zCol;
+            float *z5 = z_ + (i + 5) * zCol;
+            for (std::size_t k = 0; k < kEnd; k += 8) {
+                for (std::size_t j = 0; j < jEnd16; j += 16) {
+                    /* 起点是**已存在的 z**（不是 0）—— 逐位相同的前提 */
+                    __m256 a0 = _mm256_loadu_ps(z0 + j),      b0 = _mm256_loadu_ps(z0 + j + 8);
+                    __m256 a1 = _mm256_loadu_ps(z1 + j),      b1 = _mm256_loadu_ps(z1 + j + 8);
+                    __m256 a2 = _mm256_loadu_ps(z2 + j),      b2 = _mm256_loadu_ps(z2 + j + 8);
+                    __m256 a3 = _mm256_loadu_ps(z3 + j),      b3 = _mm256_loadu_ps(z3 + j + 8);
+                    __m256 a4 = _mm256_loadu_ps(z4 + j),      b4 = _mm256_loadu_ps(z4 + j + 8);
+                    __m256 a5 = _mm256_loadu_ps(z5 + j),      b5 = _mm256_loadu_ps(z5 + j + 8);
+                    for (int kk = 0; kk < 8; kk++) {
+                        const float *yk = y_ + (k + kk) * yCol + j;
+                        const __m256 yl = _mm256_loadu_ps(yk);
+                        const __m256 yh = _mm256_loadu_ps(yk + 8);
+                        __m256 xb;
+                        xb = _mm256_broadcast_ss(x0 + k + kk); a0 = _mm256_fmadd_ps(xb, yl, a0); b0 = _mm256_fmadd_ps(xb, yh, b0);
+                        xb = _mm256_broadcast_ss(x1 + k + kk); a1 = _mm256_fmadd_ps(xb, yl, a1); b1 = _mm256_fmadd_ps(xb, yh, b1);
+                        xb = _mm256_broadcast_ss(x2 + k + kk); a2 = _mm256_fmadd_ps(xb, yl, a2); b2 = _mm256_fmadd_ps(xb, yh, b2);
+                        xb = _mm256_broadcast_ss(x3 + k + kk); a3 = _mm256_fmadd_ps(xb, yl, a3); b3 = _mm256_fmadd_ps(xb, yh, b3);
+                        xb = _mm256_broadcast_ss(x4 + k + kk); a4 = _mm256_fmadd_ps(xb, yl, a4); b4 = _mm256_fmadd_ps(xb, yh, b4);
+                        xb = _mm256_broadcast_ss(x5 + k + kk); a5 = _mm256_fmadd_ps(xb, yl, a5); b5 = _mm256_fmadd_ps(xb, yh, b5);
+                    }
+                    _mm256_storeu_ps(z0 + j, a0); _mm256_storeu_ps(z0 + j + 8, b0);
+                    _mm256_storeu_ps(z1 + j, a1); _mm256_storeu_ps(z1 + j + 8, b1);
+                    _mm256_storeu_ps(z2 + j, a2); _mm256_storeu_ps(z2 + j + 8, b2);
+                    _mm256_storeu_ps(z3 + j, a3); _mm256_storeu_ps(z3 + j + 8, b3);
+                    _mm256_storeu_ps(z4 + j, a4); _mm256_storeu_ps(z4 + j + 8, b4);
+                    _mm256_storeu_ps(z5 + j, a5); _mm256_storeu_ps(z5 + j + 8, b5);
+                }
+                /* 8 宽列余 [jEnd16, jEnd8): 与旧实现的 1 行内核逐字相同, 6 行各来一遍 */
+                for (std::size_t j = jEnd16; j < jEnd8; j += 8) {
+                    const float *yp = y_ + (k + 0) * yCol + j;
+                    __m256 yv[8];
+                    yv[0] = _mm256_loadu_ps(yp);
+                    yv[1] = _mm256_loadu_ps(yp + yCol);
+                    yv[2] = _mm256_loadu_ps(yp + 2 * yCol);
+                    yv[3] = _mm256_loadu_ps(yp + 3 * yCol);
+                    yv[4] = _mm256_loadu_ps(yp + 4 * yCol);
+                    yv[5] = _mm256_loadu_ps(yp + 5 * yCol);
+                    yv[6] = _mm256_loadu_ps(yp + 6 * yCol);
+                    yv[7] = _mm256_loadu_ps(yp + 7 * yCol);
+                    for (int row = 0; row < 6; row++) {
+                        const float *xr = x_ + (i + (std::size_t)row) * xCol + k;
+                        float *zr = z_ + (i + (std::size_t)row) * zCol + j;
+                        __m256 vz = _mm256_loadu_ps(zr);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 0), yv[0], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 1), yv[1], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 2), yv[2], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 3), yv[3], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 4), yv[4], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 5), yv[5], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 6), yv[6], vz);
+                        vz = _mm256_fmadd_ps(_mm256_broadcast_ss(xr + 7), yv[7], vz);
+                        _mm256_storeu_ps(zr, vz);
+                    }
+                }
+                /* 标量列余 [jEnd8, zCol): 与旧实现逐字相同的 8 条语句 */
+                for (std::size_t j = jEnd8; j < zCol; j++) {
+                    for (int row = 0; row < 6; row++) {
+                        float *zp = z_ + (i + (std::size_t)row) * zCol + j;
+                        const float *xp = x_ + (i + (std::size_t)row) * xCol + k;
+                        zp[0] += xp[0] * y_[(k + 0) * yCol + j];
+                        zp[0] += xp[1] * y_[(k + 1) * yCol + j];
+                        zp[0] += xp[2] * y_[(k + 2) * yCol + j];
+                        zp[0] += xp[3] * y_[(k + 3) * yCol + j];
+                        zp[0] += xp[4] * y_[(k + 4) * yCol + j];
+                        zp[0] += xp[5] * y_[(k + 5) * yCol + j];
+                        zp[0] += xp[6] * y_[(k + 6) * yCol + j];
+                        zp[0] += xp[7] * y_[(k + 7) * yCol + j];
+                    }
+                }
+            }
+            /* k 余数 [kEnd, xCol): 与旧实现逐字相同 */
+            for (std::size_t k = kEnd; k < xCol; k++) {
+                for (int row = 0; row < 6; row++) {
+                    const float xik0 = x_[(i + (std::size_t)row) * xCol + k];
+                    for (std::size_t j = 0; j < zCol; j++) {
+                        z_[(i + (std::size_t)row) * zCol + j] += xik0 * y_[k * yCol + j];
+                    }
+                }
+            }
+        }
+
+        /* ================= 行余数 [iEnd6, zRow): 旧实现逐字保留 ================= */
+        for (std::size_t i = iEnd6; i < zRow; i++) {
+            float xik[8];
+            __m256 vecx[8];
+            __m256 vecy[8];
+            __m256 vecz;
+            for (std::size_t k = 0; k < kEnd; k += 8) {
                 xik[0] = x_[i*xCol + k];
                 xik[1] = x_[i*xCol + k + 1];
                 xik[2] = x_[i*xCol + k + 2];
@@ -1649,9 +1766,8 @@ struct AVX2 {
                 vecx[5] = _mm256_set1_ps(xik[5]);
                 vecx[6] = _mm256_set1_ps(xik[6]);
                 vecx[7] = _mm256_set1_ps(xik[7]);
-                for (std::size_t j = 0; j < zCol - r2; j+=8) {
-                    /* put 8 float into __m256 */
-                    vecy[0] = _mm256_loadu_ps(y_ + k*yCol + j);
+                for (std::size_t j = 0; j < jEnd8; j += 8) {
+                    vecy[0] = _mm256_loadu_ps(y_ + (k + 0)*yCol + j);
                     vecy[1] = _mm256_loadu_ps(y_ + (k + 1)*yCol + j);
                     vecy[2] = _mm256_loadu_ps(y_ + (k + 2)*yCol + j);
                     vecy[3] = _mm256_loadu_ps(y_ + (k + 3)*yCol + j);
@@ -1660,7 +1776,6 @@ struct AVX2 {
                     vecy[6] = _mm256_loadu_ps(y_ + (k + 6)*yCol + j);
                     vecy[7] = _mm256_loadu_ps(y_ + (k + 7)*yCol + j);
                     vecz  = _mm256_loadu_ps(z_ + i*zCol + j);
-                    /* _mm256_fmadd_ps(a, b, c): a*b + c */
                     vecz = _mm256_fmadd_ps(vecx[0], vecy[0], vecz);
                     vecz = _mm256_fmadd_ps(vecx[1], vecy[1], vecz);
                     vecz = _mm256_fmadd_ps(vecx[2], vecy[2], vecz);
@@ -1669,12 +1784,10 @@ struct AVX2 {
                     vecz = _mm256_fmadd_ps(vecx[5], vecy[5], vecz);
                     vecz = _mm256_fmadd_ps(vecx[6], vecy[6], vecz);
                     vecz = _mm256_fmadd_ps(vecx[7], vecy[7], vecz);
-                    /* store result */
                     _mm256_storeu_ps(z_ + i*zCol + j, vecz);
                 }
-
-                for (std::size_t j = zCol - r2; j < zCol; j++) {
-                    z_[i*zCol + j] += xik[0] * y_[k*yCol + j];
+                for (std::size_t j = jEnd8; j < zCol; j++) {
+                    z_[i*zCol + j] += xik[0] * y_[(k + 0)*yCol + j];
                     z_[i*zCol + j] += xik[1] * y_[(k + 1)*yCol + j];
                     z_[i*zCol + j] += xik[2] * y_[(k + 2)*yCol + j];
                     z_[i*zCol + j] += xik[3] * y_[(k + 3)*yCol + j];
@@ -1684,9 +1797,7 @@ struct AVX2 {
                     z_[i*zCol + j] += xik[7] * y_[(k + 7)*yCol + j];
                 }
             }
-            /* the remaining rows of x: xCol % 8 of them are not covered by the
-               blocked loop above */
-            for (std::size_t k = xCol - r1; k < xCol; k++) {
+            for (std::size_t k = kEnd; k < xCol; k++) {
                 const float xik0 = x_[i*xCol + k];
                 for (std::size_t j = 0; j < zCol; j++) {
                     z_[i*zCol + j] += xik0 * y_[k*yCol + j];
