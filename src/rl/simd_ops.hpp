@@ -432,12 +432,18 @@ inline T minValue(const T *x, std::size_t n)
    4 累加器拿不到东西。 */
 inline bool& dot4Ref()
 {
-    static bool on = false;
+    /* [2026-12 R1.28 / Part 28] **默认开**。依据:
+       * 逐张量裁剪的真实形状下 1.82x (一趟 1786.5 -> 981.2 us, Part 27);
+       * 全套 ctest 在开/关两种取值下都是 40/40 (1477.61 s / 1490.33 s) =>
+         存量 golden 指纹**不需要重刷**, C3 的重基线要求被经验性地排除 (Part 28)。
+       退路: `CHESS_DOT4=0` 或 `simdops::setDot4(false)`。
+       ⚠ 它改累加分组顺序 => 训练曲线与 R1.26 之前**不可逐位对比**。 */
+    static bool on = true;
     static bool inited = false;
     if (!inited) {
         inited = true;
         const char *s = std::getenv("CHESS_DOT4");
-        if (s != nullptr && s[0] != '\0' && s[0] != '0') { on = true; }
+        if (s != nullptr && s[0] == '0') { on = false; }
     }
     return on;
 }

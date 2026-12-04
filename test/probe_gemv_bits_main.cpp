@@ -377,6 +377,68 @@ int main()
                     tot4, (tot4 > 0.0) ? tot1 / tot4 : 0.0, 2.0 * tot1 / 1000.0);
     }
 
+    /*
+       ================================================================
+       [2026-12 R1.29 / Part 29] `gradNorm2Of` 的单价（标量 double vs SIMD）
+
+       `ilayer.h:326` 的 `gradNorm2Of` 是**标量 double 循环**, 服务 `GlobalNorm`
+       模式与 `Net::gradNorm2()`; 而 `PerTensorUnitNorm` 走的是 `norm2()`。
+       两者在**相同的张量形状列表**上跑, 所以直接复用 [clip] 的形状表比。
+
+       ⚠ 按规则 5b: 形状必须来自生产调用点, 不能拿总参数量当一个大数组。
+       ================================================================
+    */
+    {
+        struct T2 { std::size_t n; int cnt; const char *what; };
+        const T2 shapes2[] = {
+            { 114u * 1710u, 45, "wq/wk/wv (15 头 x 3)" },
+            { 1710u * 1710u, 1, "wo 1710x1710" },
+            { 360u * 1710u, 2, "ffn up/down 360x1710" },
+            { 8100u * 64u,  1, "策略头 8100x64" },
+        };
+        double totScalar = 0.0, totSimd = 0.0;
+        volatile double sink3 = 0.0;
+        std::printf("\n[norm2] gradNorm2Of (标量 double) vs simdops::dot4 (float 4 累加器)\n");
+        std::printf("    %-26s %6s %10s %12s %12s %10s\n",
+                    "张量", "个数", "n", "标量 us", "SIMD us", "倍数");
+        for (const T2 &s : shapes2) {
+            float *a = (float *)_aligned_malloc(s.n * sizeof(float), 64);
+            for (std::size_t i = 0; i < s.n; i++) { a[i] = (float)((int)(i % 17) - 8) * 0.125f; }
+            double bestS = 1e30, bestV = 1e30;
+            for (int r = 0; r < 5; r++) {
+                const int reps = (s.n > 2000000u) ? 5 : 20;
+                /* 与 gradNorm2Of 逐字相同的循环 */
+                double t0 = now_ms();
+                for (int c = 0; c < s.cnt; c++) {
+                    for (int i = 0; i < reps; i++) {
+                        double acc = 0.0;
+                        for (std::size_t k = 0; k < s.n; k++) { const double v = a[k]; acc += v * v; }
+                        sink3 += acc;
+                    }
+                }
+                const double ds = (now_ms() - t0) / (double)reps;
+                if (ds < bestS) { bestS = ds; }
+                t0 = now_ms();
+                for (int c = 0; c < s.cnt; c++) {
+                    for (int i = 0; i < reps; i++) { sink3 += (double)simd::AVX2::dot4(a, a, s.n); }
+                }
+                const double dv = (now_ms() - t0) / (double)reps;
+                if (dv < bestV) { bestV = dv; }
+            }
+            const double us = bestS * 1000.0, uv = bestV * 1000.0;
+            totScalar += us; totSimd += uv;
+            std::printf("    %-26s %6d %10zu %12.1f %12.1f %9.2fx\n",
+                        s.what, s.cnt, s.n, us / (double)s.cnt, uv / (double)s.cnt,
+                        (uv > 0.0) ? us / uv : 0.0);
+            _aligned_free(a);
+        }
+        std::printf("    %-26s %6s %10s %12.1f %12.1f %9.2fx\n",
+                    "合计（一个网络一趟）", "", "", totScalar, totSimd,
+                    (totSimd > 0.0) ? totScalar / totSimd : 0.0);
+        std::printf("    读法: 标量 double = 每元素一次 8 字节加载 + double 加, 无 SIMD;\n");
+        std::printf("          SIMD 版是 float 4 累加器 ⇒ 数值口径不同(属 C3), 判据要另加 ctest 双取值。\n");
+    }
+
     std::printf("\n注: fp32-4acc 会改舍入（Part 17 C3）；fp16/q8 的误差都是相对 fp32 单累加器参考。\n");
     return 0;
 }
