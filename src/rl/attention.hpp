@@ -1,13 +1,114 @@
 #ifndef ATTENTION_HPP
 #define ATTENTION_HPP
 #include <memory>
+#include <cstdint>
 #include <fstream>
+#include <cstring>
 #include "tensor.hpp"
 #include "ilayer.h"
 #include "activate.h"
 #include "optimize.h"
 
 namespace RL {
+
+/*
+ * =====================================================================
+ * fp16 常驻权重的注意力辅助（2026-12 R1.11）
+ * =====================================================================
+ * 为什么需要它: Part 13 的 profile 显示一次前向占每模拟 ~85%（探针口径）/67%
+ * （bench 口径），而那次前向是**纯带宽**。Part 15 把 iFcLayer 的权重做成了 fp16
+ * 常驻（FFN 那 ~9.3%），实测前向只有 1.09x —— 因为一个 TB 专家 **90.4% 的参数在
+ * 注意力**（wq/wk/wv 每头 3x114x1710、wo 1710x1710），而它们存在 ScaledDotProduct /
+ * MultiHeadAttention 里的**裸 Tensor** 上，不走 iFcLayer::read，所以拿不到 fp16 副本。
+ * 本文件补上这一块。
+ *
+ * 数值口径与 Part 14 的 parity 完全同一套（权重被舍入到 fp16；gemv_half 的累加顺序
+ * 与 gemv_ikkj/dot 逐位一致）。开关: RL::Random::setFp16Resident(true) / env CHESS_FP16=1，
+ * **默认关 => 与改动前逐位相同**。
+ * ===================================================================== */
+inline void buildHalfOf(const Tensor &w, std::vector<std::uint16_t> &wh)
+{
+    wh.clear();
+    if (!Random::fp16Resident()) { return; }
+    if (w.shape.size() != 2) { return; }
+    const std::size_t n = w.size();
+    if (n == 0) { return; }
+    wh.resize(n);
+    if (!simdops::toHalf(w.data(), wh.data(), n)) { wh.clear(); }
+    return;
+}
+
+/* ---------------------------------------------------------------------
+   同一块权重也可以做 INT8/Q8_0 常驻（2026-12 R1.13）。布局与 iFcLayer 一致:
+   Wq (rows*Kpad int8) + Ws (rows*(Kpad/32) float)，Kpad = ceil(K/32)*32。
+   --------------------------------------------------------------------- */
+/* ---------------------------------------------------------------------
+   同一块权重也可以做 INT8/Q8_0 常驻（2026-12 R1.13/R1.15）。行内布局与 iFcLayer 一致:
+   每行 = [Kpad int8][nb float scale]，行跨距 64 B 对齐（llm.asm 的 per-row split）。
+   --------------------------------------------------------------------- */
+inline void buildQ8Of(const Tensor &w, std::vector<unsigned char> &buf,
+                      std::size_t &kpadOut, std::size_t &strideOut)
+{
+    buf.clear(); kpadOut = 0; strideOut = 0;
+    if (!Random::q8Resident()) { return; }
+    if (!simdops::q8KernelAvailable()) { return; }
+    if (w.shape.size() != 2) { return; }
+    const std::size_t rows = (std::size_t)w.shape[0];
+    const std::size_t k = (std::size_t)w.shape[1];
+    const std::size_t kpad = (k + 31) / 32 * 32;
+    const std::size_t stride = simdops::q8RowStride(kpad);
+    if (rows == 0 || kpad < 32 || stride == 0) { return; }
+    std::vector<float> pad(kpad, 0.0f);
+    std::vector<std::int8_t> tq(kpad, 0);
+    std::vector<float> ts(kpad / 32, 0.0f);
+    buf.assign(rows * stride, 0);
+    for (std::size_t r = 0; r < rows; r++) {
+        std::fill(pad.begin(), pad.end(), 0.0f);
+        std::memcpy(pad.data(), w.data() + r * k, k * sizeof(float));
+        if (!simdops::quantizeQ8(pad.data(), kpad, tq.data(), ts.data())) {
+            buf.clear(); return;
+        }
+        unsigned char *dst = buf.data() + r * stride;
+        std::memcpy(dst, tq.data(), kpad);
+        std::memcpy(dst + kpad, ts.data(), (kpad / 32) * sizeof(float));
+    }
+    kpadOut = kpad;
+    strideOut = stride;
+    return;
+}
+
+/* z += W*x 的 Q8 版本；返回 false = 走不了 */
+inline bool gemvQ8Acc(Tensor &z, const std::vector<unsigned char> &buf, std::size_t kpad,
+                      const Tensor &x, int rows, int kdim,
+                      std::vector<float> &pad, std::vector<std::int8_t> &tq,
+                      std::vector<float> &ts)
+{
+    if (buf.empty() || kpad == 0) { return false; }
+    if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
+    if ((std::size_t)x.shape[0] != (std::size_t)kdim) { return false; }
+    if (z.shape.size() != 2 || z.shape[1] != 1 || z.strideOf(0) != 1) { return false; }
+    if ((std::size_t)z.shape[0] != (std::size_t)rows) { return false; }
+    pad.assign(kpad, 0.0f);
+    std::memcpy(pad.data(), x.data(), (std::size_t)kdim * sizeof(float));
+    tq.assign(kpad, 0);
+    ts.assign(kpad / 32, 0.0f);
+    if (!simdops::quantizeQ8(pad.data(), kpad, tq.data(), ts.data())) { return false; }
+    return simdops::gemv_q8(z.data(), (std::size_t)rows, buf.data(), kpad, tq.data(), ts.data());
+}
+
+/* z += W*x 的 fp16 版本（W 以 half 常驻）；返回 false = 这次走不了, 调用方回退 MM::ikkj */
+inline bool gemvHalfAcc(Tensor &z, const std::vector<std::uint16_t> &wh,
+                        const Tensor &x, int rows, int kdim)
+{
+    if (wh.empty()) { return false; }
+    if (kdim < 8) { return false; }
+    if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
+    if ((std::size_t)x.shape[0] != (std::size_t)kdim) { return false; }
+    if (z.shape.size() != 2 || z.shape[1] != 1 || z.strideOf(0) != 1) { return false; }
+    if ((std::size_t)z.shape[0] != (std::size_t)rows) { return false; }
+    return simdops::gemv_half(z.data(), (std::size_t)rows, wh.data(),
+                              (std::size_t)kdim, x.data());
+}
 
 class PositionalEncoder : public iLayer
 {
@@ -107,6 +208,17 @@ public:
     Tensor wq;
     Tensor wk;
     Tensor wv;
+    /* [2026-12 R1.11] fp16 常驻副本（默认关 => 这几位一直是空的） */
+    std::vector<std::uint16_t> wqH;
+    std::vector<std::uint16_t> wkH;
+    std::vector<std::uint16_t> wvH;
+    /* [2026-12 R1.13] INT8/Q8_0 常驻副本与激活量化暂存 */
+    std::vector<unsigned char> wqQ, wkQ, wvQ;   /* 行内布局 [Kpad int8][nb float] */
+    std::size_t wqQk = 0, wkQk = 0, wvQk = 0;
+    std::size_t wqQstride = 0, wkQstride = 0, wvQstride = 0;
+    std::vector<float> q8pad;
+    std::vector<std::int8_t> q8xq;
+    std::vector<float> q8xs;
     Tensor q;
     Tensor k;
     Tensor v;
@@ -158,9 +270,12 @@ public:
         v.zero();
         z.zero();
         o.zero();
-        Tensor::MM::ikkj(q, wq, x);
-        Tensor::MM::ikkj(k, wk, x);
-        Tensor::MM::ikkj(v, wv, x);
+        if (!gemvQ8Acc(q, wqQ, wqQk, x, outputDim, inputDim, q8pad, q8xq, q8xs) &&
+            !gemvHalfAcc(q, wqH, x, outputDim, inputDim)) { Tensor::MM::ikkj(q, wq, x); }
+        if (!gemvQ8Acc(k, wkQ, wkQk, x, outputDim, inputDim, q8pad, q8xq, q8xs) &&
+            !gemvHalfAcc(k, wkH, x, outputDim, inputDim)) { Tensor::MM::ikkj(k, wk, x); }
+        if (!gemvQ8Acc(v, wvQ, wvQk, x, outputDim, inputDim, q8pad, q8xq, q8xs) &&
+            !gemvHalfAcc(v, wvH, x, outputDim, inputDim)) { Tensor::MM::ikkj(v, wv, x); }
         Tensor::MM::ikjk(z, q, k);
         z /= d;
         softmax(z);
@@ -362,6 +477,13 @@ public:
          std::string wvs;
          std::getline(file, wvs);
          wv = Tensor::fromString(wvs);
+         /* [2026-12 R1.11] fp16 常驻副本（开关默认关 => 空操作） */
+         buildHalfOf(wq, wqH);
+         buildHalfOf(wk, wkH);
+         buildHalfOf(wv, wvH);
+         buildQ8Of(wq, wqQ, wqQk, wqQstride);
+         buildQ8Of(wk, wkQ, wkQk, wkQstride);
+         buildQ8Of(wv, wvQ, wvQk, wvQstride);
          return;
      }
 };
@@ -703,6 +825,13 @@ public:
     int d_k;           // head dimension = d_model / numHeads
     int d_model;       // total model dimension — NEVER modified after construction
     Tensor wo;         // output projection (d_model × d_model)
+    std::vector<std::uint16_t> woH;   // [2026-12 R1.11] fp16 常驻副本（默认关 => 空）
+    std::vector<unsigned char> woQ;  // [2026-12 R1.13] INT8/Q8_0 常驻副本（行内布局）
+    std::size_t woQk = 0;
+    std::size_t woQstride = 0;
+    std::vector<float> o8pad;
+    std::vector<std::int8_t> o8xq;
+    std::vector<float> o8xs;
     Tensor a;          // concatenated head outputs (d_model × 1)
     std::vector<ScaledDotProduct> heads;   // 只用到的那些 (见类头注释)
     MHAGrad g;
@@ -849,7 +978,8 @@ public:
         }
         /* o = Wo · a */
         o.zero();
-        Tensor::MM::ikkj(o, wo, a);
+        if (!gemvQ8Acc(o, woQ, woQk, a, d_model, d_model, o8pad, o8xq, o8xs) &&
+            !gemvHalfAcc(o, woH, a, d_model, d_model)) { Tensor::MM::ikkj(o, wo, a); }
         return o;
     }
 
@@ -996,6 +1126,8 @@ public:
         std::string wos;
         std::getline(file, wos);
         wo = Tensor::fromString(wos);
+        buildHalfOf(wo, woH);          /* [2026-12 R1.11] 开关关时是空操作 */
+        buildQ8Of(wo, woQ, woQk, woQstride); /* [2026-12 R1.13] Q8 常驻副本 */
         for (std::size_t i = 0; i < heads.size(); i++) {
             heads[i].read(file);
         }

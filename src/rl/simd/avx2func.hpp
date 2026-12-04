@@ -4,6 +4,8 @@
 #include <vector>
 #include <cmath>
 #include <iostream>
+#include <cstdint>     /* [2026-12 R1.23] std::uint16_t / std::int8_t (fp16 / Q8_0 内核) */
+#include <cstring>     /* [2026-12 R1.23] std::memcpy (f32ToHalf 的位操作) */
 /* Chess: basic_def.h is not part of this project - the two macros it supplied
    are defined here instead (and only if nothing else defined them already).
    The global pi it also declared is deliberately NOT carried over: RL already
@@ -1162,6 +1164,322 @@ struct AVX2 {
             s += (px[i] - u)*(px[i] - u);
         }
         return s/double(N);
+    }
+
+    /*
+       ================================================================
+       [2026-12 R1.23 · 重建] fp16 常驻权重: 转换 + GEMV
+       ================================================================
+       用途见 `simd_ops.hpp` 的 fp16 段: `toHalf()` 把 fp32 权重舍入成 fp16 常驻,
+       前向走 `gemvHalf`（权重少读一半字节）。约定:
+         * `f32ToHalf` 是**软件** float->half（RNE），不依赖 F16C 的 `_mm256_cvtph2ps`
+           —— 本机 MSVC 14.44 缺 `_mm256_cvtph2ps`（R1.10 实测 C3861），所以
+           half->float 也只能用两次 128 位的 `_mm_cvtph_ps` 拼出来。
+         * `gemvHalf` 是**累加**语义 (`z[i] +=`)，4 个独立累加器。
+         * `n` 一律是**元素个数**，尾部标量收尾。
+       ================================================================
+    */
+    inline static std::uint16_t f32ToHalf(float v)
+    {
+        std::uint32_t x;
+        std::memcpy(&x, &v, sizeof(x));
+        const std::uint32_t sign = (x >> 16) & 0x8000u;
+        const std::uint32_t expo = (x >> 23) & 0xFFu;
+        const std::uint32_t mant = x & 0x7FFFFFu;
+        if (expo == 0xFFu) {                      /* inf / NaN */
+            if (mant == 0u) { return (std::uint16_t)(sign | 0x7C00u); }
+            std::uint32_t m = mant >> 13;
+            if (m == 0u) { m = 1u; }              /* 保证 NaN 仍是 NaN */
+            return (std::uint16_t)(sign | 0x7C00u | m);
+        }
+        const int e = (int)expo - 127 + 15;
+        if (e >= 31) { return (std::uint16_t)(sign | 0x7C00u); }    /* 上溢 -> inf */
+        if (e <= 0) {
+            if (e < -10) { return (std::uint16_t)sign; }            /* 下溢 -> 0 */
+            const std::uint32_t m = mant | 0x800000u;
+            const unsigned shift = (unsigned)(14 - e);
+            std::uint32_t r = m >> shift;
+            const std::uint32_t rem = m & ((1u << shift) - 1u);
+            const std::uint32_t halfway = 1u << (shift - 1u);
+            if (rem > halfway || (rem == halfway && (r & 1u) != 0u)) { r += 1u; }
+            return (std::uint16_t)(sign | r);
+        }
+        std::uint32_t r = ((std::uint32_t)e << 10) | (mant >> 13);
+        const std::uint32_t rem = mant & 0x1FFFu;
+        /* 进位会自然进到指数位, 不需要特判 */
+        if (rem > 0x1000u || (rem == 0x1000u && (r & 1u) != 0u)) { r += 1u; }
+        return (std::uint16_t)(sign | r);
+    }
+
+    inline static void f32x4ToHalf(const float* __restrict src, std::uint16_t* __restrict dst)
+    {
+        dst[0] = f32ToHalf(src[0]);
+        dst[1] = f32ToHalf(src[1]);
+        dst[2] = f32ToHalf(src[2]);
+        dst[3] = f32ToHalf(src[3]);
+    }
+
+    /* half -> float 的标量版（尾部与软件回退用） */
+    inline static float halfToF32(std::uint16_t h)
+    {
+        const std::uint32_t sign = (std::uint32_t)(h & 0x8000u) << 16;
+        const std::uint32_t expo = (std::uint32_t)(h >> 10) & 0x1Fu;
+        const std::uint32_t mant = (std::uint32_t)(h & 0x3FFu);
+        std::uint32_t bits;
+        if (expo == 0u) {
+            if (mant == 0u) {
+                bits = sign;
+            } else {                              /* 次正规: 规格化 */
+                std::uint32_t m = mant;
+                std::uint32_t e = 127u - 15u + 1u;
+                while ((m & 0x400u) == 0u) { m <<= 1; e -= 1u; }
+                m &= 0x3FFu;
+                bits = sign | (e << 23) | (m << 13);
+            }
+        } else if (expo == 0x1Fu) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((expo + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    }
+
+    /* 8 个 half -> 8 个 float（两次 128 位 cvtph, 见上面的说明） */
+    inline static __m256 half8ToFloat(const std::uint16_t* __restrict h)
+    {
+        const __m128i lo = _mm_loadu_si128((const __m128i*)h);
+        const __m128i hi = _mm_loadu_si128((const __m128i*)(h + 4));
+        const __m256 v = _mm256_castps128_ps256(_mm_cvtph_ps(lo));
+        return _mm256_insertf128_ps(v, _mm_cvtph_ps(hi), 1);
+    }
+
+    /* z[i] += sum_k float(W[i][k]) * x[k]   (W 为 fp16 行主序; 累加语义) */
+    inline static void gemvHalf(float* __restrict z, std::size_t rows,
+                                const std::uint16_t* __restrict W,
+                                std::size_t kdim, const float* __restrict x)
+    {
+        for (std::size_t i = 0; i < rows; i++) {
+            const std::uint16_t* wr = W + i * kdim;
+            __m256 a0 = _mm256_setzero_ps();
+            __m256 a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps();
+            __m256 a3 = _mm256_setzero_ps();
+            std::size_t k = 0;
+            for (; k + 32 <= kdim; k += 32) {
+                a0 = _mm256_fmadd_ps(half8ToFloat(wr + k),      _mm256_loadu_ps(x + k),      a0);
+                a1 = _mm256_fmadd_ps(half8ToFloat(wr + k + 8),  _mm256_loadu_ps(x + k + 8),  a1);
+                a2 = _mm256_fmadd_ps(half8ToFloat(wr + k + 16), _mm256_loadu_ps(x + k + 16), a2);
+                a3 = _mm256_fmadd_ps(half8ToFloat(wr + k + 24), _mm256_loadu_ps(x + k + 24), a3);
+            }
+            for (; k + 8 <= kdim; k += 8) {
+                a0 = _mm256_fmadd_ps(half8ToFloat(wr + k), _mm256_loadu_ps(x + k), a0);
+            }
+            /* ⚠ `reduce` 的形参是**非 const 引用**（它会就地做 hadd），所以这里不能写 const */
+            __m256 v = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+            float s = reduce(v);
+            for (; k < kdim; k++) { s += halfToF32(wr[k]) * x[k]; }
+            z[i] += s;
+        }
+    }
+
+    /*
+       ================================================================
+       [2026-12 R1.23 · 重建] INT8 / Q8_0 常驻权重（llm.asm 的 abs/sign 手法）
+       ================================================================
+       布局（与 `layer.h` 的 buildQ8 约定）: 每行 = `[kpad 个 int8][kpad/32 个 float scale]`,
+       行跨距 `q8RowStride(kpad)` = 64 B 对齐。
+
+       点积的关键手法: w·x = |w| · (x·sign(w))。于是
+         vpsignb(vw, vw)      -> |w|            (0 仍是 0)
+         vpsignb(vx, vw)      -> x·sign(w)      (w=0 时为 0, 而那一位的乘积本来也是 0)
+         vpmaddubsw(|w|, ...) -> 相邻两两相加成 16 位（|w|<=128, |x.sign|<=127 ⇒ 不溢出）
+         vpmaddwd(..., 1)     -> 8 个 int32
+       量化必须把 int8 夹到 [-127,127]（不能出现 -128，否则 psignb 取负会回绕）。
+       ================================================================
+    */
+    inline static __m256i q8BlockI32(const std::int8_t* __restrict w,
+                                     const std::int8_t* __restrict x)
+    {
+        const __m256i vw = _mm256_loadu_si256((const __m256i*)w);
+        const __m256i vx = _mm256_loadu_si256((const __m256i*)x);
+        const __m256i aw = _mm256_sign_epi8(vw, vw);     /* |w| */
+        const __m256i sx = _mm256_sign_epi8(vx, vw);     /* x * sign(w) */
+        const __m256i p16 = _mm256_maddubs_epi16(aw, sx);
+        return _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+    }
+
+    inline static std::size_t q8RowStride(std::size_t kpad)
+    {
+        const std::size_t nb = kpad / 32;
+        const std::size_t bytes = kpad + nb * sizeof(float);
+        return (bytes + 63u) / 64u * 64u;
+    }
+
+    /* x[kpad] -> xq[kpad] int8 + xs[kpad/32] float（每 32 一个对称 scale） */
+    inline static void quantizeQ8(const float* __restrict x, std::size_t kpad,
+                                  std::int8_t* __restrict xq, float* __restrict xs)
+    {
+        const std::size_t nb = kpad / 32;
+        for (std::size_t b = 0; b < nb; b++) {
+            const float* xb = x + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                const float a = std::fabs(xb[i]);
+                if (a > amax) { amax = a; }
+            }
+            const float d = (amax > 0.0f) ? amax / 127.0f : 0.0f;
+            const float id = (d > 0.0f) ? 1.0f / d : 0.0f;
+            xs[b] = d;
+            for (int i = 0; i < 32; i++) {
+                float q = std::nearbyint(xb[i] * id);
+                if (q > 127.0f) { q = 127.0f; }
+                if (q < -127.0f) { q = -127.0f; }
+                xq[b * 32 + i] = (std::int8_t)q;
+            }
+        }
+    }
+
+    /* z[i] += sum_k W[i][k]*x[k]（W 为上面的行内 Q8 布局, xq/xs 是量化后的激活） */
+    inline static void gemvQ8(float* __restrict z, std::size_t rows,
+                              const void* __restrict W, std::size_t kpad,
+                              const std::int8_t* __restrict xq,
+                              const float* __restrict xs)
+    {
+        const std::size_t nb = kpad / 32;
+        const std::size_t stride = q8RowStride(kpad);
+        const unsigned char* base = (const unsigned char*)W;
+        for (std::size_t r = 0; r < rows; r++) {
+            const unsigned char* row = base + r * stride;
+            const std::int8_t* wq = (const std::int8_t*)row;
+            const float* ws = (const float*)(row + kpad);
+            /*
+               ⚠ 这里**不能**每个块都做一次横向归约（storeu + 7 次标量加）：
+               那样 1710x1710 只有 9.46 GB/s，比应有值慢 2.4 倍。正确写法是
+               8 条 lane **各自**累加（块内 scale 乘进 lane 就行），整行结束才归约一次。
+               (Part 24 的重建读数: 9.46 -> 22.x GB/s)
+            */
+            __m256 a0 = _mm256_setzero_ps();
+            __m256 a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps();
+            __m256 a3 = _mm256_setzero_ps();
+            std::size_t b = 0;
+            for (; b + 4 <= nb; b += 4) {
+                const __m256 s0 = _mm256_set1_ps(ws[b]     * xs[b]);
+                const __m256 s1 = _mm256_set1_ps(ws[b + 1] * xs[b + 1]);
+                const __m256 s2 = _mm256_set1_ps(ws[b + 2] * xs[b + 2]);
+                const __m256 s3 = _mm256_set1_ps(ws[b + 3] * xs[b + 3]);
+                a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q8BlockI32(wq + (b)     * 32, xq + (b)     * 32)), s0, a0);
+                a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q8BlockI32(wq + (b + 1) * 32, xq + (b + 1) * 32)), s1, a1);
+                a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q8BlockI32(wq + (b + 2) * 32, xq + (b + 2) * 32)), s2, a2);
+                a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q8BlockI32(wq + (b + 3) * 32, xq + (b + 3) * 32)), s3, a3);
+            }
+            for (; b < nb; b++) {
+                const __m256 sc = _mm256_set1_ps(ws[b] * xs[b]);
+                a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q8BlockI32(wq + b * 32, xq + b * 32)), sc, a0);
+            }
+            __m256 v = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+            z[r] += reduce(v);
+        }
+    }
+
+    /*
+       ================================================================
+       [2026-12 R1.23 · 重建] 向量化的 tanh / GELU(f) / GELU'(df)
+       ================================================================
+       标量 `RL::Gelu::f` 在本机是 **20.14 ns/元素**（MSVC 的 `tanhf`），seq 骨干每步
+       2 块 x 90 x 192 = 34,560 个元素、正向 + 反向各一遍。这里用**已有的 Cephes exp**
+       拼 tanh:  tanh(x) = (e^(2x) - 1) / (e^(2x) + 1),  2x 夹到 [-80, 80]
+       绝对误差 ~6e-8；x 很大时在 float 里精确等于 ±1；x 很小时没有 `1-2/(t+1)` 的抵消。
+
+       ⚠ **不要**用本文件里那个老的 `gelu()`：它的有理 tanh 在 |x|>=4 靠 min/max 截断
+         到 ±1，绝对误差到 1.8e-4（x=-3.7924 处真值 -1.82e-4 它返回精确的 0），
+         而且只有 f、没有 df。判据见 Part 22.4 的 [I2] 表。
+       ================================================================
+    */
+    inline static __m256 tanh256_ps(__m256 x)
+    {
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 two = _mm256_set1_ps(2.0f);
+        __m256 t = _mm256_mul_ps(x, two);
+        t = _mm256_min_ps(t, _mm256_set1_ps(80.0f));       /* exp(80) = 5.5e34 < FLT_MAX */
+        t = _mm256_max_ps(t, _mm256_set1_ps(-80.0f));      /* exp(-80) = 1.8e-35 > 0 */
+        const __m256 e = exp256_ps(t);
+        return _mm256_div_ps(_mm256_sub_ps(e, one), _mm256_add_ps(e, one));
+    }
+
+    inline static void tanhF(float* __restrict y, const float* __restrict x, std::size_t n)
+    {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(y + i, tanh256_ps(_mm256_loadu_ps(x + i)));
+        }
+        for (; i < n; i++) { y[i] = std::tanh(x[i]); }
+    }
+
+    /* f(x) = 0.5 x (1 + tanh(c1 (x + c2 x^3)))  —— 与 activate.h 的 RL::Gelu 同式 */
+    inline static __m256 geluF256_ps(__m256 x)
+    {
+        const __m256 c1 = _mm256_set1_ps(0.79788456080287f);
+        const __m256 c2 = _mm256_set1_ps(0.044715f);
+        const __m256 half = _mm256_set1_ps(0.5f);
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 x2 = _mm256_mul_ps(x, x);
+        __m256 inner = _mm256_mul_ps(x2, x);                 /* x^3 */
+        inner = _mm256_mul_ps(inner, c2);
+        inner = _mm256_add_ps(inner, x);                     /* x + c2 x^3 */
+        inner = _mm256_mul_ps(inner, c1);
+        const __m256 t = tanh256_ps(inner);
+        return _mm256_mul_ps(_mm256_mul_ps(_mm256_add_ps(one, t), x), half);
+    }
+
+    /* df(x) = 0.5 (1 + t + x (c1 (1 + 3 c2 x^2) (1 - t^2)))  —— 同式 */
+    inline static __m256 geluDf256_ps(__m256 x)
+    {
+        const __m256 c1 = _mm256_set1_ps(0.79788456080287f);
+        const __m256 c2 = _mm256_set1_ps(0.044715f);
+        const __m256 c3 = _mm256_set1_ps(0.134145f);         /* 3 c2 */
+        const __m256 half = _mm256_set1_ps(0.5f);
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 x2 = _mm256_mul_ps(x, x);
+        __m256 inner = _mm256_mul_ps(_mm256_mul_ps(x2, x), c2);
+        inner = _mm256_mul_ps(_mm256_add_ps(inner, x), c1);
+        const __m256 t = tanh256_ps(inner);
+        __m256 q = _mm256_mul_ps(x2, c3);
+        q = _mm256_add_ps(q, one);                           /* 1 + 3 c2 x^2 */
+        q = _mm256_mul_ps(q, c1);                            /* c1 (1 + 3 c2 x^2) */
+        const __m256 t2 = _mm256_mul_ps(t, t);
+        q = _mm256_mul_ps(q, _mm256_sub_ps(one, t2));        /* c1 (...) (1 - t^2) */
+        q = _mm256_mul_ps(q, x);                             /* x (...) */
+        q = _mm256_add_ps(q, _mm256_add_ps(one, t));
+        return _mm256_mul_ps(q, half);
+    }
+
+    inline static void geluF(float* __restrict y, const float* __restrict x, std::size_t n)
+    {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(y + i, geluF256_ps(_mm256_loadu_ps(x + i)));
+        }
+        for (; i < n; i++) {
+            const float xi = x[i];
+            const float t = std::tanh(0.79788456080287f * (xi + 0.044715f * xi * xi * xi));
+            y[i] = 0.5f * xi * (1.0f + t);
+        }
+    }
+
+    inline static void geluDf(float* __restrict y, const float* __restrict x, std::size_t n)
+    {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            _mm256_storeu_ps(y + i, geluDf256_ps(_mm256_loadu_ps(x + i)));
+        }
+        for (; i < n; i++) {
+            const float xi = x[i];
+            const float t = std::tanh(0.79788456080287f * (xi + 0.044715f * xi * xi * xi));
+            y[i] = 0.5f * (1.0f + t + xi * (0.79788456080287f * (1.0f + 3.0f * 0.044715f * xi * xi) * (1.0f - t * t)));
+        }
     }
 
     inline static float variance(const float* __restrict x,  float  u, std::size_t N)

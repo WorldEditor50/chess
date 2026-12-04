@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>   /* [2026-12 R1.20] [I] 段的 bench lambda */
 #include <random>
 #include <string>
 #include <vector>
@@ -737,6 +738,141 @@ int main(int argc, char **argv)
         std::printf("    手写同形状                         : %8.3f ms  (%.2f ns/MAC)   相对 real: %.3f  (%.0fx 快)\n",
                     bigHand, bigHand * 1e6 / macB, bigHand / bigReal, bigReal / bigHand);
         std::printf("    参照: 真 ikjk 在 kdim=64 (整批) 上是 0.66 ns/MAC —— 差的是 **写法/别名假设**, 不是算力\n");
+    }
+
+    /* ============================================================
+     *  [I] Gelu 单价 + 「fcBwd(Gelu) 里那趟重跑前向」值多少
+     *  [2026-12 R1.20 / Part 22 C1b] 台账里 C1b 写的是"`fcBwd` 的 repass"。
+     *  读代码可知: `fcBwd(Layer<Linear>&)` **不重跑前向**, 只有
+     *  `fcBwd(Layer<Gelu>&)` 会再调一次 `fcFwdBatch` 把 Y 算回来（只为拿 `Gelu::df`）。
+     *  所以 C1b 的落点其实是两件事，必须先分开量:
+     *    (a) Gelu 自身（标量 std::tanh，每步 2 块 x 90 x 192 = 34,560 次，正向+反向各一遍）；
+     *    (b) 那一趟重跑前向（= 同形状的纯矩阵乘）。
+     *  两者若都不大，C1b 就该改判成"不做"。
+     * ============================================================ */
+    {
+        const std::size_t nAct = (std::size_t)(2 * T * DFT);   /* 2 块 x 90 x 192，8 的整数倍 */
+        std::vector<float> src(nAct), dst(nAct);
+        for (std::size_t i = 0; i < nAct; i++) { src[i] = nrm(rng) * 2.0f; }
+
+        auto bestOf = [&](const std::function<void()> &fn, int reps) {
+            double best = 1e30;
+            for (int r = 0; r < 5; r++) {
+                const double t0 = nowMs();
+                for (int i = 0; i < reps; i++) { fn(); }
+                const double dt = (nowMs() - t0) / (double)reps;
+                if (dt < best) { best = dt; }
+            }
+            return best;
+        };
+
+        const double msF = bestOf([&] {
+            for (std::size_t i = 0; i < nAct; i++) { dst[i] = RL::Gelu::f(src[i]); }
+        }, 20);
+        g_sink += dst[0];
+        const double msDf = bestOf([&] {
+            for (std::size_t i = 0; i < nAct; i++) { dst[i] = RL::Gelu::df(src[i]); }
+        }, 20);
+        g_sink += dst[1];
+        const double msVecGelu = bestOf([&] {
+            ::simd::AVX2::gelu(dst.data(), src.data(), nAct / 8);
+        }, 20);
+        g_sink += dst[2];
+
+        /* 重跑前向 vs 纯矩阵乘: 用 fcFwd(Gelu) 与同形状 MM::ikjk 比 */
+        Tensor yBig((std::size_t)T, (std::size_t)DFT);
+        Tensor xMid((std::size_t)T, (std::size_t)TOK);
+        Tensor wGelT((std::size_t)DFT, (std::size_t)TOK);
+        for (std::size_t i = 0; i < xMid.size(); i++) { xMid[i] = nrm(rng); }
+        for (std::size_t i = 0; i < wGelT.size(); i++) { wGelT[i] = nrm(rng) * 0.1f; }
+        const double msMatmul = bestOf([&] {
+            yBig.zero();
+            Tensor::MM::ikjk(yBig, xMid, wGelT);
+        }, 20);
+        g_sink += yBig[0];
+        const double msFcFwdGel = bestOf([&] {
+            Probe::fcFwdGel(ex, wGel, X64, TOK, DFT, Y192);
+        }, 20);
+        g_sink += Y192[0];
+        const double msFcBwdGel = bestOf([&] {
+            Probe::fcBwdGel(ex, wGel, X64, TOK, DFT, Y192, dX64);
+        }, 20);
+        g_sink += dX64[0];
+
+        const double perStepAct = 2.0 * (msFcFwdGel - msMatmul);   /* 2 块的 Gelu 激活 */
+        const double perStepRepass = 2.0 * msMatmul;               /* 2 块的重跑前向 */
+        std::printf("\n[I] Gelu 单价与「重跑前向」（C1b 的落点判定; 每步 = 2 块 x 90 x 192 = %zu 元素）\n",
+                    nAct);
+        std::printf("    Gelu::f    标量 %8.4f ms   (%6.2f ns/元素)\n", msF, msF * 1e6 / (double)nAct);
+        std::printf("    Gelu::df   标量 %8.4f ms   (%6.2f ns/元素)\n", msDf, msDf * 1e6 / (double)nAct);
+        std::printf("    AVX2::gelu 8宽  %7.4f ms   (%6.2f ns/元素)   相对标量 f: %.2fx\n",
+                    msVecGelu, msVecGelu * 1e6 / (double)nAct, msF / msVecGelu);
+        std::printf("    ---- 一次 64->192 的整批前向 ----\n");
+        std::printf("    纯 MM::ikjk 同形状      %8.4f ms\n", msMatmul);
+        std::printf("    fcFwd(Gelu) (乘+激活)   %8.4f ms   => 激活占 %8.4f ms (%.0f%%)\n",
+                    msFcFwdGel, msFcFwdGel - msMatmul,
+                    100.0 * (msFcFwdGel - msMatmul) / msFcFwdGel);
+        std::printf("    fcBwd(Gelu)             %8.4f ms   （内含一趟重跑前向）\n", msFcBwdGel);
+        std::printf("    ---- 折算到「一次 forward+backward」（2 块）----\n");
+        std::printf("    (a) Gelu 激活            %8.4f ms\n", perStepAct);
+        std::printf("    (b) fcBwd 里的重跑前向    %8.4f ms\n", perStepRepass);
+        std::printf("    两者合计                 %8.4f ms\n", perStepAct + perStepRepass);
+        std::printf("    判读: 若两者合计远小于真专家的 fwd+bwd，C1b 应改判成「不做」；\n");
+        std::printf("          若 (a) 明显大，落点是「向量化 Gelu」，不是「去掉 repass」。\n");
+
+        /* [I2] 精度闸门: 新写的 `simdops::geluF`/`geluDf`（Cephes exp 拼 tanh）
+           vs 标量 `Gelu::f`/`Gelu::df`（libm tanh）。这是"敢不敢换"的判据。
+           【对照·不入账】仓库里那个有理 tanh 的 `AVX2::gelu` 也一起量，说明为什么不选它。 */
+        {
+            std::printf("\n[I2] 精度闸门（同一批输入，区间 +/-6，20000 点）\n");
+            std::printf("    %-22s %12s %14s %14s\n", "口径 / 区间", "max|Δ|", "max 相对Δ", "max|Δ|/max|y|");
+            const double ranges[] = { 0.5, 1.0, 2.0, 4.0, 6.0 };
+            for (double hiD : ranges) {
+                const std::size_t nS = 20000;   /* 必须能被 8 整除 */
+                std::vector<float> xs(nS), yF(nS), yR(nS), yDf(nS), yDfr(nS);
+                for (std::size_t i = 0; i < nS; i++) {
+                    xs[i] = (float)(-hiD) + (float)(2.0 * hiD) * (float)i / (float)(nS - 1);
+                }
+                std::vector<float> yRef(nS);                        /* 标量 Gelu::f 参考 */
+                RL::simdops::geluF(yF.data(), xs.data(), nS);
+                RL::simdops::geluDf(yDf.data(), xs.data(), nS);
+                ::simd::AVX2::gelu(yR.data(), xs.data(), nS / 8);   /* 有理 tanh 版, 对照 */
+                float ymax = 0.0f, dfmax = 0.0f;
+                for (std::size_t i = 0; i < nS; i++) {
+                    yRef[i] = RL::Gelu::f(xs[i]);
+                    const float a = std::fabs(yRef[i]);
+                    if (a > ymax) { ymax = a; }
+                    yDfr[i] = RL::Gelu::df(xs[i]);
+                    const float d = std::fabs(yDfr[i]);
+                    if (d > dfmax) { dfmax = d; }
+                }
+                auto report = [&](const char *tag, const std::vector<float> &ys,
+                                  const std::vector<float> &yr, double den) {
+                    double md = 0.0, mr = 0.0;
+                    std::size_t iw = 0;
+                    for (std::size_t i = 0; i < nS; i++) {
+                        const double d = std::fabs((double)ys[i] - (double)yr[i]);
+                        if (d > md) { md = d; iw = i; }
+                        const double dn = std::fabs((double)yr[i]);
+                        if (dn > 1e-6) { const double rl = d / dn; if (rl > mr) { mr = rl; } }
+                    }
+                    std::printf("    %-22s %12.3e %14.3e %14.3e   最坏点 x=%.4f  (%g vs %g)\n",
+                                tag, md, mr, md / den, (double)xs[iw], (double)ys[iw], (double)yr[iw]);
+                };
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "geluF  +/-%.1f", hiD);
+                report(buf, yF, yRef, (double)ymax);
+                std::snprintf(buf, sizeof(buf), "geluDf +/-%.1f", hiD);
+                report(buf, yDf, yDfr, (double)dfmax);
+                std::snprintf(buf, sizeof(buf), "[对照]有理tanh +/-%.1f", hiD);
+                report(buf, yR, yRef, (double)ymax);
+            }
+            std::printf("    判读: geluF/geluDf 的相对误差要到 1e-6 以下才敢换;\n");
+            std::printf("          有理 tanh 那几行就是「为什么不用它」的证据（尾部 1e-4 量级）。\n");
+        }
+
+
+        control();
     }
 
     std::printf("\n(总对照通道跨度 %.0f%%)\n", 100.0 * (statOf(ctlAll).hi - statOf(ctlAll).lo) / statOf(ctlAll).lo);

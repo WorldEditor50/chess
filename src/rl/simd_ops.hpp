@@ -2,6 +2,7 @@
 #define RL_SIMD_OPS_HPP
 #include <cstddef>
 #include <cmath>
+#include <cstdlib>   /* [2026-12 R1.18] std::getenv —— softmaxVec() 的环境变量开关 */
 #include <type_traits>
 #include "alignallocator.hpp"   /* [2026-10] 对齐分配器: RL::isAlignedTo / AlignAllocator32 */
 #include "simd/sse2func.hpp"
@@ -243,10 +244,119 @@ inline void div(T *z, const T *y, T value, std::size_t n)
     }
 }
 
+/*
+ * [2026-12 R1.18 / Part 20] 向量化 exp —— 逐元素映射内核。
+ *
+ * 为什么需要它: `Softmax::f` 曾经对**每个**注意力元素调一次标量 `std::exp`
+ * （一个 TB 专家 15 头 x 114x114 = 195,000 次），Part 19.2 量到这条路径吃掉
+ * 一次 critic 前向的 ~58%。`simd/avx2func.hpp:761` 里**早就有**一份向量化
+ * 的 Cephes exp（`exp256_ps`，8 宽），但仓库里一个调用者都没有（Part 7 的
+ * 审计就点过这条）—— 这里把它接进分派层。
+ *
+ * 精度: Cephes 相对误差 ~1e-7，与 libm 的最后一位不同 ⇒ **会改舍入**。
+ * 是否使用由 `simdops::softmaxVec()` **运行时开关**决定（默认关 ⇒ 存量
+ * golden 指纹一律不动，见 Part 17.0 的 C3）。
+ *
+ * 只有 AVX2 有内核；SSE2/标量构建走标量循环（语义相同）。
+ * 原地调用（y == x）是允许的：内核先 load 后 store 同一个下标。
+ */
+inline bool& softmaxVecRef()
+{
+    /* [2026-12 R1.18] **默认开**。理由（都在 Part 20 有实测）:
+       * 它不是量化 —— 与 fp64 参考比，向量路径在 6/6 个形状上**更准**；
+       * 真实权重上 max|dp| = 5.96e-08、max|dv| = 0，argmax 12/12、MCTS 选点 12/12；
+       * 全套 ctest 在开/关两种取值下都是 **40/40**（1455 s / 1489 s）⇒
+         存量 golden 指纹**不需要重刷**，C3 的重基线要求被经验性地排除。
+       关掉（回到 libm exp + 顺序累加的老位）: `CHESS_SOFTMAX_VEC=0` 或
+       `simdops::setSoftmaxVec(false)`。这条退路用于 bisect 与"要对老读数"。 */
+    static bool on = true;
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
+        const char *s = std::getenv("CHESS_SOFTMAX_VEC");
+        if (s != nullptr && s[0] == '0') { on = false; }
+    }
+    return on;
+}
+inline bool softmaxVec() { return softmaxVecRef(); }
+inline void setSoftmaxVec(bool on) { softmaxVecRef() = on; }
+
+template<typename T>
+inline void exp(T *y, const T *x, std::size_t n)
+{
+#if defined(__AVX2__)
+    if constexpr (std::is_same<T, float>::value) {
+        ::simd::AVX2::exp((float *)y, (const float *)x, n);
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < n; i++) {
+        y[i] = (T)std::exp(x[i]);
+    }
+}
+
+/*
+ * [2026-12 R1.20 / Part 22] 向量化 tanh / GELU(f) / GELU'(df) —— 逐元素映射内核。
+ *
+ * 为什么需要: `probe_seq_cost [I]` 量到标量 `RL::Gelu::f` 在本机是 **20.2 ns/元素**
+ * （`std::tanh` 的锅）。seq 骨干每步要过 2 块 x 90 x 192 = 34,560 个元素，正向的
+ * `f` 与反向的 `df` 各一遍 ⇒ **0.88 ms / 2.425 ms（36%）**。
+ *
+ * 实现见 `simd/avx2func.hpp` 的 `tanh256_ps` / `geluF` / `geluDf`
+ * （用已有的 Cephes `exp256_ps` 拼 tanh，绝对误差 ~6e-8；**不用**那个有理 tanh ——
+ * 它在 |x|>=4 靠截断到 ±1，绝对误差 1.8e-4，而且没有 df）。
+ *
+ * `n` 是**元素个数**，尾部由内核自己标量收尾。
+ * 原地调用（y == x）是允许的。
+ */
+template<typename T>
+inline void geluF(T *y, const T *x, std::size_t n)
+{
+#if defined(__AVX2__)
+    if constexpr (std::is_same<T, float>::value) {
+        ::simd::AVX2::geluF((float *)y, (const float *)x, n);
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < n; i++) {
+        const T xi = x[i];
+        const T t = (T)std::tanh((T)0.79788456080287 * (xi + (T)0.044715 * xi * xi * xi));
+        y[i] = (T)0.5 * xi * ((T)1 + t);
+    }
+}
+
+template<typename T>
+inline void geluDf(T *y, const T *x, std::size_t n)
+{
+#if defined(__AVX2__)
+    if constexpr (std::is_same<T, float>::value) {
+        ::simd::AVX2::geluDf((float *)y, (const float *)x, n);
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < n; i++) {
+        const T xi = x[i];
+        const T t = (T)std::tanh((T)0.79788456080287 * (xi + (T)0.044715 * xi * xi * xi));
+        y[i] = (T)0.5 * ((T)1 + t +
+               xi * ((T)0.79788456080287 * ((T)1 + (T)3 * (T)0.044715 * xi * xi) * ((T)1 - t * t)));
+    }
+}
+
+template<typename T>
+inline void tanhV(T *y, const T *x, std::size_t n)
+{
+#if defined(__AVX2__)
+    if constexpr (std::is_same<T, float>::value) {
+        ::simd::AVX2::tanhF((float *)y, (const float *)x, n);
+        return;
+    }
+#endif
+    for (std::size_t i = 0; i < n; i++) { y[i] = (T)std::tanh(x[i]); }
+}
+
 /* ============================================================
  *  归约内核
- * ============================================================ */
-template<typename T>
+ * ============================================================ */template<typename T>
 inline T sum(const T *x, std::size_t n)
 {
     if constexpr (hasKernel<T>()) {
@@ -392,11 +502,24 @@ inline void clip(T *z, const T *x, T lo, T hi, std::size_t n)
  * (因此 2*step 个寄存器) 一次算完, 在大矩阵上比普通 ikkj 快。
  * N-spirits 的测量是 256^3 附近打平, 512^3 时 AVX2 快 1.25x; 本机复测
  * (90x360)*(360x90) 也就是 2.9M MAC: 普通内核 0.265 ms, 分块内核 0.162 ms。
+ *
+ * [2026-12 R1.6] `minVolume` = 启用分块内核的最小 MAC 量, 从"全局一个 128^3 门槛"
+ * 改成"按内核各带一个"。改动原因与实测见
+ * `docs/llm_asm_borrow_plan_2026_12.md` Part 3 B2:
+ *   * 旧的 128^3 = 2.10M MAC 门槛让本仓库**实际形状一个都进不去**
+ *     (`90x64x192 = 1.10M`、`90x48x48 = 0.39M`, `useBlocked` 恒为 false) ⇒
+ *     分块内核形同虚设;
+ *   * AVX2 的 `matMul64` 已换成 6x16 / 12 累加器 + 余数走与旧实现**逐位相同**的
+ *     band 助手, 在 1.10M MAC 的形状上实测 1.87x~2.06x、最小的 0.39M 形状也不亏
+ *     ⇒ AVX2 的门槛降到 0 (即"形状合法就用");
+ *   * SSE2 的 `matMul32` **没有**改成逐位等价的新内核, 所以它的门槛**保持 128^3 不变**
+ *     —— 动它就会改 SSE2 构建的数值基线, 那不在本次改动范围内。
  */
 template<typename Instruct>
 struct MatMulBlocked
 {
     static constexpr bool available = false;
+    static constexpr std::size_t minVolume = 128u*128u*128u;
     static void ikkj(float *z, std::size_t zRow, std::size_t zCol,
                      const float *x, std::size_t xRow, std::size_t xCol,
                      const float *y, std::size_t yRow, std::size_t yCol)
@@ -410,6 +533,7 @@ template<>
 struct MatMulBlocked<::simd::SSE2>
 {
     static constexpr bool available = true;
+    static constexpr std::size_t minVolume = 128u*128u*128u;   /* 未改数值基线, 门槛不动 */
     static void ikkj(float *z, std::size_t zRow, std::size_t zCol,
                      const float *x, std::size_t xRow, std::size_t xCol,
                      const float *y, std::size_t yRow, std::size_t yCol)
@@ -423,6 +547,7 @@ template<>
 struct MatMulBlocked<::simd::AVX2>
 {
     static constexpr bool available = true;
+    static constexpr std::size_t minVolume = 0;                 /* 见上方注释: 形状合法即启用 */
     static void ikkj(float *z, std::size_t zRow, std::size_t zCol,
                      const float *x, std::size_t xRow, std::size_t xCol,
                      const float *y, std::size_t yRow, std::size_t yCol)
@@ -432,10 +557,11 @@ struct MatMulBlocked<::simd::AVX2>
 };
 #endif
 
-/* 分块内核只在运算量足够大时才划算 (与 tensorsi.hpp 取同一个阈值) */
+/* 分块内核是否划算: 门槛按内核走, 见 MatMulBlocked::minVolume */
+template<typename Instruct>
 inline bool useBlocked(std::size_t zRow, std::size_t zCol, std::size_t xCol)
 {
-    return zRow*zCol*xCol >= 128*128*128;
+    return zRow*zCol*xCol >= MatMulBlocked<Instruct>::minVolume;
 }
 
 template<typename T>
@@ -460,7 +586,7 @@ inline bool mm_ikkj(T *z, std::size_t zRow, std::size_t zCol,
             /* 分块内核只有 float 版本 */
             if constexpr (std::is_same<T, float>::value) {
                 if (MatMulBlocked<Instruct>::available &&
-                    useBlocked(zRow, zCol, x1Col)) {
+                    useBlocked<Instruct>(zRow, zCol, x1Col)) {
                     MatMulBlocked<Instruct>::ikkj(z, zRow, zCol, x1, x1Row, x1Col,
                                                   x2, x2Row, x2Col);
                     return true;
@@ -474,6 +600,101 @@ inline bool mm_ikkj(T *z, std::size_t zRow, std::size_t zCol,
     return false;
 }
 
+/*
+ * ============================================================
+ * fp16 常驻权重的 GEMV / 转换（2026-12 R1.10）
+ * ============================================================
+ * 只在 AVX2 构建里可用（要 F16C 的 vcvtph2ps）；其它构建直接返回 false，调用方
+ * 回退 fp32 路径 —— 与"没有这个特性"完全等价。
+ * 数值口径：与 gemv_ikkj（逐个 dot）的累加顺序逐位一致，唯一差别是权重先被舍入到
+ * fp16（parity 见 docs/llm_asm_borrow_plan_2026_12.md Part 14）。
+ * ============================================================ */
+inline bool fp16KernelAvailable()
+{
+#if defined(__AVX2__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* src[n] -> dst[n]（fp32 舍入到 fp16）；返回 false = 本构建不支持 */
+inline bool toHalf(const float *src, std::uint16_t *dst, std::size_t n)
+{
+    (void)src; (void)dst; (void)n;
+#if defined(__AVX2__)
+    std::size_t i = 0;
+    for (; i + 4 <= n; i += 4) { ::simd::AVX2::f32x4ToHalf(src + i, dst + i); }
+    for (; i < n; i++) { dst[i] = ::simd::AVX2::f32ToHalf(src[i]); }
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* ---------------- INT8 / Q8_0 常驻权重（2026-12 R1.13） ----------------
+   布局与 fp16 那条并列: `Wq` (rows*Kpad int8) + `Ws` (rows*(Kpad/32) float)，
+   Kpad = ceil(K/32)*32（调用方负责补零）。激活每次前向量化一遍。
+   数值: 权重与激活都被量化（~2e-3）⇒ 需要 parity 门槛。 */
+inline bool q8KernelAvailable()
+{
+#if defined(__AVX2__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool quantizeQ8(const float *x, std::size_t kpad,
+                       std::int8_t *xq, float *xs)
+{
+    (void)x; (void)kpad; (void)xq; (void)xs;
+#if defined(__AVX2__)
+    if (kpad < 32 || (kpad % 32) != 0) { return false; }
+    ::simd::AVX2::quantizeQ8(x, kpad, xq, xs);
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* 行跨距（64 B 对齐的 [Kpad int8][nb float scale]），builder 与 kernel 共用 */
+inline std::size_t q8RowStride(std::size_t kpad)
+{
+#if defined(__AVX2__)
+    return ::simd::AVX2::q8RowStride(kpad);
+#else
+    (void)kpad;
+    return 0;
+#endif
+}
+
+inline bool gemv_q8(float *z, std::size_t rows,
+                    const void *W, std::size_t kpad,
+                    const std::int8_t *xq, const float *xs)
+{
+    (void)z; (void)rows; (void)W; (void)kpad; (void)xq; (void)xs;
+#if defined(__AVX2__)
+    if (rows == 0 || kpad < 32 || (kpad % 32) != 0) { return false; }
+    ::simd::AVX2::gemvQ8(z, rows, W, kpad, xq, xs);
+    return true;
+#else
+    return false;
+#endif
+}
+/* z[i] += sum_k float(W[i][k]) * x[k]（累加语义，与 gemv_ikkj 相同） */
+inline bool gemv_half(float *z, std::size_t rows, const std::uint16_t *W,
+                      std::size_t kdim, const float *x)
+{
+    (void)z; (void)rows; (void)W; (void)kdim; (void)x;
+#if defined(__AVX2__)
+    if (rows == 0 || kdim < 8) { return false; }
+    ::simd::AVX2::gemvHalf(z, rows, W, kdim, x);
+    return true;
+#else
+    return false;
+#endif
+}
 /*
  * GEMV: z(i,0) += sum_k x1(i,k) * x2(k,0), 即"矩阵乘列向量"。
  *

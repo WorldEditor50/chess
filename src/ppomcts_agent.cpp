@@ -5015,6 +5015,21 @@ bool PPOMCTSAgent::loadModel(const std::string &actorPath,
         return false;
     }
     /*
+       [2026-12 R1.14] 常驻位宽是**每 agent 一份**（成员 useFp16Resident /
+       useQ8Resident）: 载入前把它临时设进全局开关, 载入完再还原 —— 因为各层的
+       fp16/int8 副本是在 iFcLayer::read() 里按开关建的, 只有一个进程级入口。
+       这样同一个进程里可以让 A 走 fp32、B 走 Q8（200 局 A/B 对打就靠这个）。
+    */
+    const bool savedFp16 = RL::Random::fp16Resident();
+    const bool savedQ8 = RL::Random::q8Resident();
+    RL::Random::setFp16Resident(useFp16Resident);
+    RL::Random::setQ8Resident(useQ8Resident);
+    struct Restore {
+        bool f; bool q;
+        ~Restore() { RL::Random::setFp16Resident(f); RL::Random::setQ8Resident(q); }
+    } restoreGuard{savedFp16, savedQ8};
+    (void)restoreGuard;
+    /*
        ---- 必须传播内核的真实结果 (2026-09 修) ----
        内核的 load 在"层数 / 结构指纹 / CRC 不匹配"时会**拒绝载入并保持网络不变**, 但
        原来这里丢弃了它的返回值, 只按"文件可读"就返回 true —— 于是**过期或损坏的检查点

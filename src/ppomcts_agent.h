@@ -109,7 +109,17 @@ public:
 
 public:
     Chess &chess;
-    RL::PPO ppo;                    /* PPO: actorP (policy), critic (value) */
+    RL::PPO ppo;
+    /*
+       [2026-12 R1.14] 这个 agent 载入权重时用什么常驻位宽:
+         * 两者都 false => fp32（与改动前逐位相同）
+         * useFp16Resident           => fp16 常驻（前向 1.47x）
+         * useQ8Resident             => INT8/Q8_0 常驻（前向 2.20x; 优先级高于 fp16）
+       构造时默认取当前全局开关（env CHESS_FP16 / CHESS_Q8），也可以在
+       loadModel() 之前直接赋值做 A/B 对打。
+    */
+    bool useFp16Resident = RL::Random::fp16Resident();
+    bool useQ8Resident = RL::Random::q8Resident();                    /* PPO: actorP (policy), critic (value) */
     float gamma;
     float learningRate;
     float c_puct;                   /* PUCT exploration constant */

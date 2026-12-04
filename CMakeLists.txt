@@ -124,10 +124,19 @@ set_target_properties(RL_CORE PROPERTIES
 # **没有出现**, 而 build.ninja 里 grep 不到 bcrun.hpp; 同目录的 bcagent.hpp 有 366 处
 # 引用)。这与上面那段 .ui 的坑是同一类: **改了源码而二进制没变, 日志上一切正常**。
 # 代价: ninja 每次构建会重新 glob 一遍 (毫秒级)。
+#
+# [2026-12 R1.7 修] 上面这两条 glob **只覆盖 ${SRC_DIR}/rl/ 这一层**, 漏了子目录:
+# `src/rl/simd/*.hpp`(全部 SIMD 内核: avx2func/sse2func) 与 `src/rl/gpu/*.hpp`
+# 都不在依赖表里。实测事故: 改完 `rl/simd/avx2func.hpp`(matMul64/kikj/ikjk 三个内核)
+# 之后 `cmake --build .` 直接报 "ninja: no work to do", 而 `ninja -t deps` 显示
+# **612 个 obj 全是 `#deps 0`** —— 也就是这条 workaround 是唯一的依赖来源, 漏掉的
+# 目录等于"改了源码而二进制没变"。下面把两个子目录补进去。
 # ---------------------------------------------------------------------------
 file(GLOB RL_HEADER_DEPS CONFIGURE_DEPENDS
     ${SRC_DIR}/rl/*.h
-    ${SRC_DIR}/rl/*.hpp)
+    ${SRC_DIR}/rl/*.hpp
+    ${SRC_DIR}/rl/simd/*.hpp
+    ${SRC_DIR}/rl/gpu/*.hpp)
 set_property(SOURCE ${RL_SOURCES} APPEND PROPERTY OBJECT_DEPENDS ${RL_HEADER_DEPS})
 
 file(GLOB APP_HEADER_DEPS CONFIGURE_DEPENDS
@@ -2935,6 +2944,101 @@ if(CHESS_BUILD_TESTS)
         AUTOUIC OFF
         AUTORCC OFF)
     chess_add_header_deps(probe_seq_cost)
+
+        # ------------------- GEMV 三种位宽的内核级微基准 ([2026-12 R1.16] Part 17 A1)
+    # 为什么：Part 16.8 已经证明"多 agent 进程里的孤立读数"不可信（同一个 gemvQ8 两轮差 30%）。
+    # 这个探针不建 agent、不载权重，缓冲全用 _aligned_malloc(64) 固定地址，
+    # 在同一批数据上比 fp32-1acc / fp32-4acc / fp16 / q8-4acc / q8-8acc。
+    # **不进 ctest**。
+    # 运行: cmake --build <build> --target probe_gemv_bits && <build>\probe_gemv_bits.exe
+    add_executable(probe_gemv_bits
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gemv_bits_main.cpp)
+    target_include_directories(probe_gemv_bits PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_gemv_bits PRIVATE RL_CORE)
+    target_compile_options(probe_gemv_bits PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_gemv_bits PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_gemv_bits)
+# ------------------- 向量化 softmax 的 parity + 单价 ([2026-12 R1.18] Part 20 A6)
+    # 为什么：Part 19.2 把一次 fp32 critic 前向（4.770 ms）拆开，注意力占 4.353 ms，
+    # 而注意力里的 GEMV 只占 ~1.60 ms ⇒ 剩下 ~2.75 ms 的嫌疑是 `Softmax::f` 的
+    # 标量 `std::exp`（一个专家 15 头 x 114x114 = 195k 次）。
+    # 本探针并排跑「标量 libm exp」与「向量化 Cephes exp」，报数值偏差 + 倍数。
+    # **不进 ctest**：它是尺子，不是回归。
+    # 运行: cmake --build <build> --target probe_softmax_vec && <build>\probe_softmax_vec.exe
+    add_executable(probe_softmax_vec
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_softmax_vec_main.cpp)
+    target_include_directories(probe_softmax_vec PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_softmax_vec PRIVATE RL_CORE)
+    target_compile_options(probe_softmax_vec PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_softmax_vec PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_softmax_vec)
+# ------------------- FP16 旁挂副本的 parity 闸门 ([2026-12 R1.9] Part 14)
+    # 为什么：Part 13 的 profile 显示每模拟 84%(探针)/67%(bench) 是一次前向，且那次前向
+    # 是**纯带宽**（49.4 MB ÷ 4.57 ms ≈ 10.8 GB/s）。⇒ 唯一线性放大的杠杆是少读字节。
+    # 本探针把权重文件按 v2 格式读出、每个 float 做 fp16 往返、写一份旁挂副本，
+    # 再用两个 agent（fp32 / fp16）比**策略 argmax / 价值 / 真的 MCTS 选点**。
+    # 数值上"存 fp16 + 载入转 float" == "权重就地 round-to-fp16"，所以不必先改存储层。
+    # **不进 ctest**: 依赖随机局面与真实搜索, 且 --load 真实权重时要读 1.1 GB。
+    # 运行: cmake --build <build> --target probe_fp16_parity
+    #       <build>\probe_fp16_parity.exe --load=weights/ppomcts_agent.dat --positions=12
+    add_executable(probe_fp16_parity
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_fp16_parity_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(probe_fp16_parity PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_fp16_parity PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_fp16_parity PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_fp16_parity PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_fp16_parity)
+
+    # ------------------- 一次 PPO+MCTS 模拟的成本分解 ([2026-12 R1.8] Part 9 第 0 项)
+    # 为什么：`docs/llm_asm_borrow_plan_2026_12.md` Part 7 记了一个对不上的读数 ——
+    # 本机 bench_ppo_sims ≈ 35 ms/模拟，而 mcts_sims_scaling.md:36-38 是 6–9 ms、
+    # 带宽模型只要 0.5 ms。差 1–2 个数量级 ⇒ 在继续抠内核之前必须先钉死 35 ms 的去向。
+    # 它用 **public 入口** (encodeStateFor / getLegalActionsBare / evaluateLeaf /
+    # ppo.value) 把一次模拟拆成"编码 / 走法生成 / 一次前向 / 树操作"四段，
+    # 再用 selectMove 在 sims=1..256 上的最小二乘斜率给出每模拟全成本。
+    # **不进 ctest**: 依赖随机前缀与真实搜索, 且读数随机器状态变。
+    # 运行: cmake --build <build> --target probe_sim_cost && <build>\probe_sim_cost.exe
+    add_executable(probe_sim_cost
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_sim_cost_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(probe_sim_cost PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_sim_cost PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_sim_cost PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_sim_cost PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_sim_cost)
 
     # ------------------- TB 骨干前向/反向的真实耗时 ([2026-11] P1/P2 验证)
     # 为什么：suggestions §3.2 的 GPU 估计用了 "bwd≈2×fwd" 的粗因子；这个探针在

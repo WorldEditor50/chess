@@ -117,7 +117,7 @@ public:
            second forward without an intervening backward sums onto the stale
            output (forward() no longer relies on backward() to zero o). */
         o.zero();
-        Tensor::MM::ikkj(o, w, x);
+        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { Tensor::MM::ikkj(o, w, x); }
         if (bias) {
             o += b;
         }
@@ -281,6 +281,103 @@ public:
         return;
     }
 
+    /* ------------------------------------------------------------------
+       [2026-12 R1.10] fp16 常驻权重（可选，默认关闭）
+
+       为什么要有它: Part 13 的 profile 显示每模拟 ~85% 是**一次前向**，而那次前向
+       纯带宽（49.4 MB ÷ 4.54 ms ≈ 10.8 GB/s）。只把权重存成 fp16、载入再转 float
+       **不会更快**（内存里仍是 fp32）；要拿到收益必须让权重**以 fp16 常驻**、
+       前向直接用 gemvHalf 读（vcvtph2ps）。
+
+       开关: RL::setFp16Resident(true) 或环境变量 CHESS_FP16=1。
+       **默认关 ⇒ 与改动前逐位相同**（存量 golden 指纹不动）。
+       数值: 权重被舍入到 fp16；parity 见 docs/llm_asm_borrow_plan_2026_12.md Part 14
+       （真实权重: max|dp|=5.4e-5、40/40 局面 argmax 与选点不变、200 局对打 50.2%±1.8%）。
+       ------------------------------------------------------------------ */
+    std::vector<std::uint16_t> wHalf;
+
+    /* [2026-12 R1.13] INT8/Q8_0 常驻: Wq + 每 32 字节一个 float scale（Kpad = ceil(K/32)*32） */
+    std::vector<unsigned char> wQ8;     /* 行内布局: [Kpad int8][nb float]，行跨距 64B 对齐 */
+    std::size_t wQ8stride = 0;
+    std::size_t wQ8k = 0;                  /* = Kpad */
+    /* 每层的激活量化暂存（避免每次前向重新分配） */
+    std::vector<float> xPad;
+    std::vector<std::int8_t> xQ8;
+    std::vector<float> xQ8s;
+
+    /* 把 fp32 权重 w 量化成 Q8_0（行内布局: [Kpad int8][nb float scale]，行跨距 64B 对齐） */
+    void buildQ8()
+    {
+        wQ8.clear(); wQ8k = 0; wQ8stride = 0;
+        if (!RL::Random::q8Resident()) { return; }
+        if (!simdops::q8KernelAvailable()) { return; }
+        if (w.shape.size() != 2) { return; }
+        const std::size_t rows = (std::size_t)outputDim;
+        const std::size_t k = (std::size_t)inputDim;
+        const std::size_t kpad = (k + 31) / 32 * 32;
+        if (rows == 0 || kpad < 32) { return; }
+        const std::size_t stride = simdops::q8RowStride(kpad);
+        if (stride == 0) { return; }
+        wQ8k = kpad;
+        wQ8stride = stride;
+        wQ8.assign(rows * stride, 0);
+        xPad.assign(kpad, 0.0f);
+        xQ8.assign(kpad, 0);
+        xQ8s.assign(kpad / 32, 0.0f);
+        for (std::size_t r = 0; r < rows; r++) {
+            std::fill(xPad.begin(), xPad.end(), 0.0f);
+            std::memcpy(xPad.data(), w.data() + r * k, k * sizeof(float));
+            if (!simdops::quantizeQ8(xPad.data(), kpad, xQ8.data(), xQ8s.data())) {
+                wQ8.clear(); wQ8k = 0; wQ8stride = 0; return;
+            }
+            unsigned char *dst = wQ8.data() + r * stride;
+            std::memcpy(dst, xQ8.data(), kpad);
+            std::memcpy(dst + kpad, xQ8s.data(), (kpad / 32) * sizeof(float));
+        }
+        xPad.clear(); xQ8.clear(); xQ8s.clear();
+        return;
+    }
+
+    /* o += W·x 的 Q8 版本；返回 false = 这次用不了（调用方回退） */
+    bool forwardQ8Acc(Tensor &o, const Tensor &x)
+    {
+        if (wQ8.empty() || wQ8k == 0) { return false; }
+        if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
+        if ((std::size_t)x.shape[0] != (std::size_t)inputDim) { return false; }
+        if (o.shape.size() != 2 || o.shape[1] != 1 || o.strideOf(0) != 1) { return false; }
+        xPad.assign(wQ8k, 0.0f);
+        std::memcpy(xPad.data(), x.data(), (std::size_t)inputDim * sizeof(float));
+        xQ8.assign(wQ8k, 0);
+        xQ8s.assign(wQ8k / 32, 0.0f);
+        if (!simdops::quantizeQ8(xPad.data(), wQ8k, xQ8.data(), xQ8s.data())) { return false; }
+        return simdops::gemv_q8(o.data(), (std::size_t)outputDim, wQ8.data(),
+                                wQ8k, xQ8.data(), xQ8s.data());
+    }
+
+    /* read() 之后按开关构建 fp16 副本；不支持的构建里直接不建（wHalf 保持空） */
+    void buildHalf()
+    {
+        wHalf.clear();
+        if (!RL::Random::fp16Resident()) { return; }
+        if (w.shape.size() != 2) { return; }
+        const std::size_t n = w.size();
+        if (n == 0) { return; }
+        wHalf.resize(n);
+        if (!simdops::toHalf(w.data(), wHalf.data(), n)) { wHalf.clear(); }
+        return;
+    }
+
+    /* o += W·x 的 fp16 版本；返回 false = 这次用不了（调用方回退 MM::ikkj）。
+       累加语义、输入形状要求与 gemv_ikkj 完全一致。 */
+    bool forwardHalfAcc(Tensor &o, const Tensor &x) const
+    {
+        if (wHalf.empty()) { return false; }
+        if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
+        if ((std::size_t)x.shape[0] != (std::size_t)inputDim) { return false; }
+        if (o.shape.size() != 2 || o.shape[1] != 1 || o.strideOf(0) != 1) { return false; }
+        return simdops::gemv_half(o.data(), (std::size_t)outputDim, wHalf.data(),
+                                  (std::size_t)inputDim, x.data());
+    }
     virtual void write(std::ostream &file) override
     {
         /* w */
@@ -300,6 +397,9 @@ public:
         std::string bs;
         std::getline(file, bs);
         b = Tensor::fromString(bs);
+        /* [2026-12 R1.10/R1.13] 常驻副本（开关默认关 ⇒ 这一步是空操作） */
+        buildQ8();
+        buildHalf();
         return;
     }
 };
@@ -326,7 +426,7 @@ public:
     Tensor& forward(const Tensor& x, bool inference=false) override
     {
         o.zero();
-        Tensor::MM::ikkj(o, w, x);
+        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { Tensor::MM::ikkj(o, w, x); }
         if (bias) {
             o += b;
         }
@@ -376,7 +476,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         o.zero();
-        Tensor::MM::ikkj(o, w, x);
+        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { Tensor::MM::ikkj(o, w, x); }
         if (bias) {
             o += b;
         }
@@ -431,7 +531,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         op.zero();
-        Tensor::MM::ikkj(op, w, x);
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
         if (bias) {
             op += b;
         }
@@ -480,7 +580,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         op.zero();
-        Tensor::MM::ikkj(op, w, x);
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
         if (bias) {
             op += b;
         }
@@ -529,7 +629,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         op.zero();
-        Tensor::MM::ikkj(op, w, x);
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
         if (bias) {
             op += b;
         }
@@ -650,7 +750,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         op.zero();
-        Tensor::MM::ikkj(op, w, x);
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
         u = op.mean();
         float sigma = op.variance(u);
         gamma = 1.0/std::sqrt(sigma + 1e-9);
@@ -727,7 +827,7 @@ public:
             x_[i] = (x[i] - u)*gamma;
         }
         op.zero();
-        Tensor::MM::ikkj(op, w, x_);
+        if (!forwardQ8Acc(op, x_) && !forwardHalfAcc(op, x_)) { Tensor::MM::ikkj(op, w, x_); }
         if (bias) {
             for (std::size_t i = 0; i < o.size(); i++) {
                 o[i] = Fn::f(op[i] + b[i]);
@@ -809,7 +909,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         o1.zero();
-        Tensor::MM::ikkj(o1, w, x);
+        if (!forwardQ8Acc(o1, x) && !forwardHalfAcc(o1, x)) { Tensor::MM::ikkj(o1, w, x); }
         if (bias) {
             for (std::size_t i = 0; i < o.size(); i++) {
                 o2[i] = Fn::f(o1[i] + b[i]);
@@ -878,7 +978,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         op.zero();
-        Tensor::MM::ikkj(op, w, x);
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
         float sigma = op.variance(0);
         gamma = 1.0/std::sqrt(sigma + 1e-9);
         if (bias) {
@@ -945,7 +1045,7 @@ public:
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
         o1.zero();
-        Tensor::MM::ikkj(o1, w, x);
+        if (!forwardQ8Acc(o1, x) && !forwardHalfAcc(o1, x)) { Tensor::MM::ikkj(o1, w, x); }
         o1 *= r;
         o2 = RL::tanh(o1);
         if (bias) {

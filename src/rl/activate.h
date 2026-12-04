@@ -98,8 +98,33 @@ struct Gelu {
 };
 
 struct Softmax {
+    /*
+        [2026-12 R1.18 / Part 20] 两条路径：
+
+        * `f()`       —— 原实现，标量 `std::exp`（默认，逐位不变）；
+        * `fVec()`    —— 原地单趟：就地减最大值 → 向量化 exp → 求 sum → 就地除；
+        * `f()` 在 `simdops::softmaxVec()` 打开时转调 `fVec()`。
+
+        两条路径的差别只有 exp 的末位（Cephes vs libm）与 sum 的加法顺序
+        （8 路部分和 vs 顺序累加）⇒ **会改舍入**，所以默认关。
+        开关: 环境变量 `CHESS_SOFTMAX_VEC=1` 或 `simdops::setSoftmaxVec(true)`。
+    */
+    inline static Tensor fVec(const Tensor &x)
+    {
+        Tensor y = x;
+        const std::size_t n = y.size();
+        if (n == 0) { return y; }
+        float *p = y.data();
+        const float maxValue = x.max();
+        simdops::sub(p, p, maxValue, n);         /* 原地 */
+        simdops::exp(p, p, n);                   /* 向量化 Cephes exp */
+        const float s = simdops::sum(p, n);
+        simdops::div(p, p, s, n);                /* 原地 */
+        return y;
+    }
     inline static Tensor f(const Tensor &x)
     {
+        if (simdops::softmaxVec()) { return fVec(x); }
         Tensor y = x;
         float s = 0;
         float maxValue = x.max();

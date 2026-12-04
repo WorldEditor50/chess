@@ -90,6 +90,49 @@ struct Random {
         std::srand((unsigned int)std::time(nullptr));
     }
 
+    /* ------------------------------------------------------------------
+       [2026-12 R1.10] fp16 常驻权重开关
+
+       为什么放在这里: 它是 **header-only inline** 的同一个理由 —— 用到它的 TU
+       有一半不链 `rl/util.cpp`（`layer.h` 被所有 agent/测试直接包含）。
+
+       默认**关** ⇒ 与改动前逐位相同（存量 golden 指纹全部不动）。
+       打开方式: `RL::setFp16Resident(true)` 或环境变量 `CHESS_FP16=1`。
+       打开后 FC 层的 `w` 会额外存一份 fp16 副本，前向走 `gemvHalf`
+       （权重以 fp16 常驻 ⇒ 每次前向少读一半字节）。数值口径见
+       `docs/llm_asm_borrow_plan_2026_12.md` Part 14（有损但已过 parity 闸门）。
+       ------------------------------------------------------------------ */
+    inline static bool& fp16ResidentRef()
+    {
+        static bool on = false;
+        static bool inited = false;
+        if (!inited) {
+            inited = true;
+            const char *s = std::getenv("CHESS_FP16");
+            if (s != nullptr && s[0] != '\0' && s[0] != '0') { on = true; }
+        }
+        return on;
+    }
+    inline static bool fp16Resident() { return fp16ResidentRef(); }
+    /*
+       [2026-12 R1.13] INT8/Q8_0 常驻开关（env `CHESS_Q8=1`）。优先级高于 fp16:
+       两者都开时走 Q8。**默认关 ⇒ 与改动前逐位相同。**
+       数值: 权重与激活都被量化（相对误差 ~2e-3）⇒ 必须过 parity 门槛。
+    */
+    inline static bool& q8ResidentRef()
+    {
+        static bool on = false;
+        static bool inited = false;
+        if (!inited) {
+            inited = true;
+            const char *s = std::getenv("CHESS_Q8");
+            if (s != nullptr && s[0] != '\0' && s[0] != '0') { on = true; }
+        }
+        return on;
+    }
+    inline static bool q8Resident() { return q8ResidentRef(); }
+    inline static void setQ8Resident(bool on) { q8ResidentRef() = on; }
+    inline static void setFp16Resident(bool on) { fp16ResidentRef() = on; }
     inline static int categorical(const Tensor& p)
     {
         std::discrete_distribution<int> distribution(p.begin(), p.end());
@@ -482,6 +525,21 @@ inline Tensor& noise(Tensor& x, float exploringRate)
 
 inline Tensor& softmax(Tensor &x)
 {
+    /* [2026-12 R1.18 / Part 20] 向量化分支：注意力真正走的是**这个**原地版本
+       （`attention.hpp:281` 的 `softmax(z)`），不是 `activate.h` 的 `Softmax::f`。
+       打开 `simdops::softmaxVec()`（env `CHESS_SOFTMAX_VEC=1`）时把标量
+       `std::exp` 循环换成 8 宽 Cephes exp —— **会改舍入**，所以默认关。 */
+    if (simdops::softmaxVec()) {
+        const std::size_t n = x.size();
+        if (n == 0) { return x; }
+        float *p = x.data();
+        const float maxValue = x.max();
+        simdops::sub(p, p, maxValue, n);
+        simdops::exp(p, p, n);
+        const float s = simdops::sum(p, n);
+        simdops::div(p, p, s, n);
+        return x;
+    }
     float s = 0;
     float maxValue = x.max();
     x -= maxValue;

@@ -55,6 +55,11 @@ struct Cfg {
     int openingPlies = 4;
     unsigned seed   = 20250101u;
     std::string loadPrefix;
+    /* [2026-12 R1.9] --load-b= 让两边载入不同权重（FP16 副本 A/B 对打的闸门） */
+    std::string loadPrefixB;
+    /* [2026-12 R1.14] 每边各自的常驻位宽（0=fp32, 1=fp16, 2=q8）*/
+    int bitsA = -1;
+    int bitsB = -1;
     bool verbose    = false;
     int probePositions = 0;    /* >0 时只做根节点访问分布诊断, 不打对局 */
     /*
@@ -253,6 +258,11 @@ void parseArgs(int argc, char **argv)
         else if (const char *v = val("--seed"))  { g_cfg.seed = (unsigned)std::atoi(v); }
         else if (const char *v = val("--load"))  { g_cfg.loadPrefix = v; }
         else if (const char *v = val("--probe-positions")) { g_cfg.probePositions = std::atoi(v); }
+        /* 键里不要带 = : val() 自己会匹配 key+"=" */
+        else if (const char *v = val("--load-a")) { g_cfg.loadPrefix = v; }
+        else if (const char *v = val("--load-b")) { g_cfg.loadPrefixB = v; }
+        else if (const char *v = val("--bits-a")) { g_cfg.bitsA = std::atoi(v); }
+        else if (const char *v = val("--bits-b")) { g_cfg.bitsB = std::atoi(v); }
         else if (const char *v = val("--material")) { g_cfg.materialTiebreak = (std::atoi(v) != 0); }
         else if (const char *v = val("--material-thresh")) { g_cfg.materialThresh = std::atof(v); }
         else if (std::strcmp(a, "--verbose") == 0) { g_cfg.verbose = true; }
@@ -289,24 +299,45 @@ int main(int argc, char **argv)
     b.replayBatchSize = 0;
 
     bool sameWeights = true;
-    if (!g_cfg.loadPrefix.empty()) {
-        const bool okA = a.loadModel(g_cfg.loadPrefix);
-        const bool okB = b.loadModel(g_cfg.loadPrefix);
-        sameWeights = (okA && okB);
-        std::printf("权重     : %s -> A %s / B %s\n", g_cfg.loadPrefix.c_str(),
-                    okA ? "成功" : "**失败**", okB ? "成功" : "**失败**");
+    /* 每 agent 一份位宽开关: -1 = 跟随全局 env, 0 = fp32, 1 = fp16, 2 = q8 */
+    if (g_cfg.bitsA >= 0) { a.useQ8Resident = (g_cfg.bitsA == 2); a.useFp16Resident = (g_cfg.bitsA == 1); }
+    if (g_cfg.bitsB >= 0) { b.useQ8Resident = (g_cfg.bitsB == 2); b.useFp16Resident = (g_cfg.bitsB == 1); }
+    const std::string prefA = g_cfg.loadPrefix;
+    const std::string prefB = g_cfg.loadPrefixB.empty() ? g_cfg.loadPrefix : g_cfg.loadPrefixB;
+    if (!prefA.empty() || !prefB.empty()) {
+        const bool okA = !prefA.empty() ? a.loadModel(prefA) : false;
+        const bool okB = !prefB.empty() ? b.loadModel(prefB) : false;
+        sameWeights = (okA && okB) && (prefA == prefB);
+        std::printf("权重     : A <- %s (%s) / B <- %s (%s)%s\n",
+                    prefA.empty() ? "(随机)" : prefA.c_str(), okA ? "成功" : "**失败**",
+                    prefB.empty() ? "(随机)" : prefB.c_str(), okB ? "成功" : "**失败**",
+                    sameWeights ? "  [两边逐位相同]" : "  [两边不同 —— A/B 对打口径]");
     } else {
         std::printf("权重     : 未载入 —— 两边是**同一个种子**下的同一份随机初始化\n");
     }
 
-    std::printf("=== PPO+MCTS 同权重、只改模拟次数的头对头 ===\n");
+    /* fp16 常驻是全局开关（env CHESS_FP16=1）: 打印出来, 免得读数对不上还得猜 */
+    std::printf("常驻开关: fp16=%s q8=%s\n",
+                RL::Random::fp16Resident() ? "开" : "关",
+                RL::Random::q8Resident() ? "开" : "关");
+    const bool abWeights = (prefA != prefB) || (a.useQ8Resident != b.useQ8Resident) || (a.useFp16Resident != b.useFp16Resident);
+    std::printf("位宽     : A = %s / B = %s\n",
+                a.useQ8Resident ? "Q8" : (a.useFp16Resident ? "fp16" : "fp32"),
+                b.useQ8Resident ? "Q8" : (b.useFp16Resident ? "fp16" : "fp32"));
+    if (abWeights) {
+        std::printf("=== PPO+MCTS **A/B 权重对打**（两边模拟次数相同）===\n");
+    } else {
+        std::printf("=== PPO+MCTS 同权重、只改模拟次数的头对头 ===\n");
+    }
     std::printf("A 方     : 每步 %d 次模拟\n", g_cfg.simsA);
     std::printf("B 方     : 每步 %d 次模拟\n", g_cfg.simsB);
     std::printf("规则     : %d 局 (交换先后手), 每局最多 %d 手, 随机开局 %d 步"
                 " (由局号决定), seed=%u\n", g_cfg.games, g_cfg.maxPlies,
                 g_cfg.openingPlies, g_cfg.seed);
-    if (!sameWeights) {
+    if (!sameWeights && !abWeights) {
         std::printf("**两边的权重不一致, 这次结果不能用来归因搜索 —— 检查 --load**\n");
+    } else if (abWeights) {
+        std::printf("口径     : A 用 --load-a, B 用 --load-b（两边权重刻意不同）\n");
     }
     std::printf("\n");
 
@@ -425,7 +456,9 @@ int main(int argc, char **argv)
         std::printf("  game %2d/%d  A=%-4s  %-8s in %3d plies  [%s]"
                     "  A %6.1f ms/move, B %6.1f ms/move",
                     i + 1, g_cfg.games, g.aWasRed ? "RED" : "BLACK",
-                    verdict, g.plies, g.endReason, g.aMs, g.bMs);
+                    verdict, g.plies, g.endReason,
+                    (g.aMoves > 0) ? g.aMs / (double)g.aMoves : 0.0,
+                    (g.bMoves > 0) ? g.bMs / (double)g.bMoves : 0.0);
         if (g_cfg.materialTiebreak && matVerdict[0] != '\0') {
             std::printf("  [%s %+.2f]", matVerdict, sBlack);
         }
@@ -439,8 +472,16 @@ int main(int argc, char **argv)
     /* 得分率的二项标准误 (按"局"算, 和=0.5 的方差已按 0.5 计) */
     const double se = (decided > 0)
         ? std::sqrt(scoreA * (100.0 - scoreA) / (double)decided) * 0.5 : 0.0;
-    const double msPerSimA = (aGames > 0) ? (aMs / (double)aGames) / (double)g_cfg.simsA : 0.0;
-    const double msPerSimB = (bGames > 0) ? (bMs / (double)bGames) / (double)g_cfg.simsB : 0.0;
+    /*
+       [2026-12 R1.8 修] g.aMs 累加的是**该方所有步的总和**（playGame 里 g.aMs += ms），
+       而这里原来是 aMs / aGames（按局平均）却标着"ms/步" ⇒ 6 手一局每方 3 步会把读数放大 3 倍。
+       改成按步平均（aMs / aMoves），aMoves 这才真正被用上。
+       （实测: 同一条命令修前报 20.583 ms/模拟, 修后 6.884 —— 见 Part 13.6）
+    */
+    const double msPerMoveA = (aMoves > 0) ? aMs / (double)aMoves : 0.0;
+    const double msPerMoveB = (bMoves > 0) ? bMs / (double)bMoves : 0.0;
+    const double msPerSimA = (msPerMoveA > 0.0) ? msPerMoveA / (double)g_cfg.simsA : 0.0;
+    const double msPerSimB = (msPerMoveB > 0.0) ? msPerMoveB / (double)g_cfg.simsB : 0.0;
 
     std::printf("\n=== 结果 (A = %d 模拟, B = %d 模拟) ===\n", g_cfg.simsA, g_cfg.simsB);
     std::printf("  比分      : A %d 胜 / B %d 胜 / 和 %d", aWins, bWins, draws);
@@ -451,8 +492,8 @@ int main(int argc, char **argv)
     std::printf("  平均手数  : %.1f\n", (double)pliesTotal / (double)g_cfg.games);
     std::printf("  思考时间  : A %.1f ms/步 (%.3f ms/模拟), B %.1f ms/步 (%.3f ms/模拟)"
                 "  ->  B 是 A 的 %.1fx\n",
-                (aGames > 0) ? aMs / (double)aGames : 0.0, msPerSimA,
-                (bGames > 0) ? bMs / (double)bGames : 0.0, msPerSimB,
+                msPerMoveA, msPerSimA,
+                msPerMoveB, msPerSimB,
                 (msPerSimA > 0.0) ? (msPerSimB * (double)g_cfg.simsB)
                                         / (msPerSimA * (double)g_cfg.simsA) : 0.0);
     std::printf("  对局总耗时: %.1f s\n", elapsed);

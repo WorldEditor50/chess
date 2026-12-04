@@ -1541,6 +1541,7 @@ private:
         Tensor dOh, dPh, dSh;       /* 反向: 输出梯度 / dP / dS */
         Tensor dQh, dKh, dVh;       /* 反向: 各头的梯度 */
         Tensor Pm;                  /* mask⊙P (只在 dropout 打开时用; 默认空) */
+        Tensor rowTmp;              /* [2026-12 R1.19] (T × 1) 逐行向量化用的暂存行 */
         bool ready;
         AttnScratch() : ready(false) {}
         void init(int T, int dk_)
@@ -1550,6 +1551,7 @@ private:
             dOh = Tensor(T, dk_); dPh = Tensor(T, T); dSh = Tensor(T, T);
             dQh = Tensor(T, dk_); dKh = Tensor(T, dk_); dVh = Tensor(T, dk_);
             Pm = Tensor(T, T);
+            rowTmp = Tensor(T, 1);
             ready = true;
         }
     };
@@ -1795,7 +1797,10 @@ private:
         (void)inference;
         fcFwdBatch(l.w, l.b, l.bias, X, inD, outD, Y);
         const std::size_t n = (std::size_t)(SeqLen * outD);
-        for (std::size_t i = 0; i < n; i++) { Y[i] = Gelu::f(Y[i]); }
+        /* [2026-12 R1.20 / Part 22] 标量 `Gelu::f`（std::tanh, 20.2 ns/元素）
+           换成 8 宽内核（Cephes exp 拼 tanh）。同一个式子，只有 exp 的末位与
+           乘法结合顺序不同 —— 与 `attnFwd` 的 softmax 同一性质。 */
+        simdops::geluF(Y.data(), Y.data(), n);
     }
     void fcBwd(Layer<Linear> &l, const std::vector<float> &X, int inD, int outD,
                const std::vector<float> &dY, std::vector<float> &dX)
@@ -1815,7 +1820,10 @@ private:
         fcFwdBatch(l.w, l.b, l.bias, X, inD, outD, scrBatchY);
         const float *Yd = scrBatchY.data();
         float *Pd = scrBatchP.data();
-        for (std::size_t i = 0; i < n; i++) { Pd[i] = dY[i] * Gelu::df(Yd[i]); }
+        /* [2026-12 R1.20 / Part 22] `Pd = dY ⊙ Gelu::df(Y)`：df 换 8 宽内核，
+           再乘 dY 也走 SIMD（原来是逐元素标量循环，df 一项就 21.5 ns/元素）。 */
+        simdops::geluDf(Pd, Yd, n);
+        simdops::mul(Pd, Pd, dY.data(), n);
         dX.assign((std::size_t)(SeqLen * inD), 0.0f);
         fcBwdBatch(l.w, l.g.w, l.g.b, l.bias, X, inD, outD, Pd, dX);
     }
@@ -1863,27 +1871,31 @@ private:
             attnScr.S.zero();                       /* MM:: 累加 ⇒ 先清零 */
             Tensor::MM::ikjk(attnScr.S, attnScr.Qh, attnScr.Kh);
             float *Ph = &P[(std::size_t)(h * SeqLen * SeqLen)];
+            /*
+               [2026-12 R1.19 / Part 21] **逐行 softmax 向量化**。
+               原来这一行是**三趟标量循环**，其中一趟是 SeqLen 次 `std::exp`
+               （2 块 x 4 头 x 90x90 = 64,800 次，与 Part 20 的注意力 softmax 同病）。
+               现在每行用行指针 + `simdops` 的 8 宽内核：
+                 S *= scale → S -= max → P = exp(S) → sum(P) → P *= 1/sum
+               舍入: Cephes exp 的末位 + 8 路部分和，与 Part 20 同性质（方案 P5/P6
+               本来就不要求逐位相同；验收看 `test_transformer` 的 FD/RoPE 断言）。
+               注意原地调用是安全的: `mul/sub` 的内核逐 8 元素 load→store 同一下标，
+               而且 `Tensor_::operator*=` / `operator-=` 早就这么用。
+            */
+            const std::size_t nRow = (std::size_t)SeqLen;
+            float *Sd = attnScr.S.data();
+            float *Pd = attnScr.P.data();
             for (int i = 0; i < SeqLen; i++) {
-                float mx = -1e30f;
-                for (int j = 0; j < SeqLen; j++) {
-                    const std::size_t k = (std::size_t)(i * SeqLen + j);
-                    const float s = attnScr.S[k] * scale;
-                    attnScr.S[k] = s;
-                    if (s > mx) { mx = s; }
-                }
-                float sum = 0;
-                for (int j = 0; j < SeqLen; j++) {
-                    const std::size_t k = (std::size_t)(i * SeqLen + j);
-                    const float e = std::exp(attnScr.S[k] - mx);
-                    attnScr.P[k] = e;
-                    sum += e;
-                }
-                const float inv = 1.0f / (sum + 1e-30f);
-                for (int j = 0; j < SeqLen; j++) {
-                    const std::size_t k = (std::size_t)(i * SeqLen + j);
-                    attnScr.P[k] *= inv;            /* 归一化后的 P (P·V 与反向都要它) */
-                    Ph[k] = attnScr.P[k];           /* 写回缓存: 反向必须看到**未丢弃**的 P */
-                }
+                const std::size_t off = (std::size_t)i * nRow;
+                float *srow = Sd + off;
+                float *prow = Pd + off;
+                simdops::mul(srow, srow, scale, nRow);
+                const float mx = simdops::maxValue(srow, nRow);
+                simdops::sub(srow, srow, mx, nRow);
+                simdops::exp(prow, srow, nRow);
+                const float sum = simdops::sum(prow, nRow);
+                simdops::mul(prow, prow, 1.0f / (sum + 1e-30f), nRow);
+                std::memcpy(Ph + off, prow, nRow * sizeof(float));  /* 反向必须看到**未丢弃**的 P */
             }
             attnScr.Oh.zero();
             Tensor::MM::ikkj(attnScr.Oh, attnScr.P, attnScr.Vh);
@@ -1922,27 +1934,27 @@ private:
             }
             const float *Ph = &P[(std::size_t)(h * SeqLen * SeqLen)];
             const float *Mh = (maskP != nullptr) ? &(*maskP)[(std::size_t)(h * SeqLen * SeqLen)] : nullptr;
-            for (int k = 0; k < SeqLen * SeqLen; k++) {
-                attnScr.P[(std::size_t)k] = Ph[k];
-                if (Mh != nullptr) { attnScr.Pm[(std::size_t)k] = Ph[k] * Mh[k]; }
-            }
+            const std::size_t nRow = (std::size_t)SeqLen;
+            float *Pd = attnScr.P.data();
+            float *Pmd = attnScr.Pm.data();
+            /* [2026-12 R1.19] 拷贝/乘 mask 走 SIMD（原来是逐元素下标循环） */
+            std::memcpy(Pd, Ph, nRow * nRow * sizeof(float));
+            if (Mh != nullptr) { simdops::mul(Pmd, Ph, Mh, nRow * nRow); }
             /* dP_ij = Σ_c dOh_ic · V_jc  (再做 dropout ① 的 mask: P 的那一层已经乘过) */
             attnScr.dPh.zero();
             Tensor::MM::ikjk(attnScr.dPh, attnScr.dOh, attnScr.Vh);
-            if (Mh != nullptr) {
-                for (int k = 0; k < SeqLen * SeqLen; k++) { attnScr.dPh[(std::size_t)k] *= Mh[k]; }
-            }
-            /* 按行 softmax 的雅可比: dS_ij = P_ij (dP_ij − Σ_l P_il dP_il) */
+            float *dPd = attnScr.dPh.data();
+            if (Mh != nullptr) { simdops::mul(dPd, dPd, Mh, nRow * nRow); }
+            /* 按行 softmax 的雅可比: dS_ij = P_ij (dP_ij − Σ_l P_il dP_il)
+               [2026-12 R1.19] 向量化: 每行 dot + 一次 sub + 一次 mul（原来是三趟标量循环）。
+               用 `rowTmp` 做暂存，避免 `mul` 的"目标不与操作数重叠"契约被破坏。 */
+            float *dSd = attnScr.dSh.data();
+            float *tmpRow = attnScr.rowTmp.data();
             for (int i = 0; i < SeqLen; i++) {
-                float dot = 0;
-                for (int j = 0; j < SeqLen; j++) {
-                    const std::size_t k = (std::size_t)(i * SeqLen + j);
-                    dot += attnScr.P[k] * attnScr.dPh[k];
-                }
-                for (int j = 0; j < SeqLen; j++) {
-                    const std::size_t k = (std::size_t)(i * SeqLen + j);
-                    attnScr.dSh[k] = attnScr.P[k] * (attnScr.dPh[k] - dot);
-                }
+                const std::size_t off = (std::size_t)i * nRow;
+                const float dot = simdops::dot(Pd + off, dPd + off, nRow);
+                simdops::sub(tmpRow, dPd + off, dot, nRow);
+                simdops::mul(dSd + off, Pd + off, tmpRow, nRow);
             }
             /* ⚠ dV 用的是**乘过 mask 的** P (前向的 PV 用的是 mask⊙P) —— 只给 dP 乘 mask
                而给 dV 用未丢弃的 P 是错的 (dropout 第一版就是这样, 冻住 mask 的有限差分
