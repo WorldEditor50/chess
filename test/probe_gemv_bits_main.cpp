@@ -318,6 +318,65 @@ int main()
         std::printf("          注意整网一次梯度范数的规模是 52.4M (上行最后一行)。\n");
     }
 
+    /*
+       ================================================================
+       [2026-12 R1.27 / Part 27] 梯度裁剪那趟范数的**真实模式**
+
+       上一条 [dot] 量的是"一个 52.4M 的大数组", 得到了 26.3 ms —— 但那是**流式**
+       读数。而 `PerTensorUnitNorm`(ppo.h:1783 的默认) 走的是 `optimize.h:83` 的
+       `dw /= dw.norm2() + 1e-8`, 即**逐张量**各做一次范数。真实张量大小是
+       195k / 518k / 615k / 2.9M 这一档 —— 很多是**部分缓存驻留**的, 不能拿
+       那个 26.3 ms 直接外推。
+
+       这里按 critic 的真实张量形状列表, 把"一整趟裁剪"逐张量跑一遍。
+       ================================================================
+    */
+    {
+        struct T { std::size_t n; int cnt; const char *what; };
+        /* critic(TB<15,360>) 的真实形状: 45 个 114x1710 投影 + wo + ffn 上下 + 策略头 */
+        const T shapes[] = {
+            { 114u * 1710u, 45, "wq/wk/wv (15 头 x 3)" },
+            { 1710u * 1710u, 1, "wo 1710x1710" },
+            { 360u * 1710u, 2, "ffn up/down 360x1710" },
+            { 8100u * 64u,  1, "策略头 8100x64" },
+        };
+        double tot1 = 0.0, tot4 = 0.0;
+        std::printf("\n[clip] 逐张量范数（critic 真实形状; 这是 PerTensorUnitNorm 的取值模式）\n");
+        std::printf("    %-26s %6s %10s %12s %12s %12s\n",
+                    "张量", "个数", "n", "1acc us", "4acc us", "小计 1acc us");
+        volatile double sink2 = 0.0;
+        for (const T &s : shapes) {
+            float *a = (float *)_aligned_malloc(s.n * sizeof(float), 64);
+            for (std::size_t i = 0; i < s.n; i++) { a[i] = (float)((int)(i % 17) - 8) * 0.125f; }
+            double best1 = 1e30, best4 = 1e30;
+            for (int r = 0; r < 5; r++) {
+                const int reps = (s.n > 2000000u) ? 5 : 20;
+                double t0 = now_ms();
+                for (int c = 0; c < s.cnt; c++) {
+                    for (int i = 0; i < reps; i++) { sink2 += (double)simd::AVX2::dot(a, a, s.n); }
+                }
+                const double d1 = (now_ms() - t0) / (double)reps;
+                if (d1 < best1) { best1 = d1; }
+                t0 = now_ms();
+                for (int c = 0; c < s.cnt; c++) {
+                    for (int i = 0; i < reps; i++) { sink2 += (double)simd::AVX2::dot4(a, a, s.n); }
+                }
+                const double d4 = (now_ms() - t0) / (double)reps;
+                if (d4 < best4) { best4 = d4; }
+            }
+            const double u1 = best1 * 1000.0, u4 = best4 * 1000.0;
+            tot1 += u1; tot4 += u4;
+            std::printf("    %-26s %6d %10zu %12.1f %12.1f %12.1f\n",
+                        s.what, s.cnt, s.n, u1 / (double)s.cnt, u4 / (double)s.cnt, u1);
+            _aligned_free(a);
+        }
+        std::printf("    %-26s %6s %10s %12s %12s %12.1f\n", "合计（一个网络一趟）", "", "", "", "", tot1);
+        std::printf("    对照: 单个 52.4M 流式数组 = 26300 us(上表 [dot] 末行) —— **不能**直接外推,\n");
+        std::printf("          逐张量的小 n 很多是部分缓存驻留的。\n");
+        std::printf("    4acc 合计 %.1f us (%.2fx); 一个更新步 = actor + critic ≈ %.1f ms\n",
+                    tot4, (tot4 > 0.0) ? tot1 / tot4 : 0.0, 2.0 * tot1 / 1000.0);
+    }
+
     std::printf("\n注: fp32-4acc 会改舍入（Part 17 C3）；fp16/q8 的误差都是相对 fp32 单累加器参考。\n");
     return 0;
 }
