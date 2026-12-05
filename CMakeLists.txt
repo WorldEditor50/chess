@@ -663,6 +663,34 @@ if(CHESS_BUILD_TESTS)
         AUTOUIC OFF
         AUTORCC OFF)
 
+    # ------------------------------------------- 决胜率/和棋分桶 (P0.1 + P0.2)
+    # **不进 ctest**: 自对弈 N 局, 分钟级。
+    # 回答 docs/opt_plan_from_rl_rgsc_2026_12.md 的 P0.1 (决胜率/平均手数) 与 P0.2
+    #   (手数上限与"截断算不算和棋"的语义): V12 量过 60 ply 上限下规则判和 0 局,
+    #   本工具用**同一个 seed 只改 --plies** 把这件事当场复现出来。
+    #   cmake --build <build> --target bench_draw_stat
+    #   <build>/bench_draw_stat --games=20 --plies=60  --sims=200 --backbone=mlp
+    #   <build>/bench_draw_stat --games=20 --plies=120 --sims=200 --backbone=mlp
+    add_executable(bench_draw_stat
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_draw_stat_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    chess_add_header_deps(bench_draw_stat)
+    target_include_directories(bench_draw_stat PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_draw_stat PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_draw_stat PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_draw_stat PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+
     # ------------------------------------------- 诊断仪表盘 (自对弈 + 自动战术题库)
     # **不进 ctest**: 跑真实自对弈与战术题, 依赖随机开局, 分钟级。
     #   cmake --build <build> --target bench_diag
