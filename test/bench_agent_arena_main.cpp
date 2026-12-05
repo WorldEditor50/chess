@@ -226,6 +226,15 @@ struct Cfg {
     bool tokenLastPpoA = true, tokenLastPpoB = true;
     bool tokenGivenA = false, tokenGivenB = false;
     /*
+       [2026-12] 每侧的**循环深度** (只对 `--backbone-ppo-*=seq-loop` 有效; 见
+       rl/ppo.h 的 SeqLoop 与 docs/loop_transformer_agent_2026_12.md)。
+         * 默认 2 = A2 臂 (1 个块应用 2 次, 与 2 块堆叠同算力、半参数);
+         * 非 seq-loop 骨干上显式给 `--loop-k-ppo-a/b` 会**响亮失败**;
+         * seq-loop 骨干上给 <1 也会**响亮失败** (不静默退化成 1 次应用)。
+    */
+    int loopKPpoA = 2, loopKPpoB = 2;
+    bool loopGivenA = false, loopGivenB = false;
+    /*
        [2026-10 超参搜索] **每侧**的头部瓶颈宽度 (= `PPOMCTSAgent` 构造的第 1 个参数,
        也就是成员 `hiddenDim`: 专家之后、输出头之前那一层的宽度)。
        为什么需要它: `--expert-ppo-a/b` 管的是**专家内部**的 token 宽度, 而"骨干之后的
@@ -839,7 +848,9 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                        const TokenMoeOpts &tokenMoe = TokenMoeOpts(),
                        /* [2026-11 O17/C4/C5] 共享口径的三个构造开关 (见 g_cfg 那段说明) */
                        bool fetchFuse = false, bool fetchHier = false,
-                       bool fetchThink = false)
+                       bool fetchThink = false,
+                       /* [2026-12] 循环深度 (只对 seq-loop 生效; loopGiven=false 时取默认 2) */
+                       int loopK = 2, bool loopGiven = false)
 {
     ag.kind = kind;
     /* [2026-10 第五轮 · 下一步实验] 出招温度 (两边同参数; 见 Agent::temp 的注释) */
@@ -889,7 +900,7 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         if (!RL::PPO::parseBackbone(backbonePpo.c_str(), bb)) {
             std::printf("[错误] 未知 PPO 骨干: %s (可选 tb / mlp / layer / seq / conv / "
-                        "conv-dense / conv-seq / seq-mlp / tok-moe / seq-plain)\n",
+                        "conv-dense / conv-seq / seq-mlp / tok-moe / seq-plain / seq-loop)\n",
                         backbonePpo.c_str());
             std::exit(1);
         }
@@ -920,11 +931,33 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                         RL::PPO::backboneName(bb));
             std::exit(1);
         }
+        /*
+           [2026-12] 循环深度的纪律 (见 Cfg 里 loopKPpoA/B 的说明): 只对 seq-loop 骨干
+           生效; 该骨干上必须 >=1, 且**必须显式给** (不静默退化成 1 次应用, 否则读数
+           会与 seq-plain 混在一起)。不传时取 A2 默认 2, 并打印出来。
+        */
+        if (bb != RL::PPO::Backbone::SeqLoop && loopGiven) {
+            std::printf("[错误] --loop-k-ppo-* 只对 --backbone-ppo-*=seq-loop 生效 "
+                        "(当前 %s)\n", RL::PPO::backboneName(bb));
+            std::exit(1);
+        }
+        const int loopEff = (bb == RL::PPO::Backbone::SeqLoop) ? (loopGiven ? loopK : 2) : 0;
+        if (bb == RL::PPO::Backbone::SeqLoop) {
+            if (loopEff < 1) {
+                std::printf("[错误] --loop-k-ppo-*=%d 必须 >= 1 (2 = A2 臂: 1 块应用 2 次)\n",
+                            loopK);
+                std::exit(1);
+            }
+            std::printf("[loop] 循环深度 loopK=%d (1 块应用 %d 次, 权重共享)%s\n",
+                        loopEff, loopEff, loopGiven ? "" : " [默认 A2]");
+        }
         ag.ppo.reset(new PPOMCTSAgent(c, headDim, 0.99f, 0.001f, 1.414f, tokDim, 0.1f, true, bb,
                                       0, true, 0, seqAdapt,
                                       tokenMoe.e, tokenMoe.k, tokenMoe.lastOnly, 0.0f,
                                       /*hierPolicy=*/isSharedBb && fetchHier,
-                                      /*thinkingHead=*/isSharedBb && fetchThink));
+                                      /*thinkingHead=*/isSharedBb && fetchThink,
+                                      /*boundedCriticHead=*/false,
+                                      /*loopK=*/loopEff));
         ag.ppo->fuseLeafEval = (isSharedBb && fetchFuse);
         ag.headDimUsed = headDim;
         /*
@@ -951,6 +984,12 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         }
         ag.backboneName = RL::PPO::backboneName(bb);
         ag.label = std::string("PPO+MCTS/") + ag.backboneName;
+        if (bb == RL::PPO::Backbone::SeqLoop) {
+            /* 标签里写清循环深度: 同一骨干的 K=1/2/4 是三种不同的算力/语义, 不看标签会混 */
+            char lb[64];
+            std::snprintf(lb, sizeof(lb), "/loopK=%d", loopEff);
+            ag.label += lb;
+        }
         if (bb == RL::PPO::Backbone::SeqExperts) {
             /* 标签里写**实际生效**的模式 (从网里读回来), 不是命令行的请求值 ——
                "设了却没生效"这类事故在本工程里出现过, 读回来才看得见。 */
@@ -1097,6 +1136,9 @@ static void parseArgs(int argc, char **argv)
             g_cfg.tokenLastPpoB = (std::string(v) != "all");
             g_cfg.tokenGivenB = true;
         }
+        /* [2026-12] 每侧的循环深度 (只对 --backbone-ppo-*=seq-loop 生效) */
+        else if (const char *v = val("--loop-k-ppo-a")) { g_cfg.loopKPpoA = std::atoi(v); g_cfg.loopGivenA = true; }
+        else if (const char *v = val("--loop-k-ppo-b")) { g_cfg.loopKPpoB = std::atoi(v); g_cfg.loopGivenB = true; }
         /*
            [2026-10] 每侧的序列专家旋钮 (见 Cfg 里的说明)。`--expert-ppo-*` 与
            `train_bc --expert=` / `PPOMCTSAgent::expertHidden` 同一个口径 (token 宽度)。
@@ -1221,10 +1263,12 @@ int main(int argc, char **argv)
     tokB.lastOnly = g_cfg.tokenLastPpoB; tokB.given = g_cfg.tokenGivenB;
     buildAgent(A, ka, board, g_cfg.backbonePpoA,
                g_cfg.posPpoA, g_cfg.dropoutPpoA, g_cfg.expertPpoA, g_cfg.hiddenPpoA,
-               g_cfg.seqAdaptPpoA, tokA, g_cfg.fuseA, g_cfg.hierA, g_cfg.thinkA);
+               g_cfg.seqAdaptPpoA, tokA, g_cfg.fuseA, g_cfg.hierA, g_cfg.thinkA,
+               g_cfg.loopKPpoA, g_cfg.loopGivenA);
     buildAgent(B, kb, board, g_cfg.backbonePpoB,
                g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB,
-               g_cfg.seqAdaptPpoB, tokB, g_cfg.fuseB, g_cfg.hierB, g_cfg.thinkB);
+               g_cfg.seqAdaptPpoB, tokB, g_cfg.fuseB, g_cfg.hierB, g_cfg.thinkB,
+               g_cfg.loopKPpoB, g_cfg.loopGivenB);
     /*
        [2026-11] 逐侧应用"第一档思维链档位"与逐侧模拟预算。
        档位只改决策路径 (复核 + 候选带宽), 不动权重 => 两侧共用一份权重时,

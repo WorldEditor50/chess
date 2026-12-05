@@ -23,6 +23,11 @@
  *   --agent=ppo-tokmoe    PPO+MCTS (序列 Transformer + **token 级 MoE**: 每格各自路由
  *                         的 E 个小 FFN; 2026-10 第五轮) —— 支持 --token-e / --token-k /
  *                         --token-blocks=last|all / --token-aux / --pos / --dropout
+ *   --agent=ppo-seqloop   PPO+MCTS (**循环深度**: 1 个块应用 loopK 次, 权重共享;
+ *                         2026-12) —— 支持 --loop-k=N / --pos / --dropout。
+ *                         与 ppo-seq 同算力、半参数 (循环 vs 堆叠), 与 ppo-seqplain
+ *                         同参数、双算力 (循环 vs 不循环); 见
+ *                         docs/loop_transformer_agent_2026_12.md
  *   --agent=sac           SAC+AZ (纯 MLP, 界面 AGENT_SACAZ)
  *   --agent=sac-moe-mlp   SAC+AZ-MoE-MLP
  *   --agent=sac-moe       SAC+AZ-MoE (TB 专家; 建网数秒)
@@ -169,6 +174,14 @@ struct Cfg {
     bool tokenLastOnly = true;
     float tokenAux = 0.0f;
     bool tokenGiven = false;   /* 命令行里是否显式给过 --token-* */
+    /*
+       [2026-12] 只对 `--agent=ppo-seqloop` 生效的循环深度 (见 rl/ppo.h 的 SeqLoop):
+         --loop-k=N   1 个块应用 N 次 (权重共享)。默认 2 = A2 臂 (与现役 2 块堆叠
+                      同算力、半参数); N=1 与 SeqPlain 语义相同, N=4 是"双倍算力"。
+       其它 agent 显式给 `--loop-k` 会**响亮失败** (与 --token-* 同一条纪律)。
+    */
+    int loopK = 2;
+    bool loopGiven = false;    /* 命令行里是否显式给过 --loop-k */
     std::string loadPrefix;
     std::string savePrefix;
 };
@@ -254,6 +267,8 @@ bool parseArgs(int argc, char **argv)
             g_cfg.tokenGiven = true;
         }
         else if (k == "--token-aux")   { g_cfg.tokenAux = (float)atof(v.c_str()); g_cfg.tokenGiven = true; }
+        /* [2026-12] 循环深度 (只对 --agent=ppo-seqloop 生效) */
+        else if (k == "--loop-k")      { g_cfg.loopK = std::atoi(v.c_str()); g_cfg.loopGiven = true; }
         /*
            [2026-10 第五轮] teacher 换成纯 MCTS (用户口径: "蒸馏 MCTS-800 的访问分布")。
              --teacher-sims=N  老师 = MCTS 跑 N 次模拟, 标签 = 根访问分布 π ∝ N
@@ -360,7 +375,7 @@ int main(int argc, char *argv[])
         || g_cfg.agent == "ppo-seq" || g_cfg.agent == "ppo-conv"
         || g_cfg.agent == "ppo-convd" || g_cfg.agent == "ppo-convseq"
         || g_cfg.agent == "ppo-seqmlp" || g_cfg.agent == "ppo-tokmoe"
-        || g_cfg.agent == "ppo-seqplain") {
+        || g_cfg.agent == "ppo-seqplain" || g_cfg.agent == "ppo-seqloop") {
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         const char *label = "PPO+MCTS (MLP 专家)";
         if (g_cfg.agent == "ppo") {
@@ -428,13 +443,23 @@ int main(int argc, char *argv[])
             */
             bb = RL::PPO::Backbone::SeqPlain;
             label = "PPO+MCTS (单trunk+共享FFN, 无路由)";
+        } else if (g_cfg.agent == "ppo-seqloop") {
+            /*
+               [2026-12] **循环深度骨干**: 1 个块应用 loopK 次 (权重共享), 见
+               `docs/loop_transformer_agent_2026_12.md` §3.2 的 A2 臂:
+                 * 与 `ppo-seq`      (2 块堆叠) ⇒ 同算力、半参数: "循环 vs 堆叠";
+                 * 与 `ppo-seqplain` (1 块一遍) ⇒ 同参数、双算力: "循环 vs 不循环"。
+               `--loop-k=N` 控制深度 (默认 2; 1 = 与 SeqPlain 同义; 4 = 双倍算力)。
+            */
+            bb = RL::PPO::Backbone::SeqLoop;
+            label = "PPO+MCTS (序列Transformer,1块循环xK)";
         }
         PPOMCTSAgent agent(env, g_cfg.hidden, 0.99f, 0.001f, 1.414f,
                            g_cfg.expert, 0.1f, true, bb,
                            g_cfg.convBlocks, g_cfg.convCoordPlanes,
                            g_cfg.seqTok, g_cfg.seqAdapt,
                            g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly,
-                           g_cfg.tokenAux);
+                           g_cfg.tokenAux, false, false, false, g_cfg.loopK);
         agent.ppo.maskedTrainHead = g_cfg.masked;
         /* 梯度裁剪口径 (默认 legacy = 老行为; 解析失败直接退出, 不静默降级) */
         {
@@ -470,6 +495,21 @@ int main(int argc, char *argv[])
                          "[--token-e/--token-k/--token-blocks/--token-aux] 只对 "
                          "--agent=ppo-tokmoe 生效 (当前 --agent=%s)\n", g_cfg.agent.c_str());
             return 2;
+        }
+        /* [2026-12] 循环深度的旋钮只对 --agent=ppo-seqloop 生效 (不静默忽略) */
+        if (g_cfg.agent != "ppo-seqloop" && g_cfg.loopGiven) {
+            std::fprintf(stderr, "[--loop-k] 只对 --agent=ppo-seqloop 生效 (当前 --agent=%s)\n",
+                         g_cfg.agent.c_str());
+            return 2;
+        }
+        if (g_cfg.agent == "ppo-seqloop") {
+            if (g_cfg.loopK < 1) {
+                std::fprintf(stderr, "[--loop-k=%d] 必须 >= 1 (1 = 与 SeqPlain 同义, "
+                                     "2 = A2 臂, 4 = 双倍算力)\n", g_cfg.loopK);
+                return 2;
+            }
+            std::printf("[loop] 循环深度 loopK=%d (1 块应用 %d 次, 权重共享)\n",
+                        g_cfg.loopK, g_cfg.loopK);
         }
         {
             const bool wantPos = (g_cfg.posKey != "1d");
@@ -545,7 +585,8 @@ int main(int argc, char *argv[])
         return runBc(agent, "SAC+AZ-MoE (TB 专家)", agent.backboneName());
     }
 
-    std::fprintf(stderr, "未知 agent: %s (可选 ppo / ppo-mlp / ppo-layer / sac / "
+    std::fprintf(stderr, "未知 agent: %s (可选 ppo / ppo-mlp / ppo-layer / ppo-seq / "
+                         "ppo-seqloop / ppo-seqplain / ppo-tokmoe / sac / "
                          "sac-moe-mlp / sac-moe)\n", g_cfg.agent.c_str());
     return 2;
 }

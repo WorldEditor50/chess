@@ -236,6 +236,13 @@ struct Cfg {
     float tokenAux = 0.0f;
     bool tokenGiven = false;
     /*
+       [2026-12] 只对 `--backbone=seq-loop` 生效: 1 个块应用 loopK 次 (权重共享),
+       见 rl/ppo.h 的 SeqLoop 与 docs/loop_transformer_agent_2026_12.md。
+       其它骨干会**响亮失败**, 与 --token-* 同一条纪律; seq-loop 上必须 >= 1。
+    */
+    int loopK = 0;
+    bool loopGiven = false;
+    /*
        ---- [2026-10 第四轮] 混合对手训练 (用户口径) ----
        "实现 mcts, abagent-1,2,3,4 混合对局, mcts 对局数量占 50%, 其余 abagent 平分,
         按照均匀分布采样选择 agent 对弈训练"。
@@ -378,6 +385,8 @@ bool parseArgs(int argc, char **argv)
         g_cfg.tokenGiven = true;
     }
     else if (k == "--token-aux")   { g_cfg.tokenAux = (float)atof(v.c_str()); g_cfg.tokenGiven = true; }
+    /* [2026-12] 循环深度 (只对 --backbone=seq-loop 生效) */
+    else if (k == "--loop-k")      { g_cfg.loopK = std::atoi(v.c_str()); g_cfg.loopGiven = true; }
         /*
            [2026-10 第四轮] 混合对手池 (见 Cfg 那一节)。`--opponents=mixed` 打开,
            其余三个参数只在打开时生效 (不开时它们不影响任何行为)。
@@ -437,7 +446,7 @@ bool parseArgs(int argc, char **argv)
                 "                 [--aux-coef=F]          MoE 辅助损失系数 (默认 0.1)\n"
                 "                 [--lossfree-bias=0|1]   无辅助损失偏置均衡 (默认 0 = 关)\n"
                 "                 [--lossfree-bias-rate=F] 它的步长 (默认 0.01; 见 Cfg 的刻度坑)\n"
-                "                 [--backbone=tb|mlp|layer|seq|conv|conv-dense|conv-seq|seq-mlp|tok-moe|seq-plain]\n"
+                "                 [--backbone=tb|mlp|layer|seq|conv|conv-dense|conv-seq|seq-mlp|tok-moe|seq-plain|seq-loop]\n"
                 "                                          专家骨干 (默认 tb = 界面现役;\n"
                 "                                          seq = 真正的序列 Transformer, 见 rl/seq_transformer.hpp;\n"
                 "                                          seq-mlp = seq提特征 + 全局摘要适配 -> MoE(MLP专家);\n"
@@ -453,6 +462,8 @@ bool parseArgs(int argc, char **argv)
                 "                 [--token-blocks=last|all] tok-moe 只换最后一层 block (默认) / 每层都换\n"
                 "                 [--token-aux=F]         tok-moe 的 Switch 辅助损失系数 (默认 0 = 只用\n"
                 "                                          loss-free 偏置均衡)\n"
+                "                 [--loop-k=N]            seq-loop 的循环深度 (1 个块应用 N 次, 权重共享;\n"
+                "                                          必须 >=1, 2 = A2 臂; 见 docs/loop_transformer_agent_2026_12.md)\n"
                 "                 [--opponents=mixed]     [2026-10] **混合对手训练**: 每局抽一个对手\n"
                 "                                         (MCTS 占 --mcts-share, 其余平分给 AB-L1..--ab-max-depth)\n"
                 "                 [--mcts-share=F]        MCTS 的对局占比 (默认 0.5)\n"
@@ -566,6 +577,24 @@ int main(int argc, char **argv)
         return 2;
     }
     /*
+       [2026-12] 循环深度的旋钮只对 --backbone=seq-loop 生效; 该骨干上必须显式给
+       `--loop-k>=1` (不静默退化成"每块应用 1 次" —— 那会把读数混进 seq-plain/seq 臂)。
+    */
+    if (bb != RL::PPO::Backbone::SeqLoop && g_cfg.loopGiven) {
+        std::printf("[错误] --loop-k 只对 --backbone=seq-loop 生效 (当前 %s)\n",
+                    RL::PPO::backboneName(bb));
+        return 2;
+    }
+    if (bb == RL::PPO::Backbone::SeqLoop) {
+        if (g_cfg.loopK < 1) {
+            std::printf("[错误] --backbone=seq-loop 必须给 --loop-k>=1 "
+                        "(2 = A2 臂: 1 块应用 2 次; 4 = 双倍算力)\n");
+            return 2;
+        }
+        std::printf("[loop] 循环深度 loopK=%d (1 块应用 %d 次, 权重共享)\n",
+                    g_cfg.loopK, g_cfg.loopK);
+    }
+    /*
        [2026-11 C4/C5] 分层动作分解 / 思考头 —— **只对 tok-moe-shared 生效**,
        而且它们改变参数与权重布局 ⇒ 打开之后必须重训 (存量权重会被结构指纹拒绝)。
        传错骨干就响亮失败, 不要静默变成 no-op。
@@ -581,7 +610,8 @@ int main(int argc, char **argv)
                     g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly, g_cfg.tokenAux,
                     /*hierPolicy=*/isSharedBb && g_cfg.hierPolicy,
                     /*thinkingHead=*/isSharedBb && g_cfg.thinkingHead,
-                    /*boundedCriticHead=*/(g_cfg.boundedHead > 0));
+                    /*boundedCriticHead=*/(g_cfg.boundedHead > 0),
+                    /*loopK=*/g_cfg.loopK);
     if (g_cfg.boundedHead >= 0) {
         std::printf("[配置] critic 头: %s\n",
                     ag.ppo.boundedCriticHead

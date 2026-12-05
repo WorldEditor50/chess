@@ -222,6 +222,30 @@ using PPOSeqExpert = SeqTransformerExpert<PPO_SEQ_LEN, PPO_SEQ_HEADS, PPO_SEQ_BL
 
 /*
  * ================================================================
+ *  [2026-12] 循环深度骨干 (`SeqLoop`): **1 个块, 应用 loopK 次** (权重共享)
+ * ================================================================
+ * 背景与全部读数: `docs/loop_transformer_agent_2026_12.md`。
+ *
+ * 这一支存在的意义是 **A0/A1/A2 三臂里的 A2**: 与现役 `SeqExperts` (A1 = 2 块堆叠)
+ * **同算力、半参数**, 与 `SeqPlain` (A0 = 1 块一遍) 相比**同参数、双算力**。
+ * 于是"循环 vs 堆叠"、"循环 vs 不循环"两组单变量对照都能用同一个骨干回答。
+ *
+ * 为什么是 1 个块 (而不是把现役的 2 块再循环一遍): 后者 (A3 = 2 块 × 2 次)
+ * 每模拟前向 ×2, 且 parametric 上与 A1 完全相同 (参数逐位相同) —— 它只在
+ * "每步内计算深度"这一个维度上变, 适合放到**权重标记**已经就位之后当第二步。
+ * 见文档 §3.2 的臂表; A3 的那条路径在类层面同样可用 (enableLoop 对任意 Blocks 生效),
+ * 只是本轮没有为它加骨干枚举。
+ *
+ * ⚠ 权重格式带 `#LOOP:<k>` 自描述标记 (k>1 时写); 与堆叠权重**互不通用**, 载入错配
+ *   会**响亮失败** (参数量守卫看不见循环 — 见 seq_transformer.hpp 的 read/failLoop)。
+ * ⚠ 这一支目前只接 PPO 与工具 (train_bc / train_ppo / arena), 界面条目 etc.
+ *   照本工程惯例等读数出来再决定 (见 ppo.h 里 LayerExperts 那段原话)。
+ */
+constexpr int PPO_SEQ_LOOP_BLOCKS = 1;   /* A2: 单块; 循环次数由构造参数 loopK 给 */
+using PPOSeqLoopExpert = SeqTransformerExpert<PPO_SEQ_LEN, PPO_SEQ_HEADS, PPO_SEQ_LOOP_BLOCKS>;
+
+/*
+ * ================================================================
  *  [2026-10 第三轮] 第五种骨干: **conv2d + ResNet 专家** (`ConvExperts`)
  * ================================================================
  *  前四支的专家都在"向量"上做文章 (TB/MLP/Layer 是单向量, seq 是按格切 token),
@@ -479,7 +503,24 @@ public:
              (由 `SharedTrunkNet::trunkForwards` 与 agent 的计数器读出来)。
            ================================================================
         */
-        SeqTokenMoeShared
+        SeqTokenMoeShared,
+        /*
+           ================================================================
+           [2026-12] **循环深度骨干** (`SeqLoop`): 1 个块应用 loopK 次 (权重共享)。
+           ================================================================
+           用户口径: "分析使用 loop transformer 实现 agent 的可行性" +
+           "按照方案实现 agent" (`docs/loop_transformer_agent_2026_12.md`)。
+           设计要点 (见文档 §3.2 / §4.3):
+             * 与 `SeqExperts` (2 块堆叠) **同算力、半参数** —— "循环 vs 堆叠"单变量对照;
+             * 与 `SeqPlain` (1 块一遍) **同参数、双算力** —— "循环 vs 不循环"单变量对照;
+             * `loopK` 是**运行时**参数 (不是模板参数): 同一条网可以 K=2/K=4 载入同一
+               权重文件之外的东西没有 —— 而 K 改变前向语义 ⇒ 权重带 `#LOOP:<k>` 标记。
+           ⚠ 循环**不改变参数量** (权重共享), 而 `Net::load` 的结构指纹只比参数量与
+             层类型序列 ⇒ 它与堆叠权重文件"看起来"完全兼容。防呆靠 `#LOOP:` 标记 +
+             `SeqTransformerExpert::read` 的响亮失败 (本工程 POS2D / #TOKMOE 同型).
+           ⚠ 与 token-MoE 互斥 (两者都改 block 的 FFN 口径; 一轮只变一个变量).
+        */
+        SeqLoop
     };
     static const char *backboneName(Backbone b);
     /* 骨干名 (供工具/测试做参数与文件名用; 与界面显示名分开) */
@@ -581,7 +622,18 @@ public:
                     构造完再设成员不会改变已经建好的层 (那才是静默 no-op)。
                     默认 false ⇒ 与改动前逐位相同。
                  */
-                 bool boundedCriticHead = false);
+                 bool boundedCriticHead = false,
+                 /*
+                    ================================================================
+                    [2026-12] **只对 Backbone::SeqLoop 生效**的循环深度。
+                    ================================================================
+                    1 个块应用 loopK 次 (权重共享)。必须 >= 1 (本支要求显式给; 0 会
+                    **响亮 abort**, 不静默退化成"没有循环" —— 那样与 SeqPlain 的
+                    读数会混在一起而看不出是哪一支)。其它骨干根本不读它, 默认 0
+                    ⇒ 所有既有调用方逐位不变。
+                    ================================================================
+                 */
+                 int loopK = 0);
     virtual ~PPO(){}
 
     /* Forward - returns policy (Softmax) probabilities */
@@ -1702,6 +1754,11 @@ public:
     int tokenMoeK = 1;
     bool tokenMoeLastOnly = true;
     float tokenMoeAuxCoef = 0.0f;
+    /*
+       [2026-12] 只对 Backbone::SeqLoop 读的循环深度 (构造期量; 见构造函数那段)。
+       默认 0 ⇒ 不传的调用方行为逐位不变。
+    */
+    int loopK = 0;
     float gamma;
     float exploringRate;
     /* 负载均衡辅助损失系数, <=0 关闭。与 SACAZAgent 的默认值一致 (0.1) */

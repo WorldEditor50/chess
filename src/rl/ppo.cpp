@@ -163,6 +163,8 @@ const char *RL::PPO::backboneName(Backbone b)
         return "序列Transformer 主干 (单 trunk, 共享 FFN, 无路由)";
     case Backbone::SeqTokenMoeShared:
         return "序列Transformer(token级MoE) + **共享trunk**(actor/critic 一份骨干)";
+    case Backbone::SeqLoop:
+        return "序列Transformer 主干 (单块循环×K, 权重共享; 循环深度)";
     }
     return "?";
 }
@@ -182,6 +184,7 @@ const char *RL::PPO::backboneKey(Backbone b)
     case Backbone::SeqTokenMoe:       return "tok-moe";
     case Backbone::SeqPlain:          return "seq-plain";
     case Backbone::SeqTokenMoeShared: return "tok-moe-shared";
+    case Backbone::SeqLoop:           return "seq-loop";
     }
     return "?";
 }
@@ -229,6 +232,10 @@ bool RL::PPO::parseBackbone(const char *s, Backbone &out)
         v == "shared" || v == "shared-trunk") {
         out = Backbone::SeqTokenMoeShared; return true;
     }
+    /* [2026-12] 循环深度骨干 (1 块应用 loopK 次, 权重共享; 见 docs/loop_transformer_agent_2026_12.md) */
+    if (v == "seq-loop" || v == "seqloop" || v == "loop" || v == "loop-transformer") {
+        out = Backbone::SeqLoop; return true;
+    }
     return false;
 }
 
@@ -253,7 +260,8 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              int seqTokDim_, bool seqAdaptive_,
              int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
              float tokenMoeAuxCoef_,
-             bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__)
+             bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__,
+             int loopK__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -263,6 +271,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
      hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
      boundedCriticHead(boundedCriticHead__),
+     loopK(loopK__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -360,6 +369,41 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
             */
             const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
             L.push_back(std::make_shared<RL::PPOSeqExpert>(stateDim, tok, withGrad));
+            return;
+        }
+        if (backbone == Backbone::SeqLoop) {
+            /*
+               [2026-12] **循环深度骨干**: 1 个块应用 loopK 次 (权重共享), 见
+               `docs/loop_transformer_agent_2026_12.md`。每个专家 = `PPOSeqLoopExpert`
+               (`SeqTransformerExpert<90,4,1>`) + `enableLoop(loopK)`。
+               actor/critic 两条链由 pushBackbone 统一建 ⇒ 形状/循环开关不可能分叉。
+               ⚠ `loopK < 1` 时**响亮 abort**: 不静默退化成"每块应用 1 次" ——
+                 那样读数会混进 SeqPlain 那一臂。
+            */
+            const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
+            if (loopK < 1) {
+                std::fprintf(stderr,
+                             "[PPO] Backbone::SeqLoop 需要 loopK >= 1 (收到 %d) —— "
+                             "请用 --loop-k 显式给出循环深度\n", loopK);
+                std::fflush(stderr);
+                std::abort();
+            }
+            std::shared_ptr<RL::SparseMoE<RL::PPOSeqLoopExpert,
+                                          RL::PPO_MOE_SEQ_EXPERTS,
+                                          RL::PPO_MOE_SEQ_TOPK> > moe =
+                std::make_shared<RL::SparseMoE<RL::PPOSeqLoopExpert,
+                                               RL::PPO_MOE_SEQ_EXPERTS,
+                                               RL::PPO_MOE_SEQ_TOPK> >(stateDim, withGrad, tok);
+            for (int i = 0; i < RL::PPO_MOE_SEQ_EXPERTS; i++) {
+                if (!moe->experts[i].enableLoop(loopK)) {
+                    std::fprintf(stderr,
+                                 "[PPO] SeqLoop 的 enableLoop(%d) 被拒 (与 token-MoE 互斥)\n",
+                                 loopK);
+                    std::fflush(stderr);
+                    std::abort();
+                }
+            }
+            L.push_back(moe);
             return;
         }
         L.push_back(makeMoeLayer(stateDim, withGrad, expertHidden, backbone,

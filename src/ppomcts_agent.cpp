@@ -82,7 +82,8 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
                            float tokenMoeAuxCoef_,
                            bool hierPolicy_,
                            bool thinkingHead_,
-                           bool boundedCriticHead_)
+                           bool boundedCriticHead_,
+                           int loopK_)
     : AgentBase(),
       chess(chess_),
       ppo(STATE_DIM, hiddenDim, ACTION_DIM,
@@ -100,7 +101,8 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
           tokenMoeAuxCoef_,
           hierPolicy_,
           thinkingHead_,
-          boundedCriticHead_),
+          boundedCriticHead_,
+          loopK_),
       gamma(gamma_),
       learningRate(lr),
       c_puct(cpuct),
@@ -111,6 +113,7 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
       tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
       moeAuxCoef(moeAuxCoef_),
       backbone(backbone_),
+      loopK(loopK_),
       totalEpisodes(0)
 {
     totalWins[0] = 0;

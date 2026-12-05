@@ -206,6 +206,8 @@ public:
     /* [2026-10] 两个专家级旋钮的"当前值" (只读诊断 + clone 时要带过去) */
     std::string seqPosKeyUsed = "1d";
     float expertDropoutUsed = 0.0f;
+    /* [2026-12] 循环深度 (只对 Backbone::SeqLoop; 构造期量, 只读诊断) */
+    int loopK = 0;
 
     /* Training statistics */
     int totalEpisodes;
@@ -1659,7 +1661,14 @@ public:
                     [2026-11 M2c] 有界 critic 头 (Tanh 输出层)。必须在构造时给,
                     否则就等于"设了一个已经建好层的开关" (静默 no-op)。默认 false。
                  */
-                 bool boundedCriticHead_ = false);
+                 bool boundedCriticHead_ = false,
+                 /*
+                    [2026-12] **只对 Backbone::SeqLoop 生效**的循环深度
+                    (见 rl/ppo.h 的 loopK 与 docs/loop_transformer_agent_2026_12.md)。
+                    带默认值 0 ⇒ 既有调用方行为逐位不变; SeqLoop 骨干上必须 >= 1,
+                    否则 RL::PPO 构造期响亮 abort。
+                 */
+                 int loopK_ = 0);
 
     ~PPOMCTSAgent() = default;
 
@@ -1667,6 +1676,8 @@ public:
     using Backbone = RL::PPO::Backbone;
     static const char *backboneName(Backbone b) { return RL::PPO::backboneName(b); }
     Backbone getBackbone() const { return backbone; }
+    /* [2026-12] 循环深度 (Backbone::SeqLoop 才非 0; 工具/自检用) */
+    int loopDepth() const { return loopK; }
 
     /* AgentBase interface */
     Step getBestMove(int color) override;
