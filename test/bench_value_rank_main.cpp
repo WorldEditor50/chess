@@ -244,7 +244,18 @@ void parseArgs(int argc, char **argv)
         else if (const char *v = val("--min-visits")) { g_cfg.minVisits = std::atoi(v); }
         else if (const char *v = val("--csv"))      { g_cfg.csv = v; }
         else if (std::strcmp(a, "--verbose") == 0)  { g_cfg.verbose = true; }
-        else { std::fprintf(stderr, "未知参数: %s\n", a); std::exit(2); }
+        else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
+            std::printf(
+                "用法: bench_value_rank [--positions=100] [--opening=6] [--seed=N]\n"
+                "                      [--sims=16,64,256,1600] [--load=PREFIX]\n"
+                "                      [--backbone=seq|mlp|tb] [--pos=1d|2d|rope]\n"
+                "                      [--gamma=0.99] [--min-visits=1] [--csv=PATH] [--verbose]\n"
+                "口径: A0=(−V(s'))−V(s) / A1=γ·(−V(s'))−V(s) vs Q=−child.getQ();\n"
+                "      小预算下每孩子 1 次访问 => ρ≈1 是恒等式, 判据只看最大预算。\n"
+                "      seq 权重必须 --pos=2d (否则被参数量指纹拒绝)。\n");
+            std::exit(0);
+        }
+        else { std::fprintf(stderr, "未知参数: %s (--help 看用法)\n", a); std::exit(2); }
     }
     if (g_cfg.positions < 1) { g_cfg.positions = 1; }
     if (g_cfg.openingPlies < 0) { g_cfg.openingPlies = 0; }

@@ -84,7 +84,17 @@ void parseArgs(int argc, char **argv)
         else if (const char *v = val("--mat-thresh")) { g_cfg.matThresh = std::atof(v); }
         else if (const char *v = val("--csv"))    { g_cfg.csv = v; }
         else if (std::strcmp(a, "--verbose") == 0) { g_cfg.verbose = true; }
-        else { std::fprintf(stderr, "未知参数: %s\n", a); std::exit(2); }
+        else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
+            std::printf(
+                "用法: bench_draw_stat [--games=20] [--plies=60] [--sims=200] [--opening=4]\n"
+                "                     [--seed=N] [--load=PREFIX] [--backbone=seq|mlp|tb]\n"
+                "                     [--pos=1d|2d|rope] [--mat-thresh=1.5] [--csv=PATH] [--verbose]\n"
+                "口径: 自对弈 N 局后按结束方式分桶 (将杀 | 三次重复 | 自然限着 | 截断),\n"
+                "      截断**不算和棋**; 同 seed 只改 --plies 即 P0.2 的单变量对照。\n"
+                "      seq 权重必须 --pos=2d (否则被参数量指纹拒绝)。\n");
+            std::exit(0);
+        }
+        else { std::fprintf(stderr, "未知参数: %s (--help 看用法)\n", a); std::exit(2); }
     }
     if (g_cfg.games < 1) { g_cfg.games = 1; }
     if (g_cfg.maxPlies < 2) { g_cfg.maxPlies = 2; }
