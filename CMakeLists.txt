@@ -2461,6 +2461,28 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_transformer COMMAND test_transformer)
     set_tests_properties(test_transformer PROPERTIES TIMEOUT 300)
 
+    # ------------------- [2026-12] 循环深度 (Loop Transformer, 秒级进 ctest)
+    #   见 docs/loop_transformer_agent_2026_12.md §3.3 / §6 P0。盯六类事:
+    #     [L1] loopK=1 与堆叠的前向/反向**逐位相同** (纯重构不变量);
+    #     [L2] 共享参数在 K 次迭代上的梯度 == 中心差分 (**累加**而不是覆盖);
+    #     [L3] 权重往返 + `#LOOP:` 标记 + 标记错配的响亮失败 (子进程退出码);
+    #     [L4] 每迭代残差流增量 (循环退化读数) 与 FIN == 最后一次快照;
+    #     [L5] withGrad=false 的 worker 形态可用;
+    #     [L6] 参数量与 K 无关 (所以错配只能靠标记拦) / paramBreakdown 之和 == paramCount。
+    add_executable(test_loop_transformer
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_loop_transformer_main.cpp)
+    target_include_directories(test_loop_transformer PRIVATE ${SRC_DIR})
+    target_link_libraries(test_loop_transformer PRIVATE
+        RL_CORE)
+    target_compile_options(test_loop_transformer PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_loop_transformer PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_loop_transformer)
+    add_test(NAME test_loop_transformer COMMAND test_loop_transformer)
+    set_tests_properties(test_loop_transformer PROPERTIES TIMEOUT 300)
+
     # ------------------- conv2d + ResNet 专家 (2026-10 第三轮, 秒级进 ctest)
     # 与 test_transformer 分开: 两者没有共享代码 (只共享 MM/Optimize 内核)。
     # 盯五类事 (每一类都能在"看起来正常"的情况下错):

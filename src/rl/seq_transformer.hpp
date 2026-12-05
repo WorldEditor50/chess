@@ -719,6 +719,33 @@ public:
     */
     float dropP = 0.0f;
 
+    /*
+       [2026-12] **循环深度 (Loop Transformer)**, 见 `docs/loop_transformer_agent_2026_12.md`。
+
+       `loopK > 0` 时, 每个 block 的**同一组参数**被应用 `loopK` 次 (权重共享):
+           cur ← block_b(cur) × K 次, 再进下一个 block
+       于是 "计算深度" 与 "参数容量" 解耦:
+         * 与"堆叠 K 个不同块"**算力相同、参数 1/K** (参数效率);
+         * 与"同一堆叠只跑一遍"相比, 每前向多买 K−1 遍计算 (深度)。
+       三种口径的数值:
+         * `loopK == 0` (默认): 与改动前**逐位相同** —— 缓存槽位 == 块号, K=1,
+           不消耗随机数、不改变参数量与权重格式;
+         * `loopK == 1`: 语义等价于 `loopK == 0` (只是为了统一循环代码而保留的取值);
+         * `loopK > 1`: 权重文件首行写 `#LOOP:<k>` 自描述标记。
+
+       ⚠ **循环不改变参数量** ⇒ "元素总数 == paramCount()" 的结构指纹与 CHWGT2 的
+         层类型指纹都**看不见**循环与堆叠的区别。循环/堆叠两种文件必须靠 `#LOOP:`
+         标记区分, 读侧对不上就**响亮失败** (见 `read` / `failLoop`) —— 这正是本工程
+         `POS2D` / `#TOKMOE` 两次事故的同型坑。
+       ⚠ 与 token-MoE **互斥** (两者都改 block 的 FFN 口径; 一轮只变一个变量)。
+       ⚠ 缓存是"每块 × 每迭代"一份 (`blk` 大小 = blocks × K), backward 需要与
+         forward 同一次迭代的中间量。
+    */
+    int loopK = 0;
+    /* 测试/诊断: 记录**每次块应用之后**的残差流 (T×D), 供"每迭代增量"读数用 */
+    bool recordLoopSnapshots = false;
+    std::vector<std::vector<float> > loopSnaps;
+
     std::vector<BlockCache> blk;
 
     /* 中间量 (float 缓冲: 这一层的所有张量都是 (T × D), 用显式下标最不容易出错) */
@@ -742,6 +769,23 @@ public:
     template<class E, class Tag> friend struct SeqProbeAccess;
 
 public:
+    /* [2026-12] 循环深度的只读诊断 (权重/参数量不变, 只有前向次数变) */
+    bool hasLoop() const { return loopK > 0; }
+    int loopDepth() const { return loopK; }
+    /* 缓存槽位 = 块 × 迭代; loopK<=0 时 slot == 块号 (与堆叠逐位同槽) */
+    int cacheSlotCount() const { return loopK > 0 ? blocks * loopK : blocks; }
+    int slotOf(int b, int r) const { return loopK > 0 ? b * loopK + r : b; }
+    std::string loopDescribe() const
+    {
+        std::ostringstream os;
+        if (loopK > 0) {
+            os << "loopK=" << loopK << " (每块应用 " << loopK << " 次, 权重共享)";
+        } else {
+            os << "堆叠 (loopK=0, 每块应用 1 次)";
+        }
+        return os.str();
+    }
+
     long long paramCount() const override
     {
         long long t = embed.paramCount() + outProj.paramCount() + pos.paramCount();
@@ -940,7 +984,7 @@ public:
      * ============================================================ */
     bool enableTokenMoE(int E, int K, bool lastBlockOnly)
     {
-        if (tokenMoeEnabledFlag) {
+        if (tokenMoeEnabledFlag || loopK > 0) {
             return false;
         }
         if (E < 1 || K < 1 || K > E) {
@@ -961,6 +1005,20 @@ public:
         }
         return true;
     }
+    bool enableLoop(int K)
+    {
+        if (tokenMoeEnabledFlag) { return false; }   /* 与 token-MoE 互斥, 见成员注释 */
+        if (K < 1 || K > 64) { return false; }
+        if (loopK == K) { return true; }
+        loopK = K;
+        /*
+           缓存按"块 × 迭代"重建。这里**只重分配中间缓冲, 不碰权重、不画随机数**
+           ⇒ enableLoop 前后参数逐位相同, 权重文件与初始化读数都不受影响。
+        */
+        allocBuffers();
+        return true;
+    }
+
     bool tokenMoeEnabled() const { return tokenMoeEnabledFlag; }
     int tokenMoeExpertCount() const { return tokenMoeE; }
     int tokenMoeTopK() const { return tokenMoeK; }
@@ -1087,12 +1145,21 @@ public:
         if (usePos) {
             pos.forwardAdd(CUR);            /* LEARN_*: 加位置向量; ROPE: 不动输入 */
         }
+        /*
+           [2026-12] 循环深度 (loopK > 0): 每个 block 的同一组参数应用 loopK 次,
+           迭代 r 的输出就是 r+1 的输入 (残差流继续走, 状态 = 改那个 `cur`)。
+           `loopK == 0` 时 K == 1、槽位 slotOf(b,0) == b ⇒ 与改动前**逐位相同**
+           (test_loop_transformer [L1] 用同一份权重把两条路对拍)。
+        */
+        const int K = (loopK > 0) ? loopK : 1;
+        if (recordLoopSnapshots) { loopSnaps.clear(); }
         std::vector<float> cur = CUR;
         for (int b = 0; b < blocks; b++) {
-            BlockCache &c = blk[(std::size_t)b];
+            for (int r = 0; r < K; r++) {
+                BlockCache &c = blk[(std::size_t)slotOf(b, r)];
             /* 本层的输入序列 (= LN1 的输入) —— 反向要它算 LN 的解析梯度, 而正向的
                `cur` 是局部变量, 所以这里必须存一份 (不存就得在反向重算整条链)。 */
-            curInOf(b) = cur;
+            curInOf(slotOf(b, r)) = cur;
             ln1[(std::size_t)b].forward(cur, c.h1);
             fcFwd(wq[(std::size_t)b], c.h1, tokDim, tokDim, c.q, inference);
             fcFwd(wk[(std::size_t)b], c.h1, tokDim, tokDim, c.k, inference);
@@ -1127,6 +1194,9 @@ public:
             /* dropout ③: 残差支路 2 的输出 F */
             if (dropP > 0.0f && !inference) { dropoutMaskInto(c.maskF, c.f.size()); scaleVecByMask(c.f, c.maskF); }
             for (int i = 0; i < SeqLen * tokDim; i++) { cur[(std::size_t)i] = c.x1[(std::size_t)i] + c.f[(std::size_t)i]; }
+            /* [2026-12] 记录"每次块应用之后"的残差流 (测试/诊断: 每迭代增量) */
+            if (recordLoopSnapshots) { loopSnaps.push_back(cur); }
+            }
         }
         FIN = cur;
         fcFwd(outProj, FIN, tokDim, featDim, YS, inference);
@@ -1149,8 +1219,15 @@ public:
         /* outProj 反向: 输出 (T × featDim) 的梯度 -> (T × tokDim) 的梯度 */
         fcBwd(outProj, FIN, tokDim, featDim, dYS, dCUR);
 
+        /*
+           [2026-12] 循环深度: 反向按**块降序、迭代降序**回传, 与 forward 的应用顺序
+           (块升序、迭代升序) 严格相反。同一组块参数在 K 次迭代上做 `+=` 累加
+           (fcBwd / ln.backward 的既有语义), 所以共享参数的梯度 = 各迭代贡献之和。
+        */
+        const int K = (loopK > 0) ? loopK : 1;
         for (int b = blocks - 1; b >= 0; b--) {
-            BlockCache &c = blk[(std::size_t)b];
+            for (int r = K - 1; r >= 0; r--) {
+                BlockCache &c = blk[(std::size_t)slotOf(b, r)];
             /* ---- FFN 支路 (共享 FFN 或 token 级 MoE) ----
                ⚠ dropout ③ 的反向**不能**就地乘 dCUR: 那个缓冲同时承载残差(恒等)那条
                路的梯度, 乘上去会把没被丢弃的那条路也一起缩放。正确做法是把
@@ -1206,7 +1283,8 @@ public:
             fcBwd(wv[(std::size_t)b], c.h1, tokDim, tokDim, dVv, dTMP2);
             for (std::size_t i = 0; i < dTMP.size(); i++) { dTMP[i] += dTMP2[i]; }
             /* LN1 反向 (累加进本层的输入梯度 = dCUR) */
-            ln1[(std::size_t)b].backward(curInOf(b), dTMP, dCUR);
+            ln1[(std::size_t)b].backward(curInOf(slotOf(b, r)), dTMP, dCUR);
+            }
         }
 
         /*
@@ -1364,8 +1442,27 @@ public:
     /* ============================================================
      *  权重往返 / 复制 (顺序必须与 write 完全一致)
      * ============================================================ */
+    /*
+       [2026-12] 循环标记读入失败 = 结构不一致。**必须响亮失败**:
+       循环**不改变参数量** (权重共享), 所以 `Net::load` 的"元素总数 == paramCount()"
+       守卫与 CHWGT2 的层类型指纹都拦不住"堆叠文件被循环实例载入"或反之 ——
+       一旦放行, 同一份权重会按另一种前向语义工作 (静默错配, 本工程被同类坑咬过两次).
+    */
+    static void failLoop(const std::string &why)
+    {
+        std::fprintf(stderr,
+                     "[SeqTransformerExpert] 循环深度读入失败: %s\n"
+                     "  ⇒ 权重文件里的 `#LOOP:k` 标记必须与当前 loopK 一致 (K<=1 不写标记)。\n"
+                     "     循环不改参数量, 元素总数/结构指纹都拦不住错配 ⇒ 对不上就在这里停。\n",
+                     why.c_str());
+        std::fflush(stderr);
+        std::abort();
+    }
+
     void write(std::ostream &file) override
     {
+        /* [2026-12] 循环深度自描述: 只在 K>1 时写 (loopK<=1 与堆叠逐字节相同) */
+        if (loopK > 1) { file << "#LOOP:" << loopK << std::endl; }
         embed.write(file);
         pos.write(file);   /* LEARN_1D 一行张量; 2D/RoPE 先写模式标记 */
         for (int b = 0; b < blocks; b++) {
@@ -1390,6 +1487,29 @@ public:
     }
     void read(std::istream &file) override
     {
+        /*
+           [2026-12] **循环深度自描述标记**。首字符 `#` 不可能是张量行 (张量行以
+           `-`/数字开头), 所以用 `peek` 判"有没有标记行"不会跟行格式混淆 ——
+           标记行由 `codec::isMetaMarkerLine` 的 `#LOOP:` 白名单在预校验里跳过,
+           但真正的消费在这里 (预校验只数张量元素, 不读值)。
+        */
+        const bool fileHasLoop = (file.peek() == '#');
+        if (fileHasLoop) {
+            std::string tag;
+            if (!std::getline(file, tag)) { failLoop("文件在循环标记之前就结束了"); }
+            int fK = 0;
+            if (std::sscanf(tag.c_str(), "#LOOP:%d", &fK) != 1 || fK < 1) {
+                failLoop("无法解析循环标记 \"" + tag.substr(0, 32) + "\" (应是 #LOOP:<k>, k>=1)");
+            }
+            /* K==1 与堆叠同义, 视为"无循环"; K>1 必须与配置相等 */
+            if (loopK != fK) {
+                failLoop("文件里的 LOOP:" + std::to_string(fK) + " 与当前配置 loopK="
+                         + std::to_string(loopK) + " 不一致");
+            }
+        } else if (loopK > 1) {
+            failLoop("当前配置 loopK=" + std::to_string(loopK)
+                     + ", 但权重文件没有 `#LOOP` 标记 (文件是堆叠口径)");
+        }
         embed.read(file);
         pos.read(file);    /* 模式自描述: 与配置不一致就响亮失败 */
         for (int b = 0; b < blocks; b++) {
@@ -1440,6 +1560,13 @@ public:
     {
         SeqTransformerExpert *p = dynamic_cast<SeqTransformerExpert*>(layer);
         if (p == nullptr) { return; }
+        /* [2026-12] 循环深度不一致时**响亮警告**: 参数量相同 ⇒ 权重照抄不报错,
+           但目标网会按另一种前向语义使用这份权重 (静默错配)。 */
+        if ((loopK > 1) != (p->loopK > 1)) {
+            std::cerr << "[SeqTransformerExpert] copyTo: 循环深度不一致 (源 loopK="
+                      << loopK << ", 目标 loopK=" << p->loopK
+                      << ") —— 参数量相同, 权重会被按另一种前向语义使用\n";
+        }
         /*
            ⚠ 结构不同时**响亮警告**: `TokenMoEFFN::copyTo` 在 E/D/dff 不符时会直接返回
            (它的契约如此), 于是"复制过去了但 MoE 那部分没动"会静默发生 —— 而 copyTo 是
@@ -1481,6 +1608,12 @@ public:
     {
         SeqTransformerExpert *p = dynamic_cast<SeqTransformerExpert*>(layer);
         if (p == nullptr) { return; }
+        /* [2026-12] 与 copyTo 同一条纪律: 循环深度不一致就现形 (参数量拦不住) */
+        if ((loopK > 1) != (p->loopK > 1)) {
+            std::cerr << "[SeqTransformerExpert] softUpdateTo: 循环深度不一致 (源 loopK="
+                      << loopK << ", 目标 loopK=" << p->loopK
+                      << ") —— 参数量相同, 权重会被按另一种前向语义使用\n";
+        }
         embed.softUpdateTo(&p->embed, alpha);
         pos.softUpdateTo(&p->pos, alpha);
         for (int b = 0; b < blocks; b++) {
@@ -1560,6 +1693,13 @@ private:
     void allocBuffers()
     {
         const std::size_t nT = (std::size_t)(SeqLen * tokDim);
+        /*
+           [2026-12] 缓存槽位数 = 块 × 迭代。堆叠口径 (loopK==0) 下 == blocks,
+           所以既有骨干的分配/数值与改动前逐位相同; 循环口径多出来的槽位在下面
+           "extra slots" 那一段分配。
+        */
+        blk.assign((std::size_t)cacheSlotCount(), BlockCache());
+        curIn.assign((std::size_t)cacheSlotCount(), std::vector<float>());
         attnScr.init(SeqLen, dk);
         for (int b = 0; b < blocks; b++) {
             BlockCache &c = blk[(std::size_t)b];
@@ -1568,7 +1708,17 @@ private:
             c.x1.assign(nT, 0.0f); c.h2.assign(nT, 0.0f); c.f.assign(nT, 0.0f);
             c.fh.assign((std::size_t)(SeqLen * dff), 0.0f);
             c.p.assign((std::size_t)(heads * SeqLen * SeqLen), 0.0f);
-            curIn.push_back(std::vector<float>(nT, 0.0f));
+            curIn[(std::size_t)b].assign(nT, 0.0f);
+        }
+        /* [2026-12] 循环模式: 第 [blocks, blocks×K) 个槽位是"额外迭代"的缓存 */
+        for (std::size_t s = (std::size_t)blocks; s < blk.size(); s++) {
+            BlockCache &c = blk[s];
+            c.h1.assign(nT, 0.0f); c.q.assign(nT, 0.0f); c.k.assign(nT, 0.0f);
+            c.v.assign(nT, 0.0f);  c.att.assign(nT, 0.0f); c.m.assign(nT, 0.0f);
+            c.x1.assign(nT, 0.0f); c.h2.assign(nT, 0.0f); c.f.assign(nT, 0.0f);
+            c.fh.assign((std::size_t)(SeqLen * dff), 0.0f);
+            c.p.assign((std::size_t)(heads * SeqLen * SeqLen), 0.0f);
+            curIn[s].assign(nT, 0.0f);
         }
         Xs.assign((std::size_t)(SeqLen * featDim), 0.0f);
         CUR.assign(nT, 0.0f);
