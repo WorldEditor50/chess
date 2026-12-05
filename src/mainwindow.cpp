@@ -160,6 +160,16 @@ const AgentChoice kAgents[] = {
     */
     { "PPO+MCTS (seq主干/无路由)", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
     /*
+       [2026-12 用户口径] **循环深度 (1 块 × loopK, 权重共享)**: 与"seq主干/无路由"同一个
+       seq token 化, 差别是每个 block 应用 2 次 (权重共享) —— A2 臂。
+       它进下拉框的理由是**做对照**: 与 seq (2 块堆叠) 同算力、半参数, 与 seqplain
+       (1 块一遍) 同参数、双算力。读数见 docs/loop_transformer_agent_2026_12.md
+       (§9.3 P1 BC 冒烟 inconclusive / §9.4 P2 200 局 50.7% inconclusive) —— 接入是
+       用户口径的显式要求, 不是"更可能赢"的结论。
+       权重前缀独立: weights/ppomcts_seqloop_agent.dat_actor / _critic (带 #LOOP:2 标记)。
+    */
+    { "PPO+MCTS (seq主干/循环深度)",  ChessBoard::AGENT_PPOMCTS_SEQLOOP },
+    /*
        [2026-11 用户口径] **MLP 专家 + 第一档思维链**: 骨干与上面那个 "稀疏MoE+MLP专家"
        完全相同, 差别只有"默认开着 C1 PV / C2 复核 / C3 候选带宽 / C6 决策说明"。
        它进下拉框的理由是**做对照**: 同一骨干、同一套搜索/训练/评估, 只换"档位开不开"。
@@ -329,6 +339,8 @@ bool agentIsTrainable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
     /* [2026-11] token-MoE + 贪婪杀敌: 两个文件 (actor + critic, 前缀不同) */
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
+    /* [2026-12] 循环深度: 两个文件 (actor + critic; 带 #LOOP:2 标记) */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
         return true;
     default:
         return false;
@@ -2444,6 +2456,8 @@ void MainWindow::selfCheckWorkerLoop()
             ChessBoard::AGENT_PPOMCTS_MLP_KILL,
             /* [2026-11] token-MoE + 贪婪杀敌: 面板要能看见"奖励 (贪婪杀敌)"那一节 */
             ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL,
+            /* [2026-12] 循环深度: 面板要能看见"MoE 负载" (与 seq 同口径) 与循环深度读数 */
+            ChessBoard::AGENT_PPOMCTS_SEQLOOP,
 
             /* [2026-10] SAC 59e5233 还原版两支同样删除 (同上: 不再预加载, 列出来只是噪声)。
                两个类与它们的自检文本都还在, `test_sacaz` [14] 节仍在断言。 */

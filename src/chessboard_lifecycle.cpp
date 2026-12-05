@@ -47,6 +47,8 @@ PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqMlp = nullptr;
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSTokMoe = nullptr;
 /* [2026-10 第五轮 · 下一步实验] 无路由对照臂 (AGENT_PPOMCTS_SEQPLAIN): 同一个类, 不同 Backbone */
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqPlain = nullptr;
+/* [2026-12] 循环深度那一支 (AGENT_PPOMCTS_SEQLOOP): 同一个类, 不同 Backbone (SeqLoop) + loopK */
+PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqLoop = nullptr;
 /*
    [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (AGENT_PPOMCTS_TOKMOE_SHARED):
    同一个类 (PPOMCTSAgent), 不同 Backbone (SeqTokenMoeShared) —— 骨干只有一份,
@@ -346,6 +348,18 @@ void ChessBoard::startupLoad()
             m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
             applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
         }, s_weightPaths[AGENT_PPOMCTS_TOKMOE_SHARED], "PPO+MCTS (token级MoE/共享trunk)");
+    }
+    if (s_weightPaths.count(AGENT_PPOMCTS_SEQLOOP)) {
+        /*
+           [2026-12] 循环深度那一支的预加载: 与上面几块对称。
+           构造必须走 makePpomctsSeqLoopAgent (含 loopK=2 + 2d 位置编码) —— 手抄一遍会让
+           权重里的 `#LOOP:2` 标记 / 参数量与网对不上, 每次载入都失败。
+        */
+        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (seq主干/循环深度) 权重…"));
+        loadInto(m_sfPPOMCTSSeqLoop, nullptr, [&]() {
+            m_sfPPOMCTSSeqLoop = makePpomctsSeqLoopAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSSeqLoop);
+        }, s_weightPaths[AGENT_PPOMCTS_SEQLOOP], "PPO+MCTS (seq主干/循环深度)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_SEQPLAIN)) {
         /*

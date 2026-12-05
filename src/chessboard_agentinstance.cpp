@@ -75,6 +75,8 @@ AgentBase *ChessBoard::agentInstance(AgentType type) const
     case AGENT_PPOMCTS_TOKMOE_KILL: return m_sfPPOMCTSTokMoeKill;
     /* [2026-10 第五轮 · 下一步实验] 同一个类的第六个骨干 (无路由对照臂) */
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain;
+    /* [2026-12] 循环深度 (1 块 × loopK, 权重共享): 自己的常驻实例 */
+    case AGENT_PPOMCTS_SEQLOOP: return m_sfPPOMCTSSeqLoop;
     case AGENT_DQNMCTS:     return m_sfDQNMCTS;
     case AGENT_EVAB:        return m_sfEVAB;
     case AGENT_SACAZ:       return m_sfSACAZ;
@@ -247,6 +249,12 @@ AgentBase *ChessBoard::makeAgentInstance(AgentType type)
         applyPpoBalance(*ag);
         return ag;
     }
+    case AGENT_PPOMCTS_SEQLOOP: {
+        /* [2026-12] 循环深度: 参数 (含 loopK=2 + 2d 位置编码) 只有 makePpomctsSeqLoopAgent 一处给全 */
+        PPOMCTSAgent *ag = makePpomctsSeqLoopAgent(env);
+        applyPpoBalance(*ag);
+        return ag;
+    }
     case AGENT_PPOMCTS_TOKMOE_SHARED: {
         /*
            [2026-11 O17] 共享 trunk: 参数 (含 E/K + 2d 位置编码 + 思维链档位 +
@@ -326,6 +334,9 @@ bool ChessBoard::saveWeightsOf(AgentBase *inst, AgentType type, const std::strin
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类的第六个 Backbone, 同样两个文件 */
     case AGENT_PPOMCTS_SEQPLAIN:
         return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
+    /* [2026-12] 循环深度: 同一个类, 写自己前缀的 _actor/_critic (带 #LOOP:2 标记) */
+    case AGENT_PPOMCTS_SEQLOOP:
+        return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
     /* [2026-11 O17] 共享 trunk: 同样两个文件 (`_critic` 里只有价值头, 见 save 的说明) */
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
@@ -364,6 +375,8 @@ bool ChessBoard::loadWeightsInto(AgentBase *inst, AgentType type, const std::str
     case AGENT_PPOMCTS_TOKMOE: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 读同样的 _actor/_critic */
     case AGENT_PPOMCTS_SEQPLAIN: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
+    /* [2026-12] 循环深度: 读自己前缀的 _actor/_critic (带 #LOOP:2 标记, 错配响亮失败) */
+    case AGENT_PPOMCTS_SEQLOOP: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     /* [2026-11 O17] 共享 trunk: 读自己的 _actor (骨干+策略头) / _critic (价值头) */
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 读自己的 _actor/_critic */
@@ -461,6 +474,12 @@ static const DefaultWeightPathEntry kDefaultWeightPathTable[] = {
     复用任何既有前缀都会让"载入时结构不符"变成一次看起来像文件损坏的失败。
     */
     { ChessBoard::AGENT_PPOMCTS_SEQPLAIN, "weights/ppomcts_seqplain_agent.dat" },
+    /*
+    [2026-12] 循环深度 (seq-loop) 的正式前缀。**必须单独一个名字**:
+    它写出的权重里多一行 `#LOOP:2` 标记, 参数量 (actor ~842,860) 与 seq / seqplain 都不同,
+    复用任何前缀都会让"载入时结构不匹配"变成一次看起来像文件损坏的失败。
+    */
+    { ChessBoard::AGENT_PPOMCTS_SEQLOOP, "weights/ppomcts_seqloop_agent.dat" },
     /*
     [2026-10-17 用户口径] **AGENT_PPOMCTS_CONV 换成独立类** (`PPOMCTSConvAgent`:
     无 MoE 的深 ConvResNet, 6 个残差块)。前缀**必须随结构换名** —— 新结构少 3 份专家
@@ -569,6 +588,8 @@ bool ChessBoard::hasAgentInstance(AgentType agentType) const
     case AGENT_PPOMCTS_MLP_KILL: return m_sfPPOMCTSMLPKill != nullptr;
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 自己的常驻实例 */
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain != nullptr;
+    /* [2026-12] 循环深度: 自己的常驻实例 */
+    case AGENT_PPOMCTS_SEQLOOP: return m_sfPPOMCTSSeqLoop != nullptr;
     default:              return false;
     }
 }
@@ -747,6 +768,14 @@ bool ChessBoard::loadAgentModel(AgentType agentType, const std::string &filepath
             applyPpoBalance(*m_sfPPOMCTSSeqPlain);
         }
         return m_sfPPOMCTSSeqPlain->loadModel(filepath);
+    }
+    case AGENT_PPOMCTS_SEQLOOP: {
+        /* [2026-12] 循环深度: 参数 (含 loopK=2 + 2d 编码) 只有 makePpomctsSeqLoopAgent 一处给全 */
+        if (m_sfPPOMCTSSeqLoop == nullptr) {
+            m_sfPPOMCTSSeqLoop = makePpomctsSeqLoopAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSSeqLoop);
+        }
+        return m_sfPPOMCTSSeqLoop->loadModel(filepath);
     }
     case AGENT_PPOMCTS_TOKMOE_SHARED: {
         /* [2026-11 O17] 共享 trunk: 参数 (含 E/K + 2d 编码 + 档位 + 融合开关) 只有

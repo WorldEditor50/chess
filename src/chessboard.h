@@ -512,6 +512,27 @@ public:
         */
         AGENT_PPOMCTS_TOKMOE_KILL,
         /*
+           ================================================================
+           [2026-12] **PPO+MCTS 的第十三种骨干 / 循环深度 (Loop Transformer)**
+           与 `AGENT_PPOMCTS_SEQPLAIN` 同样只有一层 seq trunk, 但**每个 block 应用 loopK 次**
+           (权重共享), 即 A2 臂: 1 块 × 2 次 = 与 2 块堆叠**同算力、半参数**。
+           ================================================================
+           用户口径: "按照方案实现 agent" + "接入 chess 程序"
+           (方案与读数: docs/loop_transformer_agent_2026_12.md)。
+           为什么值得一个界面槽位 (尽管 P2 gate 是 No-Go, 用户口径明确要求接入):
+             * 它是唯一能回答"循环 vs 堆叠"的**界面口径**对照: 与 `AGENT_PPOMCTS` 同一套
+               搜索/训练/评估, 只差骨干里的循环 (P1/P2 的读数见文档 §9.3/§9.4);
+             * 结构 = `Backbone::SeqLoop` (1 块 × loopK=2, E=4 top-1 的棋盘级 MoE), 每模拟
+               代价与 seq 那一支同档 (实测 213 ms/步 @200 sims) ⇒ 模拟预算 **PPO_SIMS**。
+            ⚠ 权重格式带 `#LOOP:2` 自描述标记 (循环**不改参数量** ⇒ 结构指纹拦不住错配,
+              载入侧对不上会**响亮失败**, 见 seq_transformer.hpp 的 read/failLoop);
+              前缀独立 (`weights/ppomcts_seqloop_agent.dat`), 与 seq/seqplain 互不通用。
+            ⚠ 它**不拿**思维链档位 (cotProfileAppliesTo 恒 false): 那一档是为了让 tok-moe/
+              共享 trunk 的决策可读, 而这一支要回答的是"循环深度值不值" —— 加档位就多一个变量。
+            **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_SEQLOOP,
+        /*
            ---- [2026-11 结构优化 · 阶段 0.3] 哨兵: **必须是最后一个, 永远不要给它赋值** ----
 
            为什么要有它: agent 类型在 5 处**必须同时登记** (kPpoVariants[] /
@@ -1401,6 +1422,8 @@ private:
     Step bgDecide_PPOMCTS_SEQMLP(int color, AgentType agentType);
     Step bgDecide_PPOMCTS_SEQPLAIN(int color, AgentType agentType);
     Step bgDecide_PPOMCTS_TOKMOE_SHARED(int color, AgentType agentType);
+    /* [2026-12] 循环深度 (1 块 × loopK, 权重共享; A2 臂) */
+    Step bgDecide_PPOMCTS_SEQLOOP(int color, AgentType agentType);
 
     /*
        ========================================================================
@@ -1426,6 +1449,8 @@ private:
     Step bgThink_PPOMCTS_TOKMOE(int color);
     Step bgThink_PPOMCTS_SEQPLAIN(int color);
     Step bgThink_PPOMCTS_TOKMOE_SHARED(int color);
+    /* [2026-12] 循环深度 (1 块 × loopK, 权重共享; A2 臂) */
+    Step bgThink_PPOMCTS_SEQLOOP(int color);
     Step bgThink_DQNMCTS(int color);
     Step bgThink_EVAB(int color);
     Step bgThink_SACAZ(int color);
@@ -1549,6 +1574,11 @@ private:
        自己的常驻实例 —— 奖励旋钮是实例成员, 共用实例就是"改一支等于改两支"。
     */
     static PPOMCTSAgent *m_sfPPOMCTSTokMoeKill;
+    /*
+       [2026-12] PPO+MCTS 的**第十三种骨干** (AGENT_PPOMCTS_SEQLOOP): 1 块 × loopK 次
+       (权重共享) = A2 臂。同一个类, 不同 Backbone + 构造参数 loopK。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSSeqLoop;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
     static DQNMCTSAgent *m_sfDQNMCTS;
@@ -2060,7 +2090,9 @@ public:
                || type == AGENT_PPOMCTS_MLP_COT
                || type == AGENT_PPOMCTS_TOKMOE_SHARED
                || type == AGENT_PPOMCTS_MLP_KILL
-               || type == AGENT_PPOMCTS_TOKMOE_KILL;
+               || type == AGENT_PPOMCTS_TOKMOE_KILL
+               /* [2026-12] 循环深度 (seq-loop) 的 critic 同样是标量 V(s) (同一个类) */
+               || type == AGENT_PPOMCTS_SEQLOOP;
     }
     /*
      * 这一对选手**能不能**开"对局中克隆": 只要**至少一侧**是能做 BC 的学生就行 ——

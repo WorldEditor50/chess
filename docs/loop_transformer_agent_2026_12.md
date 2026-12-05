@@ -493,6 +493,63 @@ bench_agent_arena --mode=match --a=ppo --b=ppo --backbone-ppo-a=seq-loop --loop-
 
 ---
 
+### 9.5 接入 chess 程序（2026-12，用户口径："接入 chess 程序"）【已实现】
+
+> ⚠ 决策口径：P2 gate 是 **No-Go**（§9.4，50.7% < 55%），按 §6 的默认动作是"停、不接界面"。
+> 用户随后明确要求"接入 chess 程序" ⇒ **按用户口径执行**，并在界面名字/文档里写清楚
+> "这是对照臂，不是更强"——不让 P2 的读数被这条接线掩盖。
+
+**新界面 agent：`AGENT_PPOMCTS_SEQLOOP`**（下拉框名 **"PPO+MCTS (seq主干/循环深度)"**，
+与 seq 的 2 块堆叠、seqplain 的无路由并排，三者共用同一套搜索/训练/评估）。
+
+| 项 | 口径 |
+|---|---|
+| 骨干 | `Backbone::SeqLoop` = 1 块 seq transformer 应用 **loopK=2** 次（权重共享），E=4 top-1 的棋盘级 MoE |
+| 与谁单变量对照 | `AGENT_PPOMCTS`（seq，2 块堆叠）：**同算力、半参数**；`AGENT_PPOMCTS_SEQPLAIN`（1 块一遍）：**同参数、双算力** |
+| 权重前缀 | `weights/ppomcts_seqloop_agent.dat_actor` / `_critic`（带 `#LOOP:2` 标记；与 seq/seqplain **互不通用**，错配载入**响亮失败**） |
+| 临时前缀 | `weights/_temp_train_ppomcts_seqloop`（命中 `weights/_temp` 前缀检查） |
+| 位置编码 | 2d（`PPOMCTS_POS_MODE`，与 seq/seqplain 同口径；`POS2D` 与 `#LOOP:2` 两个标记行同时存在） |
+| 模拟预算 | `PPO_SIMS`（与 seq 同档；P2 实测每步 213 ms @200 sims，与 seq 的 214 ms 同量级） |
+| 奖励 / 档位 / 融合 | 奖励 = 类默认（None）；**不拿** C7 思维链档位；不做叶子融合 —— 这一支要回答的是"循环深度值不值"，多挂一个开关就多一个变量 |
+
+**接线落点（按 `kPpoVariants[]` 表 + 9 处 switch 的既有结构逐项补）**：
+
+1. `chessboard.h`：枚举 `AGENT_PPOMCTS_SEQLOOP`（追加在末尾）+ 常驻指针
+   `m_sfPPOMCTSSeqLoop` + `valueProbeOfSupported` + `bgThink/bgDecide` 声明；
+2. `chessboard_agentprofile.cpp`：`kPpoVariants[]` 加一行（新列 `loopK=2`）+
+   `makePpomctsSeqLoopAgent()` 唯一构造点 + `kTmpWeightsTable` 一行；
+3. `chessboard_agentfactory.cpp`：`kWeightAgents[17]`（+`chessboard_internal.hpp` 的
+   `extern ... [16]` 同步改成 17）+ `weightFilesOf` 的两文件分支；
+4. `chessboard_agentinstance.cpp`：实例获取 / 构造 / save / load / 带权路径表 / hasInstance /
+   loadModel 的按需构造（7 处）；
+5. `chessboard_agentmeta.cpp`：显示名 / canExplore / 学习口径奖励 / 模拟预算表 / 非参数复位（5 处）；
+6. `chessboard_lifecycle.cpp`：静态指针定义 + `startupLoad` 预加载块（+ `chessboard_weightio.cpp`
+   的临时路径前缀检查）；
+7. `chessboard_bgtrain.cpp`：跨轮池 `isPpo` 名单 / 训练轮 dispatch + `bgTrainRound_PPOMCTS_SEQLOOP`
+   / `kBgTrainableAgents[]` / 种子权重写盘 / 权重同步回主 agent（+ `AGENT_COUNT` 哨兵 27→28）；
+8. `chessboard_think.cpp`：终局回填名单 / 人机终局广播名单 / `aiThinkRawLocked` 与
+   `decideOnEnvRawLocked` 的 dispatch + 两个分支函数（6 处）；
+9. `chessboard_bc.cpp`：BC 学生名单 + 采集 dispatch（2 处）；`chessboard_diagnostics.cpp`：
+   自检面板 / MoE 负载面板（与 seq 同口径，有棋盘级 MoE）/ 值校准（3 处）；
+10. `mainwindow.cpp`：下拉框一条 + 可存权重名单 + "全部模型自检"名单（3 处）；
+11. `test/gui_seq_wiring_main.cpp`：显示名表 / 预算表 / 元数据表（加进"新类型必须登记"的两张表）。
+
+**验证读数（同一轮构建后）**：
+
+| 检查 | 读数 |
+|---|---|
+| 构建 | `chess` / `train_bc` / `train_ppo` / `bench_agent_arena` 全部通过（第一次挂在 `kWeightAgents[16]` 定长声明 → 改 17 后过） |
+| `test_gui_seq_wiring` | **89 条断言 0 失败**（显示名两两不同 / 预算与 seq 同档 / canExplore / 前缀 / 文件清单 / 档位不落在这一支） |
+| 回归 | `test_loop_transformer` 34/0、`test_ppo_backbone` 79/0、`test_transformer` 89/0 |
+| 2d + loopK 往返 | `train_bc --agent=ppo-seqloop --loop-k=2 --pos=2d --save=...` 存盘 → `bench_agent_arena --pos-ppo-a=2d --load-a=...` **载入成功**（`POS2D` 与 `#LOOP:2` 并存）；两局对局正常跑完 |
+| GUI 启动 | `chess.exe` 启动后存活 10 s 无崩溃（新 agent 未预载 —— `weights/` 下还没有它的权重文件，属预期；自检/日志无异常） |
+
+**已知边界**：这一支在界面上的**棋力结论仍是 P2 的 inconclusive**（§9.4）；接界面只代表
+"可对弈/可训练/可读数的通道已通"，不代表它更强。要让它在界面上有强度，就得先有训练轮
+（BC 先验 + 后台训练会写 `weights/ppomcts_seqloop_agent.dat_*`）。
+
+---
+
 ## 10. 参考
 
 **本仓库**

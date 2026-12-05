@@ -260,6 +260,12 @@ std::string ChessBoard::getAgentSelfCheck(AgentType type) const
             return m_sfPPOMCTSSeqPlain->selfCheckReport();
         }
         break;
+    /* [2026-12] 循环深度 (seq-loop) 的自检: 同一个类的 selfCheckReport (按 Backbone 分支) */
+    case AGENT_PPOMCTS_SEQLOOP:
+        if (m_sfPPOMCTSSeqLoop != nullptr) {
+            return m_sfPPOMCTSSeqLoop->selfCheckReport();
+        }
+        break;
     /* [2026-11 O17] 共享 trunk 的自检: 同一个类的 selfCheckReport (里面多一节"共享口径") */
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         if (m_sfPPOMCTSTokMoeShared != nullptr) {
@@ -557,6 +563,23 @@ bool ChessBoard::getMoeLoad(AgentType type, MoeLoadSnapshot &out) const
         out.applicable = false;
         out.moeFree = true;          /* 不是故障: 这一支的 FFN 就是那一个共享的 */
         break;
+    /*
+       [2026-12] 循环深度 (seq-loop): 有棋盘级 MoE (SparseMoE<SeqTransformerExpert, 4, 1>,
+       与 seq 那一支同口径), 所以负载读数与 SEQMLP/TOKMOE 同一套: 训练侧/推理侧拆分由
+       `RL::PPO::finalizeMoeBatch()` 在批边界累计 (同一个类)。
+    */
+    case AGENT_PPOMCTS_SEQLOOP:
+        out.capable = true;
+        if (m_sfPPOMCTSSeqLoop != nullptr) {
+            out.experts = m_sfPPOMCTSSeqLoop->moeExpertCount();
+            out.topK = m_sfPPOMCTSSeqLoop->moeTopK();
+            m_sfPPOMCTSSeqLoop->moeUsage(out.total);
+            m_sfPPOMCTSSeqLoop->moeUsageSplit(out.train, out.infer);
+            out.splitReady = !out.train.empty();
+            out.applicable = (out.experts > 0);
+            m_liveMoeProbe.store(m_sfPPOMCTSSeqLoop->moeRouteProbe(), std::memory_order_release);
+        }
+        break;
     default:
         break;
     }
@@ -780,6 +803,8 @@ bool ChessBoard::valueProbeOf(AgentType type, Chess &pos, int color, double &out
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂的 critic 也是标量 V(s) (同一个类) */
     case AGENT_PPOMCTS_SEQPLAIN:
     /* [2026-11 O17] 共享 trunk 的 value 头也是标量 V(s) —— 值校准曲线同样成立 */
+    /* [2026-12] 循环深度 (seq-loop) 的 critic 也是标量 V(s) (同一个类), 值校准成立 */
+    case AGENT_PPOMCTS_SEQLOOP:
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return static_cast<PPOMCTSAgent *>(base)->valueOfPosition(pos, color, out);
     default:

@@ -72,6 +72,9 @@ static void verifyTransientWeightPathsOnce()
             TMP_WEIGHTS_PPOMCTS_CONV,
             /* [2026-10 第五轮] 新骨干的临时前缀同样必须命中 `weights/_temp` */
             TMP_WEIGHTS_PPOMCTS_SEQMLP,
+            /* [2026-12] 循环深度那一支的临时前缀也在这条检查里:
+               漂出 `weights/_temp` 前缀 ⇒ "对弈期间不落盘"对它静默失效 */
+            TMP_WEIGHTS_PPOMCTS_SEQLOOP,
             TMP_WEIGHTS_SACAZ,
             TMP_WEIGHTS_SACAZ_MOE,
             TMP_WEIGHTS_SACAZ_MOE_MLP,

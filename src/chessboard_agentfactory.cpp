@@ -366,6 +366,8 @@ const ChessBoard::AgentType kWeightAgents[] = {
        参数 (actor) / 3.x MB —— 与 seq 那一支同量级, 放进"毫秒级读盘"这组。
     */
     ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+    /* [2026-12] 循环深度 (1 块 × loopK, 权重共享): 权重 ~3.5 MB, 毫秒级读盘 */
+    ChessBoard::AGENT_PPOMCTS_SEQLOOP,
     /*
        [2026-11 O17] 共享 trunk 的 token-MoE: 权重比 tok-moe **少一份骨干** (一次性省掉
        一整张网), 所以也放进"毫秒级读盘"这组 —— 这是它相对 tok-moe 的直接好处之一。
@@ -426,6 +428,8 @@ std::vector<std::string> weightFilesOf(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同样是 <prefix>_actor / _critic */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-12] 循环深度 (seq-loop): 同样是 PPO 家族的两文件命名 */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
     /*
        [2026-11 O17] 共享 trunk: **仍然是两个文件** (界面的元数据表与
        `test_gui_seq_wiring` [8] 都钉住"PPO 家族 = 2 个文件"), 但布局不同:

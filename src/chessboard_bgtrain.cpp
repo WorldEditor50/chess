@@ -692,6 +692,47 @@ static void bgTrainRound_PPOMCTS_TOKMOE_SHARED(BgRoundCtx &c)
     return;
 }
 
+/* [2026-12] 循环深度 (seq-loop, A2 臂) 的训练轮: 与 seqplain 同一套往返, 只有 clone
+   的工厂不同 (makePpomctsSeqLoopAgent 给全 loopK=2 + 2d 编码; 手抄参数会让权重里的
+   `#LOOP:2` 标记 / 参数量与 clone 对不上)。模拟预算 = BG_TRAIN_SIMS (与 seq 同档)。 */
+static void bgTrainRound_PPOMCTS_SEQLOOP(BgRoundCtx &c)
+{
+    ChessBoard &self = c.self;
+    Chess &trainChess = c.trainChess;
+    const char *tmpWeights = c.tmpWeights;
+    const int roundEpisodes = c.episodes;
+    const int roundMaxMoves = c.maxMoves;
+    const int roundSims = c.sims;
+    float &roundLoss = c.roundLoss;
+    bool &roundApplied = c.roundApplied;
+    std::unique_ptr<PPOMCTSAgent> clone(makePpomctsSeqLoopAgent(trainChess));
+    applyPpoBalance(*clone);
+    if (self.isMixedOpponentTrainingEnabled()) {
+        clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
+                                           self.getMixedOpponentMctsSims(),
+                                           self.getMixedOpponentAbDepth());
+    }
+    BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "seqloop");
+    if (!clone->loadModel(tmpWeights)) {
+        qWarning() << "[train] PPO+MCTS (seq主干/循环深度) clone 载入种子权重失败, 本轮丢弃"
+                   << "(临时文件与当前网络架构不匹配? 路径" << tmpWeights << ")";
+        return;
+    }
+    {
+        const QString line = mixedOpponentRoundLine(*clone);
+        if (!line.isEmpty()) { qInfo().noquote() << line; }
+    }
+    clone->trainSelfPlay(roundEpisodes, roundSims,
+                         roundMaxMoves, false);
+    roundLoss = clone->getLastTrainLoss();
+    if (!clone->saveModel(tmpWeights)) {
+        qWarning() << "[train] PPO+MCTS (seq主干/循环深度) 训练权重写回失败, 本轮丢弃";
+        return;
+    }
+    roundApplied = true;
+    return;
+}
+
 /* AGENT_PPOMCTS_SEQPLAIN — 从 backgroundTrainLoop 的训练轮 switch 逐字抽出 (2026-11 阶段 0.4) */
 static void bgTrainRound_PPOMCTS_SEQPLAIN(BgRoundCtx &c)
 {
@@ -1057,6 +1098,8 @@ static void bgTrainRoundDispatch(ChessBoard::AgentType type, BgRoundCtx &c)
     case ChessBoard::AGENT_PPOMCTS_CONV:
     case ChessBoard::AGENT_PPOMCTS_SEQMLP:
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-12] 循环深度 (seq-loop): 同一个 RL::PPO, 跨轮池同样适用 */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
         isPpo = true;
         break;
     default:
@@ -1104,6 +1147,10 @@ static void bgTrainRoundDispatch(ChessBoard::AgentType type, BgRoundCtx &c)
         break;
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
         bgTrainRound_PPOMCTS_SEQPLAIN(c);
+        break;
+    /* [2026-12] 循环深度 (seq-loop): 与 seqplain 同一套往返, 只有 clone 工厂不同 */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
+        bgTrainRound_PPOMCTS_SEQLOOP(c);
         break;
     case ChessBoard::AGENT_DQNMCTS:
         bgTrainRound_DQNMCTS(c);
@@ -1184,7 +1231,7 @@ static void bgTrainRoundDispatch(ChessBoard::AgentType type, BgRoundCtx &c)
  *  ⚠ 改这条断言里的数字时, 顺手确认 ①~⑤ 都登记了 —— 数字本身不校验内容。
  * ============================================================================
  */
-static_assert((int)ChessBoard::AGENT_COUNT == 27,
+static_assert((int)ChessBoard::AGENT_COUNT == 28,
               "新增了 AgentType: 请同步 ①kPpoVariants[] ②kBgTrainableAgents[] "
               "③bgTrainRoundDispatch ④decideOnEnvRawLocked ⑤aiThinkRawLocked, "
               "然后把这条 static_assert 里的 27 改成新的 AGENT_COUNT 值");
@@ -1228,6 +1275,8 @@ static const ChessBoard::AgentType kBgTrainableAgents[] = {
     ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
     /* [2026-11 O17] 共享 trunk: 有可训练权重 (骨干只有一份), 四个 switch 都补了 case */
     ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
+    /* [2026-12] 循环深度 (seq-loop): 有可训练权重, 四个 switch 都补了 case */
+    ChessBoard::AGENT_PPOMCTS_SEQLOOP,
 };
 static const int kBgTrainableCount =
     (int)(sizeof(kBgTrainableAgents) / sizeof(kBgTrainableAgents[0]));
@@ -1385,6 +1434,13 @@ void ChessBoard::bgEnsureMainAgent(AgentType type)
                 applyPpoBalance(*m_sfPPOMCTSSeqPlain);
             }
             break;
+        /* [2026-12] 循环深度: 同样走 makePpomctsSeqLoopAgent (含 loopK + 2d 编码, 一处给全) */
+        case AGENT_PPOMCTS_SEQLOOP:
+            if (m_sfPPOMCTSSeqLoop == nullptr) {
+                m_sfPPOMCTSSeqLoop = makePpomctsSeqLoopAgent(env);
+                applyPpoBalance(*m_sfPPOMCTSSeqLoop);
+            }
+            break;
         /* [2026-11 O17] 共享 trunk: 同样走 makePpomctsTokMoeSharedAgent (含 E/K + 档位
            + 融合开关, 一处给全) —— 漏掉这里会让"训练 clone"与决策实例结构对不上 */
         case AGENT_PPOMCTS_TOKMOE_SHARED:
@@ -1521,6 +1577,10 @@ bool ChessBoard::bgSeedTmpWeights(AgentType type, const char *tmpWeights)
         case AGENT_PPOMCTS_SEQPLAIN:
             if (m_sfPPOMCTSSeqPlain) seeded = m_sfPPOMCTSSeqPlain->saveModel(tmpWeights);
             break;
+        /* [2026-12] 循环深度: 写自己的临时前缀 (TMP_WEIGHTS_PPOMCTS_SEQLOOP, 带 #LOOP:2 标记) */
+        case AGENT_PPOMCTS_SEQLOOP:
+            if (m_sfPPOMCTSSeqLoop) seeded = m_sfPPOMCTSSeqLoop->saveModel(tmpWeights);
+            break;
         /* [2026-11 O17] 共享 trunk: 写自己的临时前缀 (TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED) */
         case AGENT_PPOMCTS_TOKMOE_SHARED:
             if (m_sfPPOMCTSTokMoeShared) seeded = m_sfPPOMCTSTokMoeShared->saveModel(tmpWeights);
@@ -1647,6 +1707,12 @@ bool ChessBoard::bgSyncBackToMain(AgentType type, const char *tmpWeights)
         case AGENT_PPOMCTS_SEQPLAIN:
             if (m_sfPPOMCTSSeqPlain && !m_sfPPOMCTSSeqPlain->loadModel(tmpWeights)) {
                 qWarning() << "[train] PPO+MCTS (seq主干/无路由) 权重同步回主 agent 失败";
+            }
+            break;
+        /* [2026-12] 循环深度: 从自己的临时前缀同步回自己的实例 */
+        case AGENT_PPOMCTS_SEQLOOP:
+            if (m_sfPPOMCTSSeqLoop && !m_sfPPOMCTSSeqLoop->loadModel(tmpWeights)) {
+                qWarning() << "[train] PPO+MCTS (seq主干/循环深度) 权重同步回主 agent 失败";
             }
             break;
         /* [2026-11 O17] 共享 trunk: 从**自己的**临时前缀同步回**自己的**实例 */

@@ -165,6 +165,8 @@ ChessBoard::HumanEndChannel ChessBoard::humanEndChannel(AgentType type)
     case AGENT_PPOMCTS_MLP_KILL:
     /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 终局回填通道逐字相同 */
     case AGENT_PPOMCTS_TOKMOE_KILL:
+    /* [2026-12] 循环深度: 同一个类, 终局回填通道逐字相同 */
+    case AGENT_PPOMCTS_SEQLOOP:
         return HUMAN_END_REAL_SAMPLE;
     /* 显式列出而不是 default: 见上面的理由 (新增一支时编译器会提醒这里要想一次) */
     case AGENT_PG:
@@ -274,6 +276,8 @@ bool ChessBoard::notifyHumanGameEnd(int result)
         case AGENT_PPOMCTS_SEQPLAIN: agent = m_sfPPOMCTSSeqPlain; break;
         /* [2026-11 O17] 共享 trunk: 同上 */
         case AGENT_PPOMCTS_TOKMOE_SHARED: agent = m_sfPPOMCTSTokMoeShared; break;
+        /* [2026-12] 循环深度: 自己的实例 (拿错会把终局值写进另一支的样本池) */
+        case AGENT_PPOMCTS_SEQLOOP: agent = m_sfPPOMCTSSeqLoop; break;
         default:                                             break;
         }
         instanceExists = (agent != nullptr);
@@ -729,6 +733,31 @@ Step ChessBoard::bgThink_PPOMCTS_SEQPLAIN(int color)
  * (从那个 543 行的 switch 里逐字抽出; 参数 color 与原来的局部变量同名 => 体未改一个字符)
  * (switch 的分支键是成员 m_agentType, 成员函数里可直接读, 不必传参)
  */
+/*
+ * aiThinkRawLocked 的 AGENT_PPOMCTS_SEQLOOP 分支
+ * (与 SEQPLAIN / TOKMOE 的分支同一套: 构造走唯一工厂, 模拟预算 = PPO_SIMS)
+ */
+Step ChessBoard::bgThink_PPOMCTS_SEQLOOP(int color)
+{
+    /*
+       [2026-12] 循环深度 (1 块 × loopK=2, 权重共享; A2 臂)。
+       构造必须走 makePpomctsSeqLoopAgent (含 loopK=2 + 2d 位置编码) —— 手抄参数会让
+       权重里的 `#LOOP:2` 标记 / 参数量与网对不上, 每次载入都失败。
+       模拟预算 = PPO_SIMS: 每模拟代价与 seq 同档 (A2 与 A1 本是同算力对照)。
+    */
+    if (m_sfPPOMCTSSeqLoop == nullptr) {
+        m_sfPPOMCTSSeqLoop = makePpomctsSeqLoopAgent(env);
+        applyPpoBalance(*m_sfPPOMCTSSeqLoop);
+        auto it = s_weightPaths.find(AGENT_PPOMCTS_SEQLOOP);
+        if (it != s_weightPaths.end())
+            m_sfPPOMCTSSeqLoop->loadModel(it->second);
+    }
+    preTrainThenDecide(m_sfPPOMCTSSeqLoop, color);
+    return finishDecisionSearchPPO(m_sfPPOMCTSSeqLoop, [&] {
+        return m_sfPPOMCTSSeqLoop->selectMove(color, agentSimsOf(AGENT_PPOMCTS_SEQLOOP), 0.0f);
+    });
+}
+
 Step ChessBoard::bgThink_PPOMCTS_TOKMOE_SHARED(int color)
 {
     /*
@@ -1124,6 +1153,9 @@ Step ChessBoard::aiThinkRawLocked(int color)
         return bgThink_PPOMCTS_TOKMOE(color);
     case AGENT_PPOMCTS_SEQPLAIN:
         return bgThink_PPOMCTS_SEQPLAIN(color);
+    /* [2026-12] 循环深度 (1 块 × loopK): 同一套搜索/训练, 只有骨干里的循环不同 */
+    case AGENT_PPOMCTS_SEQLOOP:
+        return bgThink_PPOMCTS_SEQLOOP(color);
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return bgThink_PPOMCTS_TOKMOE_SHARED(color);
     case AGENT_DQNMCTS:
@@ -1817,6 +1849,29 @@ Step ChessBoard::bgDecide_PPOMCTS_SEQPLAIN(int color, AgentType agentType)
  * decideOnEnvRawLocked 的 AGENT_PPOMCTS_TOKMOE_SHARED 分支
  * （从那个 499 行的 switch 里逐字抽出; 参数与原来的局部变量同名, 所以体未改一个字符）
  */
+Step ChessBoard::bgDecide_PPOMCTS_SEQLOOP(int color, AgentType agentType)
+{
+    /*
+       [2026-12] 循环深度 (1 块 × loopK=2, 权重共享; A2 臂) 的决策入口。
+       与其它 PPO 共享同一份实现, 只有骨干不同; 构造走 makePpomctsSeqLoopAgent
+       (含 loopK + 2d 编码, 一处给全), 模拟预算 = PPO_SIMS。
+    */
+    PPOMCTSAgent *ag = decisionInstance(m_sfPPOMCTSSeqLoop, AGENT_PPOMCTS_SEQLOOP);
+    if (ag == nullptr) {
+        m_sfPPOMCTSSeqLoop = makePpomctsSeqLoopAgent(env);
+        applyPpoBalance(*m_sfPPOMCTSSeqLoop);
+        ag = m_sfPPOMCTSSeqLoop;
+        auto it = s_weightPaths.find(AGENT_PPOMCTS_SEQLOOP);
+        if (it != s_weightPaths.end()) {
+            ag->loadModel(it->second);
+        }
+    }
+    preTrainThenDecide(ag, color);
+    return finishDecisionSearchPPO(ag, [&] {
+        return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_SEQLOOP), 0.0f);
+    });
+}
+
 Step ChessBoard::bgDecide_PPOMCTS_TOKMOE_SHARED(int color, AgentType agentType)
 {
     /*
@@ -1894,6 +1949,9 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
         return bgDecide_PPOMCTS_SEQMLP(color, agentType);
     case AGENT_PPOMCTS_SEQPLAIN:
         return bgDecide_PPOMCTS_SEQPLAIN(color, agentType);
+    /* [2026-12] 循环深度 (1 块 × loopK): 同一套决策, 只有骨干里的循环不同 */
+    case AGENT_PPOMCTS_SEQLOOP:
+        return bgDecide_PPOMCTS_SEQLOOP(color, agentType);
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return bgDecide_PPOMCTS_TOKMOE_SHARED(color, agentType);
     default:

@@ -373,6 +373,12 @@ struct PpoVariantSpec
     PpoRewardProfile reward;
     bool  thinkControl;                    /* [C5] 思考信号驱动候选带 */
     bool  fuseLeafEval;                    /* [O17] 叶子估值与前向融合 */
+    /*
+       [2026-12] 只对 Backbone::SeqLoop 生效: 每个块应用几次 (权重共享)。
+       0 = 不读 (其它骨干) —— 构造参数 loopK 由 makePpomctsVariant 透传, SeqLoop 上 <1
+       会在 RL::PPO 构造期**响亮 abort** (不静默退化成 1 次应用)。
+    */
+    int   loopK = 0;
 };
 
 /*
@@ -397,6 +403,12 @@ static const PpoVariantSpec kPpoVariants[] = {
     { ChessBoard::AGENT_PPOMCTS_MLP_COT,   RL::PPO::Backbone::MlpExperts,       0, true, 0, true, 4, 1, true, 0.0f, false, false, false, true,  PpoRewardProfile::Cot,  false, false },
     { ChessBoard::AGENT_PPOMCTS_MLP_KILL,  RL::PPO::Backbone::MlpExperts,       0, true, 0, true, 4, 1, true, 0.0f, false, false, false, true,  PpoRewardProfile::Kill, false, false },
     { ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL, RL::PPO::Backbone::SeqTokenMoe,    0, true, 0, true, 4, 1, true, 0.0f, false, false, false, true,  PpoRewardProfile::Kill, false, false },
+    /*
+       [2026-12] 循环深度 (seq-loop, A2 臂): 1 块应用 **2 次** (权重共享);
+       与 seq 那一支 (2 块堆叠) 同算力、半参数, 与 seqplain (1 块一遍) 同参数、双算力。
+       读数见 docs/loop_transformer_agent_2026_12.md §9.3/§9.4 (P2 gate = No-Go 但用户口径要求接入)。
+    */
+    { ChessBoard::AGENT_PPOMCTS_SEQLOOP,   RL::PPO::Backbone::SeqLoop,           0, true, 0, true, 4, 1, true, 0.0f, false, false, false, true,  PpoRewardProfile::None, false, false, /*loopK=*/2 },
 };
 static const int kPpoVariantCount = (int)(sizeof(kPpoVariants) / sizeof(kPpoVariants[0]));
 
@@ -820,7 +832,8 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
                                         sp->seqTokDim, sp->seqAdaptive,
                                         sp->tokenMoeE, sp->tokenMoeK,
                                         sp->tokenMoeLastOnly, sp->tokenMoeAuxCoef,
-                                        sp->hierPolicy, sp->thinkingHead);
+                                        sp->hierPolicy, sp->thinkingHead,
+                                        /*boundedCriticHead=*/false, /*loopK=*/sp->loopK);
     if (sp->posMode2d) {
         applyPpomctsPosMode(*ag);
     }
@@ -911,6 +924,19 @@ PPOMCTSAgent *makePpomctsTokMoeAgent(Chess &env)
  *  200 局头对头 52.8%、材料差 CI 跨 0 ⇒ 路由没换来棋力, 却要多付 4 倍 FFN 参数)。
  * ================================================================
  */
+PPOMCTSAgent *makePpomctsSeqLoopAgent(Chess &env)
+{
+    /*
+       [2026-12] **循环深度 (Loop Transformer, A2 臂) 的唯一构造点**:
+       1 块 seq transformer 应用 loopK=2 次 (权重共享), 见
+       `docs/loop_transformer_agent_2026_12.md`。参数全在 spec 表那一行 (loopK 列):
+         * backbone = SeqLoop, loopK = 2, 2d 位置编码, 奖励/档位/融合都是默认关;
+         * 权重带 `#LOOP:2` 标记 (循环不改参数量 ⇒ 只能靠标记拦错配)。
+       读数: P1 (BC 300 局面) A2 vs A1 −0.085 nats inconclusive; P2 200 局 50.7%
+       （Wilson [43.9,57.6]）⇒ No-Go (文档 §9.4)。接界面是按用户口径的显式要求。
+    */
+    return makePpomctsVariant(env, ChessBoard::AGENT_PPOMCTS_SEQLOOP);
+}
 PPOMCTSAgent *makePpomctsSeqPlainAgent(Chess &env)
 {
     /* [2026-11 阶段 0.1] 构造转调 spec 表 (posMode2d = true) */
@@ -1157,6 +1183,8 @@ static const TmpWeightsEntry kTmpWeightsTable[] = {
     { ChessBoard::AGENT_PPOMCTS_TOKMOE, TMP_WEIGHTS_PPOMCTS_TOKMOE },
     /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 自己的临时前缀 */
     { ChessBoard::AGENT_PPOMCTS_SEQPLAIN, TMP_WEIGHTS_PPOMCTS_SEQPLAIN },
+    /* [2026-12] 循环深度: 自己的临时前缀 (权重带 #LOOP:2 标记, 与没有标记的任何一支互不通用) */
+    { ChessBoard::AGENT_PPOMCTS_SEQLOOP, TMP_WEIGHTS_PPOMCTS_SEQLOOP },
     /* [2026-11 O17] 共享 trunk: 自己的临时前缀 (权重布局与 tok-moe 不同, 见常量定义) */
     { ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED, TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED },
     /* [2026-11] MLP 专家 + 思维链: 自己的临时前缀 */

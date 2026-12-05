@@ -107,6 +107,13 @@ QString agentDisplayName(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
         return QStringLiteral("PPO+MCTS (seq主干/无路由)");
     /*
+       [2026-12] 循环深度 (seq-loop): 名字必须写明"循环深度" —— 它与 seq / seqplain
+       共用同一份 seq token 化, 差别是**每个块应用 loopK 次** (权重共享); 比分表上若同名
+       就完全没法归因 (这一支存在的意义正是那个对照)。
+    */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
+        return QStringLiteral("PPO+MCTS (seq主干/循环深度)");
+    /*
        [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (新类 SharedTrunkNet)。
        名字里必须写"共享trunk" —— 它与 "seq+token级MoE" 是**同一个骨干只换头怎么接**,
        两者若同名, 比分表上就完全没法归因 (这也正是它存在的意义)。
@@ -176,6 +183,8 @@ static bool agentCanExplore(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
     /* [2026-11] token-MoE + 贪婪杀敌: 同一个类, 同样实现了 exploreAndTrain */
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
+    /* [2026-12] 循环深度 (seq-loop): 同一个类, 同样实现了 exploreAndTrain */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
         return true;
     default:
         return false;
@@ -220,6 +229,8 @@ bool agentHasLearningRewardTable(ChessBoard::AgentType type)
        `agentRewardCaliperLabel` 显式写成"贪婪口径", 两张曲线因此不会被误比大小。
     */
     case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
+    /* [2026-12] 循环深度 (seq-loop): 同一个类, 奖励口径逐字相同 */
+    case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
     case ChessBoard::AGENT_DQNMCTS:
     case ChessBoard::AGENT_SACAZ:
     case ChessBoard::AGENT_SACAZ_MOE:
@@ -469,6 +480,8 @@ static const AgentSimsEntry kAgentSimsTable[] = {
     { ChessBoard::AGENT_PPOMCTS_CONV, PPO_SIMS },
     { ChessBoard::AGENT_PPOMCTS_SEQMLP, PPO_SIMS },
     { ChessBoard::AGENT_PPOMCTS_SEQPLAIN, PPO_SIMS },
+    /* [2026-12] 循环深度: 每模拟代价与 seq 同档 (实测 213 ms/步 @200 sims) ⇒ 同预算 */
+    { ChessBoard::AGENT_PPOMCTS_SEQLOOP, PPO_SIMS },
     { ChessBoard::AGENT_PPOMCTS_TOKMOE, PPO_TOKMOE_SIMS },
     /* [2026-11 O17] 共享 trunk: 每模拟只跑**一次**骨干 ⇒ 同墙钟能给更多模拟 (见常量) */
     { ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED, PPO_TOKMOE_SHARED_SIMS },
@@ -561,6 +574,8 @@ void ChessBoard::resetAgentNonParamState(AgentType type)
     case AGENT_PPOMCTS_CONV:
     case AGENT_PPOMCTS_SEQMLP:
     case AGENT_PPOMCTS_SEQPLAIN:
+    /* [2026-12] 循环深度: 同一个类, loss-free 偏置同样在"不参数化"那一类里 */
+    case AGENT_PPOMCTS_SEQLOOP:
     case AGENT_PPOMCTS_TOKMOE:
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 同一个类, loss-free 均衡偏置同样在"不参数化"那一类里 ——

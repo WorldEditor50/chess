@@ -284,6 +284,13 @@ static const char *TMP_WEIGHTS_PPOMCTS_TOKMOE = "weights/_temp_train_ppomcts_tok
 */
 static const char *TMP_WEIGHTS_PPOMCTS_SEQPLAIN = "weights/_temp_train_ppomcts_seqplain";
 /*
+   [2026-12] 循环深度那一支 (AGENT_PPOMCTS_SEQLOOP) 的临时前缀。
+   同样**必须独立**: 它的参数量 (actor 约 842,860) 与 seq (1,009,772) / seqplain (727,735)
+   都不同, 共用前缀会让上一轮的残留被本轮读到 (结构指纹会拒, 但按纪律从命名上分开);
+   而且权重里有 `#LOOP:2` 标记 —— 与没有标记的任何一支互不通用。
+*/
+static const char *TMP_WEIGHTS_PPOMCTS_SEQLOOP = "weights/_temp_train_ppomcts_seqloop";
+/*
    [2026-11 O17] actor/critic **共享 trunk** 那一支 (AGENT_PPOMCTS_TOKMOE_SHARED) 的临时前缀。
    必须独立, 而且理由比上面几支更强: 它的权重**文件布局**就不同 ——
    `_actor` = [骨干|策略头], `_critic` = **[价值头]** (不含骨干)。
@@ -420,6 +427,8 @@ PPOMCTSAgent *makePpomctsConvAgent(Chess &env);
 PPOMCTSAgent *makePpomctsSeqMlpAgent(Chess &env);
 PPOMCTSAgent *makePpomctsTokMoeAgent(Chess &env);
 PPOMCTSAgent *makePpomctsSeqPlainAgent(Chess &env);
+/* [2026-12] 循环深度 (1 块 × loopK, 权重共享; A2 臂) —— 见 chessboard_agentprofile.cpp */
+PPOMCTSAgent *makePpomctsSeqLoopAgent(Chess &env);
 PPOMCTSAgent *makePpomctsMlpCotAgent(Chess &env);
 PPOMCTSAgent *makePpomctsMlpKillAgent(Chess &env);
 PPOMCTSAgent *makePpomctsTokMoeKillAgent(Chess &env);
@@ -543,6 +552,6 @@ QString mixedOpponentRoundLine(const PPOMCTSAgent &ag);
    启动加载 (chessboard_lifecycle.cpp 的 startupLoad) 按这张表扫 weights/;
    加一支有权重的 agent 必须同时进这张表, 否则它永远不会被预加载。
 */
-extern const ChessBoard::AgentType kWeightAgents[16];   /* 长度固定: 见定义处的 16 个条目 */
+extern const ChessBoard::AgentType kWeightAgents[17];   /* 长度固定: 见定义处的 17 个条目 */
 
 #endif  /* CHESSBOARD_INTERNAL_HPP */

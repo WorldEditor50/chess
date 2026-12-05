@@ -218,6 +218,9 @@ int main()
             ChessBoard::AGENT_PPOMCTS_CONV, ChessBoard::AGENT_MIXED_POOL,
             ChessBoard::AGENT_PPOMCTS_SEQMLP, ChessBoard::AGENT_PPOMCTS_TOKMOE,
             ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+            /* [2026-12] 循环深度 (1 块 × loopK, 权重共享): 新类型必须进这张表,
+               否则"有显示名/有前缀/有文件清单"三条断言根本检查不到它 */
+            ChessBoard::AGENT_PPOMCTS_SEQLOOP,
             /* [2026-11 O17] actor/critic 共享 trunk —— 新类型必须进这张表, 否则
                "它有显示名/有前缀/有文件清单" 这三条断言根本不会检查到它 */
 ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
@@ -275,6 +278,8 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         const int ppoConv   = CB::agentSimsOf(CB::AGENT_PPOMCTS_CONV);
         const int ppoSeqMlp = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQMLP);
         const int ppoPlain  = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQPLAIN);
+        /* [2026-12] 循环深度: 每模拟代价与 seq 同档 (A2 与 A1 本是同算力对照) ⇒ 同预算 */
+        const int ppoSeqLoop = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQLOOP);
         const int ppoTokMoe = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE);
         /* [2026-11 O17] 共享 trunk: 每模拟只跑一次骨干 ⇒ 预算**刻意**比 tok-moe 多 */
         const int ppoTokMoeShared = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
@@ -284,9 +289,9 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         const int abL2      = CB::agentSimsOf(CB::AGENT_AB_L2);
         const int evab      = CB::agentSimsOf(CB::AGENT_EVAB);
         const int mixed     = CB::agentSimsOf(CB::AGENT_MIXED_POOL);
-        std::printf("     PPO: seq=%d mlp=%d conv=%d seqmlp=%d seqplain=%d tokmoe=%d | "
+        std::printf("     PPO: seq=%d mlp=%d conv=%d seqmlp=%d seqplain=%d seqloop=%d tokmoe=%d | "
                     "MCTS=%d SAC-MoE=%d\n",
-                    ppoSeq, ppoMlp, ppoConv, ppoSeqMlp, ppoPlain, ppoTokMoe, mcts, moe);
+                    ppoSeq, ppoMlp, ppoConv, ppoSeqMlp, ppoPlain, ppoSeqLoop, ppoTokMoe, mcts, moe);
         std::printf("     不用模拟预算的: AB=%d AB-L2=%d EVAB=%d 混合池=%d\n",
                     ab, abL2, evab, mixed);
         check(ppoSeq > 0 && ppoMlp > 0 && ppoConv > 0 && ppoSeqMlp > 0
@@ -295,8 +300,8 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         check(ab == 0 && abL2 == 0 && evab == 0 && mixed == 0,
               "(b) 不用模拟预算的每支恰好是 0 (显式, 不是漏填)");
         check(ppoSeq == ppoMlp && ppoMlp == ppoConv && ppoConv == ppoSeqMlp
-                  && ppoSeqMlp == ppoPlain,
-              "(c) PPO 的四支骨干预算刻意对齐 (等预算对弈的前提)");
+                  && ppoSeqMlp == ppoPlain && ppoPlain == ppoSeqLoop,
+              "(c) PPO 的四支骨干预算刻意对齐 (等预算对弈的前提; seq-loop 与 seq 同档)");
         check(ppoTokMoe != ppoSeq,
               "(c) tok-moe 单独一档 (它每模拟贵 1.15x, 预算不同是刻意的)");
         /*
@@ -377,6 +382,8 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
             { CB::AGENT_PPOMCTS_SEQMLP,     "PPO-seqmlp",       true,  true  },
             { CB::AGENT_PPOMCTS_TOKMOE,     "PPO-tokmoe",       true,  true  },
             { CB::AGENT_PPOMCTS_SEQPLAIN,   "PPO-seqplain",     true,  true  },
+            /* [2026-12] 循环深度: 有权重 + 两个文件 (带 #LOOP:2 标记, 前缀必须独立) */
+            { CB::AGENT_PPOMCTS_SEQLOOP,    "PPO-seqloop",      true,  true  },
             /* [2026-11 O17] 共享 trunk: 有权重 (骨干只有一份) + 两个文件 */
             { CB::AGENT_PPOMCTS_TOKMOE_SHARED, "PPO-tokmoe-shared", true, true },
             /* [2026-11] MLP 专家 + 思维链: 有权重 + 两个文件 */
