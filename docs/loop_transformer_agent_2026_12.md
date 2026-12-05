@@ -446,6 +446,51 @@ A2 与 A1 的差别**只有"共享 vs 分开"**；A3 与 A1 的差别**只有"�
 4. 结论与 §4.4 的先验一致：**小规模 BC 上 loop 打平**；是否值得继续只看 P2（等预算 arena
    200 局）这一道闸门，读数出来之前不接界面、不动 C7 默认档。
 
+### 9.4 P2 等模拟 gate（200 局配对）【2026-12 实测】
+
+协议：`bench_agent_arena --mode=match --a=ppo --b=ppo --backbone-ppo-a=seq-loop
+--loop-k-ppo-a=2 --backbone-ppo-b=seq --games=200 --sims=200 --temp=1.0
+--paired-openings --seed=41`；两侧权重都由同一份 BC300（seed 20240901）各自存盘后载入
+（`--load-a=build/_loop_p2_A2 --load-b=build/_loop_p2_A1`）。即 §6 P2 的**口径 ①（等模拟数）**。
+
+| 项 | 读数 |
+|---|---|
+| 比分 | A2（seq-loop K=2）**67 胜** / A1（seq 2 块堆叠）**64 胜** / **和 69**（将杀 131，台架截断 69 = 34.5%） |
+| 得分率 | **50.7%**，Wilson [43.9%, 57.6%] → **inconclusive**；排除截断 51.1% [42.7%, 59.5]（n=131） |
+| 配对检验 | 100 对 / 每对得分均值 **1.015**（H0=1.000）/ t=+0.26 / p=0.7986 不显著 |
+| 终局材料差 | A−B 平均 **−0.0**，95% CI **[−0.13, +0.05]**（n=200, sx=0.65）→ **材料上分不出差别** |
+| 每步耗时 | A 213.4 ms vs B 214.0 ms（**1.00x**）；搜索节点 1,556,200 vs 1,556,000 |
+| 总耗时 | 3369.8 s（**16.85 s/局**） |
+
+**判定（按 §6 的 Go/No-Go）**：decisive = 131 ≥ 40 **通过**；但得分率 **50.7% < 55%**、
+材料差 CI **跨零** ⇒ **No-Go**。按计划：**停** —— 不接界面、不动 C7 默认档，
+结论记为 **inconclusive**（与 P1 BC 冒烟 A2 vs A1 −0.085 nats inconclusive 同向）。
+
+**为什么这个"打平"本身就是答案**：A2 与 A1 是**同算力、半参数**的一组对照（1 块×2 vs
+2 块堆叠，P1 三臂墙钟同为 2.9 s）。200 局上两者在得分率与材料差上都分不出 ⇒
+"循环深度（权重共享）在本规模/本任务上**不产生可测的棋力差别**"，与 §4.4 的先验一致
+（结构增量在 200 局配对上普遍 inconclusive、模拟数才是唯一测出过的杠杆）。
+
+**未跑（时间预算内不做）**：
+- 口径 ②（等墙钟：A2 降 sims）：本轮 A2 与 A1 每步耗时 1.00x，在"等模拟 = 等墙钟"的
+  A2/A1 对照上没有额外信息；只有 A3（2 块×2，每步 ~2×）才需要单开这一口径。
+- A3 的 200 局 gate、P3 的 PPO 微调与自适应 K（退出门）—— 按 §6 只有 P2 过关才做，
+  本轮 No-Go ⇒ 不触发。
+
+**复现命令**（本机实测 56.2 min，逐局 CSV 在 `build/loop_p2_200_games.csv`）：
+```bat
+:: 1) 两个臂各自 BC300 并存盘 (同 seed, 同协议)
+train_bc --agent=ppo-seqloop --loop-k=2 --positions=300 --depth=3 --soft=1 --soft-depths=3 ^
+         --epochs=4 --batch=64 --lr=0.002 --seed=20240901 --holdout=5 --save=build/_loop_p2_A2
+train_bc --agent=ppo-seq --positions=300 --depth=3 --soft=1 --soft-depths=3 ^
+         --epochs=4 --batch=64 --lr=0.002 --seed=20240901 --holdout=5 --save=build/_loop_p2_A1
+:: 2) 200 局等模拟配对
+bench_agent_arena --mode=match --a=ppo --b=ppo --backbone-ppo-a=seq-loop --loop-k-ppo-a=2 ^
+         --backbone-ppo-b=seq --load-a=build/_loop_p2_A2 --load-b=build/_loop_p2_A1 ^
+         --games=200 --sims=200 --temp=1.0 --paired-openings --seed=41 ^
+         --csv=build/loop_p2_200.csv --games-csv=build/loop_p2_200_games.csv
+```
+
 ---
 
 ## 10. 参考
