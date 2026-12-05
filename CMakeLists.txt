@@ -635,6 +635,34 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_diag COMMAND test_diag)
     set_tests_properties(test_diag PROPERTIES TIMEOUT 300)
 
+    # ------------------------------------------- 价值/遗憾 秩相关探针 (T1)
+    # **不进 ctest**: 需要真实权重与上百个随机开局, 分钟级。
+    # 回答 docs/heads_policy_value_regret_2026_12.md §6 的 T1:
+    #   "根孩子的搜索 Q 有多少能被价值头的一步展开 A=(−V(s'))−V(s) 解释掉" ——
+    #   决定"再加一个遗憾头"有没有信息空间 (ρ ≤ 0.5 才有)。
+    #   cmake --build <build> --target bench_value_rank
+    #   <build>/bench_value_rank --positions=100 --sims=16,64,256,1600 ^
+    #       --load=weights/ppomcts_seq_agent --backbone=seq
+    add_executable(bench_value_rank
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_value_rank_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    chess_add_header_deps(bench_value_rank)
+    target_include_directories(bench_value_rank PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_value_rank PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_value_rank PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_value_rank PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+
     # ------------------------------------------- 诊断仪表盘 (自对弈 + 自动战术题库)
     # **不进 ctest**: 跑真实自对弈与战术题, 依赖随机开局, 分钟级。
     #   cmake --build <build> --target bench_diag
