@@ -1,0 +1,66 @@
+# ============================================================================
+#  intlchess/CMakeLists.txt - 国际象棋模块 (独立工程, 不依赖主工程与 Qt)
+# ============================================================================
+#
+#  独立的原因:
+#    * 主工程 CMakeLists.txt 有 18 万行、一千多个目标, 加一个模块会把
+#      配置时间再拉长;
+#    * 本模块的目标是"一个无依赖、可在任何 C++17 编译器上验的规则内核",
+#      与主工程的 Qt6 依赖解耦之后, 它的 perft 自检可以在没装 Qt 的机器上跑。
+#
+#  构建 (从本目录):
+#    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+#    cmake --build build
+#    ctest --test-dir build --output-on-failure
+#
+#  也可以从仓库根用 -DINTLCHESS_BUILD_DIR=<dir> 让它和主工程共用同一个构建目录
+#  (本模块不读取主工程的任何变量)。
+# ============================================================================
+cmake_minimum_required(VERSION 3.16)
+project(intlchess CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if (MSVC)
+    add_compile_options(/W3 /utf-8)
+else()
+    add_compile_options(-Wall -Wextra)
+endif()
+
+# --- 规则内核 (无界面、无 Qt) ---
+add_library(intlchess_core STATIC
+    src/intl_board.cpp
+    src/intl_eval.cpp
+    src/intl_notation.cpp
+    src/intl_search.cpp
+    src/intl_players.cpp
+    src/intl_game.cpp
+)
+target_include_directories(intlchess_core PUBLIC src)
+
+# --- 命令行对弈程序 ---
+add_executable(intlchess_cli src/intl_console_main.cpp)
+target_link_libraries(intlchess_cli PRIVATE intlchess_core)
+
+# --- 规则/搜索测试 ---
+add_executable(test_intl_rules test/test_intl_rules.cpp)
+target_link_libraries(test_intl_rules PRIVATE intlchess_core)
+
+enable_testing()
+add_test(NAME intl_rules COMMAND test_intl_rules)
+
+# --- 可选: Qt6 图形界面 ---
+option(INTLCHESS_BUILD_GUI "构建 Qt6 图形界面 (intlchess_gui)" ON)
+if (INTLCHESS_BUILD_GUI)
+    find_package(Qt6 COMPONENTS Widgets QUIET)
+    if (Qt6_FOUND)
+        add_executable(intlchess_gui src/intl_gui.cpp)
+        target_link_libraries(intlchess_gui PRIVATE intlchess_core Qt6::Widgets)
+        set_target_properties(intlchess_gui PROPERTIES WIN32_EXECUTABLE ON)
+        message(STATUS "intlchess: Qt6 找到, 生成 intlchess_gui")
+    else()
+        message(STATUS "intlchess: 未找到 Qt6, 跳过 intlchess_gui (只生成 CLI)")
+    endif()
+endif()
