@@ -1,0 +1,124 @@
+#ifndef INTL_NN_H
+#define INTL_NN_H
+
+/*
+ * ============================================================================
+ *  nn_net.h - 策略/价值网络 (三种骨干: MLP / SeqTransformer / MoE)
+ * ============================================================================
+ *
+ *  接口只有一个:
+ *      forward(stateOrFeature) -> { policy[4096] logits, value, promo[4], moeAuxLoss }
+ *      backward(dlogits[4096], dvalue, dpromo[4])   // 解析式, 手写
+ *      parameters() / grad()  —— 扁平 float 向量, 形状由各层自己记
+ *
+ *  为什么手写反向传播而不是 autograd: 本模块只有"Linear / LayerNorm / 注意力 /
+ *  FFN"这几类层, 每层的反向是十来行解析式; 一个 autograd 框架(图/算子/vjp)的
+ *  代码量会比网络本身大一个数量级, 而且会把"形状错"藏到运行时。手写版本的错误
+ *  会立刻表现成"数值梯度检验不过"(test_intl_nn 里有逐参数对照), 而不是训练不收敛。
+ *
+ *  三个骨干共享同一套层, 差别只在怎么把 64 个方格拼成表示:
+ *    MLP          : 1284 -> 256 -> 256 -> 头 (最快, 基线)
+ *    Transformer  : 64 个方格当 token, 4 层自注意力 (d=64, 8 头)
+ *    MoE          : 同 Transformer, 但 FFN 换成 8 专家 top-2 路由
+ */
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "nn_board.h"
+#include "nn_tensor.h"
+
+namespace intl {
+namespace nn {
+
+/* 输入: 由 nn_encode.h 的 encodePosition() 产出 */
+struct NetOut
+{
+    Tensor policy;      /* (4096) logits (未过 softmax; 调用方加 mask 再 softmax) */
+    float value = 0.0f; /* (-1,1) 当前走子方视角 */
+    Tensor promo;       /* (4) 升变头 — 无升变头的骨干返回空 */
+    float moeAuxLoss = 0.0f;   /* MoE 负载均衡项 (非 MoE = 0) */
+};
+
+enum class Backbone { MLP, Transformer, MoE };
+
+struct NetConfig
+{
+    Backbone backbone = Backbone::MLP;
+    int stateDim = 1280;
+    int auxDim = 4;
+    int actionDim = 4096;
+
+    /* MLP */
+    int hidden = 256;
+
+    /* Transformer / MoE */
+    int dim = 64;
+    int layers = 4;
+    int heads = 8;
+    int ffnHidden = 128;
+
+    /* MoE */
+    int experts = 8;
+    int topK = 2;
+
+    /* 头 */
+    bool usePromoHead = true;
+};
+
+std::string backboneName(Backbone b);
+
+class INet
+{
+public:
+    virtual ~INet() = default;
+
+    virtual NetOut forward(const float *feat, const float *aux) = 0;
+    /* 反向: 把"损失对网络输出"的梯度累加进 grad()。
+     * 调用方负责 zeroGrad()/更新。 */
+    virtual void backward(const float *dlogits, float dvalue,
+                          const float *dpromo) = 0;
+
+    virtual float *parameters() = 0;
+    /* 注意: load() 是 const 的(它只改权重, 不改结构), 所以载入时要用这个可变版本 */
+    virtual float *parametersMutable() const = 0;
+    virtual const float *parameters() const = 0;
+    /* load() 之后必须调它: 把扁平参数拆回各层。forward() 读的是层里的张量,
+     * 不是这块扁平缓冲区 —— 漏了这一步, load() 会"返回 true 但前向还是旧权重",
+     * 而且没有任何报错。 */
+    virtual void syncLayersFromFlat() = 0;
+    virtual float *grad() = 0;
+    virtual size_t paramCount() const = 0;
+    virtual void zeroGrad() = 0;
+
+    virtual Backbone backbone() const = 0;
+    virtual const NetConfig &config() const = 0;
+    virtual std::string describe() const = 0;
+
+    /* 权重持久化 (二进制; 带 magic + 配置 + 逐层形状, 载入时逐层对形状) */
+    bool save(const std::string &path) const;
+    bool load(const std::string &path);
+
+    /* 调试: MoE 的路由直方图 (非 MoE 返回空) */
+    virtual std::vector<int> lastRoutingHistogram() const { return {}; }
+};
+
+std::unique_ptr<INet> makeNet(const NetConfig &cfg, Rng &rng);
+
+/* 便捷: 从局面直接前向 (内部做编码; 测试/对弈用) */
+NetOut forwardPosition(INet &net, const Board &board,
+                       const std::vector<uint64_t> &history);
+
+/* --- 策略层工具: 掩码 + softmax / 采样 / argmax --- */
+/* mask 为 1 的 idx 保留; 全 0 时返回 false (无合法走法) */
+bool maskedSoftmax(const Tensor &logits, const std::vector<float> &mask,
+                   std::vector<float> &out);
+int maskedSample(const Tensor &logits, const std::vector<float> &mask, Rng &rng);
+int maskedArgmax(const Tensor &logits, const std::vector<float> &mask);
+
+} // namespace nn
+} // namespace intl
+
+#endif // INTL_NN_H
