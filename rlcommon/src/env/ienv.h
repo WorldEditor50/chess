@@ -55,6 +55,9 @@ public:
     virtual int encodeState(float *out) const = 0;
     virtual int stateDim() const = 0;
 
+    /* 动作空间大小 (环境自己的索引空间; 算法层不得假设 128/4096/8100) */
+    virtual int actionDim() const = 0;
+
     /* 当前合法动作索引 (环境自己的索引空间) */
     virtual const std::vector<int> &legalActions() const = 0;
 

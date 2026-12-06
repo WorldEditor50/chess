@@ -41,6 +41,7 @@ add_library(intlchess_core STATIC
     src/nn_encode.cpp
     src/nn_mcts.cpp
     src/nn_train.cpp
+    src/intl_chess_env.cpp
     src/intl_rl_player.cpp
     src/intl_player_agents.cpp
 )

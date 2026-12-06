@@ -534,7 +534,9 @@ public:
         }
         m_in = Tensor((size_t)(m_cfg.stateDim + m_cfg.auxDim));
         std::copy(feat, feat + m_cfg.stateDim, m_in.data());
-        std::copy(aux, aux + m_cfg.auxDim, m_in.data() + m_cfg.stateDim);
+        if (m_cfg.auxDim > 0 && aux != nullptr) {
+            std::copy(aux, aux + m_cfg.auxDim, m_in.data() + m_cfg.stateDim);
+        }
 
         m_h1Pre = m_l1.forward(m_in);
         m_h1 = m_h1Pre;
@@ -576,14 +578,20 @@ public:
         Tensor dH2 = dH2p;
         dH2.addScaled(dH2v, 1.0f);
 
+        /* 促销头 Pr4: dpromo == nullptr 表示"本步该头不参与损失"。但扁平梯度
+         * **永远**要按参数布局给出 Pr4 的全零梯度 —— 否则少追加 4*(hidden+1)
+         * 个元素, g.size() != m_grad.size() 会抛异常。通用训练器 (rlcommon)
+         * 只优化 P/V, 走的正是这条 dpromo == nullptr 的路。 */
         Tensor dWpr, dBpr;
-        if (m_cfg.usePromoHead && dpromo) {
-            Tensor dPromo((size_t)4);
-            std::copy(dpromo, dpromo + 4, dPromo.data());
-            dWpr = Tensor((size_t)4, (size_t)m_cfg.hidden);
-            dBpr = Tensor((size_t)4);
-            const Tensor dH2pr = m_promo.backward(m_h2, dPromo, dWpr, dBpr);
-            dH2.addScaled(dH2pr, 1.0f);
+        if (m_cfg.usePromoHead) {
+            dWpr = Tensor((size_t)m_promo.outDim, (size_t)m_promo.inDim);
+            dBpr = Tensor((size_t)m_promo.outDim);
+            if (dpromo != nullptr) {
+                Tensor dPromo((size_t)m_promo.outDim);
+                std::copy(dpromo, dpromo + m_promo.outDim, dPromo.data());
+                const Tensor dH2pr = m_promo.backward(m_h2, dPromo, dWpr, dBpr);
+                dH2.addScaled(dH2pr, 1.0f);
+            }
         }
 
         Tensor dH2Pre = dH2;
@@ -613,7 +621,12 @@ public:
         if (g.size() != m_grad.size()) {
             throw std::runtime_error("MLPNet::backward 梯度长度不一致");
         }
-        m_grad = g;
+        /* 累加而不是覆盖: 一个 batch 里每个样本各调一次 backward, 优化器只在
+         * 整批结束时走一步。覆盖语义下"批"等于"最后一条样本" (旧实现就是这样,
+         * 白丢了 63/64 的梯度)。清零交给 zeroGrad()。 */
+        for (size_t i = 0; i < g.size(); i++) {
+            m_grad[i] += g[i];
+        }
         m_dirty = true;
     }
 
@@ -631,7 +644,9 @@ public:
         if (m_cfg.usePromoHead) {
             m_promo.readFrom(src);
         }
-        m_grad.assign(m_params.size(), 0.0f);
+        /* 这里**不清梯度**: forward() 在 dirty 时会调本函数, 而批内多样本的
+         * 梯度是累加的 —— 顺手清零等于每个样本 forward 一次就把前面样本的
+         * 梯度抹掉。清零只由 zeroGrad() 负责。 */
         m_dirty = false;
     }
     float *grad() override { return m_grad.data(); }
@@ -776,13 +791,15 @@ public:
         dPool.addScaled(dPoolV, 1.0f);
 
         Tensor dWpr, dBpr;
-        if (m_cfg.usePromoHead && dpromo) {
-            Tensor dPromo((size_t)4);
-            std::copy(dpromo, dpromo + 4, dPromo.data());
-            dWpr = Tensor((size_t)4, (size_t)m_cfg.dim);
-            dBpr = Tensor((size_t)4);
-            const Tensor dPoolPr = m_promo.backward(m_pooled, dPromo, dWpr, dBpr);
-            dPool.addScaled(dPoolPr, 1.0f);
+        if (m_cfg.usePromoHead) {
+            dWpr = Tensor((size_t)m_promo.outDim, (size_t)m_promo.inDim);
+            dBpr = Tensor((size_t)m_promo.outDim);
+            if (dpromo != nullptr) {
+                Tensor dPromo((size_t)m_promo.outDim);
+                std::copy(dpromo, dpromo + m_promo.outDim, dPromo.data());
+                const Tensor dPoolPr = m_promo.backward(m_pooled, dPromo, dWpr, dBpr);
+                dPool.addScaled(dPoolPr, 1.0f);
+            }
         }
 
         /* 把 dPool 放回 (65, dim) 的 CLS 行 */
@@ -862,7 +879,10 @@ public:
                                      std::to_string(g.size()) + " vs " +
                                      std::to_string(m_grad.size()) + ")");
         }
-        m_grad = g;
+        /* 累加 (见 MLPNet::backward 的注释): 批内多样本梯度必须叠加 */
+        for (size_t i = 0; i < g.size(); i++) {
+            m_grad[i] += g[i];
+        }
         m_dirty = true;
     }
 
@@ -891,7 +911,7 @@ public:
         if (m_cfg.usePromoHead) {
             m_promo.readFrom(src);
         }
-        m_grad.assign(m_params.size(), 0.0f);
+        /* 不清梯度 (原因见 MLPNet::syncLayersFromFlat) */
         m_dirty = false;
     }
     float *grad() override { return m_grad.data(); }
@@ -1108,6 +1128,8 @@ bool INet::load(const std::string &path)
     /* 关键: 把扁平参数拆回各层。forward() 读的是层里的张量, 不是这块缓冲区 ——
      * 漏了这一步, load() 会"返回 true 但前向还是旧权重", 且没有任何报错。 */
     const_cast<INet *>(this)->syncLayersFromFlat();
+    /* load() 不碰梯度缓冲区, 但换过权重后旧梯度没有意义: 显式清零 */
+    const_cast<INet *>(this)->zeroGrad();
     return f.good();
 }
 

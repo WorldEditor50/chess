@@ -79,6 +79,7 @@ class INet
 public:
     virtual ~INet() = default;
 
+    /* aux 可为 nullptr: 环境把所有信息都编进 feat 时 (共用层的默认约定) */
     virtual NetOut forward(const float *feat, const float *aux) = 0;
     /* 反向: 把"损失对网络输出"的梯度累加进 grad()。
      * 调用方负责 zeroGrad()/更新。 */

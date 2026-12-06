@@ -35,6 +35,7 @@ add_library(rlcommon STATIC
     src/nn/nn_tensor.cpp
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
+    src/alg/selfplay.cpp
 )
 target_include_directories(rlcommon PUBLIC src)
 
