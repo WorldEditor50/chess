@@ -5233,6 +5233,7 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
     const int collected = rolloutFromCurrent(*this, chess, color, rolloutSteps, pick, onTrans, opp);
 
     bool trained = false;
+    bool didApply = false;   /* [2026-12] 这一手是否真的动了一次优化器 (K>1 时可能只累积) */
     if (!traj.empty()) {
         /*
            finalOutcome 的口径是"最后一步走子方视角" (见 rl/ppo.h)。
@@ -5281,11 +5282,27 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
         }
         /* 势能塑形 (Phase 2): 原地写进 reward, 再交给 RL 内核算折现回报 */
         applyPotentialShaping(traj);
-        ppo.learnSelfPlay(traj, finalOutcome, learningRate);
-        learnSteps++;          /* 一次优化器更新 (决策收尾的上报判据, 见头文件 learnSteps) */
+        /*
+           [2026-12] 在线路径的**步数**阀门 (`onlineAccumMoves`, 见 rl/ppo.h 的说明):
+           K>1 时梯度逐手累积、每 K 手才更新一次优化器 —— 优化器每步位移被逐张量
+           归一化定死成 ~lr, 于是"每手一步"= 每手一次固定尺寸的随机游走, 这正是
+           "越训越差"的机制。默认 K=1 ⇒ 逐位同改动前。
+        */
+        const bool applyNow =
+            (ppo.onlineAccumMoves <= 1)
+                ? true
+                : (ppo.onlineAccumPending + 1 >= (long long)ppo.onlineAccumMoves);
+        ppo.learnSelfPlay(traj, finalOutcome, learningRate, applyNow);
+        if (applyNow) {
+            learnSteps++;      /* 一次优化器更新 (决策收尾的上报判据, 见头文件 learnSteps) */
+        }
+        didApply = applyNow;
         trained = true;
     }
-    m_exploreInfo = "rollout " + std::to_string(collected) + " 步, PPO 更新 1 次"
+    m_exploreInfo = "rollout " + std::to_string(collected)
+                    + (didApply ? " 步, PPO 更新 1 次"
+                                : " 步, PPO 梯度已累积 (每 " + std::to_string(ppo.onlineAccumMoves)
+                                      + " 手更新一次)")
                     + (rolloutEnded ? " (到终局)" : " (截断+自举)")
                     + opponentRolloutInfo(opp);
     return trained;

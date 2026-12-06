@@ -691,6 +691,33 @@ if(CHESS_BUILD_TESTS)
         AUTOUIC OFF
         AUTORCC OFF)
 
+    # ------------------------------------------- 在线路径 A/B 驱动 (回报加权策略梯度)
+    # **不进 ctest**: 跑真实自对弈 + 在线训练 + 配对评估, 分钟级。
+    # 补的是 docs/ppo_optimization_2026_09.md §5 点名的工具空缺:
+    #   "没有任何 bench 驱动 PPOMCTSAgent::exploreAndTrain 做配对 A/B"。
+    #   cmake --build <build> --target probe_online_ab
+    #   <build>/probe_online_ab --games=4 --sims=32 --rollout=32 --plies=60 ^
+    #       --eval-games=8 --load=weights/ppomcts_mlp_agent.dat --backbone=mlp
+    add_executable(probe_online_ab
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_online_ab_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    chess_add_header_deps(probe_online_ab)
+    target_include_directories(probe_online_ab PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_online_ab PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_online_ab PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_online_ab PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+
     # ------------------------------------------- 诊断仪表盘 (自对弈 + 自动战术题库)
     # **不进 ctest**: 跑真实自对弈与战术题, 依赖随机开局, 分钟级。
     #   cmake --build <build> --target bench_diag

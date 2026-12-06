@@ -939,8 +939,16 @@ void RL::PPO::finalizeMoeBatch()
 
 void RL::PPO::accumulateGrad(const Tensor &state,
                              const Tensor &actionTarget,
-                             float valueTarget)
+                             float valueTarget,
+                             float policyWeight)
 {
+    /*
+       [2026-12] `policyWeight` = 这一步策略梯度的**回报权重** (`advantagePolicy` 打开时
+       由 `learnSelfPlay` 传入, 见 ppo.h 的说明)。默认 1.0 ⇒ 与改动前逐位相同。
+       它只缩放**策略项**的梯度 (dL/dlogit = w·(p − t)); 价值项仍按未加权的 MSE 学。
+       这里刻意不改上报的 `ce` 数值: 界面那条"策略损失"曲线量的是**交叉熵本身**,
+       乘一个回报权重就不再是损失 (而且会随回报符号变负)。
+    */
     /*
        ============================================================
         顺序很重要: 标量损失必须在 backward() **之前**从网络输出里读出来。
@@ -982,6 +990,7 @@ void RL::PPO::accumulateGrad(const Tensor &state,
             }
         }
         Tensor ceLossS = Loss::CrossEntropy::df(sp, actionTarget);
+        if (policyWeight != 1.0f) { ceLossS *= policyWeight; }
 
         const double vtS = (clampValue > 0.0f)
                                ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
@@ -1021,6 +1030,7 @@ void RL::PPO::accumulateGrad(const Tensor &state,
         }
     }
     Tensor ceLoss = Loss::CrossEntropy::df(policy, actionTarget);
+    if (policyWeight != 1.0f) { ceLoss *= policyWeight; }
     actorP.backward(state, ceLoss);
 
     /* ---- Critic: MSE loss (目标按 clampValue 夹住, 见 ppo.h 的说明) ---- */
@@ -2450,7 +2460,8 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
 
 void RL::PPO::learnSelfPlay(std::vector<Step>& trajectory,
                             float finalOutcome,
-                            float learningRate)
+                            float learningRate,
+                            bool applyNow)
 {
     int end = (int)trajectory.size() - 1;
     if (end < 0) return;
@@ -2489,13 +2500,44 @@ void RL::PPO::learnSelfPlay(std::vector<Step>& trajectory,
            (见 test_ppomcts 的 [9] 与 docs/agents_design.md §17.3)。
     */
     resetMoeBatchStats();
-    for (int t = 0; t <= end; t++) {
-        accumulateGrad(trajectory[(std::size_t)t].state,
-                       trajectory[(std::size_t)t].action,
-                       returns[(std::size_t)t]);
+    if (advantagePolicy) {
+        /*
+           [2026-12] 回报加权 (REINFORCE): 见 ppo.h 的 `advantagePolicy` 说明。
+           权重按轨迹内均值中心化 —— 常数基线对**期望**零贡献, 只降方差。
+           权重为 0 (整条轨迹回报一致) 时退化成"不学", 这正是应有的行为:
+           没有任何一步比别的步更好, 就没有策略更新的方向。
+        */
+        const std::size_t n = returns.size();
+        double mean = 0.0;
+        for (std::size_t t = 0; t < n; t++) { mean += (double)returns[t]; }
+        mean = (n > 0) ? (mean / (double)n) : 0.0;
+        advPolicySteps_++;
+        for (std::size_t t = 0; t < n; t++) {
+            const float w = (float)((double)returns[t] - mean);
+            advPolicyAbsWeightSum_ += std::fabs((double)w);
+            advPolicyWeightCount_++;
+            accumulateGrad(trajectory[t].state, trajectory[t].action, returns[t], w);
+        }
+    } else {
+        for (int t = 0; t <= end; t++) {
+            accumulateGrad(trajectory[(std::size_t)t].state,
+                           trajectory[(std::size_t)t].action,
+                           returns[(std::size_t)t]);
+        }
     }
     finalizeMoeBatch();
-    applyGradients(learningRate);
+    /*
+       [2026-12] `applyNow == false` ⇒ 只把梯度累积进优化器的 g 缓冲区, **不动权重**。
+       这是 `onlineAccumMoves` (见 ppo.h) 的落地: 在线路径每 K 手才更新一次, 于是
+       优化器步数少 K 倍, 而每步的样本多 K 倍。默认 (applyNow=true) 逐位不变。
+    */
+    if (applyNow) {
+        applyGradients(learningRate);
+        onlineAccumApplies++;
+        onlineAccumPending = 0;
+    } else {
+        onlineAccumPending++;
+    }
 
     exploringRate *= 0.99999f;
     if (exploringRate < 0.01f) exploringRate = 0.01f;

@@ -728,7 +728,87 @@ public:
      *                  而且不会报任何错。 */
     void learnSelfPlay(std::vector<Step>& trajectory,
                        float finalOutcome,
-                       float learningRate);
+                       float learningRate,
+                       bool applyNow = true);
+
+    /*
+       ================================================================
+       [2026-12 在线路径的策略方向] `advantagePolicy` —— 用**回报**给策略梯度加权
+       ================================================================
+       现象 (2026-09 就定位、一直没修的一条): GUI 每一手都会走
+       `PPOMCTSAgent::exploreAndTrain` -> `learnSelfPlay`, 而这条路径给策略的目标是
+       "**被采样那一步的 one-hot**"、advantage 恒等于 1:
+         * 合法集口径下期望梯度恰为 0 —— 目标就是它自己的采样分布;
+         * 全量 8100 口径下期望方向是 `-(1-Z)·π_legal` —— 一条**与回报无关**的常力;
+         * 而优化器 (RMSProp 逐坐标归一 + `clipGrad` 逐张量单位化) 让每步位移恒等于
+           ~lr、与梯度大小无关。
+       ⇒ 每走一手, actor 都被推一次**固定尺寸、方向与回报无关**的步子。训练越久,
+         策略里被这次随机游走带进去的噪声越多 —— 这正是"跑了很多轮、损失不降、
+         棋力反而变低"的形状 (数值见 docs/ppo_optimization_2026_09.md §5)。
+
+       做法: 把每一步的策略梯度按**该步的折现回报**加权 (REINFORCE 的加权), 权重用
+       轨迹内均值做基线中心化 —— 常数基线不改变期望, 只降方差:
+           dL/dlogit = w_t·(p − onehot(a_t)),   w_t = G_t − mean(G)
+       依据: E[G·(p − e_a)] = p⊙(E[G] − E[G|a]) ≠ 0 (只要"哪一手好"与回报相关),
+       也就是**回报第一次进了 actor 的梯度**。价值项一字不改 (仍按 MSE 学 G_t)。
+
+       ⚠ 默认 `false` ⇒ 与改动前**逐位相同** (A/B 与历史读数靠它)。
+       ⚠ 它**不改**策略目标的归一化口径 (仍是全量 8100; R2 的 masked 口径是另一条
+         还没接进在线路径的线) —— 本项只把"方向"补上, 不掺第二件事。
+       ================================================================
+    */
+    bool advantagePolicy = false;
+    /* 读数: 加权路径走了几步 / 权重的平均绝对值 (0 = 从没走过加权路径) */
+    long long advPolicySteps() const { return advPolicySteps_; }
+    double advPolicyMeanAbsWeight() const
+    {
+        return (advPolicyWeightCount_ > 0)
+                   ? (advPolicyAbsWeightSum_ / (double)advPolicyWeightCount_) : 0.0;
+    }
+    void resetAdvPolicyCounters()
+    {
+        advPolicySteps_ = 0;
+        advPolicyAbsWeightSum_ = 0.0;
+        advPolicyWeightCount_ = 0;
+    }
+    long long advPolicySteps_ = 0;
+    double advPolicyAbsWeightSum_ = 0.0;
+    long long advPolicyWeightCount_ = 0;
+
+    /*
+       ================================================================
+       [2026-12 在线路径的步数] `onlineAccumMoves` —— 每 K 手才做一次优化器更新
+       ================================================================
+       机制 (为什么这是"步数"而不是"损失尺度"的问题): 优化器是 RMSProp 逐坐标归一
+       + `clipGrad` 逐张量单位化 ⇒ **每步位移恒等于 ~lr, 与梯度大小无关**. 于是
+       "每一手都更新" = 每一手都把全部权重推一次**固定尺寸**的步子, 而这批梯度只来自
+       一条 64 步的 rollout (信息量有限、还要乘上采样噪声). 训练越久, 权重里被这次
+       随机游走带进去的噪声越多 —— 实测 4 局 GUI 口径的在线学习就把 critic 的输出
+       标准差从 0.022 压到 0.004, 先验的 top-1 份额从 0.27 掉到 0.20 (见
+       `probe_online_ab`)。
+
+       做法: 梯度继续逐手**累积** (优化器的 g 缓冲区本来就是这样), 但**每 K 手**
+       才 `applyGradients` 一次 —— 累积的样本更多, 方向更稳, 而优化器步数少 K 倍.
+       这正是工程台账 (`optimization_master_plan_2026_11.md` B2) 说的"只有步数能改"
+       的那条杠杆用在**减少**步数上。
+
+       ⚠ 默认 1 ⇒ 每手一步, 与改动前**逐位相同**。
+       ⚠ 代价: 上报损失的节奏变成每 K 手一次 (界面的损失曲线点会变稀, 这是真的:
+         不是丢点, 是那 K 手里本来就没有优化器更新).
+       ⚠ 残留: 一局结束时如果还差最后几手没到 K, 那些梯度会一直挂到下一局 —— 
+         `resetOnlineAccum()` 由调用方在换局时决定要不要清 (清掉 = 丢掉不足 K 手的
+         那部分梯度, 不清 = 跨局累积). 默认**不清**, 因为跨局累积与"一局一池"无关,
+         只是把 K 手凑齐.
+       ================================================================
+    */
+    int onlineAccumMoves = 1;
+    long long onlineAccumPending = 0;      /* 已经累积、还没 apply 的手数 (读数用) */
+    long long onlineAccumApplies = 0;      /* 累积路径真正 apply 的次数 (读数用) */
+    void resetOnlineAccumCounters()
+    {
+        onlineAccumPending = 0;
+        onlineAccumApplies = 0;
+    }
 
     /*
        按"视角逐手翻转"计算折现回报 (推导见 ppo.cpp 的 learnSelfPlay)。
@@ -1333,7 +1413,8 @@ public:
     */
     void enableMlpGate(int hidden);
     /* 只累积梯度 (前向 + 反向), 不碰优化器 */
-    void accumulateGrad(const Tensor &state, const Tensor &actionTarget, float valueTarget);
+    void accumulateGrad(const Tensor &state, const Tensor &actionTarget, float valueTarget,
+                        float policyWeight = 1.0f);
 
     /*
         ================================================================

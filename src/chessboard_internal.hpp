@@ -138,6 +138,35 @@ static constexpr float PPO_INFO_WEIGHT = 0.0f;
 static constexpr const char *PPO_SAMPLE_BANK = "";
 
 /*
+   ================================================================
+   [2026-12] PPO **在线路径** (GUI 每手 exploreAndTrain -> learnSelfPlay) 的两个口径
+   ================================================================
+   为什么这一层必须有一个开关: 界面默认的"探索+预训练"让 agent **每一手**都做一次
+   优化器更新, 而优化器 (RMSProp 逐坐标归一 + clipGrad 逐张量单位化) 的每步位移
+   恒等于 ~lr ⇒ "每手一步" = 每手一次固定尺寸的随机游走。后果实测 (`probe_online_ab`,
+   起点 = `weights/ppomcts_mlp_agent.dat`, 4 局 GUI 口径训练 + 对自身起点的 16 局配对):
+
+     臂                         得分率      终局材料差        先验top1(0.266→)  V 标准差(0.022→)
+     A 默认 (无加权, 每手一步)  40.6%     -0.24 ± 0.29          0.201            0.0043  ← 塌平
+     B 回报加权 (advantagePolicy) 50.0%   **+0.47 ± 0.17**     0.152            0.0087
+     C 每 8 手一步 (accum=8)    43.8%     -0.09 ± 0.32          0.157            0.0225
+
+   ⇒ 默认口径**把 agent 训弱了** (得分率 < 50%、材料净亏、critic 输出标准差塌到 0.004),
+      这就是"越训越差"的直接读数; 回报加权把材料差拉正 (CI 不含 0)。
+   ⚠ 分辨率: 每臂只有 16 局 ⇒ 只够判大效应。≥100 局 / 3 seeds 的确认仍是必要的
+     ("通过"之前不要把这条当棋力结论; 见 docs/ppo_optimization_2026_09.md 的方法学一节)。
+
+   * **`PPO_ONLINE_ADVANTAGE`**: 策略梯度按该步折现回报加权 (REINFORCE)。
+     数学上这是"回报第一次进 actor 梯度"; 关掉 = 类默认 (逐位同改动前)。
+   * **`PPO_ONLINE_ACCUM`**: 每 K 手才更新一次优化器 (梯度逐手累积)。K=1 = 逐位同改动前;
+     实测 K=8 保住了 critic 的 V 标准差 (0.0225), 但材料差仍略负 ⇒ **保持 1, 只留作
+     A/B 旋钮** (工具: `probe_online_ab --accum=8`)。
+   ================================================================
+ */
+static constexpr bool PPO_ONLINE_ADVANTAGE = true;
+static constexpr int  PPO_ONLINE_ACCUM = 1;
+
+/*
    ---- 调试打印 (CHESS_DEBUG_LOCKS=1 打开; 默认关闭) ----
    这几个原来是 chessboard.cpp 里的**嵌套匿名 namespace**, 逐字搬到这里只为让
    拆分后的每个 TU 都能用 (决策链 / 渲染 / 训练都会打这几行)。
@@ -485,6 +514,13 @@ inline void applyPpoBalance(A &a)
     }
     a.ppo.reuseCap = PPO_REUSE_CAP;
     a.ppo.infoWeight = PPO_INFO_WEIGHT;
+    /*
+       [2026-12] 在线路径的两个口径 (类默认 false / 1 = 逐位同改动前; 界面这一层才生效,
+       与 PPO_MOE_LOSSFREE 同一条纪律)。读数与取舍见本文件上面那两个常量的注释,
+       工具 = probe_online_ab (A/B 驱动)。
+    */
+    a.ppo.advantagePolicy = PPO_ONLINE_ADVANTAGE;
+    a.ppo.onlineAccumMoves = PPO_ONLINE_ACCUM;
 }
 
 
