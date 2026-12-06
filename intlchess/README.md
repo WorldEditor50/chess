@@ -104,6 +104,36 @@ build\intlchess_gui.exe
 点自己的子 → 高亮它所有合法落点 → 点落点落子;升变时弹四选一;右侧有模式(我执白/我执黑/机机)、
 AI 深度、悔棋、提示、走法记录(SAN)。
 
+## 图形界面 (intlchess_gui)
+
+结构参照中国象棋主窗口 (`src/mainwindow.{h,cpp,ui}` + `src/chessboard_render.cpp`):
+
+| 区域 | 内容 |
+|---|---|
+| 左侧 | 木质棋盘(高 DPI): 选中/上一步/将军三色高亮、合法落点提示、**拖拽走子**、翻转、思考覆盖层 |
+| 右侧上 | 局面: 轮到谁 / 是否被将 / 第几回合 / 静态评估 / 子力差 / FEN |
+| 右侧中 | 双方 agent 下拉框(人类 / AB 四个深度 / 随机 / `models/` 里的 RL 模型)、思考时限 |
+| 右侧下 | 走法记录(SAN, **点击跳转**) + 上一手/下一手/首尾导航 + **棋谱库**(保存/载入/删除) |
+| 菜单 | 对局 / 视图(翻转、复制 FEN) / 棋谱库 / 帮助 |
+| 工具栏 | 新局 / 悔棋 / 重做 / 提示 / 翻转 / 复制 FEN / 保存本局 |
+
+两个关键实现点:
+
+1. **AI 在后台线程** (`QtConcurrent`), 界面不卡; 用 generation 计数丢弃
+   "悔棋/新局之后才回来的过期结果"。
+2. **悔棋只退局面、不删着法记录**; "重做/跳转"从着法记录按 UCI 重放 ——
+   所以"悔到第 3 手再前进"也成立。
+
+棋谱库存成纯文本 `intlchess_games.tsv`(一行一局: 时间/结果/手数/UCI 着法/终局 FEN),
+载入时逐手重放; 没有 SQLite 依赖。
+
+```bat
+build\windeployqt.exe --no-translations build\intlchess_gui.exe   :: 只需一次
+build\intlchess_gui.exe
+
+:: GUI 冒烟测试 (控制台版, 能看到断言文字)
+build\intlchess_gui_selftest.exe   :: 点 e2 -> e4 -> 悔棋 -> 跳开局 -> 新局
+```
 ## 代码地图
 
 | 文件 | 内容 |

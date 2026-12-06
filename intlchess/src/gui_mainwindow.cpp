@@ -25,6 +25,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDir>
+#include <QCoreApplication>
 #include <QFile>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -176,6 +177,19 @@ void MainWindow::buildUi()
     };
     m_whiteAgent->addItems(kinds);
     m_blackAgent->addItems(kinds);
+    /* models/*.dat: 训练好的 RL 模型也接进下拉框 (与命令行 rl: spec 同一条路径) */
+    {
+        QDir dir(QDir::current().filePath("models"));
+        if (!dir.exists()) {
+            dir = QDir(QCoreApplication::applicationDirPath() + "/models");
+        }
+        const QStringList files = dir.entryList(QStringList() << "*.dat", QDir::Files);
+        for (const QString &f : files) {
+            const QString label = QString::fromUtf8("RL 模型 · ") + f;
+            m_whiteAgent->addItem(label, dir.filePath(f));
+            m_blackAgent->addItem(label, dir.filePath(f));
+        }
+    }
     m_whiteAgent->setCurrentIndex(0);
     m_blackAgent->setCurrentIndex(3);
     ag->addRow(QString::fromUtf8("白方:"), m_whiteAgent);
@@ -412,14 +426,23 @@ QString MainWindow::agentSpecForSide(Color c) const
     if (!box) {
         return QString::fromUtf8("ai:3");
     }
-    switch (box->currentIndex()) {
+    const int idx = box->currentIndex();
+    switch (idx) {
     case 0: return QString::fromUtf8("human");
     case 1: return QString::fromUtf8("ab:2");
     case 2: return QString::fromUtf8("ab:3");
     case 3: return QString::fromUtf8("ab:4");
     case 4: return QString::fromUtf8("ab:5");
     case 5: return QString::fromUtf8("random");
-    default: return QString::fromUtf8("ab:3");
+    default: {
+        /* 第 6 项起是 models/ 里的 RL 模型; userData 里存了完整路径。
+         * 骨干默认 mlp (训练 CLI 的默认), 用 64 次模拟。 */
+        const QString path = box->itemData(idx).toString();
+        if (path.isEmpty()) {
+            return QString::fromUtf8("ab:3");
+        }
+        return QString::fromUtf8("rl:") + path + QString::fromUtf8(":mlp:sims=64");
+    }
     }
 }
 
