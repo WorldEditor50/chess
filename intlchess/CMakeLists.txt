@@ -77,14 +77,31 @@ add_test(NAME intl_train COMMAND test_intl_train)
 # --- 可选: Qt6 图形界面 ---
 option(INTLCHESS_BUILD_GUI "构建 Qt6 图形界面 (intlchess_gui)" ON)
 if (INTLCHESS_BUILD_GUI)
-    find_package(Qt6 COMPONENTS Widgets QUIET)
+    find_package(Qt6 COMPONENTS Widgets Concurrent QUIET)
     if (Qt6_FOUND)
-        add_executable(intlchess_gui src/intl_gui.cpp)
-        target_link_libraries(intlchess_gui PRIVATE intlchess_core Qt6::Widgets)
+        # Qt6 的 moc: gui_* 里有 Q_OBJECT, 用 AUTOMOC 自动生成 (不需要手写 moc)
+        set(CMAKE_AUTOMOC ON)
+        add_executable(intlchess_gui
+            src/gui_main.cpp
+            src/gui_mainwindow.cpp
+            src/gui_board.cpp
+            src/gui_widgets.cpp
+            src/gui_selftest_impl.cpp
+        )
+        target_link_libraries(intlchess_gui PRIVATE intlchess_core Qt6::Widgets Qt6::Concurrent)
         set_target_properties(intlchess_gui PROPERTIES WIN32_EXECUTABLE ON)
-        # 冒烟测试: 起真窗口 -> 合成点击 e2 -> 断言选中 -> 点 e4 -> 断言棋谱出现 e4。
-        # 它不能替代"人看一眼", 但能钉住"点一下真的会走棋"这条最容易断的路径。
-        add_test(NAME intl_gui_selftest COMMAND intlchess_gui --selftest)
+        # 冒烟测试: 起真窗口 -> 合成点击 e2 -> 断言选中 -> 点 e4 -> 断言棋谱出现 e4
+        # -> 悔棋 -> 跳到开局 -> 新局。它不能替代"人看一眼", 但能钉住"点一下真的会走棋"。
+        # 控制台版 selftest: 能看到断言文字 (GUI 是 WIN32 子系统, stdout 不可见)
+        add_executable(intlchess_gui_selftest
+            src/gui_selftest.cpp
+            src/gui_selftest_impl.cpp
+            src/gui_mainwindow.cpp
+            src/gui_board.cpp
+            src/gui_widgets.cpp
+        )
+        target_link_libraries(intlchess_gui_selftest PRIVATE intlchess_core Qt6::Widgets Qt6::Concurrent)
+        add_test(NAME intl_gui_selftest COMMAND intlchess_gui_selftest)
         message(STATUS "intlchess: Qt6 找到, 生成 intlchess_gui (+ intl_gui_selftest)")
     else()
         message(STATUS "intlchess: 未找到 Qt6, 跳过 intlchess_gui (只生成 CLI)")

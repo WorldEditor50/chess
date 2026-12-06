@@ -287,6 +287,35 @@ for gen in 1..G:
 
 ---
 
+## 6.4 图形界面 (参照中国象棋主窗口)
+
+界面按 `src/mainwindow.{h,cpp,ui}` + `src/chessboard_render.cpp` 的结构重做
+(`intlchess/src/gui_*`):
+
+| 文件 | 对应中国象棋那边 | 内容 |
+|---|---|---|
+| `gui_board.{h,cpp}` | `chessboard_render.cpp` | 木质棋盘、高 DPI 抗锯齿、选中/上一步/将军三色高亮、落点提示、拖拽、思考覆盖层 |
+| `gui_widgets.{h,cpp}` | `thinkingindicator.cpp` / `metricsview.cpp` | 旋转粒子+呼吸点的"思考中"指示条; 走法记录(点击跳转) |
+| `gui_mainwindow.{h,cpp}` | `mainwindow.cpp` + `.ui` | 菜单/工具栏/双方 agent 选择/局面信息/棋谱库/异步 AI |
+| `gui_main.cpp` / `gui_selftest*` | `main.cpp` | 入口与冒烟测试 |
+
+**关键设计 (每一条都对应一个旧实现里会踩的坑)**:
+
+1. **AI 后台线程**: 搜索在 `QtConcurrent` 里跑, 主线程只收结果。用
+   `generation` 计数丢弃"悔棋/新局之后才回来的过期结果" —— 同步版不存在这个
+   竞态, 换成异步之后必须显式处理, 否则会看到"悔棋后 AI 又落了一手"。
+2. **悔棋与"这一局走过的着法"分开**: `m_san`/`m_coord` 是"这局一共走过的",
+   悔棋只退局面, 不删着法; 重做/跳转都从 `m_coord` **按 UCI 重放**。
+   否则"悔到第 3 手再重做"就没有着法可重放。
+3. **棋谱库是纯文本** (`intlchess_games.tsv`, 一行一局): 不引 SQLite ——
+   几行文本不值得多一个依赖; 载入时按 UCI 逐手重放, 与 `rl:` 评估共用同一套
+   走法解析。
+4. **GUI 只是 `intlchess_core` 的前端**: 规则/终局/记谱/SAN 全在 core 里,
+   命令行版与 GUI 走同一份代码 (设计文档 §5 的原则)。
+5. **`--selftest` 走与鼠标完全相同的路径**: 不是"调内部函数", 而是
+   `BoardWidget::simulateClick()` -> `onSquareClicked()` -> 落子;
+   另外单独编一个**控制台子系统**的 `intlchess_gui_selftest` 让断言文字可见
+   (GUI 本身是 WIN32 子系统, stdout 不可见)。
 ## 7. 已知限制(先说在前)
 
 1. **CPU、小网、少样本**: 目标不是"训练出强棋手", 而是"训练链路正确、可复现、读数诚实"。

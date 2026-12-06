@@ -54,9 +54,9 @@
 | 规则内核(`src/intl_board.*`, 0x88) | 完成 | **20 条 perft 全对**(开局 4 层 197,281;Kiwipete 3 层 97,862;pos3 4 层 43,238;pos4/pos5/pos6 各 2-3 层) |
 | 记谱/对局/搜索/玩家 | 完成 | `test_intl_rules` **190 条断言 0 失败** |
 | 命令行对弈 `intlchess_cli` | 完成 | AI 对 AI 完整一局 **5.5 s**(25 回合, 含易位/吃子/三次重复判和) |
-| Qt6 图形界面 `intlchess_gui` | 完成 | 编译通过、启动存活、`windeployqt` 后可直接运行;**`--selftest` 冒烟通过**(点 e2 → 选中 → 点 e4 → 棋谱出现 `e4`) |
+| Qt6 图形界面 `intlchess_gui` | 完成(参照中国象棋主窗口重做) | 菜单/工具栏/双方 agent 选择/走法记录(点击跳转)/棋谱库(纯文本)/异步 AI;`intlchess_gui_selftest` 通过(点击→走子→悔棋→跳转→新局) |
 | 构建隔离 | 完成 | 独立 `intlchess/CMakeLists.txt`, **不依赖主工程与 Qt**(Qt 只给 GUI) |
-| CTest | 完成 | `ctest` **2/2 通过**(`intl_rules` 190 断言 + `intl_gui_selftest`), 全套 0.36 s |
+| CTest | 完成 | `ctest` **5/5 通过**(`intl_rules`/`intl_nn`/`intl_mcts`/`intl_train`/`intl_gui_selftest`), 全套约 3 s |
 
 ---
 

@@ -25,7 +25,8 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 |---|---|
 | `intlchess_cli.exe` | 命令行对弈(人机 / 机机 / 指定 FEN / `--perft`) |
 | `test_intl_rules.exe` | 规则与搜索回归测试(190 条断言 + 20 条 perft 基准) |
-| `intlchess_gui.exe` | Qt6 图形界面(需要 `find_package(Qt6 Widgets)`) |
+| `intlchess_gui.exe` | Qt6 图形界面(需要 `find_package(Qt6 Widgets Concurrent)`) |
+| `intlchess_gui_selftest.exe` | 控制台版 GUI 冒烟测试(能看到断言文字, GUI 本身是 WIN32 子系统) |
 
 ## RL agent (PPO · MCTS · AlphaZero · MoE · SeqTransformer/MLP)
 
@@ -65,7 +66,7 @@ build\intlchess_eval.exe --a ab:2 --b rl:model_az_mlp.dat:mlp:sims=32 --games 20
 build\test_intl_rules.exe            :: 全量 (含 depth 4 perft, ~0.12 s)
 build\test_intl_rules.exe --quick    :: 跳过 depth>=4
 build\test_intl_rules.exe --verbose  :: 打印每条 perft 读数
-build\intlchess_gui.exe --selftest    :: GUI 冒烟: 点 e2 -> 点 e4 -> 断言棋谱出现 e4
+build\intlchess_gui_selftest.exe      :: GUI 冒烟(控制台): 点击/走子/悔棋/跳转/新局
 ctest --test-dir build --output-on-failure
 ```
 
@@ -114,12 +115,16 @@ AI 深度、悔棋、提示、走法记录(SAN)。
 | `src/intl_players.h/.cpp` | 人 / 引擎(薄层:只回答"这一手走什么") |
 | `src/intl_game.h/.cpp` | 对局控制:历史 / 悔棋 / 三次重复 / 终局 |
 | `src/intl_console_main.cpp` | 命令行前端 |
-| `src/intl_gui.cpp` | Qt6 前端 |
+| `src/gui_main.cpp` | GUI 入口 (WIN32 子系统) |
+| `src/gui_mainwindow.{h,cpp}` | 主窗口: 菜单/工具栏/双方选择/走法记录/棋谱库/异步 AI |
+| `src/gui_board.{h,cpp}` | 棋盘控件: 木质棋盘/高 DPI/选中与将军高亮/落点提示/拖拽/思考覆盖层 |
+| `src/gui_widgets.{h,cpp}` | 思考指示条(旋转粒子+呼吸点) / 走法列表(点击跳转) |
+| `src/gui_selftest*.{h,cpp}` | GUI 冒烟测试 (GUI 内 + 独立控制台入口) |
 | `test/test_intl_rules.cpp` | 回归测试 |
 
 ## 已知限制
 
 * AI 只有经典搜索,**没有**接强化学习;棋力未做 Elo 锚定。
-* AI 在 UI 线程同步搜索(最长约 2 s),GUI 会短暂无响应。
+* AI 搜索在后台线程 (QtConcurrent), UI 不再卡; 但"悔棋/新局"期间回来的过期结果靠 generation 计数丢弃。
 * 撤销走"整盘重算哈希";深度 4 足够快,更深时会偏慢(可换增量方案)。
 * 棋子字形依赖系统字体;字体缺了会退化成方框。
