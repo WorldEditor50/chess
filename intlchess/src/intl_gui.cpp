@@ -33,7 +33,10 @@
 #include <QWidget>
 #include <QMouseEvent>
 
+#include <cstring>
+#include <iostream>
 #include <memory>
+#include <string>
 
 #include "intl_board.h"
 #include "intl_game.h"
@@ -81,6 +84,21 @@ public:
     }
     /* 把窗口坐标换算成格子; 不在棋盘上返回 kNoSquare */
     Square squareAt(const QPoint &pt) const;
+    /* 某格中心的窗口坐标 (冒烟测试用; 必须在 show() 之后调) */
+    QPoint centerOfSquare(Square sq) const
+    {
+        return QPoint(m_origin.x() + (fileOf(sq) + 0.5) * m_cell,
+                      m_origin.y() + (7 - rankOf(sq) + 0.5) * m_cell);
+    }
+    /* 冒烟测试用的"合成点击" (走的是和真鼠标事件完全同一条 onSquareClicked 路径) */
+    void simulateClick(const QPoint &pt)
+    {
+        if (onSquareClicked) {
+            onSquareClicked(squareAt(pt));
+        }
+    }
+    Square selectedSquare() const { return m_selected; }
+    int legalTargetCount() const { return (int)m_targets.size(); }
 
     std::function<void(Square)> onSquareClicked;
 
@@ -233,6 +251,10 @@ public:
         buildUi();
         startNewGame();
     }
+
+    /* 给 GUI 冒烟测试 (--selftest) 用: 直接读对局的 SAN 记谱 */
+    std::string moveListSan() const { return m_game.moveListSan(); }
+    const IntlGame &game() const { return m_game; }
 
 private:
     void buildUi()
@@ -530,12 +552,80 @@ private:
     Square m_selected = kNoSquare;
 };
 
+/* ---------------------------------------------------------------------------
+ *  GUI 冒烟测试: --selftest
+ * ---------------------------------------------------------------------------
+ *  为什么要有它: 界面这东西"编译通过 + 起得来"完全不能证明"点一下真的会走棋"。
+ *  而本机(以及任何没有图形桌面的 CI)都不方便截图比图。所以这里做一次**有头**的
+ *  冒烟(需要真窗口, 但不需要人看): 把窗口摆出来, 走完整的点击路径
+ *  (点 e2 -> 有选中 -> 点 e4 -> 棋谱出现 e4), 并在失败时非零退出。
+ *
+ *  测试的是**与人对弈那一条**路径: 走完人这一手之后 AI 会排一个 30 ms 后的
+ *  单次事件(见 maybeRunAi), 这里在断言后直接返回, 不等它 —— 断言只看"人这一手
+ *  真的进了对局", 这正是 GUI 最容易断的一环。
+ *
+ *  用法: intlchess_gui.exe --selftest
+ *  退出码: 0 = 通过, 1 = 失败(并把失败点打到 stdout)。
+ */
+int runGuiSelfTest()
+{
+    MainWindow w;
+    w.show();
+    QApplication::processEvents();      /* 让第一次 show 完成, 棋盘拿到尺寸 */
+
+    /* 棋盘是中央 widget 的第一个子项 (见 buildUi 的 h->addWidget(m_boardWidget, 3));
+     * 不用 findChild 是因为那要求 BoardWidget 带 Q_OBJECT (要跑 moc), 而本文件
+     * 刻意把 moc 挡在外面 (--selftest 只是冒烟, 不值得为它引入一处 moc 依赖)。 */
+    BoardWidget *board = nullptr;
+    if (w.centralWidget() && w.centralWidget()->layout() &&
+        w.centralWidget()->layout()->count() > 0) {
+        board = dynamic_cast<BoardWidget *>(
+            w.centralWidget()->layout()->itemAt(0)->widget());
+    }
+    if (!board) {
+        std::cout << "[selftest] FAIL: 找不到 BoardWidget\n";
+        return 1;
+    }
+    const QPoint e2 = board->centerOfSquare(makeSquare(4, 1));
+    const QPoint e4 = board->centerOfSquare(makeSquare(4, 3));
+
+    board->simulateClick(e2);
+    if (board->selectedSquare() != makeSquare(4, 1)) {
+        std::cout << "[selftest] FAIL: 点 e2 之后没有选中 e2 (selected="
+                  << board->selectedSquare() << ")\n";
+        return 1;
+    }
+    if (board->legalTargetCount() == 0) {
+        std::cout << "[selftest] FAIL: 选中 e2 之后没有合法落点\n";
+        return 1;
+    }
+    board->simulateClick(e4);
+    if (w.moveListSan().find("e4") == std::string::npos) {
+        std::cout << "[selftest] FAIL: 点 e4 之后棋谱里没有 e4 (现在是 \""
+                  << w.moveListSan() << "\")\n";
+        return 1;
+    }
+    std::cout << "[selftest] OK: e2e4 走通, 棋谱 = \"" << w.moveListSan() << "\"\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     QApplication::setApplicationName("intlchess");
+
+    bool selfTest = false;
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "--selftest") == 0) {
+            selfTest = true;
+        }
+    }
+    if (selfTest) {
+        return runGuiSelfTest();
+    }
+
     MainWindow w;
     w.show();
     return app.exec();

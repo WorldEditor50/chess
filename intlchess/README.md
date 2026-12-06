@@ -1,4 +1,4 @@
-﻿# intlchess - 国际象棋 (独立模块)
+# intlchess - 国际象棋 (独立模块)
 
 一个**不依赖主工程、不依赖 Qt(图形界面除外)** 的国际象棋实现:完整 FIDE 规则内核 +
 经典 alpha-beta AI + 命令行对弈 + Qt6 图形界面。
@@ -30,13 +30,16 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 ## 自检
 
 ```bat
-build\test_intl_rules.exe            :: 全量 (含 depth 4 perft, ~4 s)
+build\test_intl_rules.exe            :: 全量 (含 depth 4 perft, ~0.12 s)
 build\test_intl_rules.exe --quick    :: 跳过 depth>=4
 build\test_intl_rules.exe --verbose  :: 打印每条 perft 读数
+build\intlchess_gui.exe --selftest    :: GUI 冒烟: 点 e2 -> 点 e4 -> 断言棋谱出现 e4
+ctest --test-dir build --output-on-failure
 ```
 
 perft 对的是 Chess Programming Wiki 的公开基准(开局 4 层 197,281;Kiwipete 3 层 97,862;
 pos3 4 层 43,238;pos4/pos5/pos6 各 2-3 层),**一条对不上就非零退出** —— 这是规则层的硬闸门。
+GUI 冒烟钉的是"点一下真的会走棋",不能替代人眼看渲染。
 
 ## 对弈
 

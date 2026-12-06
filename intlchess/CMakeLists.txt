@@ -59,7 +59,10 @@ if (INTLCHESS_BUILD_GUI)
         add_executable(intlchess_gui src/intl_gui.cpp)
         target_link_libraries(intlchess_gui PRIVATE intlchess_core Qt6::Widgets)
         set_target_properties(intlchess_gui PROPERTIES WIN32_EXECUTABLE ON)
-        message(STATUS "intlchess: Qt6 找到, 生成 intlchess_gui")
+        # 冒烟测试: 起真窗口 -> 合成点击 e2 -> 断言选中 -> 点 e4 -> 断言棋谱出现 e4。
+        # 它不能替代"人看一眼", 但能钉住"点一下真的会走棋"这条最容易断的路径。
+        add_test(NAME intl_gui_selftest COMMAND intlchess_gui --selftest)
+        message(STATUS "intlchess: Qt6 找到, 生成 intlchess_gui (+ intl_gui_selftest)")
     else()
         message(STATUS "intlchess: 未找到 Qt6, 跳过 intlchess_gui (只生成 CLI)")
     endif()
