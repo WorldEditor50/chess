@@ -27,6 +27,38 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 | `test_intl_rules.exe` | 规则与搜索回归测试(190 条断言 + 20 条 perft 基准) |
 | `intlchess_gui.exe` | Qt6 图形界面(需要 `find_package(Qt6 Widgets)`) |
 
+## RL agent (PPO · MCTS · AlphaZero · MoE · SeqTransformer/MLP)
+
+模块里有一套**自研、纯 C++17、无外部依赖**的神经/搜索栈 (设计与逐项读数见
+`docs/agent_design.md`):
+
+| 组件 | 说明 |
+|---|---|
+| `nn_tensor` / `nn_layers` | 稠密张量、Linear/LayerNorm/多头注意力/FFN(手写解析反向, 有数值梯度对照) |
+| `nn_net` | 三种骨干: **MLP** / **SeqTransformer**(64 格 token) / **MoE**(8 专家 top-2 路由) |
+| `nn_board` / `nn_encode` | **4096 (from*64+to) 双射**动作空间 + 64×20 平面状态编码 |
+| `nn_mcts` | PUCT 搜索 (AlphaZero 式), 另有纯 rollout 对照 |
+| `nn_train` | **AlphaZero** 与 **PPO** 两个训练器 (批量 + 多 epoch) |
+| `intl_*_main` | `intlchess_train` / `intlchess_eval` 两个命令行 |
+
+```bat
+:: 冒烟训练 (2 局 x 16 sims x 1 epoch, 几秒)
+build\intlchess_train.exe --quick --backbone mlp
+
+:: 正常训练 (MLP + AlphaZero; 40 局 x 128 sims 约 6 分钟)
+build\intlchess_train.exe --backbone mlp --trainer az --games 40 --sims 128 --epochs 6 ^
+    --eval 10 --out model_az_mlp.dat
+
+:: 用训练好的模型评估: A=AB 深度2, B=RL
+build\intlchess_eval.exe --a ab:2 --b rl:model_az_mlp.dat:mlp:sims=32 --games 20
+```
+
+`rl:` 这一路已经接进 `intlchess_cli` 的 `--white/--black` (例如
+`--black rl:model_az_mlp.dat:mlp:sims=64`), 于是人机/机机对弈都能用 RL 模型。
+
+⚠ **诚实读数**: 训练链路完整可复现 (ctest 里 3 骨干 × 2 目标全过), 但本机训出的
+小模型**还不强** —— AB(depth=2) 仍以 4:0 赢它。要更强需要 10⁴~10⁵ 局自对弈 +
+更大的网 + 更多模拟 (CPU 上数小时到数天), 见 `docs/agent_design.md` §7。
 ## 自检
 
 ```bat

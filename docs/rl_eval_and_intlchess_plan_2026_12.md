@@ -294,12 +294,45 @@ SAN 生成+解析往返(开局 20 手全部还原)、消歧(`Nbd2`/`Nfd2`)、将
 5. **LMR 把一步杀降层漏掉** —— 走法很少的战术局面里, 第 5 个之后的安静走法被降一层搜,
    `Qd8#` 这类"唯一正解"就丢了。改成 `legalCount <= 5` 时不降层。
 
+---|---|---|
+| `nn_tensor` | 1D/2D 稠密 float 张量、matmul/matvec、softmax/layernorm、可复现 Rng | 张量单测 |
+| `nn_layers` | Linear / LayerNorm / 多头注意力 / FFN(GELU), 手写解析反向 | **数值梯度**对照 |
+| `nn_net` | 三种骨干: MLP(1284-256-256)、SeqTransformer(64 格 token, 4 层 8 头)、MoE(8 专家 top-2, 含 gate 梯度); 权重二进制持久化(逐字段对配置) | 3 骨干 × gradient check |
+| `nn_board`/`nn_encode` | **4096 (from*64+to) 双射**动作空间 + 64×20 平面(12 棋子 + 走子方/易位/过路兵/被将/半时钟/重复) + 4 aux | 双射/掩码单测 |
+| `nn_mcts` | PUCT(父方视角 Q、按与叶子距离翻号)、终局走 `result()`+三次重复、将杀坍缩、温度采样、根访问分布; 网络叶子与 rollout 叶子 | 一步杀/值口径/终局根 |
+| `nn_train` | **AlphaZero**(CE + 值 MSE)与 **PPO**(ρ·A clip + 熵 + 值 MSE, GAE)两个训练器, 批量 + 多 epoch | 3 骨干 × 2 目标 |
+| 入口 | `intlchess_train`(训练)/`intlchess_eval`(配对评估 + Wilson 95% 区间)/`rl:` spec 接进对弈 | 冒烟 + 实跑 |
+
+**实测(本机 CPU)**:
+
+- `test_intl_nn` 322 断言全绿; 数值梯度 maxAbsErr: MLP **1.1e-05**、Transformer **1.2e-02**、MoE **3.6e-02**
+  (容差按 top-k 的分段常数路由放宽; "没被路由到的专家"按定义梯度为 0, 判据里跳过)。
+- `test_intl_mcts` 29 断言全绿: 一步杀在规则式叶子与 rollout 叶子下都选中 `Qb7#`。
+- `test_intl_train` 157 断言全绿: 3 骨干 × 2 训练目标都能"自对弈 → 训练 → 落盘 → 载入",
+  载入后前向逐位一致(差 < 1e-5)。
+- MLP+AZ 实跑: 12 局 × 64 sims × 4 epochs(922 样本)policyLoss **3.23 → 2.99**;
+  40 局 × 128 sims × 6 epochs(3,488 样本)policyLoss **2.98**、entropy 2.74。
+- **棋力诚实读**: AB(depth=2) 对 RL(mlp, 32 sims) **4:0**; RL 对 random 多为和棋(截断/重复)。
+  ⇒ 链路通、可复现, 但**模型还不够强**(样本量与网都小), 见 `agent_design.md` §7。
+
+**修掉的实现级坑**(都是测试抓到的, 代码里留了注释): MoE 反向只装被路由的专家导致
+`appendGradTo` 切片错位越界; 1D 张量 `rows()==0` 被逐行算子当成 0 行(前向返回空张量);
+`load()` 只写扁平参数不拆回各层(载入成功但前向还是旧权重); Adam 更新后没同步回各层
+(存进来的权重与前向算的不是同一张网); PUCT 的 `fpuReduction=0.2` 会压掉一步杀(实测 3000 次
+也不选)⇒ 改 0 + 将杀坍缩; 回传翻号从"按层"改成"按与叶子的距离"。
 > 另外两条是**测试自己写错**、而不是代码错的, 也留档, 因为它们说明"怎么写断言"本身是活的:
 > ① 把 `c8` 当成了"攻不到 a8"(实际 c8 与 a8 在**同一行**, 后沿 8 线将军 a8);
 > ② 拿 `board.result()` 当"这三组训练局面是否终局"的判据(result 对非终局一律返回 ONGOING,
 > 与训练上限无关)。
 
 ---
+
+### 4.6 本轮新增: 神经/搜索 Agent 栈(PPO · MCTS · AlphaZero · MoE · SeqTransformer/MLP)
+
+> 详细设计与逐项读数在 `intlchess/docs/agent_design.md`; 这里只放"它是什么、验收多少"。
+
+| 组件 | 内容 | 验收 |
+|---
 
 ## 5. 实现步骤与验收标准
 
@@ -321,10 +354,12 @@ SAN 生成+解析往返(开局 20 手全部还原)、消歧(`Nbd2`/`Nfd2`)、将
 
 | 步骤 | 内容 | 验收 | 预估 |
 |---|---|---|---|
+| S13 | **RL agent 栈**(本轮已交付, 详见 `intlchess/docs/agent_design.md`): 张量/三种骨干(MLP·SeqTransformer·MoE)/4096 双射动作空间/PUCT 搜索/AlphaZero 与 PPO 两个训练器/训练·评估·对弈三个命令行 | `ctest` 5/5; `test_intl_nn` 322 断言、`test_intl_mcts` 29 断言、`test_intl_train` 157 断言全绿 | ✅ 已完成 |
 | S9 | **棋子渲染与点选的"人眼一次"**: 换一台有桌面会话的机器开 GUI 走三步 | 截图存档到 `intlchess/doc/`(或直接口头确认) | 十分钟(需人工) |
 | S10 | **AI 异步化**: 搜索搬到 worker 线程 + Board 快照 + 取消令牌 | GUI 不再卡顿;取消后不污染棋盘 | 一天 |
 | S11 | **Killer/PVN + 无置换表搜索的对照**, 用 `--perft` 同级读数钉住"剪枝不影响结果" | 同深度节点数下降、着法不变 | 一天 |
 | S12 | **连接主工程的 RL 内核**: 给 `intlchess` 定一个 `IMDPEnv` 抽象(状态平面/动作集/终局), 用它验证 A8 的抽象泄漏是否真能解 | 同一份 DQN 代码跑通象棋与国际象棋两套环境 | 三到五天(属 P2) |
+| S14 | **把 RL 模型接进 GUI 下拉框**(现在只有命令行 `rl:` 这一路) | GUI 里能人机对 RL 模型 | 半天 |
 
 ### 5.3 验收标准(硬门禁)
 
@@ -348,6 +383,11 @@ SAN 生成+解析往返(开局 20 手全部还原)、消歧(`Nbd2`/`Nfd2`)、将
    **机制推断**, 需要 P0-5 的 A/B 才能升级为结论。
 5. **主工程的 `test_match` 全量 ctest(~25 分钟)本轮没跑**: 改动都在新目录 `intlchess/`,
    主工程源码一行未动(见 `git status`)。
+6. **RL 模型"跑通但还不强"**: MLP+AZ 训到 3,488 样本时 policyLoss 3.23→2.98, 但
+   AB(depth=2) 仍以 4:0 赢它, 对 random 也多是和棋。**这是样本量与网规模的限制, 不是
+   链路的错**; 要谈棋力需要 10⁴~10⁵ 局自对弈 + 大网 + 更多模拟(CPU 上数小时到数天),
+   或者把张量层换成主工程 `src/rl` 的 AVX2/GPU 内核。
+7. **MoE 只验到"能训、专家没塌"**: 不承诺"MoE 比 MLP 强"——这个样本量支撑不了那个结论。
 
 ---
 
@@ -375,7 +415,21 @@ intlchess\build\intlchess_cli.exe --fen "8/8/8/8/8/8/8/K6k w - - 0 1" --perft 4
 intlchess\build\windeployqt.exe --no-translations intlchess\build\intlchess_gui.exe
 intlchess\build\intlchess_gui.exe
 
-:: ---- 编码门禁 ----
+
+:: ---- RL agent 栈 (训练/评估/对弈) ----
+:: 冒烟训练 (2 局 x 16 sims x 1 epoch)
+intlchess\build\intlchess_train.exe --quick --backbone mlp
+
+:: 正常训练 (MLP + AlphaZero)
+intlchess\build\intlchess_train.exe --backbone mlp --trainer az --games 40 --sims 128 ^
+    --epochs 6 --eval 10 --out model_az_mlp.dat
+
+:: PPO (Transformer 骨干)
+intlchess\build\intlchess_train.exe --backbone transformer --trainer ppo --games 4 ^
+    --sims 32 --epochs 2 --out model_tr_ppo.dat
+
+:: 配对评估 (A=AB 深度 2, B=训练好的 RL)
+intlchess\build\intlchess_eval.exe --a ab:2 --b rl:model_az_mlp.dat:mlp:sims=32 --games 20:: ---- 编码门禁 ----
 powershell -NoProfile -File tools\check_text_encoding.ps1 -Root .\intlchess
 powershell -NoProfile -File tools\check_text_encoding.ps1 -Root .\docs
 ```

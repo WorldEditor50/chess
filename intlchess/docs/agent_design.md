@@ -1,7 +1,8 @@
-﻿# intlchess 神经/搜索 Agent 设计(PPO · MCTS · AlphaZero · MoE · SeqTransformer/MLP)
+# intlchess 神经/搜索 Agent 设计(PPO · MCTS · AlphaZero · MoE · SeqTransformer/MLP)
 
-> 状态: 实施中。本文先锁**接口与口径**(编码、动作空间、网络形状、训练目标、验收),
-> 实现完成后把每一节的"验收读数"填成实测值。
+> 状态: **已实现**。第 0~5 节是设计口径(编码、动作空间、网络形状、训练目标);
+> 第 6 节是实测验收读数, 第 7 节是诚实的限制。代码在 `intlchess/src/nn_*` 与
+> `intl_*_main.cpp`。
 >
 > 位置: `intlchess/`(独立 C++17 模块, 不依赖主工程、不依赖 Qt);主工程 `src/` 一行不改。
 > 与仓库里中国象棋那套 RL(见 `docs/rl_eval_2026_12_*.md`)的关系是:**独立实现 + 对照物**。
@@ -247,14 +248,42 @@ for gen in 1..G:
 
 ## 6. 测试与验收(硬门禁)
 
-| 测试 | 内容 | 判据 |
+### 6.1 测试(全部进 ctest, `ctest` 5/5 通过)
+
+| 测试 | 内容 | 实测 |
 |---|---|---|
-| `test_intl_nn` | 张量: 矩阵乘/softmax/层归一/注意力形状; 三种骨干前向; 4296 策略头 sum=1; 参数量打印 | 全绿 |
-| `test_intl_encode` | 4096 双射: 随机局面 + 全合法走法 → idx 两两不同; 掩码覆盖全部合法走法 | 全绿 |
-| `test_intl_mcts` | 一步杀局面: MCTS+AZ 与 rollout MCTS 都必须**选中将杀**; 叶子值符号在"两边各走一步"后必须翻号 | 全绿 |
-| `test_intl_train` | 冒烟: 2 局 × 16 sims 训练 1 代, 损失有限且策略 CE 下降; 保存/载入往返后**前向逐位一致** | 全绿 |
-| 实跑 | `intlchess_train --backbone mlp --trainer az --games 10 --sims 64` | 见结果表 |
-| 棋力 | RL vs random / RL vs AB depth-2, 各 40 局交替先后手 | 见结果表 |
+| `test_intl_rules` | 规则内核: 20 条公开 perft + 190 条规则/记谱断言 | 190/190 |
+| `test_intl_nn` | 张量/编码/动作空间; 三种骨干的**数值梯度**对照(40 参数/骨干) | 322/322; maxAbsErr: MLP 1.1e-05 / Transformer 1.2e-02 / MoE 3.6e-02 |
+| `test_intl_mcts` | 一步杀(规则式/rollout 叶子)必须选中; 值口径; 终局根; 温度可复现 | 29/29 |
+| `test_intl_train` | 3 骨干 × 2 训练目标: 自对弈→训练→落盘→载入往返(前向差 < 1e-5) | 157/157 |
+| `intl_gui_selftest` | GUI 点 e2 → e4, 棋谱出现 `e4` | 通过 |
+
+### 6.2 训练实跑(CPU, 本机实测)
+
+| 配置 | 规模 | 读数 | 耗时 |
+|---|---|---|---|
+| MLP + AlphaZero | 12 局 × 64 sims × 4 epochs (922 样本) | policyLoss 3.23→2.99, entropy 3.23→3.03, valueLoss 0.25 | ~2 min |
+| MLP + AlphaZero | 40 局 × 128 sims × 6 epochs (3,488 样本) | policyLoss → 2.98, entropy → 2.74, valueLoss 0.38 | ~6 min |
+| Transformer + PPO | 4 局 × 32 sims × 2 epochs (268 样本) | policyLoss 0.064, valueLoss 0.41, entropy 3.28, clipFrac 0.0 | 19 s |
+| MoE + AZ / PPO | 冒烟(2 局 × 8 sims × 1 epoch) | 全链路通过, 损失有限 | < 1 s |
+
+> 说明: PPO 的 `policyLoss` 读数是 **-A 的占位**(不是 CE), 符号不保证; 有意义的读数是
+> `valueLoss`、`entropy` 与 `clipFraction`。1 epoch 内 `clipFrac=0` 是**正确**的
+> (π_old 就是当前策略, ρ≡1); 要看到 clip 生效需要同一批数据多 epoch 更新。
+
+### 6.3 棋力(诚实读)
+
+| 对局 | 局数 | 结果 |
+|---|---|---|
+| AB(depth=2) vs RL(mlp, 32 sims) | 4 | AB 4:0 |
+| RL(mlp, 16 sims) vs random | 10 | 0 胜 9 和 1 负 |
+| RL(mlp, 32 sims) vs random | 6 | 0 胜 5 和 1 负(5 局截断) |
+| RL(pure policy) vs random | 10 | 0 胜 10 和(10 局截断) |
+
+**结论: 训练链路是通的、可复现的, 但这些模型还不强。** 原因不是"链错", 而是:
+样本量(千级)与网络(70 万参数)对这个游戏都太小; 自对弈的对手永远是"上一代自己"。
+要提升到"能赢 random", 量级上需要 10⁴~10⁵ 局 + 更大的网 + 更多 sims(CPU 上数小时到数天),
+见 §7。**不把"跑通了"说成"训好了"。**
 
 ---
 

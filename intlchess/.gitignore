@@ -3,3 +3,6 @@ build/
 *.obj
 *.pdb
 *.ilk
+
+# 训练产物: 权重是二进制大文件, 不进仓库 (用 intlchess_train 现场生成)
+models/*.dat

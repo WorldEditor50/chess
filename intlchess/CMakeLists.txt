@@ -43,6 +43,9 @@ add_library(intlchess_core STATIC
     src/nn_encode.cpp
     src/nn_net.cpp
     src/nn_mcts.cpp
+    src/nn_train.cpp
+    src/intl_rl_player.cpp
+    src/intl_player_agents.cpp
 )
 target_include_directories(intlchess_core PUBLIC src)
 
@@ -51,17 +54,25 @@ add_executable(intlchess_cli src/intl_console_main.cpp)
 target_link_libraries(intlchess_cli PRIVATE intlchess_core)
 
 # --- 规则/搜索测试 ---
+add_executable(intlchess_train src/intl_train_main.cpp)
+add_executable(intlchess_eval src/intl_eval_main.cpp)
+target_link_libraries(intlchess_eval PRIVATE intlchess_core)
+target_link_libraries(intlchess_train PRIVATE intlchess_core)
+
 add_executable(test_intl_rules test/test_intl_rules.cpp)
 add_executable(test_intl_nn test/test_intl_nn.cpp)
 add_executable(test_intl_mcts test/test_intl_mcts.cpp)
+add_executable(test_intl_train test/test_intl_train.cpp)
 target_link_libraries(test_intl_rules PRIVATE intlchess_core)
 target_link_libraries(test_intl_nn PRIVATE intlchess_core)
 target_link_libraries(test_intl_mcts PRIVATE intlchess_core)
+target_link_libraries(test_intl_train PRIVATE intlchess_core)
 
 enable_testing()
 add_test(NAME intl_rules COMMAND test_intl_rules)
 add_test(NAME intl_nn COMMAND test_intl_nn)
 add_test(NAME intl_mcts COMMAND test_intl_mcts)
+add_test(NAME intl_train COMMAND test_intl_train)
 
 # --- 可选: Qt6 图形界面 ---
 option(INTLCHESS_BUILD_GUI "构建 Qt6 图形界面 (intlchess_gui)" ON)

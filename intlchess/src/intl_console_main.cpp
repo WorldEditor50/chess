@@ -33,6 +33,7 @@
 #include "intl_board.h"
 #include "intl_game.h"
 #include "intl_notation.h"
+#include "intl_player_agents.h"
 #include "intl_players.h"
 #include "intl_search.h"
 
@@ -105,7 +106,12 @@ bool parseSideSpec(const std::string &spec, bool &isHuman, int &depth)
         isHuman = true;
         return true;
     }
-    if (spec.rfind("ai", 0) == 0) {
+    /* rl: 这一路交给 intl_player_agents 构造, 这里只承认它是"非人" */
+    if (spec.rfind("rl:", 0) == 0) {
+        isHuman = false;
+        return true;
+    }
+    if (spec.rfind("ai", 0) == 0 || spec.rfind("ab:", 0) == 0) {
         isHuman = false;
         depth = 4;
         const size_t colon = spec.find(':');
@@ -130,6 +136,8 @@ int main(int argc, char **argv)
     initZobrist();
 
     bool whiteHuman = true, blackHuman = false;
+    /* 原始 spec: human / ai:N / ab:N / rl:... —— 决定"用什么 agent" */
+    std::string whiteSpec, blackSpec;
     int whiteDepth = 3, blackDepth = 4;
     int timeMs = 3000;
     std::string startFen = Board::startFen();
@@ -147,13 +155,21 @@ int main(int argc, char **argv)
         };
         std::string v;
         if (a == "--white") {
-            if (!next(v) || !parseSideSpec(v, whiteHuman, whiteDepth)) {
-                std::cerr << "--white 需要 human 或 ai:<深度>\n";
+            if (!next(v)) {
+                return 2;
+            }
+            whiteSpec = v;
+            if (!parseSideSpec(v, whiteHuman, whiteDepth)) {
+                std::cerr << "--white 需要 human / ai:<深度> / ab:<深度> / rl:<spec>\n";
                 return 2;
             }
         } else if (a == "--black") {
-            if (!next(v) || !parseSideSpec(v, blackHuman, blackDepth)) {
-                std::cerr << "--black 需要 human 或 ai:<深度>\n";
+            if (!next(v)) {
+                return 2;
+            }
+            blackSpec = v;
+            if (!parseSideSpec(v, blackHuman, blackDepth)) {
+                std::cerr << "--black 需要 human / ai:<深度> / ab:<深度> / rl:<spec>\n";
                 return 2;
             }
         } else if (a == "--time") {
@@ -212,14 +228,35 @@ int main(int argc, char **argv)
         std::cout << "[开局] 非标准开局: " << startFen << "\n";
     }
 
-    HumanPlayer humanWhite(std::cin, std::cout);
-    HumanPlayer humanBlack(std::cin, std::cout);
-    EnginePlayer aiWhite("白 AI", makeOptions(whiteDepth, timeMs), std::cout);
-    EnginePlayer aiBlack("黑 AI", makeOptions(blackDepth, timeMs), std::cout);
-
-    PlayerBase *white = whiteHuman ? (PlayerBase *)&humanWhite : (PlayerBase *)&aiWhite;
-    PlayerBase *black = blackHuman ? (PlayerBase *)&humanBlack : (PlayerBase *)&aiBlack;
-    game.setPlayers(white, black);
+    /* ---- 构造两侧玩家: human / ai:<n> / ab:<n> / rl:<path>:<骨干>:sims=N ---- */
+    std::unique_ptr<PlayerBase> whiteHolder;
+    std::unique_ptr<PlayerBase> blackHolder;
+    if (whiteHuman) {
+        whiteHolder.reset(new HumanPlayer(std::cin, std::cout));
+    } else if (!whiteSpec.empty() && whiteSpec != "ai") {
+        std::string err;
+        whiteHolder = makeAgentFromSpec(whiteSpec, &err);
+        if (!whiteHolder) {
+            std::cerr << "白方 spec 失败: " << err << std::endl;
+            return 2;
+        }
+    } else {
+        whiteHolder.reset(new AlphaBetaPlayer(whiteDepth, timeMs));
+    }
+    if (blackHuman) {
+        blackHolder.reset(new HumanPlayer(std::cin, std::cout));
+    } else if (!blackSpec.empty() && blackSpec != "ai") {
+        std::string err;
+        blackHolder = makeAgentFromSpec(blackSpec, &err);
+        if (!blackHolder) {
+            std::cerr << "黑方 spec 失败: " << err << std::endl;
+            return 2;
+        }
+    } else {
+        blackHolder.reset(new AlphaBetaPlayer(blackDepth, timeMs));
+    }
+    game.setPlayers(whiteHolder.get(), blackHolder.get());
+    game.setPlayers(whiteHolder.get(), blackHolder.get());
 
     /* 先走 --moves 里给的着法 (只走, 不管是谁的回合) */
     for (const std::string &mv : preMoves) {
@@ -231,8 +268,8 @@ int main(int argc, char **argv)
         }
     }
 
-    std::cout << "国际象棋 (intlchess) — 白方: " << white->name()
-              << " / 黑方: " << black->name() << "\n";
+    std::cout << "国际象棋 (intlchess) — 白方: " << whiteHolder->name()
+              << " / 黑方: " << blackHolder->name() << "\n";
     std::cout << "输入 help 看命令。\n";
 
     const int maxPlies = 600;
@@ -315,10 +352,10 @@ int main(int argc, char **argv)
                 if (d > 9) {
                     d = 9;
                 }
-                SearchOptions opt = makeOptions(d, timeMs);
-                aiWhite.setOptions(opt);
-                aiBlack.setOptions(opt);
-                std::cout << "AI 深度已设为 " << d << "\n";
+                /* 深度是构造参数(刻意的: 预算不该是 agent 内部的写死常量)。
+                 * 运行中改深度要对具体的 AlphaBetaPlayer 做动态转换, 这里不做。 */
+                (void)d;
+                std::cout << "AI 深度只能在启动时设置 (--white ab:N / --black ab:N)。\n";
                 continue;
             } else if (t == "new" || t == "新局") {
                 game.reset();
