@@ -63,12 +63,14 @@ struct Cfg {
     int evalGames = 8;      /* 每臂评估局数 (配对开局 x 两侧交换) */
     int evalSims  = 200;    /* 评估期的搜索预算 (与训练期分开: 评估要能分出胜负) */
     int accum     = 8;      /* C 臂的 onlineAccumMoves */
+    bool lossFreeBias = true;  /* 与界面 applyPpoBalance 同口径 (MoE 无辅助损失偏置均衡) */
     int probePos  = 12;     /* 策略锐度/塌平探针的局面数 */
     int hidden    = 64;
     int expert    = 64;
     unsigned seed = 777u;
     std::string loadPrefix;  /* 空 = 随机初始化一份起点权重 */
     std::string backbone  = "mlp";
+    std::string posKey;      /* 只对 seq 骨干: 1d | 2d | rope (空 = 用类默认) */
     std::string csv;
     bool verbose = false;
 };
@@ -92,12 +94,14 @@ void parseArgs(int argc, char **argv)
         else if (const char *v = val("--eval-games")) { g_cfg.evalGames = std::atoi(v); }
         else if (const char *v = val("--eval-sims")) { g_cfg.evalSims = std::atoi(v); }
         else if (const char *v = val("--accum")) { g_cfg.accum = std::atoi(v); }
+        else if (const char *v = val("--lossfree-bias")) { g_cfg.lossFreeBias = (std::atoi(v) != 0); }
         else if (const char *v = val("--probe-pos")) { g_cfg.probePos = std::atoi(v); }
         else if (const char *v = val("--hidden")) { g_cfg.hidden = std::atoi(v); }
         else if (const char *v = val("--expert")) { g_cfg.expert = std::atoi(v); }
         else if (const char *v = val("--seed"))  { g_cfg.seed = (unsigned)std::atoi(v); }
         else if (const char *v = val("--load"))  { g_cfg.loadPrefix = v; }
         else if (const char *v = val("--backbone")) { g_cfg.backbone = v; }
+        else if (const char *v = val("--pos"))   { g_cfg.posKey = v; }
         else if (const char *v = val("--csv"))   { g_cfg.csv = v; }
         else if (std::strcmp(a, "--verbose") == 0) { g_cfg.verbose = true; }
         else if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
@@ -105,7 +109,8 @@ void parseArgs(int argc, char **argv)
                 "用法: probe_online_ab [--games=4] [--sims=32] [--rollout=32] [--plies=60]\n"
                 "                      [--opening=4] [--eval-games=8] [--eval-sims=200]\n"
                 "                      [--accum=8] [--probe-pos=12] [--hidden=64] [--expert=64]\n"
-                "                      [--seed=N] [--load=PREFIX] [--backbone=mlp|tb|seq] [--csv=PATH]\n"
+                "                      [--seed=N] [--load=PREFIX] [--backbone=mlp|tb|seq]\n"
+                "                      [--pos=1d|2d|rope] [--lossfree-bias=0|1] [--csv=PATH]\n"
                 "口径: 每手 exploreAndTrain(rollout) + selectMove(sims);\n"
                 "      三臂 A=默认 / B=回报加权 / C=每 accum 手更新一次; 同起点/同 seed/同开局;\n"
                 "      评估 = 对'自己的起点'做配对对局 (得分率 + 终局材料差)。\n");
@@ -153,6 +158,27 @@ RL::PPO::Backbone parseBackbone()
     if (g_cfg.backbone == "seq") { return RL::PPO::Backbone::SeqExperts; }
     std::fprintf(stderr, "未知骨干: %s (mlp|tb|seq)\n", g_cfg.backbone.c_str());
     std::exit(2);
+}
+
+/* 位置编码必须在**载入权重之前**设: 它是权重文件自描述的一部分 */
+void applyPosMode(PPOMCTSAgent &ag)
+{
+    if (g_cfg.posKey.empty()) { return; }
+    if (!ag.setExpertPosMode(g_cfg.posKey)) {
+        std::fprintf(stderr, "位置编码设置失败: --pos=%s (只对 seq 骨干有效, 键 1d|2d|rope)\n",
+                     g_cfg.posKey.c_str());
+        std::exit(2);
+    }
+}
+
+/*
+   与界面 `applyPpoBalance` 同一口径的 MoE 均衡接线 (偏置均衡默认开、rate=0.01) ——
+   界面就是带着它训练的, 本工具不带的话读数不是同一条路径 (偏置只进 top-k 比较,
+   但不进权重文件, 所以漏掉它"看不出来")。
+*/
+void applyGuiBalance(PPOMCTSAgent &ag)
+{
+    ag.setLossFreeBias(g_cfg.lossFreeBias, 0.01f);
 }
 
 double materialOf(const Chess &c, int color)
@@ -258,6 +284,8 @@ ArmResult trainArm(const ArmCfg &ac, const std::string &startPrefix, Chess &c,
     std::unique_ptr<PPOMCTSAgent> ag(
         new PPOMCTSAgent(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
                          /*withGrad=*/true, bb));
+    applyPosMode(*ag);
+    applyGuiBalance(*ag);
     ag->learnFromSearch = false;            /* 只走 rollout 那条在线路径 */
     ag->ppo.advantagePolicy = ac.advantage;
     ag->ppo.onlineAccumMoves = ac.accum;
@@ -344,6 +372,10 @@ Score evaluateVsStart(const std::string &armWeights, const std::string &startPre
     std::unique_ptr<PPOMCTSAgent> start(
         new PPOMCTSAgent(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
                          /*withGrad=*/false, bb));
+    applyPosMode(*arm);
+    applyPosMode(*start);
+    applyGuiBalance(*arm);
+    applyGuiBalance(*start);
     arm->learnFromSearch = false;
     start->learnFromSearch = false;
     if (!arm->loadModel(armWeights)) {
@@ -428,6 +460,8 @@ int main(int argc, char **argv)
         RL::Random::setSeed(g_cfg.seed);
         PPOMCTSAgent seedAg(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
                             /*withGrad=*/true, bb);
+        applyPosMode(seedAg);
+        applyGuiBalance(seedAg);
         if (!seedAg.saveModel(startPrefix)) {
             std::printf("[错误] 起点权重写盘失败: %s\n", startPrefix.c_str());
             return 1;
@@ -440,9 +474,12 @@ int main(int argc, char **argv)
 
     std::printf("=== 在线路径 A/B (GUI 每手 exploreAndTrain -> learnSelfPlay) ===\n");
     std::printf("口径     : rollout=%d + 搜索 %d | 每局 ≤%d ply | 随机开局 %d | 训练 %d 局/臂\n"
-                "           评估 %d 局/臂 (配对开局 x 两侧, 每步 %d 模拟) | 骨干=%s\n",
+                "           评估 %d 局/臂 (配对开局 x 两侧, 每步 %d 模拟) | 骨干=%s%s"
+                " | MoE 偏置均衡=%s (与界面同口径)\n",
                 g_cfg.rollout, g_cfg.sims, g_cfg.maxPlies, g_cfg.opening, g_cfg.games,
-                2 * g_cfg.evalGames, g_cfg.evalSims, RL::PPO::backboneName(bb));
+                2 * g_cfg.evalGames, g_cfg.evalSims, RL::PPO::backboneName(bb),
+                (g_cfg.posKey.empty() ? "" : (" 位置编码=" + g_cfg.posKey).c_str()),
+                g_cfg.lossFreeBias ? "开" : "关");
 
     const ArmCfg arms[3] = {
         {"A_off",    false, 1},
