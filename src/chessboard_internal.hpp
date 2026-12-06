@@ -518,8 +518,15 @@ inline void applyPpoBalance(A &a)
        [2026-12] 在线路径的两个口径 (类默认 false / 1 = 逐位同改动前; 界面这一层才生效,
        与 PPO_MOE_LOSSFREE 同一条纪律)。读数与取舍见本文件上面那两个常量的注释,
        工具 = probe_online_ab (A/B 驱动)。
+       ⚠ **回报加权目前只对 MLP 骨干打开**: 它是唯一在两套口径（偏置均衡开/关）下都测到
+         正材料差的骨干 (两套都是 +0.47, CI 不含 0)。seq 家族与 tok-moe 的 8~16 局对局
+         给出的符号不一致（tok-moe 的 A 臂材料差 −0.62±0.22, B 反而没救回来）⇒ 那些骨干
+         暂时保持**类默认**（关），等 ≥100 局 × 3 seeds 的读数再翻；`probe_online_ab`
+         的 A/B 臂不受这条限制，随时可以复测。见 docs/ppo_online_advantage_2026_12.md §9。
     */
-    a.ppo.advantagePolicy = PPO_ONLINE_ADVANTAGE;
+    a.ppo.advantagePolicy =
+        PPO_ONLINE_ADVANTAGE
+        && (a.getBackbone() == RL::PPO::Backbone::MlpExperts);
     a.ppo.onlineAccumMoves = PPO_ONLINE_ACCUM;
 }
 

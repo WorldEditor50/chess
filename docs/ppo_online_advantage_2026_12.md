@@ -135,7 +135,7 @@ A 臂在两种口径下都掉 V（0.0043 / 0.0076），C 臂在两种口径下�
 | `src/rl/ppo.h` | 新增 `advantagePolicy`（回报加权开关）+ `advPolicySteps/MeanAbsWeight` 读数；`onlineAccumMoves`（每 K 手更新一次）+ `onlineAccumPending/Applies` 读数；`accumulateGrad` 增加 `policyWeight` 参数 | 关 / 1 ⇒ **逐位同改动前** |
 | `src/rl/ppo.cpp` | `accumulateGrad` 只把**策略项**的梯度按 `policyWeight` 缩放（`if (policyWeight != 1.0f)` 守卫，默认此分支不执行）；`learnSelfPlay` 在 `advantagePolicy` 下用**轨迹内均值中心化的折现回报**做每步权重（`w_t = G_t − mean(G)`）；新增 `applyNow` 参数让梯度可以只累积不更新 | 同上 |
 | `src/ppomcts_agent.cpp` | `exploreAndTrain` 按 `onlineAccumMoves` 决定这一手是否 `applyGradients`；只有真的更新了才 `learnSteps++`（损失曲线因此**每 K 手一个点**，不是丢点） | K=1 ⇒ 同改动前 |
-| `src/chessboard_internal.hpp` | `PPO_ONLINE_ADVANTAGE = true` / `PPO_ONLINE_ACCUM = 1`，在 `applyPpoBalance` 里接线（与 `PPO_MOE_LOSSFREE` 同一条纪律：类默认不变，界面这一层生效） | 界面开：回报加权 |
+| `src/chessboard_internal.hpp` | `PPO_ONLINE_ADVANTAGE = true` / `PPO_ONLINE_ACCUM = 1`，在 `applyPpoBalance` 里接线（与 `PPO_MOE_LOSSFREE` 同一条纪律：类默认不变，界面这一层生效）；**回报加权只对 `Backbone::MlpExperts` 生效**（证据见 §9） | 界面：只有 MLP 支开 |
 | `test/probe_online_ab_main.cpp` + `CMakeLists.txt` | 新工具 `probe_online_ab`（三臂 A/B + 材料差评估，不进 ctest） | — |
 
 **为什么回报加权在数学上是对的方向**（不是"多了一个旋钮"）：
@@ -307,6 +307,56 @@ bench_value_rank --positions=40 --sims=64 --backbone=seq --pos=2d --load=weights
 train_ppo --games=1  --sims=100 --moves=40 --opening=4 --backbone=seq --pos=2d ^
     --load=weights/ppomcts_seq_agent.dat --seed=777 --lossfree-bias=1 --pool-auto=1 --reuse-cap=8
 :: 依次把 --games 换成 2 / 4 / 8 / 16
+```
+
+---
+
+## 9. 其他 PPO 骨干的排查表（"再排查其他 agent"）
+
+同一个类、同一条在线路径，只换 backbone（工具已支持
+`--backbone=mlp|tb|seq|seq-plain|seq-mlp|tok-moe|tok-moe-shared|seq-loop`，位置编码/循环深度/
+共享 trunk 的 hier+think 头按 `kPpoVariants` 那张表给全）。**偏置均衡开（与界面同口径）。**
+
+小预算四栏（`games=2`、rollout=16、搜索 16、≤40 ply、评估 8 局/臂、每步 32 模拟）——
+**只够判大效应**，所以只读"塌没塌 / 材料差符号"：
+
+| 骨干（权重前缀） | A_off: V 标准差的起点 → 训后 | A_off 材料差 | B_adv 材料差 | C_accum8 材料差 | 备注 |
+|---|---|---|---|---|---|
+| MLP（`ppomcts_mlp_agent.dat`） | 0.0220 → **0.0076** | −0.01 ± 0.26 | **+0.47 ± 0.23** | +0.06 ± 0.24 | 16 局/臂、200 模拟（§3.4）；两套口径下 B 都是 +0.47 |
+| seq（`ppomcts_seq_agent.dat`） | 0.0196 → **0.0024** | −0.08 ± 0.05 | +0.19 ± 0.12 | −0.01 ± 0.15 | 16 局/臂、64 模拟（§8.2） |
+| seq-plain（`ppomcts_seqplain_agent.dat`） | 0.0149 → **0.0000** | −0.02 ± 0.10 | −0.16 ± 0.24 | −0.04 ± 0.16 | 先验熵 0.958→0.669（top1 0.066→0.255：被打**尖**了） |
+| seq-mlp（`ppomcts_seqmlp_agent.dat`） | 0.0392 → **0.0000** | +0.01 ± 0.15 | −0.06 ± 0.05 | −0.05 ± 0.05 | C 臂上报损失冲到 **2.07**（末值 0.75） |
+| tok-moe（`ppomcts_tokmoe_agent.dat`） | 0.0446 → **0.0000** | **−0.62 ± 0.22** | −0.46 ± 0.22 | **+0.19 ± 0.11** | A 臂材料净亏最重；只有 C 转正 |
+| seq-loop（`ppomcts_seqloop_agent.dat`，loopK=2） | 0.0940 → 0.0177 | −0.11 ± 0.10 | −0.19 ± 0.14 | +0.00 ± 0.18 | **C 把 V 标准差推到 0.348（发散）** |
+| tok-moe-shared | —（**盘上没有权重文件**） | — | — | — | `weights/ppomcts_tokmoe_shared_agent.dat_*` 不存在 ⇒ 界面里这支也是空网，测不了 |
+| conv（`AGENT_PPOMCTS_CONV`） | 未测 | — | — | — | 它是**独立类** `PPOMCTSConvAgent`，本工具构造的是 `PPOMCTSAgent` ⇒ 工具缺口 |
+| TB（`ppomcts_agent.dat`） | 未测 | — | — | — | 已不是界面 agent（`PPOMCTS_BACKBONE=SeqExperts`），单次前向 3.6 ms，探针成本高 |
+
+**四条结论**：
+
+1. **"价值头塌平"这条在每一个测过的 PPO 骨干上都成立**（起点 0.015~0.094 → 0.000~0.018），
+   与骨干结构无关 —— 它是**在线路径**的性质（每手一次固定幅度更新 × 自采样 one-hot 目标），
+   不是某个网络的容量/结构问题。其中 seq 家族三支的塌最彻底（→ 0.0000，即 V 在探针
+   局面集上**变成同一个数**）。
+2. **下游强度损伤是骨干相关的**：材料差在 mlp（−0.01）、seq（−0.08）、seq-plain（−0.02）
+   上是噪声量级；**tok-moe 明显为负（−0.62 ± 0.22）**；seq-loop 略负。⇒ 不能把"mlp 的
+   结论"平移到其它骨干。
+3. **没有任何单一开关救所有骨干**：B（回报加权）只在 mlp 上有两套口径一致的 +0.47；
+   tok-moe 唯一转正的是 C（+0.19），而 C 在 mlp 上把得分率压到 34.4%、在 seq-loop 上把
+   V 推到 0.348。⇒ **界面口径按骨干分别取**：`PPO_ONLINE_ADVANTAGE` 只对
+   `Backbone::MlpExperts` 打开（其余保持类默认），`PPO_ONLINE_ACCUM` 全部保持 1。
+4. **下一轮该做的是"把 target 换掉"而不是"再调开关"**：这三条修法（回报加权 / 步数 /
+   它们的组合）都在动"同一份退化目标"的边界；真正的止损点是把在线路径的策略目标换成
+   搜索分布（`learnFromSearchStep` 那条 π_MCTS + 信任域的路径，SAC 已用），也就是
+   `docs/ppo_optimization_2026_09.md` §5 说的"P4 的 PPO 版"。本轮的读数为它提供了
+   准入条件：**V 塌平在所有骨干上复现**，改完必须让 V 标准差在同样 2~3 局内不再塌。
+
+复现（每个骨干一行；`seq-loop` 用默认 `--loop-k=2`）：
+
+```bat
+probe_online_ab --games=2 --sims=16 --rollout=16 --plies=40 --eval-games=4 --eval-sims=32 ^
+    --accum=8 --backbone=<mlp|seq|seq-plain|seq-mlp|tok-moe|seq-loop> --pos=2d ^
+    --load=weights/<前缀>.dat
 ```
 
 

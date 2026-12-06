@@ -63,6 +63,7 @@ struct Cfg {
     int evalGames = 8;      /* 每臂评估局数 (配对开局 x 两侧交换) */
     int evalSims  = 200;    /* 评估期的搜索预算 (与训练期分开: 评估要能分出胜负) */
     int accum     = 8;      /* C 臂的 onlineAccumMoves */
+    int loopK     = 2;      /* 只对 --backbone=seq-loop: 循环深度 (界面那支是 2) */
     bool lossFreeBias = true;  /* 与界面 applyPpoBalance 同口径 (MoE 无辅助损失偏置均衡) */
     int probePos  = 12;     /* 策略锐度/塌平探针的局面数 */
     int hidden    = 64;
@@ -95,6 +96,7 @@ void parseArgs(int argc, char **argv)
         else if (const char *v = val("--eval-sims")) { g_cfg.evalSims = std::atoi(v); }
         else if (const char *v = val("--accum")) { g_cfg.accum = std::atoi(v); }
         else if (const char *v = val("--lossfree-bias")) { g_cfg.lossFreeBias = (std::atoi(v) != 0); }
+        else if (const char *v = val("--loop-k")) { g_cfg.loopK = std::atoi(v); }
         else if (const char *v = val("--probe-pos")) { g_cfg.probePos = std::atoi(v); }
         else if (const char *v = val("--hidden")) { g_cfg.hidden = std::atoi(v); }
         else if (const char *v = val("--expert")) { g_cfg.expert = std::atoi(v); }
@@ -153,12 +155,28 @@ void openingFor(int gameIndex, Chess &c)
 
 RL::PPO::Backbone parseBackbone()
 {
-    if (g_cfg.backbone == "mlp") { return RL::PPO::Backbone::MlpExperts; }
-    if (g_cfg.backbone == "tb")  { return RL::PPO::Backbone::TbExperts; }
-    if (g_cfg.backbone == "seq") { return RL::PPO::Backbone::SeqExperts; }
-    std::fprintf(stderr, "未知骨干: %s (mlp|tb|seq)\n", g_cfg.backbone.c_str());
+    /* 各界面 PPO 变体对应的骨干 (与 chessboard_agentprofile.cpp 的 kPpoVariants 同源) */
+    if (g_cfg.backbone == "mlp")            { return RL::PPO::Backbone::MlpExperts; }
+    if (g_cfg.backbone == "tb")             { return RL::PPO::Backbone::TbExperts; }
+    if (g_cfg.backbone == "seq")            { return RL::PPO::Backbone::SeqExperts; }
+    if (g_cfg.backbone == "seq-plain")      { return RL::PPO::Backbone::SeqPlain; }
+    if (g_cfg.backbone == "seq-mlp")        { return RL::PPO::Backbone::SeqThenMlpExperts; }
+    if (g_cfg.backbone == "tok-moe")        { return RL::PPO::Backbone::SeqTokenMoe; }
+    if (g_cfg.backbone == "tok-moe-shared") { return RL::PPO::Backbone::SeqTokenMoeShared; }
+    if (g_cfg.backbone == "seq-loop")       { return RL::PPO::Backbone::SeqLoop; }
+    std::fprintf(stderr,
+                 "未知骨干: %s (mlp|tb|seq|seq-plain|seq-mlp|tok-moe|tok-moe-shared|seq-loop)\n",
+                 g_cfg.backbone.c_str());
     std::exit(2);
 }
+
+/*
+ * 构造"这一个界面变体"的 agent。
+ * 与 `makePpomctsVariant` 的那张表同源: tok-moe-shared 必须带 hierPolicy/thinkingHead
+ * (否则权重布局对不上, loadModel 会拒); seq-loop 必须带 loopK。其余变量保持类默认。
+ * ⚠ 定义放在 applyPosMode / applyGuiBalance **之后** (它们要先声明才能在这里调用)。
+ */
+std::unique_ptr<PPOMCTSAgent> makeAgent(Chess &c, RL::PPO::Backbone bb, bool withGrad);
 
 /* 位置编码必须在**载入权重之前**设: 它是权重文件自描述的一部分 */
 void applyPosMode(PPOMCTSAgent &ag)
@@ -179,6 +197,23 @@ void applyPosMode(PPOMCTSAgent &ag)
 void applyGuiBalance(PPOMCTSAgent &ag)
 {
     ag.setLossFreeBias(g_cfg.lossFreeBias, 0.01f);
+}
+
+/* (定义) 见上面的前置声明: 一个界面变体 = 骨干 + 位置编码 + 均衡接线 */
+std::unique_ptr<PPOMCTSAgent> makeAgent(Chess &c, RL::PPO::Backbone bb, bool withGrad)
+{
+    const bool shared = (bb == RL::PPO::Backbone::SeqTokenMoeShared);
+    const int loopK = (bb == RL::PPO::Backbone::SeqLoop) ? g_cfg.loopK : 0;
+    std::unique_ptr<PPOMCTSAgent> ag(new PPOMCTSAgent(
+        c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f, withGrad, bb,
+        /*convBlocks=*/0, /*convCoordPlanes=*/true,
+        /*seqTokDim=*/0, /*seqAdaptive=*/true,
+        /*tokenMoeE=*/4, /*tokenMoeK=*/1, /*tokenMoeLastOnly=*/true, /*tokenMoeAuxCoef=*/0.0f,
+        /*hierPolicy=*/shared, /*thinkingHead=*/shared,
+        /*boundedCriticHead=*/false, loopK));
+    applyPosMode(*ag);
+    applyGuiBalance(*ag);
+    return ag;
 }
 
 double materialOf(const Chess &c, int color)
@@ -281,11 +316,7 @@ ArmResult trainArm(const ArmCfg &ac, const std::string &startPrefix, Chess &c,
     res.cfg = ac;
     res.weights = "weights/_temp_online_ab_" + ac.name;
 
-    std::unique_ptr<PPOMCTSAgent> ag(
-        new PPOMCTSAgent(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
-                         /*withGrad=*/true, bb));
-    applyPosMode(*ag);
-    applyGuiBalance(*ag);
+    std::unique_ptr<PPOMCTSAgent> ag = makeAgent(c, bb, /*withGrad=*/true);
     ag->learnFromSearch = false;            /* 只走 rollout 那条在线路径 */
     ag->ppo.advantagePolicy = ac.advantage;
     ag->ppo.onlineAccumMoves = ac.accum;
@@ -366,16 +397,8 @@ Score evaluateVsStart(const std::string &armWeights, const std::string &startPre
                       Chess &c, RL::PPO::Backbone bb)
 {
     /* 两个不学习的实例: selectMove 不会更新 (learnFromSearch=false), 也不调 exploreAndTrain */
-    std::unique_ptr<PPOMCTSAgent> arm(
-        new PPOMCTSAgent(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
-                         /*withGrad=*/false, bb));
-    std::unique_ptr<PPOMCTSAgent> start(
-        new PPOMCTSAgent(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
-                         /*withGrad=*/false, bb));
-    applyPosMode(*arm);
-    applyPosMode(*start);
-    applyGuiBalance(*arm);
-    applyGuiBalance(*start);
+    std::unique_ptr<PPOMCTSAgent> arm = makeAgent(c, bb, /*withGrad=*/false);
+    std::unique_ptr<PPOMCTSAgent> start = makeAgent(c, bb, /*withGrad=*/false);
     arm->learnFromSearch = false;
     start->learnFromSearch = false;
     if (!arm->loadModel(armWeights)) {
@@ -458,11 +481,8 @@ int main(int argc, char **argv)
     if (startPrefix.empty()) {
         startPrefix = "weights/_temp_online_ab_start";
         RL::Random::setSeed(g_cfg.seed);
-        PPOMCTSAgent seedAg(c, g_cfg.hidden, 0.99f, 0.001f, 1.414f, g_cfg.expert, 0.1f,
-                            /*withGrad=*/true, bb);
-        applyPosMode(seedAg);
-        applyGuiBalance(seedAg);
-        if (!seedAg.saveModel(startPrefix)) {
+        std::unique_ptr<PPOMCTSAgent> seedAg = makeAgent(c, bb, /*withGrad=*/true);
+        if (!seedAg->saveModel(startPrefix)) {
             std::printf("[错误] 起点权重写盘失败: %s\n", startPrefix.c_str());
             return 1;
         }
