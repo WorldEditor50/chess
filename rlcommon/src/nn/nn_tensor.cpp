@@ -10,8 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace intl {
-namespace nn {
+namespace rlcommon { namespace nn {
 
 /* =========================================================================
  *  Tensor
@@ -557,5 +556,4 @@ void initConst(Tensor &t, float v)
     t.fill(v);
 }
 
-} // namespace nn
-} // namespace intl
+} } // namespace rlcommon

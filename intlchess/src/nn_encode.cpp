@@ -1,4 +1,4 @@
-﻿/*
+/*
  * nn_encode.cpp - 局面编码实现
  */
 #include "nn_encode.h"
@@ -120,6 +120,17 @@ void encodePosition(const Board &b, const std::vector<uint64_t> &history,
     feat.resize((size_t)kInputDim);
     aux.resize((size_t)kAuxDim);
     encodePosition(b, history, feat.data(), aux.data());
+}
+
+rlcommon::nn::NetOut forwardPosition(rlcommon::nn::INet &net, const Board &board,
+                                        const std::vector<uint64_t> &history)
+{
+    static thread_local std::vector<float> feat;
+    static thread_local std::vector<float> aux;
+    feat.resize((size_t)kInputDim);
+    aux.resize((size_t)kAuxDim);
+    encodePosition(board, history, feat.data(), aux.data());
+    return net.forward(feat.data(), aux.data());
 }
 
 bool allFinite(const float *v, int n)

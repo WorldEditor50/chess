@@ -19,7 +19,7 @@
 #include "intl_board.h"
 #include "intl_player_agents.h"
 #include "intl_rl_player.h"
-#include "nn_net.h"
+#include "nn/nn_net.h"
 #include "nn_train.h"
 
 using namespace intl;
@@ -37,7 +37,7 @@ static int g_fail = 0;
         }                                                                    \
     } while (0)
 
-static train::TrainConfig makeCfg(nn::Backbone bb, train::Trainer tr)
+static train::TrainConfig makeCfg(rlcommon::nn::Backbone bb, train::Trainer tr)
 {
     train::TrainConfig cfg;
     cfg.net.backbone = bb;
@@ -52,7 +52,7 @@ static train::TrainConfig makeCfg(nn::Backbone bb, train::Trainer tr)
     cfg.evalGames = 0;
     cfg.verbose = false;
     cfg.seed = 2026;
-    if (bb == nn::Backbone::MLP) {
+    if (bb == rlcommon::nn::Backbone::MLP) {
         cfg.net.hidden = 32;
     } else {
         cfg.net.dim = 16;
@@ -65,18 +65,18 @@ static train::TrainConfig makeCfg(nn::Backbone bb, train::Trainer tr)
     return cfg;
 }
 
-static const char *bbName(nn::Backbone b)
+static const char *bbName(rlcommon::nn::Backbone b)
 {
-    return b == nn::Backbone::MLP ? "mlp"
-         : (b == nn::Backbone::Transformer ? "transformer" : "moe");
+    return b == rlcommon::nn::Backbone::MLP ? "mlp"
+         : (b == rlcommon::nn::Backbone::Transformer ? "transformer" : "moe");
 }
 
-static void testTrainEach(nn::Backbone bb, train::Trainer tr, const std::string &path)
+static void testTrainEach(rlcommon::nn::Backbone bb, train::Trainer tr, const std::string &path)
 {
     std::printf("[train] %s x %s\n", bbName(bb), train::trainerName(tr).c_str());
     const train::TrainConfig cfg = makeCfg(bb, tr);
-    nn::Rng rng(cfg.seed);
-    std::unique_ptr<nn::INet> net = nn::makeNet(cfg.net, rng);
+    rlcommon::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;
@@ -99,20 +99,20 @@ static void testTrainEach(nn::Backbone bb, train::Trainer tr, const std::string 
     }
     /* 保存 + 载入往返 */
     CHECK(net->save(path));
-    nn::Rng rng2(999);
-    std::unique_ptr<nn::INet> net2 = nn::makeNet(cfg.net, rng2);
+    rlcommon::nn::Rng rng2(999);
+    std::unique_ptr<rlcommon::nn::INet> net2 = rlcommon::nn::makeNet(cfg.net, rng2);
     CHECK(net2 != nullptr);
     CHECK(net2->load(path));
     std::printf("  [dbg] after load: net2.count=%zu net.count=%zu\\n", net2->paramCount(), net->paramCount());
     Board b;
     b.setFen(Board::startFen());
     /* 先做一次同参数前向: 把 net2 的参数同步给第三个新对象, 看前向是否一致 */
-    std::unique_ptr<nn::INet> net3 = nn::makeNet(cfg.net, nn::Rng(5));
+    std::unique_ptr<rlcommon::nn::INet> net3 = rlcommon::nn::makeNet(cfg.net, rlcommon::nn::Rng(5));
     std::memcpy(net3->parameters(), net2->parameters(),
                  sizeof(float) * net2->paramCount());
     net3->syncLayersFromFlat();
-    const nn::NetOut o3 = nn::forwardPosition(*net3, b, {});
-    const nn::NetOut o1 = nn::forwardPosition(*net, b, {});
+    const rlcommon::nn::NetOut o3 = nn::forwardPosition(*net3, b, {});
+    const rlcommon::nn::NetOut o1 = nn::forwardPosition(*net, b, {});
     {
         double d3 = 0.0;
         for (size_t i = 0; i < o1.policy.count(); i++) {
@@ -122,7 +122,7 @@ static void testTrainEach(nn::Backbone bb, train::Trainer tr, const std::string 
             std::printf("  [dbg] net-vs-net3 forward diff=%.3e\\n", d3);
         }
     }
-    const nn::NetOut o2 = nn::forwardPosition(*net2, b, {});
+    const rlcommon::nn::NetOut o2 = nn::forwardPosition(*net2, b, {});
     double diff = 0.0;
     for (size_t i = 0; i < o1.policy.count(); i++) {
         diff = std::max(diff, (double)std::fabs(o1.policy[i] - o2.policy[i]));
@@ -148,15 +148,15 @@ static void testTrainEach(nn::Backbone bb, train::Trainer tr, const std::string 
 static void testRlPlayerPlays()
 {
     std::printf("[play] RL 玩家 (纯策略/MCTS) 能下完一局\n");
-    train::TrainConfig cfg = makeCfg(nn::Backbone::MLP, train::Trainer::AlphaZero);
+    train::TrainConfig cfg = makeCfg(rlcommon::nn::Backbone::MLP, train::Trainer::AlphaZero);
     cfg.games = 1;
     cfg.sims = 4;
     cfg.maxPlies = 16;
-    nn::Rng rng(cfg.seed);
-    std::unique_ptr<nn::INet> net = nn::makeNet(cfg.net, rng);
+    rlcommon::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
     std::unique_ptr<train::TrainerBase> trainer = train::makeTrainer(cfg, *net);
     trainer->run();
-    std::shared_ptr<nn::INet> shared(net.release());
+    std::shared_ptr<rlcommon::nn::INet> shared(net.release());
     for (RlInferMode mode : { RlInferMode::PurePolicy, RlInferMode::MctsAZ }) {
         RlPlayer p(shared, mode, 8, 1.5f, "test", std::cout);
         Board b;
@@ -188,8 +188,8 @@ int main()
 {
     std::printf("==== intlchess 训练链路测试 ====\n");
     const std::string dir = ".";
-    for (nn::Backbone bb : { nn::Backbone::MLP, nn::Backbone::Transformer,
-                             nn::Backbone::MoE }) {
+    for (rlcommon::nn::Backbone bb : { rlcommon::nn::Backbone::MLP, rlcommon::nn::Backbone::Transformer,
+                             rlcommon::nn::Backbone::MoE }) {
         for (train::Trainer tr : { train::Trainer::AlphaZero, train::Trainer::PPO }) {
             testTrainEach(bb, tr, dir + "/test_model_" + bbName(bb) + "_" +
                                       train::trainerName(tr) + ".dat");

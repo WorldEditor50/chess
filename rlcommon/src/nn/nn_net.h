@@ -1,5 +1,5 @@
-#ifndef INTL_NN_H
-#define INTL_NN_H
+#ifndef RLCOMMON_NN_NET_H
+#define RLCOMMON_NN_NET_H
 
 /*
  * ============================================================================
@@ -27,11 +27,13 @@
 #include <string>
 #include <vector>
 
-#include "nn_board.h"
+/* 动作空间大小由调用方通过 NetConfig.actionDim 指定 —— 公共层不假设 4096 或 8100。 */
 #include "nn_tensor.h"
 
-namespace intl {
-namespace nn {
+namespace rlcommon { namespace nn {
+
+/* 默认动作空间大小 (4096 = 64x64 from-to 双射)。具体游戏/族由 NetConfig.actionDim 指定,`n * 这里只是"训练 CLI 没给配置时"的缺省值。 */
+constexpr int kDefaultActionDim = 4096;
 
 /* 输入: 由 nn_encode.h 的 encodePosition() 产出 */
 struct NetOut
@@ -49,6 +51,8 @@ struct NetConfig
     Backbone backbone = Backbone::MLP;
     int stateDim = 1280;
     int auxDim = 4;
+    /* 序列骨干的 token 数 = 棋盘格数 (国际象棋 64; 中国象棋若走序列骨干也是 90) */
+    int boardSquares = 64;
     int actionDim = 4096;
 
     /* MLP */
@@ -107,10 +111,6 @@ public:
 
 std::unique_ptr<INet> makeNet(const NetConfig &cfg, Rng &rng);
 
-/* 便捷: 从局面直接前向 (内部做编码; 测试/对弈用) */
-NetOut forwardPosition(INet &net, const Board &board,
-                       const std::vector<uint64_t> &history);
-
 /* --- 策略层工具: 掩码 + softmax / 采样 / argmax --- */
 /* mask 为 1 的 idx 保留; 全 0 时返回 false (无合法走法) */
 bool maskedSoftmax(const Tensor &logits, const std::vector<float> &mask,
@@ -118,7 +118,6 @@ bool maskedSoftmax(const Tensor &logits, const std::vector<float> &mask,
 int maskedSample(const Tensor &logits, const std::vector<float> &mask, Rng &rng);
 int maskedArgmax(const Tensor &logits, const std::vector<float> &mask);
 
-} // namespace nn
-} // namespace intl
+} } // namespace rlcommon
 
-#endif // INTL_NN_H
+#endif // RLCOMMON_NN_NET_H

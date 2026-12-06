@@ -19,11 +19,12 @@
 #include "intl_board.h"
 #include "nn_board.h"
 #include "nn_encode.h"
-#include "nn_net.h"
-#include "nn_tensor.h"
+#include "nn/nn_net.h"
+#include "nn/nn_tensor.h"
 
 using namespace intl;
 using namespace intl::nn;
+using namespace rlcommon::nn;
 
 static int g_pass = 0;
 static int g_fail = 0;

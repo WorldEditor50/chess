@@ -1,0 +1,190 @@
+﻿# RL 公共层方案（rlcommon）：把深度学习/RL 算法抽成两游戏共用
+
+> 状态: **第一阶段已执行**(2026-12)。本文既是方案, 也是执行记录:
+> 第 1 节说明"为什么/边界", 第 2 节是目录布局, 第 3 节是接口契约,
+> 第 4 节是迁移步骤与当前进度, 第 5 节是算力账, 第 6 节是已知风险。
+>
+> 相关文档: `docs/rl_eval_2026_12_*.md`(旧栈评估)、`intlchess/docs/agent_design.md`
+> (国际象棋的神经/搜索栈)、`docs/rl_eval_and_intlchess_plan_2026_12.md`(总方案)。
+
+---
+
+## 0. 一句话方案
+
+**把"张量/层/网络/优化器/损失/训练循环/搜索"抽成 `rlcommon/` 一个纯 C++17 静态库;
+把"状态编码/动作空间/奖励/终局"留在各自的游戏适配器里; 两个游戏都只依赖前者。**
+
+新目录在仓库根 (`rlcommon/`), 不碰主工程 `CMakeLists.txt`(它有一千多个目标), 也
+不放进 `intlchess/`(那是国际象棋模块)。主工程接入作为第二阶段, 用"加一个
+`add_subdirectory` + 一个 adapter"的方式, 不重排现有目标。
+
+---
+
+## 1. 边界: 共用什么、不共用什么
+
+| 层 | 内容 | 共用 | 理由 |
+|---|---|---|---|
+| **张量/算子** | `Tensor`、matmul/matvec、softmax/layernorm、Rng | ✅ | 纯数学, 与游戏无关 |
+| **网络层** | Linear / LayerNorm / 多头注意力 / FFN / MoE / Transformer 骨架 | ✅ | 只是形状不同 |
+| **优化器/损失** | Adam/RMSProp、CE/MSE/Huber、熵正则、梯度裁剪 | ✅ | 纯数学 |
+| **RL 算法** | PPO(ratio/clip/GAE)、SAC(双 Q/目标网/温度)、DQN、AlphaZero(蒸馏+值回归) | ✅ | 算法本身不分游戏 |
+| **搜索骨架** | MCTS/PUCT 的树遍历、备份、访问分布 | ✅ | 节点/叶子由环境提供 |
+| **环境接口** | `IEnv` / `IGameEnv`(见 §3) | ✅ | 这是"共用"的定义性文件 |
+| **状态编码** | 90 维(象棋)、64×20 平面(国际象棋) | ❌ | 各游戏自己的表示 |
+| **动作空间** | 128 槽哈希 / 8100 双射 / 4096 双射 | ❌ | 各游戏/各族不同, 且**必须先修 C1 再统一** |
+| **奖励/终局** | `REWARD_*`、将杀/困毙/重复判定 | ❌ | 规则语义 |
+| **具体 agent 类** | `SACAZAgent` / `PPOMCTSAgent` / `RlPlayer` | ❌ | 绑定各自的 `Move`/`Step` |
+
+**判据(防止抽象泄漏)**: 公共层**不允许** `#include` 任何游戏头文件; 任何
+`Chess`/`Step`/`Board`/`Move` 出现在 `rlcommon/` 里都算回归。
+
+---
+
+## 2. 目录布局
+
+```
+rlcommon/                          # 新增: 纯 C++17 静态库, 无 Qt/无游戏依赖
+  CMakeLists.txt
+  README.md
+  src/
+    nn/                            # 神经内核 (从 intlchess/src 迁入, 见 §4)
+      nn_tensor.{h,cpp}            #   张量 + Rng
+      nn_layers.{h,cpp}            #   Linear/LayerNorm/注意力/FFN
+      nn_net.{h,cpp}               #   MLP / SeqTransformer / MoE 三种骨干
+    env/
+      ienv.h                       # IEnv: 游戏无关的"一步交互"接口
+      igame.h                      # IGameEnv: 在 IEnv 之上加"可搜索/可编码"
+    alg/                           # 训练器 (下一阶段迁入)
+      train_base.{h,cpp}           #   自对弈循环 + Adam + 落盘
+      az.{h,cpp} / ppo.{h,cpp}     #   两种训练目标
+    search/
+      mcts.{h,cpp}                 #   游戏无关的 PUCT 骨架 (下一阶段)
+  test/
+    test_rlcommon_env.cpp          # IEnv 能驱动的随机对局 (本轮)
+    test_rlcommon_nn.cpp           # (迁入后保留 intlchess 的数值梯度测试)
+```
+
+`intlchess/` 保留: 规则内核、编码/动作空间、`nn_mcts`/`nn_train` 的**游戏侧实现**
+(它们调用 `rlcommon` 的神经内核), CLI/GUI。主工程 `src/rl/` 暂不动, 第二阶段接入。
+
+---
+
+## 3. 接口契约
+
+### 3.1 `IEnv` —— 最小的一步交互
+
+```cpp
+class IEnv {
+public:
+    virtual ~IEnv() = default;
+    virtual void reset() = 0;
+    /* 当前局面编码 (调用方给缓冲; 返回实际长度) */
+    virtual void encodeState(float *out) = 0;
+    virtual int  stateDim() const = 0;
+    /* 合法动作 (动作索引, 由环境定义自己的索引空间) */
+    virtual const std::vector<int> &legalActions() const = 0;
+    /* 落子; 返回即时奖励与是否终局 */
+    struct StepResult { float reward; bool done; int result; };
+    virtual StepResult step(int action) = 0;
+    /* 终局判定 (ONGOING 时 = 继续) */
+    virtual int  result() const = 0;
+    /* 值函数视角的"轮到谁" (0 = 先手) */
+    virtual int  sideToMove() const = 0;
+    /* 规则历史 (重复局面判定 / 置换表键) */
+    virtual uint64_t hash() const = 0;
+};
+```
+
+**契约(必须写进注释, 因为它是两边都会踩的坑)**:
+1. `encodeState` **不得**修改局面; 缓冲由调用方提供, 环境不得保存指针。
+2. `step` 只接受 `legalActions()` 里的索引; 越界/非法是调用方 bug。
+3. `result()` 必须同时区分"和棋"与"进行中"——不要把"王被吃"当终局(评审 B17)。
+4. `sideToMove` 是值函数的**视角**; 任何帧翻转都只能在环境侧发生一次, 不能在算法层再翻。
+
+### 3.2 `IGameEnv` —— 给搜索/训练用的扩展
+
+在 `IEnv` 之上加: `newGame/undo/plyCount/moveToIndex/indexToMove/applyAndStep`。
+搜索要用"撤销"做 make/unmake, 训练要用"着法->索引"做 π 目标, 所以它们必须是
+一等公民而不是外部约定。
+
+---
+
+## 4. 迁移步骤与进度
+
+| 步骤 | 内容 | 状态 |
+|---|---|---|
+| **S1** | 建 `rlcommon/` 目录与 CMake; 立"公共层不 include 游戏头"的规矩 | ✅ 本轮 |
+| **S2** | 把 `nn_tensor/nn_layers/nn_net` 从 `intlchess/src` **移动**到 `rlcommon/src/nn/`; 去掉 `nn_net.h` 对 `nn_board.h` 的唯一依赖(`kActionDim` → `NetConfig.actionDim`) | ✅ 本轮 |
+| **S3** | `intlchess` 改为链接 `rlcommon`; 它的测试(数值梯度等)继续跑, 验证"搬家不破功能" | ✅ 本轮 |
+| **S4** | 落 `IEnv` / `IGameEnv` + 一个"随机对局驱动"测试(证明公共层能独立驱动一个游戏无关的循环) | ✅ 本轮 |
+| **S5** | 把 `nn_train` 的自对弈循环参数化到 `IGameEnv` 上(象棋/国际象棋各写 adapter) | ⬜ 下一阶段 |
+| **S6** | 迁 `nn_mcts` 的树骨架到 `rlcommon/src/search/`(叶子/合法集由 adapter 提供) | ⬜ 下一阶段 |
+| **S7** | 主工程接入: `add_subdirectory(rlcommon)` + `XiangqiEnv` adapter, 先只接 PPO 一条线 | ⬜ 第二阶段(需改主 CMake, 先做全量 ctest 基线) |
+| **S8** | 等价性测试: 同种子/同样本, 公共层与旧实现前向+梯度逐位一致 | ⬜ 第二阶段 |
+| **S9** | 把评估里的 P0 修复写进公共层(而不是先修旧栈再抽) | ⬜ 第二阶段 |
+
+**为什么按这个顺序**: S2/S3 是"移动文件"级别的低风险动作, 却建立起了"公共层
+可独立编译/可被两个项目链接"的事实; S5 之后才是真正让算法环境无关(那要动
+`nn_train` 的 600 行, 风险比搬家高一档)。
+
+---
+
+## 5. 算力账
+
+### 5.1 一次性(开发/编译)
+
+| 项目 | 估算 |
+|---|---|
+| S1~S4(本轮, 神经内核搬家 + 环境接口 + 测试) | 1~2 天 |
+| S5(训练循环环境无关化 + 两个 adapter) | 3~5 天 |
+| S6(搜索骨架迁移) | 2~3 天 |
+| S7(主工程接入 + 全量回归) | 3~5 天 |
+| S8(等价性测试) | 3~5 天 |
+| **合计** | **2~3 周**(1 人) |
+
+编译: 抽成独立静态库后**编译时间下降**(不再每个目标重复编算法层; 主工程
+`RL_CORE` 的注释里已经记过"glob 导致 6 套重复编译"那次教训)。
+
+### 5.2 运行时(真正的大头, 共用代码不改变它)
+
+- **训练算力与共不共用无关**: 每个游戏仍要各自自对弈。旧栈实测 SAC+AZ
+  **2.3 s/手**, 800 sims 一局约 **192 s**; 10⁴ 局 ≈ 22 天单线程 CPU。
+- **共用代码能省的是"修一个 bug 重训一遍"**: 表示层/动作空间/终局口径修一次两边生效,
+  而不是中国象棋修完、国际象棋再修一遍。
+- **接口罚金**: `IEnv::step/encodeState` 在 MCTS 热路径上每次模拟调用一次(实测
+  ~8 ms/模拟, 接口开销应在 µs 级)。**红线: 环境不得在 `encodeState` 里深拷贝棋盘**;
+  状态缓冲由调用方复用。
+- **换后端带来的加速是正向的**: 若第二阶段把张量换成主工程 `rl/tensor.hpp` 的
+  AVX2 实现, 训练侧预计快 2~5 倍(评审 `probe_*` 那批读数可直接复用)。
+
+---
+
+## 6. 已知风险
+
+1. **动作空间不同构**(评审 C1): 128 槽哈希 vs 4096 双射。公共层**不能假设动作空间大小**,
+   `actionDim` 必须来自配置; 且"统一动作空间"是独立任务(先修 C1), 不能靠抽离自动解决。
+2. **状态不可分**(评审 C2): 象棋 90 维对"轮谁走/重复"零通道。`encodeState` 留在
+   adapter 里不会自动修掉它——它必须按 P1-2 单独改。
+3. **"实现两份、行为不一致"**: 旧栈 PPO 有稠密 CE 与稀疏 clip 两套目标。公共层只能留
+   一套语义, 另一套要么删、要么显式命名为不同算法——否则迁移后"训练效果变了"却找不到原因。
+4. **数值后端混用**: 若两边同时用 SIMD 与标量后端, 同种子不可复现。公共层必须
+   **每个进程只提供一个后端**。
+5. **主工程 CMakeLists.txt 有 3467 行、一千多个目标**: S7 必须带全量 ctest 基线,
+   并且改完立刻提交(规则 2)。
+
+---
+
+## 7. 复现
+
+```bat
+:: 公共层独立构建 + 测试
+cmake -S rlcommon -B rlcommon\build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build rlcommon\build
+ctest --test-dir rlcommon\build --output-on-failure
+
+:: 国际象棋(依赖公共层)
+cmake -S intlchess -B intlchess\build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DCMAKE_PREFIX_PATH=C:/Qt/6.9.2/msvc2022_64
+cmake --build intlchess\build
+ctest --test-dir intlchess\build --output-on-failure
+```

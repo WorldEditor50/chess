@@ -17,7 +17,7 @@
 #include "intl_board.h"
 #include "nn_mcts.h"
 #include "intl_notation.h"
-#include "nn_net.h"
+#include "nn/nn_net.h"
 
 using namespace intl;
 using namespace intl::mcts;
@@ -76,12 +76,12 @@ static void testRolloutLeaf()
 static void testNetLeaf()
 {
     std::printf("[leaf] 网络叶子: 先验/价值形状与有限性\n");
-    nn::NetConfig cfg;
-    cfg.backbone = nn::Backbone::MLP;
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
     cfg.hidden = 32;
     cfg.actionDim = nn::kActionDim;
-    nn::Rng rng(11);
-    std::unique_ptr<nn::INet> net = nn::makeNet(cfg, rng);
+    rlcommon::nn::Rng rng(11);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
     CHECK(net != nullptr);
     LeafFn leaf = makeNetLeaf(*net);
     Board b;
@@ -166,11 +166,11 @@ static void testValueFrame()
 static void testTerminalRoot()
 {
     std::printf("[search] 根局面本身就是终局 (将杀/困毙)\n");
-    nn::NetConfig cfg;
-    cfg.backbone = nn::Backbone::MLP;
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
     cfg.hidden = 32;
-    nn::Rng rng(3);
-    std::unique_ptr<nn::INet> net = nn::makeNet(cfg, rng);
+    rlcommon::nn::Rng rng(3);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
     LeafFn leaf = makeNetLeaf(*net);
     MctsOptions opt;
     opt.iterations = 16;
@@ -190,11 +190,11 @@ static void testTerminalRoot()
 static void testTemperature()
 {
     std::printf("[search] 温度: 0=argmax; >0 可复现\n");
-    nn::NetConfig cfg;
-    cfg.backbone = nn::Backbone::MLP;
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
     cfg.hidden = 32;
-    nn::Rng rng(3);
-    std::unique_ptr<nn::INet> net = nn::makeNet(cfg, rng);
+    rlcommon::nn::Rng rng(3);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
     LeafFn leaf = makeNetLeaf(*net);
     Board b;
     b.setFen(Board::startFen());

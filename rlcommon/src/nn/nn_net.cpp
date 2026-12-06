@@ -17,11 +17,9 @@
 #include <sstream>
 #include <stdexcept>
 
-#include "nn_encode.h"
 #include "nn_layers.h"
 
-namespace intl {
-namespace nn {
+namespace rlcommon { namespace nn {
 
 std::string backboneName(Backbone b)
 {
@@ -673,7 +671,7 @@ public:
     {
         m_embTok = Tensor((size_t)m_cfg.dim, (size_t)kTokFeat);
         initXavier(m_embTok, kTokFeat, m_cfg.dim, rng);
-        m_posEmb = Tensor((size_t)kBoardSquares, (size_t)m_cfg.dim);
+        m_posEmb = Tensor((size_t)m_cfg.boardSquares, (size_t)m_cfg.dim);
         initNormal(m_posEmb, 0.02f, rng);
         /* CLS token: 从 aux 标量投影 (dim x auxDim) */
         m_embCls = Tensor((size_t)m_cfg.dim, (size_t)m_cfg.auxDim);
@@ -712,10 +710,10 @@ public:
     {
         /* 把 feat (1280) 按 "token x plane" 拆开: feat[p*64 + cell]
          * 反向要用同一份值算 d(embTok), 所以顺手留一份。 */
-        Tensor tok((size_t)kBoardSquares, (size_t)kTokFeat);
-        for (int cell = 0; cell < kBoardSquares; cell++) {
+        Tensor tok((size_t)m_cfg.boardSquares, (size_t)kTokFeat);
+        for (int cell = 0; cell < m_cfg.boardSquares; cell++) {
             for (int p = 0; p < kTokFeat; p++) {
-                tok.at((size_t)cell, (size_t)p) = feat[(size_t)p * kBoardSquares + (size_t)cell];
+                tok.at((size_t)cell, (size_t)p) = feat[(size_t)p * m_cfg.boardSquares + (size_t)cell];
             }
         }
         m_lastTokFeat = tok;
@@ -727,7 +725,7 @@ public:
         Tensor auxT((size_t)m_cfg.auxDim);
         std::copy(aux, aux + m_cfg.auxDim, auxT.data());
         Tensor cls = matVec(m_embCls, auxT);           /* (dim) */
-        Tensor x((size_t)kBoardSquares + 1, (size_t)m_cfg.dim);
+        Tensor x((size_t)m_cfg.boardSquares + 1, (size_t)m_cfg.dim);
         for (size_t r = 0; r < t.rows(); r++) {
             std::copy(t.data() + r * t.cols(), t.data() + (r + 1) * t.cols(),
                       x.data() + r * x.cols());
@@ -746,7 +744,7 @@ public:
 
         /* pool: CLS 行 */
         Tensor pooled((size_t)m_cfg.dim);
-        const size_t clsRow = (size_t)kBoardSquares;
+        const size_t clsRow = (size_t)m_cfg.boardSquares;
         std::copy(xf.data() + clsRow * xf.cols(), xf.data() + clsRow * xf.cols() + m_cfg.dim,
                   pooled.data());
 
@@ -788,9 +786,9 @@ public:
         }
 
         /* 把 dPool 放回 (65, dim) 的 CLS 行 */
-        const size_t seq = (size_t)kBoardSquares + 1;
+        const size_t seq = (size_t)m_cfg.boardSquares + 1;
         Tensor dXf(seq, (size_t)m_cfg.dim);
-        const size_t clsRow = (size_t)kBoardSquares;
+        const size_t clsRow = (size_t)m_cfg.boardSquares;
         std::copy(dPool.data(), dPool.data() + m_cfg.dim, dXf.data() + clsRow * dXf.cols());
 
         /* 最终 norm */
@@ -811,8 +809,8 @@ public:
         }
 
         /* 嵌入的梯度: d(t) = dX 的前 64 行; d(cls) = 最后一行 */
-        Tensor dT((size_t)kBoardSquares, (size_t)m_cfg.dim);
-        std::copy(dX.data(), dX.data() + (size_t)kBoardSquares * dX.cols(), dT.data());
+        Tensor dT((size_t)m_cfg.boardSquares, (size_t)m_cfg.dim);
+        std::copy(dX.data(), dX.data() + (size_t)m_cfg.boardSquares * dX.cols(), dT.data());
         Tensor dCls((size_t)m_cfg.dim);
         std::copy(dX.data() + clsRow * dX.cols(), dX.data() + clsRow * dX.cols() + m_cfg.dim,
                   dCls.data());
@@ -981,17 +979,6 @@ std::unique_ptr<INet> makeNet(const NetConfig &cfg, Rng &rng)
     return nullptr;
 }
 
-NetOut forwardPosition(INet &net, const Board &board,
-                       const std::vector<uint64_t> &history)
-{
-    static thread_local std::vector<float> feat;
-    static thread_local std::vector<float> aux;
-    feat.resize((size_t)inputDim());
-    aux.resize((size_t)auxDim());
-    encodePosition(board, history, feat.data(), aux.data());
-    return net.forward(feat.data(), aux.data());
-}
-
 bool maskedSoftmax(const Tensor &logits, const std::vector<float> &mask,
                    std::vector<float> &out)
 {
@@ -1124,5 +1111,4 @@ bool INet::load(const std::string &path)
     return f.good();
 }
 
-} // namespace nn
-} // namespace intl
+} } // namespace rlcommon

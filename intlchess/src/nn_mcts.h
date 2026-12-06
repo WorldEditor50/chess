@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "intl_board.h"
-#include "nn_net.h"   /* INet / Rng / kActionDim */
+#include "nn/nn_net.h"   /* INet / Rng / kActionDim */
 #include "nn_board.h"
 #include "nn_encode.h"
 
@@ -136,7 +136,7 @@ private:
     Board m_board;                 /* 当前节点对应的局面 (沿路径维护) */
     std::vector<Move> m_path;
     std::vector<uint64_t> m_lineHashes;
-    nn::Rng m_rng;
+    rlcommon::nn::Rng m_rng;
 
     void pushMove(Move m);
     void popMove();
@@ -151,8 +151,8 @@ MctsResult searchOnce(const Board &board, const std::vector<uint64_t> &history,
  *  两个现成的叶子评估器
  * ------------------------------------------------------------------------- */
 
-/* 网络叶子: 用 nn::INet 的策略/价值头 (调用方负责把网络准备好)。 */
-LeafFn makeNetLeaf(nn::INet &net);
+/* 网络叶子: 用 rlcommon::nn::INet 的策略/价值头 (调用方负责把网络准备好)。 */
+LeafFn makeNetLeaf(rlcommon::nn::INet &net);
 
 /* 随机 rollout 叶子: 从当前局面随机走到底, 用终局结果当价值 (先验留空)。
  * 这是"没有网络的 MCTS"对照通道。 */
@@ -162,8 +162,8 @@ LeafFn makeRolloutLeaf(int maxPly, uint64_t seed);
  *  两个现成的叶子评估器
  * ------------------------------------------------------------------------- */
 
-/* 网络叶子: 用 nn::INet 的策略/价值头 (调用方负责把网络准备好)。 */
-LeafFn makeNetLeaf(nn::INet &net);
+/* 网络叶子: 用 rlcommon::nn::INet 的策略/价值头 (调用方负责把网络准备好)。 */
+LeafFn makeNetLeaf(rlcommon::nn::INet &net);
 
 /* 随机 rollout 叶子: 从当前局面随机走到底, 用终局结果当价值 (先验留空)。
  * 这是"没有网络的 MCTS"对照通道。 */

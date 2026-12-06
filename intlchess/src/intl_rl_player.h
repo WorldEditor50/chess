@@ -20,7 +20,7 @@
 
 #include "intl_board.h"
 #include "intl_players.h"
-#include "nn_net.h"
+#include "nn/nn_net.h"
 
 namespace intl {
 
@@ -30,7 +30,7 @@ class RlPlayer : public PlayerBase
 {
 public:
     /* 共享网络 (不拥有); label 只影响日志 */
-    RlPlayer(std::shared_ptr<nn::INet> net, RlInferMode mode, int sims,
+    RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
              float c_puct, std::string label, std::ostream &out);
 
     Move chooseMove(const Board &board, const std::vector<Move> &legal,
@@ -44,18 +44,18 @@ public:
     int lastNodes() const { return m_lastNodes; }
 
     /* 从文件载入网络 (返回空 = 失败); 需要给出骨干的 NetConfig */
-    static std::shared_ptr<nn::INet> loadModel(const std::string &path,
-                                               const nn::NetConfig &cfg,
+    static std::shared_ptr<rlcommon::nn::INet> loadModel(const std::string &path,
+                                               const rlcommon::nn::NetConfig &cfg,
                                                std::string *error);
 
 private:
-    std::shared_ptr<nn::INet> m_net;
+    std::shared_ptr<rlcommon::nn::INet> m_net;
     RlInferMode m_mode;
     int m_sims;
     float m_c_puct;
     std::string m_label;
     std::ostream &m_out;
-    nn::Rng m_rng;
+    rlcommon::nn::Rng m_rng;
     float m_lastValue = 0.0f;
     int m_lastNodes = 0;
 };
@@ -65,7 +65,7 @@ private:
 struct RlSpec
 {
     std::string path;
-    nn::Backbone backbone = nn::Backbone::MLP;
+    rlcommon::nn::Backbone backbone = rlcommon::nn::Backbone::MLP;
     RlInferMode mode = RlInferMode::MctsAZ;
     int sims = 64;
     float c_puct = 1.5f;

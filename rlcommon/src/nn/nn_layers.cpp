@@ -17,8 +17,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace intl {
-namespace nn {
+namespace rlcommon { namespace nn {
 
 /* =========================================================================
  *  Linear
@@ -558,5 +557,4 @@ void FeedForward::readFrom(const float *&src)
     fc2.readFrom(src);
 }
 
-} // namespace nn
-} // namespace intl
+} } // namespace rlcommon

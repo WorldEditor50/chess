@@ -24,8 +24,7 @@
 
 #include "nn_tensor.h"
 
-namespace intl {
-namespace nn {
+namespace rlcommon { namespace nn {
 
 struct Linear
 {
@@ -102,7 +101,6 @@ Tensor linearRows(const Linear &lin, const Tensor &x);
 /* 行级 softmax (原地) */
 void softmaxRows(Tensor &t);
 
-} // namespace nn
-} // namespace intl
+} } // namespace rlcommon
 
 #endif // INTL_NN_LAYERS_H

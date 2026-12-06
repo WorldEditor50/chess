@@ -29,7 +29,7 @@
 
 #include "intl_board.h"
 #include "nn_mcts.h"
-#include "nn_net.h"
+#include "nn/nn_net.h"
 
 namespace intl {
 namespace train {
@@ -63,7 +63,7 @@ struct Sample
 struct TrainConfig
 {
     Trainer trainer = Trainer::AlphaZero;
-    nn::NetConfig net;
+    rlcommon::nn::NetConfig net;
     int games = 10;             /* 自对弈局数 */
     int sims = 64;              /* MCTS 模拟次数 */
     int temperatureMoves = 6;   /* 前 N 手用 τ=1 采样, 之后 τ→0 */
@@ -113,7 +113,7 @@ struct TrainStats
 class TrainerBase
 {
 public:
-    TrainerBase(const TrainConfig &cfg, nn::INet &net);
+    TrainerBase(const TrainConfig &cfg, rlcommon::nn::INet &net);
     virtual ~TrainerBase() = default;
 
     /* 自对弈一局; 把样本追加进 out, 返回该局统计 */
@@ -126,7 +126,7 @@ public:
     TrainStats run();
 
     const TrainConfig &config() const { return m_cfg; }
-    nn::INet &net() { return m_net; }
+    rlcommon::nn::INet &net() { return m_net; }
 
     /* 用当前网络对"随机走法"评估 evalGames 局 (交替先后手), 返回胜/平/负 */
     void evalAgainstRandom(int games, int *wins, int *draws, int *losses);
@@ -138,8 +138,8 @@ protected:
                                   TrainStats &stats) = 0;
 
     TrainConfig m_cfg;
-    nn::INet &m_net;
-    nn::Rng m_rng;
+    rlcommon::nn::INet &m_net;
+    rlcommon::nn::Rng m_rng;
     /* Adam 状态 (与 net.parameters() 同长) */
     std::vector<float> m_adamM;
     std::vector<float> m_adamV;
@@ -148,10 +148,10 @@ protected:
     void adamStep(float lr);
 };
 
-std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net);
+std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, rlcommon::nn::INet &net);
 
 /* 便捷: 从局面 + 网络 做一手 MCTS 决策 (训练与对弈共用) */
-mcts::MctsResult decideWithNet(nn::INet &net, const Board &board,
+mcts::MctsResult decideWithNet(rlcommon::nn::INet &net, const Board &board,
                                const std::vector<uint64_t> &history, int sims,
                                float temperature, float c_puct, bool dirichlet,
                                uint64_t seed);

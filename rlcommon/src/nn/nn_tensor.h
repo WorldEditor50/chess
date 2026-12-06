@@ -25,8 +25,7 @@
 #include <string>
 #include <vector>
 
-namespace intl {
-namespace nn {
+namespace rlcommon { namespace nn {
 
 class Tensor
 {
@@ -188,7 +187,6 @@ void initNormal(Tensor &t, float stdDev, Rng &rng);
 void initZero(Tensor &t);
 void initConst(Tensor &t, float v);
 
-} // namespace nn
-} // namespace intl
+} } // namespace rlcommon
 
 #endif // INTL_TENSOR_H

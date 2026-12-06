@@ -1,4 +1,4 @@
-﻿#ifndef INTL_ENCODE_H
+#ifndef INTL_ENCODE_H
 #define INTL_ENCODE_H
 
 /*
@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "intl_board.h"
+#include "nn/nn_net.h"
 
 namespace intl {
 namespace nn {
@@ -62,6 +63,10 @@ inline int inputDim() { return kInputDim; }
 
 /* 检查 feat/aux 是否有限 (NaN/Inf 会让训练静默发散, 训练里每批都查一次) */
 bool allFinite(const float *v, int n);
+
+/* 便捷: 从局面直接做一次网络前向 (编码 + forward)。游戏侧用, 所以留在这里`n * 而不是公共层 —— 公共层不认识 Board。 */
+rlcommon::nn::NetOut forwardPosition(rlcommon::nn::INet &net, const Board &board,
+                                        const std::vector<uint64_t> &history);
 
 } // namespace nn
 } // namespace intl

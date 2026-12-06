@@ -17,8 +17,8 @@
 #include <atomic>
 #include <cmath>
 
-#include "nn_net.h"
-#include "nn_tensor.h"
+#include "nn/nn_net.h"
+#include "nn/nn_tensor.h"
 
 namespace intl {
 namespace mcts {
@@ -81,7 +81,7 @@ MctsResult Searcher::search(const Board &board, const std::vector<uint64_t> &his
     m_rootDist.clear();
     m_root.emplace_back();
     m_board = board;
-    m_rng = nn::Rng(m_opt.seed ? m_opt.seed : 1);
+    m_rng = rlcommon::nn::Rng(m_opt.seed ? m_opt.seed : 1);
 
     std::vector<uint64_t> rootHistory = history;
     if (rootHistory.empty() || rootHistory.back() != board.hash()) {
@@ -303,7 +303,7 @@ MctsResult searchOnce(const Board &board, const std::vector<uint64_t> &history,
     return s.search(board, history, leaf);
 }
 
-LeafFn makeNetLeaf(nn::INet &net)
+LeafFn makeNetLeaf(rlcommon::nn::INet &net)
 {
     return [&net](const Board &board, const std::vector<uint64_t> &history,
                   LeafEval &out) {
@@ -312,7 +312,7 @@ LeafFn makeNetLeaf(nn::INet &net)
         feat.resize((size_t)nn::kInputDim);
         aux.resize((size_t)nn::kAuxDim);
         nn::encodePosition(board, history, feat.data(), aux.data());
-        const nn::NetOut o = net.forward(feat.data(), aux.data());
+        const rlcommon::nn::NetOut o = net.forward(feat.data(), aux.data());
         out.prior.assign((size_t)nn::kActionDim, 0.0f);
         std::copy(o.policy.data(), o.policy.data() + nn::kActionDim, out.prior.data());
         out.value = o.value;
@@ -329,7 +329,7 @@ LeafFn makeRolloutLeaf(int maxPly, uint64_t seed)
                           LeafEval &out) {
         (void)history;
         const uint64_t k = ++counter;
-        nn::Rng rng(base ^ (k * 0x9E3779B97F4A7C15ull));
+        rlcommon::nn::Rng rng(base ^ (k * 0x9E3779B97F4A7C15ull));
         Board b = board;
         std::vector<Move> legal;
         float value = 0.0f;

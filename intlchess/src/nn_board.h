@@ -28,7 +28,7 @@ namespace intl {
 namespace nn {
 
 constexpr int kBoardSquares = 64;
-constexpr int kActionDim = kBoardSquares * kBoardSquares;   /* 4096 */
+constexpr int kActionDim = kBoardSquares * kBoardSquares;   /* 4096 (国际象棋的 from-to 双射) */
 
 /* 0x88 <-> 扁平 (flat: a1=0 .. h8=63) */
 inline int toFlat(Square sq) { return (sq >> 4) * 8 + (sq & 7); }

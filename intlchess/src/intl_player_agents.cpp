@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "intl_rl_player.h"
+#include "nn_board.h"
 #include "intl_search.h"
 
 namespace intl {
@@ -81,12 +82,12 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
     }
     /* 骨干的尺寸必须与训练时一致; 这里用与训练 CLI 相同的默认尺寸.
      * ⚠ 如果训练时改过 --hidden/--dim/--layers, 这里也要跟着给 (见 README). */
-    nn::NetConfig cfg;
+    rlcommon::nn::NetConfig cfg;
     cfg.backbone = rs.backbone;
     cfg.actionDim = nn::kActionDim;
-    if (rs.backbone == nn::Backbone::MLP) {
+    if (rs.backbone == rlcommon::nn::Backbone::MLP) {
         cfg.hidden = 128;
-    } else if (rs.backbone == nn::Backbone::Transformer) {
+    } else if (rs.backbone == rlcommon::nn::Backbone::Transformer) {
         cfg.dim = 32;
         cfg.layers = 2;
         cfg.heads = 4;
@@ -99,7 +100,7 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
         cfg.experts = 4;
         cfg.topK = 2;
     }
-    std::shared_ptr<nn::INet> net = RlPlayer::loadModel(rs.path, cfg, error);
+    std::shared_ptr<rlcommon::nn::INet> net = RlPlayer::loadModel(rs.path, cfg, error);
     if (!net) {
         return nullptr;
     }

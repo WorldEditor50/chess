@@ -16,7 +16,7 @@
 #include <memory>
 #include <string>
 
-#include "nn_net.h"
+#include "nn/nn_net.h"
 #include "nn_train.h"
 
 using namespace intl;
@@ -45,7 +45,7 @@ static void usage()
 int main(int argc, char **argv)
 {
     TrainConfig cfg;
-    cfg.net.backbone = nn::Backbone::MLP;
+    cfg.net.backbone = rlcommon::nn::Backbone::MLP;
     cfg.net.actionDim = nn::kActionDim;
     bool quick = false;
 
@@ -61,9 +61,9 @@ int main(int argc, char **argv)
         std::string v;
         if (a == "--backbone") {
             if (!next(v)) return 2;
-            if (v == "mlp") cfg.net.backbone = nn::Backbone::MLP;
-            else if (v == "transformer") cfg.net.backbone = nn::Backbone::Transformer;
-            else if (v == "moe") cfg.net.backbone = nn::Backbone::MoE;
+            if (v == "mlp") cfg.net.backbone = rlcommon::nn::Backbone::MLP;
+            else if (v == "transformer") cfg.net.backbone = rlcommon::nn::Backbone::Transformer;
+            else if (v == "moe") cfg.net.backbone = rlcommon::nn::Backbone::MoE;
             else { std::printf("未知骨干: %s\n", v.c_str()); return 2; }
         } else if (a == "--trainer") {
             if (!next(v)) return 2;
@@ -100,9 +100,9 @@ int main(int argc, char **argv)
     cfg.verbose = true;
 
     /* 骨干的默认尺寸: 小网 (CPU 上几十秒能跑完一轮冒烟) */
-    if (cfg.net.backbone == nn::Backbone::MLP) {
+    if (cfg.net.backbone == rlcommon::nn::Backbone::MLP) {
         cfg.net.hidden = 128;
-    } else if (cfg.net.backbone == nn::Backbone::Transformer) {
+    } else if (cfg.net.backbone == rlcommon::nn::Backbone::Transformer) {
         cfg.net.dim = 32;
         cfg.net.layers = 2;
         cfg.net.heads = 4;
@@ -116,8 +116,8 @@ int main(int argc, char **argv)
         cfg.net.topK = 2;
     }
 
-    nn::Rng rng(cfg.seed);
-    std::unique_ptr<nn::INet> net = nn::makeNet(cfg.net, rng);
+    rlcommon::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
     std::printf("==== intlchess_train ====\n");
     std::printf("backbone=%s trainer=%s games=%d sims=%d epochs=%d lr=%g maxPlies=%d\n",
                 net->describe().c_str(), trainerName(cfg.trainer).c_str(), cfg.games,

@@ -19,7 +19,7 @@
 #include <fstream>
 
 #include "nn_encode.h"
-#include "nn_layers.h"
+#include "nn/nn_layers.h"
 
 namespace intl {
 namespace train {
@@ -33,7 +33,7 @@ std::string trainerName(Trainer t)
  *  TrainerBase
  * ========================================================================= */
 
-TrainerBase::TrainerBase(const TrainConfig &cfg, nn::INet &net)
+TrainerBase::TrainerBase(const TrainConfig &cfg, rlcommon::nn::INet &net)
     : m_cfg(cfg), m_net(net), m_rng(cfg.seed ? cfg.seed : 1)
 {
     m_adamM.assign(net.paramCount(), 0.0f);
@@ -78,7 +78,7 @@ void TrainerBase::adamStep(float lr)
 /* ---------------------------------------------------------------------------
  *  用训练好的网络做一手决策 (自对弈与对弈 agent 共用)
  * ------------------------------------------------------------------------- */
-mcts::MctsResult decideWithNet(nn::INet &net, const Board &board,
+mcts::MctsResult decideWithNet(rlcommon::nn::INet &net, const Board &board,
                                const std::vector<uint64_t> &history, int sims,
                                float temperature, float c_puct, bool dirichlet,
                                uint64_t seed)
@@ -159,9 +159,9 @@ GameStats TrainerBase::playGame(std::vector<Sample> &out)
         /* PPO 的旧策略: 用同一张网在 softmax 前采样 (τ=1) —— 与"目标"独立,
          * 这是 PPO 的关键: π_old 是**数据生成时**的分布。 */
         {
-            const nn::NetOut o = nn::forwardPosition(m_net, board, history);
+            const rlcommon::nn::NetOut o = nn::forwardPosition(m_net, board, history);
             std::vector<float> probs;
-            if (nn::maskedSoftmax(o.policy, s.mask, probs)) {
+            if (rlcommon::nn::maskedSoftmax(o.policy, s.mask, probs)) {
                 s.oldPolicy = probs;
                 s.oldValue = o.value;
             }
@@ -359,7 +359,7 @@ TrainStats TrainerBase::run()
 void TrainerBase::evalAgainstRandom(int games, int *wins, int *draws, int *losses)
 {
     *wins = *draws = *losses = 0;
-    nn::Rng rng(m_cfg.seed ^ 0xC0FFEEull);
+    rlcommon::nn::Rng rng(m_cfg.seed ^ 0xC0FFEEull);
     for (int g = 0; g < games; g++) {
         const bool netIsWhite = (g % 2) == 0;
         Board board;
@@ -417,7 +417,7 @@ namespace {
 class AlphaZeroTrainer : public TrainerBase
 {
 public:
-    AlphaZeroTrainer(const TrainConfig &cfg, nn::INet &net) : TrainerBase(cfg, net) {}
+    AlphaZeroTrainer(const TrainConfig &cfg, rlcommon::nn::INet &net) : TrainerBase(cfg, net) {}
 
 protected:
     void computeGradients(const std::vector<Sample> &samples, TrainStats &stats) override
@@ -433,9 +433,9 @@ protected:
         const float dpromo[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
         for (const Sample &s : samples) {
-            const nn::NetOut out = m_net.forward(s.feat.data(), s.aux.data());
+            const rlcommon::nn::NetOut out = m_net.forward(s.feat.data(), s.aux.data());
             std::vector<float> probs;
-            if (!nn::maskedSoftmax(out.policy, s.mask, probs)) {
+            if (!rlcommon::nn::maskedSoftmax(out.policy, s.mask, probs)) {
                 continue;
             }
             /* CE(π_visit ‖ p) 的梯度: dL/dlogits = p - t (对合法位; 非法位不贡献) */
@@ -474,7 +474,7 @@ protected:
 class PPOTrainer : public TrainerBase
 {
 public:
-    PPOTrainer(const TrainConfig &cfg, nn::INet &net) : TrainerBase(cfg, net) {}
+    PPOTrainer(const TrainConfig &cfg, rlcommon::nn::INet &net) : TrainerBase(cfg, net) {}
 
 protected:
     void computeGradients(const std::vector<Sample> &samples, TrainStats &stats) override
@@ -491,9 +491,9 @@ protected:
         const float dpromo[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
         for (const Sample &s : samples) {
-            const nn::NetOut out = m_net.forward(s.feat.data(), s.aux.data());
+            const rlcommon::nn::NetOut out = m_net.forward(s.feat.data(), s.aux.data());
             std::vector<float> probs;
-            if (!nn::maskedSoftmax(out.policy, s.mask, probs)) {
+            if (!rlcommon::nn::maskedSoftmax(out.policy, s.mask, probs)) {
                 continue;
             }
             /* ρ_i = p_i / p_old_i, 用**整个合法分布**算 ratio:
@@ -560,7 +560,7 @@ protected:
 
 } // namespace
 
-std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net)
+std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, rlcommon::nn::INet &net)
 {
     if (cfg.trainer == Trainer::PPO) {
         return std::unique_ptr<TrainerBase>(new PPOTrainer(cfg, net));

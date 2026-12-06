@@ -13,7 +13,7 @@
 
 namespace intl {
 
-RlPlayer::RlPlayer(std::shared_ptr<nn::INet> net, RlInferMode mode, int sims,
+RlPlayer::RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
                    float c_puct, std::string label, std::ostream &out)
     : m_net(std::move(net)), m_mode(mode), m_sims(sims), m_c_puct(c_puct),
       m_label(std::move(label)), m_out(out)
@@ -30,9 +30,9 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
         return legal[(size_t)m_rng.randInt((int)legal.size())];
     }
     if (m_mode == RlInferMode::PurePolicy) {
-        const nn::NetOut o = nn::forwardPosition(*m_net, board, history);
+        const rlcommon::nn::NetOut o = nn::forwardPosition(*m_net, board, history);
         const nn::LegalSet ls = nn::LegalSet::fromBoard(board);
-        const int idx = nn::maskedArgmax(o.policy, ls.mask());
+        const int idx = rlcommon::nn::maskedArgmax(o.policy, ls.mask());
         m_lastValue = o.value;
         m_lastNodes = 0;
         if (idx >= 0) {
@@ -58,12 +58,12 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
     return r.move;
 }
 
-std::shared_ptr<nn::INet> RlPlayer::loadModel(const std::string &path,
-                                              const nn::NetConfig &cfg,
+std::shared_ptr<rlcommon::nn::INet> RlPlayer::loadModel(const std::string &path,
+                                              const rlcommon::nn::NetConfig &cfg,
                                               std::string *error)
 {
-    nn::Rng rng(1);
-    std::shared_ptr<nn::INet> net = nn::makeNet(cfg, rng);
+    rlcommon::nn::Rng rng(1);
+    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
     if (!net) {
         if (error) {
             *error = "无法创建网络";
@@ -111,11 +111,11 @@ bool parseRlSpec(const std::string &spec, RlSpec &out, std::string *error)
     for (size_t i = 1; i < parts.size(); i++) {
         const std::string &p = parts[i];
         if (p == "moe") {
-            out.backbone = nn::Backbone::MoE;
+            out.backbone = rlcommon::nn::Backbone::MoE;
         } else if (p == "transformer") {
-            out.backbone = nn::Backbone::Transformer;
+            out.backbone = rlcommon::nn::Backbone::Transformer;
         } else if (p == "mlp") {
-            out.backbone = nn::Backbone::MLP;
+            out.backbone = rlcommon::nn::Backbone::MLP;
         } else if (p == "pure") {
             out.mode = RlInferMode::PurePolicy;
         } else if (p == "mcts") {
