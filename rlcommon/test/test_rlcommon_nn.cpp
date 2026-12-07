@@ -39,6 +39,17 @@ static int g_fail = 0;
         }                                                                    \
     } while (0)
 
+#define CHECK_MSG(cond, fmt, ...)                                            \
+    do {                                                                     \
+        if (cond) {                                                          \
+            g_pass++;                                                        \
+        } else {                                                             \
+            g_fail++;                                                        \
+            std::printf("  [FAIL] %s:%d  " fmt "\n", __FILE__, __LINE__,      \
+                        ##__VA_ARGS__);                                      \
+        }                                                                    \
+    } while (0)
+
 int main()
 {
     std::printf("==== rlcommon 神经内核冒烟测试 ====\n");
@@ -94,6 +105,23 @@ int main()
             }
         }
         CHECK(identical);
+
+        /* 契约: aux == nullptr 等价于"辅助特征全 0" —— 三种骨干都必须在 nullptr
+         * 上安全 (通用的 NetEvaluator 就是传 nullptr 的)。这条以前只测了 aux 非空,
+         * 于是 Transformer/MoE 分支里 `std::copy(aux, aux+n, ...)` 的越界访问
+         * 一路活到"transformer 训练一跑就 0xC0000005"才被发现。 */
+        const float zeroAux[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const NetOut oNull = n1->forward(feat, nullptr);
+        const NetOut oZero = n1->forward(feat, zeroAux);
+        CHECK(std::isfinite(oNull.value) && std::isfinite(oNull.policy[0]));
+        double auxDiff = 0.0;
+        for (int i = 0; i < actionDim; i++) {
+            auxDiff = std::max(auxDiff, (double)std::fabs(oNull.policy[(size_t)i] -
+                                                          oZero.policy[(size_t)i]));
+        }
+        CHECK_MSG(auxDiff < 1e-6, "forward(feat,nullptr) != forward(feat,zeros): %.3e",
+                  auxDiff);
+        CHECK(std::fabs(oNull.value - oZero.value) < 1e-6f);
     }
 
     /* 保存/载入往返 */

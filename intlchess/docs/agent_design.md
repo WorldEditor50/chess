@@ -145,7 +145,7 @@ out  = Σ_{e∈top2} (softmax_e / Σ softmax) * Expert_e(x)
 
 ---
 
-## 3. 搜索(`nn_mcts`)
+## 3. 搜索(`rlcommon/src/search/mcts` — 旧 `nn_mcts` 已于 2026-12 删除)
 
 ### 3.1 PUCT(与 AlphaZero 一致, 数值口径写死)
 
@@ -193,7 +193,7 @@ Sample { feat[1284], aux[4], policyTarget[4096](访问分布/采样分布), valu
 
 `z` 一律取**该局面走子方视角**的终局结果(±1 / 0)。
 
-### 4.2 AlphaZero 目标(`nn_train`, trainer=az)
+### 4.2 AlphaZero 目标(`rlcommon/src/alg/selfplay`, trainer=az; 旧 `nn_train` 已删)
 
 ```
 L = CE(π_visit ‖ p_θ) + λ_v · MSE(v_θ, z) + λ_moe · aux_loss
@@ -204,7 +204,7 @@ L = CE(π_visit ‖ p_θ) + λ_v · MSE(v_θ, z) + λ_moe · aux_loss
 - **验收判据**: ① 10 局自对弈后的策略 CE 低于训练前(拿同一批样本当验证集);
   ② 对 random agent 胜率 ≥ 90%; ③ 对 depth-2 AB 不要求赢, 但**不能输得太难看**(< 30% 胜率记 No-Go)。
 
-### 4.3 PPO 目标(`nn_train`, trainer=ppo)
+### 4.3 PPO 目标(`rlcommon/src/alg/selfplay` 的 `PPOTrainer`, trainer=ppo)
 
 与 §4.2 的差别只有三处, 都是为了"真的叫 PPO":
 
@@ -254,8 +254,8 @@ for gen in 1..G:
 |---|---|---|
 | `test_intl_rules` | 规则内核: 20 条公开 perft + 190 条规则/记谱断言 | 190/190 |
 | `test_intl_nn` | 张量/编码/动作空间; 三种骨干的**数值梯度**对照(40 参数/骨干) | 322/322; maxAbsErr: MLP 1.1e-05 / Transformer 1.2e-02 / MoE 3.6e-02 |
-| `test_intl_mcts` | 一步杀(规则式/rollout 叶子)必须选中; 值口径; 终局根; 温度可复现 | 29/29 |
-| `test_intl_train` | 3 骨干 × 2 训练目标: 自对弈→训练→落盘→载入往返(前向差 < 1e-5) | 157/157 |
+| `test_intl_search_common` | 共用层搜索 + adapter 联立: 一步杀(规则式/rollout 叶子)/ 终局根(将杀·困毙)/ 温度可复现 / 值口径 / RlPlayer 与共用层同一选点 / 200 手增量哈希逐手对拍 | 677/677 |
+| `test_intl_train` | 3 骨干 × 2 训练目标(走共用层训练器): 自对弈→训练→落盘→载入往返(前向差 < 1e-5) | 169/169 |
 | `intl_gui_selftest` | GUI 点 e2 → e4, 棋谱出现 `e4` | 通过 |
 
 ### 6.2 训练实跑(CPU, 本机实测)

@@ -56,7 +56,7 @@
 | 命令行对弈 `intlchess_cli` | 完成 | AI 对 AI 完整一局 **5.5 s**(25 回合, 含易位/吃子/三次重复判和) |
 | Qt6 图形界面 `intlchess_gui` | 完成(参照中国象棋主窗口重做) | 菜单/工具栏/双方 agent 选择/走法记录(点击跳转)/棋谱库(纯文本)/异步 AI;`intlchess_gui_selftest` 通过(点击→走子→悔棋→跳转→新局) |
 | 构建隔离 | 完成 | 独立 `intlchess/CMakeLists.txt`, **不依赖主工程与 Qt**(Qt 只给 GUI) |
-| CTest | 完成 | `ctest` **5/5 通过**(`intl_rules`/`intl_nn`/`intl_mcts`/`intl_train`/`intl_gui_selftest`), 全套约 3 s |
+| CTest | 完成 | `ctest` **5/5 通过**(`intl_rules`/`intl_nn`/`intl_train`/`intl_search_common`/`intl_gui_selftest`), 全套约 3 s; 共用层另有 `ctest rlcommon` 4/4 |
 
 ---
 
@@ -299,15 +299,17 @@ SAN 生成+解析往返(开局 20 手全部还原)、消歧(`Nbd2`/`Nfd2`)、将
 | `nn_layers` | Linear / LayerNorm / 多头注意力 / FFN(GELU), 手写解析反向 | **数值梯度**对照 |
 | `nn_net` | 三种骨干: MLP(1284-256-256)、SeqTransformer(64 格 token, 4 层 8 头)、MoE(8 专家 top-2, 含 gate 梯度); 权重二进制持久化(逐字段对配置) | 3 骨干 × gradient check |
 | `nn_board`/`nn_encode` | **4096 (from*64+to) 双射**动作空间 + 64×20 平面(12 棋子 + 走子方/易位/过路兵/被将/半时钟/重复) + 4 aux | 双射/掩码单测 |
-| `nn_mcts` | PUCT(父方视角 Q、按与叶子距离翻号)、终局走 `result()`+三次重复、将杀坍缩、温度采样、根访问分布; 网络叶子与 rollout 叶子 | 一步杀/值口径/终局根 |
-| `nn_train` | **AlphaZero**(CE + 值 MSE)与 **PPO**(ρ·A clip + 熵 + 值 MSE, GAE)两个训练器, 批量 + 多 epoch | 3 骨干 × 2 目标 |
+| `rlcommon/src/search/mcts` | PUCT(父方视角 Q、按与叶子距离翻号)、终局走 `result()`、先验在合法动作上归一、温度采样、根访问分布; 网络叶子与 rollout 叶子 | 一步杀/值口径/终局根 |
+| `rlcommon/src/alg/selfplay` | **AlphaZero**(CE + 值 MSE)与 **PPO**(裁剪目标 ρ·A + 熵 + 值 MSE, GAE)两个训练器, 批量 + 多 epoch | 3 骨干 × 2 目标 |
 | 入口 | `intlchess_train`(训练)/`intlchess_eval`(配对评估 + Wilson 95% 区间)/`rl:` spec 接进对弈 | 冒烟 + 实跑 |
 
 **实测(本机 CPU)**:
 
 - `test_intl_nn` 322 断言全绿; 数值梯度 maxAbsErr: MLP **1.1e-05**、Transformer **1.2e-02**、MoE **3.6e-02**
   (容差按 top-k 的分段常数路由放宽; "没被路由到的专家"按定义梯度为 0, 判据里跳过)。
-- `test_intl_mcts` 29 断言全绿: 一步杀在规则式叶子与 rollout 叶子下都选中 `Qb7#`。
+- `test_intl_search_common` 677 断言全绿(原 `test_intl_mcts` 的终局根/温度场景已并入):
+  一步杀在规则式叶子与 rollout 叶子下都选中 `Qb7#`; 三次重复判和; RlPlayer 与共用层
+  同一搜索同一选点; 200 手随机对局的增量哈希逐手对拍。
 - `test_intl_train` 157 断言全绿: 3 骨干 × 2 训练目标都能"自对弈 → 训练 → 落盘 → 载入",
   载入后前向逐位一致(差 < 1e-5)。
 - MLP+AZ 实跑: 12 局 × 64 sims × 4 epochs(922 样本)policyLoss **3.23 → 2.99**;
@@ -354,7 +356,7 @@ SAN 生成+解析往返(开局 20 手全部还原)、消歧(`Nbd2`/`Nfd2`)、将
 
 | 步骤 | 内容 | 验收 | 预估 |
 |---|---|---|---|
-| S13 | **RL agent 栈**(本轮已交付, 详见 `intlchess/docs/agent_design.md`): 张量/三种骨干(MLP·SeqTransformer·MoE)/4096 双射动作空间/PUCT 搜索/AlphaZero 与 PPO 两个训练器/训练·评估·对弈三个命令行 | `ctest` 5/5; `test_intl_nn` 322 断言、`test_intl_mcts` 29 断言、`test_intl_train` 157 断言全绿 | ✅ 已完成 |
+| S13 | **RL agent 栈**(本轮已交付, 详见 `intlchess/docs/agent_design.md`): 张量/三种骨干(MLP·SeqTransformer·MoE)/4096 双射动作空间/PUCT 搜索/AlphaZero 与 PPO 两个训练器/训练·评估·对弈三个命令行。**2026-12 起搜索与训练器在共用层 `rlcommon`, 本模块只留 adapter** | `ctest` 5/5; `test_intl_nn` 322 断言、`test_intl_search_common` 677 断言、`test_intl_train` 169 断言全绿 | ✅ 已完成 |
 | S9 | **棋子渲染与点选的"人眼一次"**: 换一台有桌面会话的机器开 GUI 走三步 | 截图存档到 `intlchess/doc/`(或直接口头确认) | 十分钟(需人工) |
 | S10 | **AI 异步化**: 搜索搬到 worker 线程 + Board 快照 + 取消令牌 | GUI 不再卡顿;取消后不污染棋盘 | 一天 |
 | S11 | **Killer/PVN + 无置换表搜索的对照**, 用 `--perft` 同级读数钉住"剪枝不影响结果" | 同深度节点数下降、着法不变 | 一天 |

@@ -51,8 +51,6 @@ add_library(intlchess_core STATIC
     src/intl_game.cpp
     src/nn_board.cpp
     src/nn_encode.cpp
-    src/nn_mcts.cpp
-    src/nn_train.cpp
     src/intl_chess_env.cpp
     src/intl_rl_player.cpp
     src/intl_player_agents.cpp
@@ -76,21 +74,21 @@ target_link_libraries(intlchess_train PRIVATE intlchess_core)
 
 add_executable(test_intl_rules test/test_intl_rules.cpp)
 add_executable(test_intl_nn test/test_intl_nn.cpp)
-add_executable(test_intl_mcts test/test_intl_mcts.cpp)
 add_executable(test_intl_train test/test_intl_train.cpp)
 add_executable(test_intl_search_common test/test_intl_search_common.cpp)
 target_link_libraries(test_intl_rules PRIVATE intlchess_core)
 target_link_libraries(test_intl_nn PRIVATE intlchess_core)
-target_link_libraries(test_intl_mcts PRIVATE intlchess_core)
 target_link_libraries(test_intl_train PRIVATE intlchess_core)
 target_link_libraries(test_intl_search_common PRIVATE intlchess_core)
 
 enable_testing()
 add_test(NAME intl_rules COMMAND test_intl_rules)
 add_test(NAME intl_nn COMMAND test_intl_nn)
-add_test(NAME intl_mcts COMMAND test_intl_mcts)
 add_test(NAME intl_train COMMAND test_intl_train)
-# 共用层搜索 + 国际象棋 adapter 的联对立项 (S8): 一步杀 / 值口径 / 与旧实现对比
+# 共用层搜索 + 国际象棋 adapter 的联立测试 (S8): 一步杀 / 终局根(将杀与困毙) /
+# 温度可复现 / 值口径 / RlPlayer 与共用层同一选点 / 200 手增量哈希逐手对拍。
+# 原 test_intl_mcts 的两个独有场景 (终局根 / 温度) 已并入本文件; 旧的 nn_mcts /
+# nn_train 已删除 —— 仓库里只留一套 PUCT 与一套训练器。
 add_test(NAME intl_search_common COMMAND test_intl_search_common)
 
 # --- 可选: Qt6 图形界面 ---

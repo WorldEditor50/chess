@@ -38,9 +38,12 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 | `nn_tensor` / `nn_layers` | 稠密张量、Linear/LayerNorm/多头注意力/FFN(手写解析反向, 有数值梯度对照) |
 | `nn_net` | 三种骨干: **MLP** / **SeqTransformer**(64 格 token) / **MoE**(8 专家 top-2 路由) |
 | `nn_board` / `nn_encode` | **4096 (from*64+to) 双射**动作空间 + 64×20 平面状态编码 |
-| `nn_mcts` | PUCT 搜索 (AlphaZero 式), 另有纯 rollout 对照 |
-| `nn_train` | **AlphaZero** 与 **PPO** 两个训练器 (批量 + 多 epoch) |
+| `intl_chess_env` | `IGameEnv` 适配器: 把棋盘/合法集/终局包成共用层认识的接口 |
 | `intl_*_main` | `intlchess_train` / `intlchess_eval` 两个命令行 |
+
+**搜索与训练器不在本模块**: 它们在共用层 `rlcommon/src/search/mcts` 与
+`rlcommon/src/alg/selfplay` —— 2026-12 起 `nn_mcts` / `nn_train` 两份实现已删除,
+CLI(`rl:`)、GUI 下拉、`intlchess_eval`、`intlchess_train` 用的是同一棵树与同一个训练器。
 
 ```bat
 :: 冒烟训练 (2 局 x 16 sims x 1 epoch, 几秒)

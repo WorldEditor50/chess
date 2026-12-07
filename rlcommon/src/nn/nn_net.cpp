@@ -732,13 +732,20 @@ public:
             }
         }
         m_lastTokFeat = tok;
-        m_lastAux.assign(aux, aux + m_cfg.auxDim);
+        /* aux == nullptr 是**合法输入**: 共用层的约定是"辅助特征可以缺省, 缺省即全 0"
+         * (通用的 NetEvaluator 就是这么调的)。这里原来无条件 std::copy(aux, aux+n),
+         * 于是 Transformer/MoE 骨干在 nullptr 上直接访问越界 —— MLP 分支当时补了
+         * 判空, 这两个分支漏了, 结果是"transformer 训练一跑就 0xC0000005"。
+         * 现在三个分支口径一致: 先建全 0 的 aux 张量, 非空才覆盖。 */
+        Tensor auxT((size_t)m_cfg.auxDim);
+        if (aux != nullptr && m_cfg.auxDim > 0) {
+            std::copy(aux, aux + m_cfg.auxDim, auxT.data());
+        }
+        m_lastAux.assign(auxT.data(), auxT.data() + auxT.count());
         /* token 嵌入 + 位置 */
         Tensor t = matMul(tok, transpose(m_embTok));   /* (64, dim) */
         t = add(t, m_posEmb);
         /* CLS token: aux 投影 -> (1, dim) */
-        Tensor auxT((size_t)m_cfg.auxDim);
-        std::copy(aux, aux + m_cfg.auxDim, auxT.data());
         Tensor cls = matVec(m_embCls, auxT);           /* (dim) */
         Tensor x((size_t)m_cfg.boardSquares + 1, (size_t)m_cfg.dim);
         for (size_t r = 0; r < t.rows(); r++) {

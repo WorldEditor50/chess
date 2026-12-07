@@ -99,13 +99,16 @@ rlcommon/                          # 新增: 纯 C++17 静态库, 无 Qt/无游�
       selfplay.{h,cpp}             #   自对弈循环 + Adam + 落盘 + AZ/PPO 两种目标
   test/
     test_rlcommon_env.cpp          # IEnv 能驱动的随机对局
-    test_rlcommon_nn.cpp           # 三种骨干前向 + 数值梯度 + 存/载往返
+    test_rlcommon_nn.cpp           # 三种骨干前向 (含 aux==nullptr 契约) + 存/载往返
     test_rlcommon_search.cpp       # 玩具环境(取石子)测 PUCT: 胜负判定/π 目标/收敛表
+    test_rlcommon_alg.cpp          # PPO 裁剪目标梯度(数值差分) + GAE(手算级数)
 ```
 
-`intlchess/` 保留: 规则内核、编码/动作空间、`intl_chess_env` adapter、`nn_mcts`/`nn_train`
-的**游戏侧实现**(它们调用 `rlcommon` 的神经内核), CLI/GUI。主工程 `src/rl/` 暂不动,
-第二阶段接入。
+`intlchess/` 保留: 规则内核、编码/动作空间、`intl_chess_env` adapter、CLI/GUI。
+它的旧搜索与旧训练器 (`nn_mcts.*` / `nn_train.*`) **已删除** (S8 收尾): 现在仓库里
+只有一套 PUCT (`rlcommon/src/search`) 与一套训练器 (`rlcommon/src/alg`),
+`RlPlayer`(CLI `rl:` / GUI 下拉 / `intlchess_eval`) 与 `intlchess_train` 都走这一套。
+主工程 `src/rl/` 暂不动, 第二阶段接入。
 
 ---
 
@@ -160,7 +163,7 @@ public:
 | **S5** | 把 `nn_train` 的自对弈循环参数化到 `IGameEnv` 上(象棋/国际象棋各写 adapter) | ✅ 国际象棋侧已完成: `alg/selfplay` 通用训练器 + `intlchess/src/intl_chess_env` adapter; 中国象棋侧等 S7 |
 | **S6** | 迁 `nn_mcts` 的树骨架到 `rlcommon/src/search/`(叶子/合法集由 adapter 提供) | ✅ `search/mcts.{h,cpp}` + `test_rlcommon_search`(玩具环境); 见 §4.1 |
 | **S7** | 主工程接入: `add_subdirectory(rlcommon)` + `XiangqiEnv` adapter, 先只接 PPO 一条线 | ⬜ 本轮按用户要求**未动中国象棋代码**; 第二阶段(需改主 CMake, 先做全量 ctest 基线) |
-| **S8** | 等价性测试: 同种子/同样本, 公共层与旧实现前向+梯度逐位一致 | 🟡 神经内核已是**同一份代码**(S2 是 move 不是 copy), 逐位一致由构造保证; 搜索层对拍 `test_intl_search_common`: **规则式叶子上三个局面选点完全一致**(Qb7# / Ra8# / Rxb8#); 随机网络上"选点一致"**不作判据**(早先那次 g3/g3 是巧合, 见 §4.1 第 8 条)。`RlPlayer`(CLI `rl:` / GUI 下拉 / `intlchess_eval`)已改走共用层, 于是这三条入口用的是同一棵树。剩下的只是**删掉**仍被 `nn_train` 与两个旧测试引用的 `nn_mcts.*`/`nn_train.*` |
+| **S8** | 等价性测试: 同种子/同样本, 公共层与旧实现前向+梯度逐位一致 | ✅ 神经内核是**同一份代码**(S2 是 move 不是 copy); 搜索层对拍过 **规则式叶子上三个局面选点完全一致**(Qb7# / Ra8# / Rxb8#), 随机网络上"选点一致"**不作判据**(早先那次 g3/g3 是巧合, 见 §4.1 第 8 条); `RlPlayer` 与 `intlchess_train` 都改走共用层后, 旧的 `nn_mcts.*`/`nn_train.*` **已删除**, `test_intl_mcts` 的两个独有场景(终局根/温度)并入 `test_intl_search_common` |
 | **S9** | 把评估里的 P0 修复写进公共层(而不是先修旧栈再抽) | ✅ 三条"只有一个正确答案"的口径写进 `search/mcts.h` 并被测试固定(值一律走子方视角/终局只认 `result()`/π 只落合法动作且先验归一 → B15/B16/B17 覆盖); PPO 只留**一套**语义: `ppoPolicyGrad`(裁剪目标的解析梯度, 数值差分 3.1e-4 对齐)+ `computeAdvantagesGae`(与手算级数逐位一致), 见 `test_rlcommon_alg`; 价值/策略损失的读数补齐(旧实现里 PPO 的 policyLoss 恒为 0)。C1/C2 属 adapter 责任, 见 §6 |
 
 **为什么按这个顺序**: S2/S3 是"移动文件"级别的低风险动作, 却建立起了"公共层
@@ -191,6 +194,7 @@ S9 又补两处(P0 级, 都在算法层):
 | 6 | PPO 的"策略梯度"写成 `-A·ρ·p_i`, 既不是软策略的策略梯度、也不是裁剪目标的梯度; 两套旧目标(稠密 CE / 稀疏 clip)分叉 | 能跑、损失会动, 但方向和幅度都不对 | 收成一份: `ppoPolicyGrad` = 裁剪代理目标 `min(ρA, clip(ρ)A)` 的解析梯度 `ρA(1[a]−p_i)`, 数值差分 **max\|Δ\|=3.1e-4** |
 | 7 | PPO 优势 = "终局回报 − V" 再按局标准化; AZ 的 policyLoss 也没算 | 40 手之后的结果去解释第 1 手; 读数缺失 | 换成 GAE(γ=0.99, λ=0.95), 视角先统一到根局面走子方再翻回; 与手算级数逐位一致 (A=[−0.9176, −0.8300, −1.0000]) |
 | 8 | 下降循环写错: 展开孩子之后**继续循环**, 而"遇到空 children 才停"的条件永远不成立 | 一次模拟从根一路下到终局(国际象棋实测深度约 86 步): `leafEvals=5531 / 64 次迭代`, 搜索退化成"用网络做一次完整 rollout", 慢 **90 倍**, 而选点看起来仍然正确 ⇒ 玩具环境完全发现不了 | 未展开 ⇒ 展开并 break; 已展开 ⇒ 按 PUCT 下降。修后 `leafEvals=64 / 64 次迭代`, 开销 0.19 ms/模拟 (旧实现 0.16) |
+| 9 | Transformer/MoE 骨干的 `forward()` 无条件 `std::copy(aux, aux+n)` | `aux == nullptr`(通用 `NetEvaluator` 的调用方式)直接空指针越界 ⇒ **transformer/moe 一开训练就 0xC0000005**; MLP 分支当时补了判空, 这两个分支漏了 | 三个骨干统一口径: 先建全 0 的 aux 张量, 非空才覆盖; `test_rlcommon_nn` 新增契约断言 `forward(feat,nullptr) == forward(feat,zeros)` (逐位 < 1e-6) |
 
 第 8 条是"性能对照"那一栏量出来的, 也是本轮最值得记的一条: **它不改变"能不能走对",
 只改变搜索是什么东西**。修完之后 AZ 的策略损失从 3.1957 掉到 **3.0254**(熵 3.202→3.031,
@@ -292,17 +296,26 @@ ctest --test-dir intlchess\build --output-on-failure
 intlchess\build\intlchess_train.exe --quick --backbone mlp
 ```
 
-本轮实测读数(2026-12, 同一次运行内):
-`test_rlcommon_search` 84 条断言全过; `test_rlcommon_alg` 17 条全过
-(PPO 梯度数值差分 max|Δ|=3.1e-4; GAE 与手算级数一致);
-`test_intl_search_common` 660 条断言全过(含 200 手随机对局的
-"增量哈希 == 重算哈希"逐手对拍、RlPlayer 与共用层搜索同一选点、三个规则式叶子的
-新旧实现对拍); `ctest rlcommon` 4/4; `ctest intlchess` 6/6;
-`intlchess_train --quick --backbone mlp` → `policyLoss=3.0254 valueLoss=0.1178
-entropy=3.031`(vs random 0W2D0L); 同配置 `--trainer ppo` → `policyLoss=-0.0220
-valueLoss=0.1171 entropy=3.031 clipFrac=0.984`;
-`intlchess_eval --a rl:...:sims=32 --b random --games 2 --maxplies 60` → 1.56 s
-(迁移并修掉搜索循环之前同为 53.2 s)。
+本轮实测读数(2026-12, 同一次运行内, 旧 `nn_mcts`/`nn_train` 删除之后):
+`ctest rlcommon` **4/4**(`rlcommon_env` 14 断言 / `rlcommon_nn` 30 / `rlcommon_search` 84 /
+`rlcommon_alg` 17); `ctest intlchess` **5/5**(`intl_rules` 190 / `intl_nn` 322 /
+`intl_train` 169 / `intl_search_common` 677 / `intl_gui_selftest`)。
+训练冒烟 (共用层训练器 + 共用层搜索; 2 局 x 8 sims x 1 epoch, 12 手):
+
+| 骨干 | 训练目标 | policyLoss | valueLoss | entropy | clipFrac |
+|---|---|---|---|---|---|
+| MLP | az | 3.0254 | 0.1178 | 3.031 | 0 |
+| MLP | ppo | -0.0220 | 0.1171 | 3.031 | 0.984 |
+| Transformer | az | 3.1900 | 0.6772 | 3.208 | 0 |
+| Transformer | ppo | -0.1839 | 0.6772 | 3.208 | 1.000 |
+| MoE | az | 3.0962 | 0.5418 | 3.111 | 0 |
+| MoE | ppo | 0.3120 | 0.5418 | 3.111 | 1.000 |
+
+(Transformer/MoE 这两行是本轮才第一次能跑起来 —— 见 §4.1 第 9 条。
+`clipFrac≈1.0` 的 PPO 行是诚实的负面读数: 单批次更新过大, 要真训练得调 lr/多轮 minibatch。)
+
+`intlchess_eval --a rl:...:sims=32 --b random --games 2 --maxplies 60` → **1.56 s**
+(修掉 §4.1 第 8 条之前同为 53.2 s)。
 
 > 如果改动过任何 `.h`, 先确认 `ninja -t deps CMakeFiles/<target>.dir/src/<file>.obj`
 > 里有非零 `#deps`(见 §4.2), 否则你测的是旧二进制。
