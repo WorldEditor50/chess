@@ -168,24 +168,13 @@ Step DQNAgent::selectMove(int color, bool training)
 
     RL::Tensor &qValues = dqn.action(state);
 
-    for (int i = 0; i < ACTION_DIM; i++) {
-        if (actionMask[i] < 0.5f) {
-            qValues[i] = -1e9f;
-        }
-    }
-
-    int selectedAction;
-    if (training) {
-        float r = (float)std::rand() / (float)RAND_MAX;
-        if (r < dqn.exploringRate) {
-            int idx = std::rand() % (int)steps.size();
-            selectedAction = actionIndices[idx];
-        } else {
-            selectedAction = qValues.argmax();
-        }
-    } else {
-        selectedAction = qValues.argmax();
-    }
+    /* [2026-12 P0-2] 取最优必须按**走子方视角**: Q 是"黑为正"的绝对口径, 红方要走
+     * argmin。原来这里对 qValues 逐位写 -1e9 再 argmax —— 掩码是对的, 但红方执子时
+     * 等于专门挑对自己最差的着法 (不报错, 只是棋力被吃掉)。
+     * bestActionInFrame 同时做了"只看合法位"这件事, 黑方路径与原实现等价。 */
+    const int selectedAction = training && ((float)std::rand() / (float)RAND_MAX) < dqn.exploringRate
+                                   ? actionIndices[(std::size_t)(std::rand() % (int)steps.size())]
+                                   : RL::bestActionInFrame(qValues, actionMask, color);
 
     for (std::size_t i = 0; i < actionIndices.size(); i++) {
         if (actionIndices[i] == selectedAction) {
@@ -239,17 +228,16 @@ void DQNAgent::trainVsRandom(int episodes, int maxMoves, bool verbose)
                 }
 
                 RL::Tensor &qValues = dqn.action(state);
-                for (int i = 0; i < ACTION_DIM; i++) {
-                    if (actionMask[i] < 0.5f) qValues[i] = -1e9f;
-                }
-
+                /* [2026-12 P0-2] 掩码交给 bestActionInFrame, 不再就地写 -1e9:
+                 * 红方要 argmin, 就地写成 -1e9 的非法位在红方视角会变成"最大"。
+                 * 采样(探索)分支仍是均匀选合法着法, 不受影响。 */
                 int selectedAction;
                 float r = (float)std::rand() / (float)RAND_MAX;
                 if (r < dqn.exploringRate) {
                     int idx = std::rand() % (int)steps.size();
                     selectedAction = actionIndices[idx];
                 } else {
-                    selectedAction = qValues.argmax();
+                    selectedAction = RL::bestActionInFrame(qValues, actionMask, currentColor);
                 }
 
                 Step *chosenStep = nullptr;
@@ -414,17 +402,15 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
             }
 
             RL::Tensor &qValues = dqn.action(state);
-            for (int i = 0; i < ACTION_DIM; i++) {
-                if (actionMask[i] < 0.5f) qValues[i] = -1e9f;
-            }
-
+            /* [2026-12 P0-2] 掩码交给 bestActionInFrame, 不再就地写 -1e9
+             * (红方视角下 -1e9 会变成"最大", 等于把非法着法排在第一位)。 */
             int selectedAction;
             float r = (float)std::rand() / (float)RAND_MAX;
             if (r < dqn.exploringRate) {
                 int idx = std::rand() % (int)steps.size();
                 selectedAction = actionIndices[idx];
             } else {
-                selectedAction = qValues.argmax();
+                selectedAction = RL::bestActionInFrame(qValues, actionMask, currentColor);
             }
 
             Step *chosenStep = nullptr;
@@ -574,17 +560,15 @@ void DQNAgent::warmupFromCurrent(int episodes, int maxMoves)
             }
 
             RL::Tensor &qValues = dqn.action(state);
-            for (int i = 0; i < ACTION_DIM; i++) {
-                if (actionMask[i] < 0.5f) qValues[i] = -1e9f;
-            }
-
+            /* [2026-12 P0-2] 掩码交给 bestActionInFrame, 不再就地写 -1e9
+             * (红方视角下 -1e9 会变成"最大", 等于把非法着法排在第一位)。 */
             int selectedAction;
             float r = (float)std::rand() / (float)RAND_MAX;
             if (r < dqn.exploringRate) {
                 int idx = std::rand() % (int)steps.size();
                 selectedAction = actionIndices[idx];
             } else {
-                selectedAction = qValues.argmax();
+                selectedAction = RL::bestActionInFrame(qValues, actionMask, currentColor);
             }
 
             Step *chosenStep = nullptr;

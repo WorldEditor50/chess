@@ -216,7 +216,9 @@ Tensor matMul(const Tensor &a, const Tensor &b)
     const float *ad = a.data();
     const float *bd = b.data();
     float *od = out.data();
-    /* i-k-j 循环: 对 b 的每一行做"乘一个标量加到 out 的整行", 访存连续 */
+    /* i-k-j 循环: 对 b 的每一行做"乘一个标量加到 out 的整行", 访存连续。
+     * 内层正好是逐元素 axpy —— 走 nn_simd 通道, 且**与标量逐位相同**
+     * (没有求和顺序变化), 所以向量化不会改变任何训练读数。 */
     for (size_t i = 0; i < m; i++) {
         float *orow = od + i * n;
         for (size_t p = 0; p < k; p++) {
@@ -224,10 +226,7 @@ Tensor matMul(const Tensor &a, const Tensor &b)
             if (av == 0.0f) {
                 continue;
             }
-            const float *brow = bd + p * n;
-            for (size_t j = 0; j < n; j++) {
-                orow[j] += av * brow[j];
-            }
+            axpyF(orow, bd + p * n, av, n);
         }
     }
     return out;

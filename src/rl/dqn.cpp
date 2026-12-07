@@ -115,6 +115,36 @@ RL::Tensor &RL::DQN::action(const Tensor &state)
     return QMainNet.forward(state);
 }
 
+/* ---------------------------------------------------------------------------
+ *  bestActionInFrame (2026-12 P0-2): 走子方视角的最优动作
+ * ---------------------------------------------------------------------------
+ *  Q 是"黑方为正"的绝对口径, 所以:
+ *    黑方走 -> argmax(Q)           (与改动前的写法逐位相同)
+ *    红方走 -> argmin(Q) = argmax(-Q)
+ *  只比较 mask 为 1 的位; 没有合法位返回 -1 (调用方必须处理, 不能退化成"选 0 号")。
+ * ------------------------------------------------------------------------- */
+int RL::bestActionInFrame(const Tensor &q, const Tensor &mask, int moverColor)
+{
+    const std::size_t n = q.size();
+    if (n == 0 || mask.size() != n) {
+        return -1;
+    }
+    const bool redMoves = (moverColor == 0 /* Stone::COLOR_RED */);
+    int best = -1;
+    float bestV = 0.0f;
+    for (std::size_t i = 0; i < n; i++) {
+        if (mask[i] < 0.5f) {
+            continue;   /* 非法位不参与 */
+        }
+        const float v = redMoves ? -q[i] : q[i];
+        if (best < 0 || v > bestV) {
+            bestV = v;
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
 void RL::DQN::experienceReplay(const Transition& x)
 {
     /*

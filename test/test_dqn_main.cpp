@@ -67,6 +67,79 @@ static void probeQRange(DQNAgent &agent, Chess &chess, const char *tag)
                      : "(本局面恰好没有负值)");
 }
 
+/* ============================================================
+ *  [2026-12 P0-2] 走子方视角取最优 (RL::bestActionInFrame) 单元验证
+ * ============================================================
+ *  为什么单拉一节: 这一条错了**不会崩、不会报错**, 只会让红方专门挑对自己最差的
+ *  着法 (棋力被静默吃掉)。判据用手造 Q, 与网络无关:
+ *    * 黑方走 -> 合法位里 Q 最大的那个 (= 旧写法的 argmax, 逐位相同);
+ *    * 红方走 -> 合法位里 Q **最小**的那个 (Q 是"黑为正"的绝对口径);
+ *    * 非法位在两种视角下都不参与; 全非法 -> -1 (不许退化成"选 0 号")。
+ */
+static int g_frameFails = 0;
+
+#define FRAME_CHECK(cond, ...)                                                \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            ++g_frameFails;                                                   \
+            std::printf("  [FAIL] %s:%d  ", __FILE__, __LINE__);              \
+            std::printf(__VA_ARGS__);                                         \
+            std::printf("\n");                                                \
+        }                                                                     \
+    } while (0)
+
+static void runFrameUnitTest()
+{
+    printf("\n========================================\n");
+    printf("  [P0-2] 走子方视角取最优 (手造 Q, 与网络无关)\n");
+    printf("========================================\n");
+
+    const int N = 6;
+    RL::Tensor q(N, 1);
+    RL::Tensor mask(N, 1);
+    q[0] = 0.9f;  q[1] = 0.5f;  q[2] = -0.2f;
+    q[3] = -0.8f; q[4] = 0.1f;  q[5] = 0.3f;
+    for (int i = 0; i < N; i++) { mask[i] = 1.0f; }
+    mask[2] = 0.0f;   /* 2 号非法 */
+    mask[4] = 0.0f;   /* 4 号非法 */
+
+    const int blackPick = RL::bestActionInFrame(q, mask, Stone::COLOR_BLACK);
+    const int redPick = RL::bestActionInFrame(q, mask, Stone::COLOR_RED);
+    printf("  黑方视角选 %d (期望 0: 合法位里 Q 最大 +0.90)\n", blackPick);
+    printf("  红方视角选 %d (期望 3: 合法位里 Q 最小 -0.80)\n", redPick);
+    FRAME_CHECK(blackPick == 0, "黑方没选 Q 最大的合法位 (选了 %d)", blackPick);
+    FRAME_CHECK(redPick == 3, "红方没选 Q 最小的合法位 (选了 %d)", redPick);
+
+    /* 非法位即使 Q 最低也不许被红方选中 (红方视角下"最低"最容易被误选) */
+    q[2] = -9.0f;
+    const int redPick2 = RL::bestActionInFrame(q, mask, Stone::COLOR_RED);
+    FRAME_CHECK(redPick2 != 2, "红方选了非法位 2 (mask 没起作用)");
+
+    RL::Tensor emptyMask(N, 1);
+    emptyMask.zero();
+    FRAME_CHECK(RL::bestActionInFrame(q, emptyMask, Stone::COLOR_BLACK) == -1,
+                "全非法时黑方没有返回 -1");
+    FRAME_CHECK(RL::bestActionInFrame(q, emptyMask, Stone::COLOR_RED) == -1,
+                "全非法时红方没有返回 -1");
+
+    RL::Tensor shortMask(3, 1);
+    shortMask.zero();
+    FRAME_CHECK(RL::bestActionInFrame(q, shortMask, Stone::COLOR_BLACK) == -1,
+                "mask 尺寸不一致时没有返回 -1");
+
+    /* 黑方视角必须与旧写法 (就地 -1e9 再 argmax) 完全一致 */
+    RL::Tensor maskedCopy = q;
+    for (int i = 0; i < N; i++) {
+        if (mask[i] < 0.5f) { maskedCopy[i] = -1e9f; }
+    }
+    FRAME_CHECK(blackPick == maskedCopy.argmax(),
+                "黑方结果与旧写法不一致: %d vs %d", blackPick, maskedCopy.argmax());
+
+    if (g_frameFails == 0) {
+        printf("  [OK] P0-2 走子方视角取最优: 判据全过\n");
+    }
+}
+
 static void runInferenceTest(Chess &chess)
 {
     printf("\n========================================\n");
@@ -162,11 +235,17 @@ int main()
     printf("  \u57fa\u4e8e RL::DQN (experience replay, target network)\n");
     printf("========================================\n");
 
+    runFrameUnitTest();
     runInferenceTest(chess);
     runVsRandomTest(chess);
     runSelfPlayTest(chess);
 
     printf("\n========================================\n");
+    if (g_frameFails != 0) {
+        printf("  P0-2 走子方视角判据失败 %d 条 (见上面的 [FAIL])\n", g_frameFails);
+        printf("========================================\n");
+        return 1;
+    }
     printf("  DQN Agent \u6d4b\u8bd5\u5b8c\u6210!\n");
     printf("========================================\n");
 
