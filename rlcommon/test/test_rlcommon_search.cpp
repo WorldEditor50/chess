@@ -297,7 +297,14 @@ int main()
             visitSum += v;
         }
         CHECK(std::fabs(sum - 1.0) < 1e-4);
-        CHECK(visitSum == so.iterations);
+        /* 第 1 次模拟只用来展开根 (没有孩子可访问), 所以根**孩子**的访问数之和
+         * 恰好是 iterations-1。这条断言同时守住"一次模拟只展开一个节点"的结构:
+         * 如果降级成"一次模拟下到底", 访问数仍会等于 iterations-1, 但 leafEvals
+         * 会暴涨 —— 所以下面再钉一条 leafEvals 上界。 */
+        CHECK(visitSum == so.iterations - 1);
+        CHECK_MSG(sr.leafEvals <= so.iterations,
+                  "leafEvals=%d > iterations=%d: 一次模拟展开了不止一个节点",
+                  sr.leafEvals, so.iterations);
         CHECK((int)sr.actions.size() == 3);
         /* 每个合法动作至少被访问一次 (未访问的兄弟会让先验白给) */
         for (int v : sr.visits) {

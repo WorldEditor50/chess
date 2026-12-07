@@ -146,13 +146,11 @@ void ChessEnv::undo()
 
 rlcommon::IGameEnv *ChessEnv::clone() const
 {
-    auto *c = new ChessEnv();
-    c->m_board = m_board;
-    c->m_history = m_history;
-    c->m_moveStack = m_moveStack;
-    c->m_ply = m_ply;
-    c->refreshLegal();
-    return c;
+    /* 用隐式拷贝构造: 合法动作集/索引/走法栈也一起复制, 不需要再生成一次。
+     * 第一版写成 `new ChessEnv()` (reset 会跑一次完整合法走法生成) 再赋成员、
+     * 再 refreshLegal() —— 等于**每次模拟 2 次 generateLegal**, 搜索实测慢 90x
+     * (test_intl_search_common 的"搜索开销对照"就是量这个的)。 */
+    return new ChessEnv(*this);
 }
 
 bool ChessEnv::applyMove(const Move &mIn)

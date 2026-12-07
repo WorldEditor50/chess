@@ -22,10 +22,17 @@
 #include "intl_board.h"
 #include "intl_chess_env.h"
 #include "intl_notation.h"
+#include "intl_rl_player.h"
 #include "nn/nn_net.h"
 #include "nn_board.h"
 #include "nn_mcts.h"             /* 旧实现: 对拍用 */
 #include "search/mcts.h"         /* 共用层: 被测对象 */
+
+#include <algorithm>
+#include <ctime>
+#include <memory>
+#include <sstream>
+#include <string>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -193,7 +200,6 @@ static void testValueFrame()
 
 static void testAgainstLegacyNet()
 {
-    std::printf("[common] 与旧实现 (nn_mcts) 对拍: 同一网络 / 同一迭代数\n");
     rlcommon::nn::NetConfig cfg;
     cfg.backbone = rlcommon::nn::Backbone::MLP;
     cfg.hidden = 32;
@@ -203,10 +209,14 @@ static void testAgainstLegacyNet()
     rlcommon::nn::Rng rng(20261207);
     std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
 
-    /* 开局局面 (合法走法 20 个, 先验/价值都由同一份随机网络给) */
+    /* ---- A) 未训练网络: 只做诊断读数, 不断言"选点一致" ----
+     * 早先这里断言"同一网络/同迭代数 -> 选点相同", 而且当时确实都为 g3 —— 那是
+     * **巧合**: 随机网络给的价值几乎无信息, 选哪一手基本由先验/树序决定, 两套实现
+     * 的树结构与 RNG 流都不同。做完 (前一节修掉的) "一次模拟只展开一个节点" 之后,
+     * 两者分别选了 a4 / g3。结论: 等价性不能用随机网络来判, 得用规则式叶子。 */
+    std::printf("[common] 与旧实现 (nn_mcts) 对拍 (A: 随机网络, 仅诊断)\n");
     Board b;
     b.reset();
-
     intl::ChessEnv env;
     env.setPosition(b, { b.hash() });
     rlcommon::NetEvaluator ev(*net);
@@ -229,11 +239,6 @@ static void testAgainstLegacyNet()
     CHECK(action >= 0);
     CHECK(legacy.move.valid());
     const Move mine = moveOfAction(b, action);
-    const std::string mineSan = intl::moveToSan(b, mine);
-    const std::string legacySan = intl::moveToSan(b, legacy.move);
-    std::printf("    共用层选中 %s / 旧实现选中 %s\n", mineSan.c_str(), legacySan.c_str());
-
-    /* 根访问分布: 两边都用 4096 维 (各自只填合法位) 的归一化分布比较 */
     std::vector<double> pA((size_t)intl::nn::kActionDim, 0.0), pB((size_t)intl::nn::kActionDim, 0.0);
     for (size_t i = 0; i < sr.actions.size(); i++) {
         pA[(size_t)sr.actions[i]] = (double)sr.visits[i] / (double)so.iterations;
@@ -245,10 +250,57 @@ static void testAgainstLegacyNet()
     for (size_t i = 0; i < pA.size(); i++) {
         l1 += std::fabs(pA[i] - pB[i]);
     }
-    std::printf("    根访问分布 L1 距离 = %.4f (两次实现各自一棵树, 只要求选点一致)\n", l1);
-    CHECK_MSG(mine == legacy.move, "选点不一致: %s vs %s", mineSan.c_str(), legacySan.c_str());
-    /* 两条实现路径不同 (树结构 + RNG 流), 分布不可能逐位一致; 这里钉住"同一量级" */
-    CHECK_MSG(l1 < 0.5, "根访问分布 L1=%.4f 偏离过大", l1);
+    std::printf("    共用层 %s / 旧实现 %s, 根访问分布 L1=%.4f (随机网络, 不作等价判据)\n",
+                intl::moveToSan(b, mine).c_str(), intl::moveToSan(b, legacy.move).c_str(), l1);
+    /* 结构性断言: 合法、π 只落合法位且和为 1、一次模拟只展开一个节点 */
+    CHECK(std::find(env.legalActions().begin(), env.legalActions().end(), action) !=
+          env.legalActions().end());
+    double sum = 0.0;
+    for (int a : env.legalActions()) {
+        sum += sr.rootPolicy[(size_t)a];
+    }
+    CHECK(std::fabs(sum - 1.0) < 1e-4);
+    CHECK_MSG(sr.leafEvals <= so.iterations, "leafEvals=%d > iterations=%d", sr.leafEvals,
+              so.iterations);
+
+    /* ---- B) 规则式叶子: 这才是可以要求"两套实现一致"的场合 ---- */
+    std::printf("[common] 与旧实现 (nn_mcts) 对拍 (B: 规则式叶子, 要求选点一致)\n");
+    const char *fens[3] = {
+        "k7/2Q5/2K5/8/8/8/8/8 w - - 0 1",   /* 白一步杀 Qb7# */
+        "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", /* 白 Ra8# (车杀) */
+        "1r4k1/5ppp/8/8/8/8/8/1R4K1 w - - 0 1" /* 车对车, 无强制杀 -> 只要求都合法 */
+    };
+    for (int i = 0; i < 3; i++) {
+        Board pos;
+        CHECK_MSG(pos.setFen(fens[i]), "FEN 解析失败: %s", fens[i]);
+        intl::ChessEnv penv;
+        penv.setPosition(pos, { pos.hash() });
+        OracleEvaluator oracle;
+        rlcommon::SearchOptions pso;
+        pso.iterations = 200;
+        pso.temperature = 0.0f;
+        pso.seed = 1234;
+        rlcommon::SearchResult psr;
+        const int paction = rlcommon::searchPuct(penv, oracle, pso, psr);
+
+        intl::mcts::MctsOptions lopt;
+        lopt.iterations = 200;
+        lopt.seed = 1234;
+        const intl::mcts::MctsResult lr =
+            intl::mcts::searchOnce(pos, { pos.hash() }, makeLegacyOracleLeaf(), lopt);
+        if (paction < 0) {
+            CHECK_MSG(!lr.move.valid(), "共用层无走法但旧实现有 (%s)", fens[i]);
+            continue;
+        }
+        const Move pm = intl::nn::LegalSet::fromBoard(pos).moveFor(paction);
+        const std::string psan = intl::moveToSan(pos, pm);
+        const std::string lsan = lr.move.valid() ? intl::moveToSan(pos, lr.move) : std::string("-");
+        std::printf("    fen#%d: 共用层 %s / 旧实现 %s\n", i, psan.c_str(), lsan.c_str());
+        if (i < 2) {
+            CHECK_MSG(pm == lr.move, "规则式叶子上选点不一致: %s vs %s", psan.c_str(),
+                      lsan.c_str());
+        }
+    }
 }
 
 static void testRepetitionIsDraw()
@@ -354,6 +406,200 @@ static void testIncrementalHash()
     std::printf("    检查了 %d 手\n", checked);
 }
 
+/* =========================================================================
+ *  RlPlayer 必须走共用层的搜索 (S8 的落地检查)
+ * =========================================================================
+ *  intl_rl_player 是 CLI (`rl:`)、GUI 下拉与 intlchess_eval 三条入口共用的"落子决策"。
+ *  它以前调 nn_mcts::searchOnce, 于是共用层修的语义 (值视角/先验归一/终局判定)
+ *  在真正下棋的路径上不生效。这里钉住三件事:
+ *    1. 同一网络 + 同一次 RNG 出的种子, RlPlayer 的选择 == 直接调用 searchPuct 的选择;
+ *    2. 搜索不改调用方的棋盘 (共用层用 clone 走子);
+ *    3. 随机网络 + 一步杀局面, RlPlayer 仍必须选那步杀 —— 因为终局值是规则给的
+ *       (+1), 与网络质量无关。这一条同时验证"q = -子节点值"的负号没写反
+ *       (写反就会去挑对自己最差的一手)。
+ * ========================================================================= */
+static void testRlPlayerUsesSharedSearch()
+{
+    std::printf("[common] RlPlayer(MctsAZ) == 共用层 searchPuct (同种子)\n");
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    cfg.hidden = 32;
+    cfg.stateDim = intl::nn::kStateDim;
+    cfg.auxDim = intl::nn::kAuxDim;
+    cfg.actionDim = intl::nn::kActionDim;
+    rlcommon::nn::Rng netRng(4242);
+    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, netRng);
+
+    Board b;
+    b.reset();
+    std::vector<Move> legal;
+    b.generateLegal(legal);
+    const std::vector<uint64_t> history = { b.hash() };
+
+    std::ostringstream sink;   /* 把 RlPlayer 的日志吃掉, 别污染测试输出 */
+    intl::RlPlayer player(net, intl::RlInferMode::MctsAZ, 64, 1.5f, "test", sink);
+    const uint64_t h0 = b.hash();
+    const int n0 = (int)legal.size();
+    const Move mine = player.chooseMove(b, legal, history);
+
+    /* 2) 不改棋盘 / 不动调用方的合法集 */
+    CHECK(b.hash() == h0);
+    CHECK((int)legal.size() == n0);
+    CHECK_MSG(std::find(legal.begin(), legal.end(), mine) != legal.end(),
+              "RlPlayer 选了非法走法 %s", mine.toUci().c_str());
+
+    /* 1) 复现: 新 Rng 的首个 next() 就是 player 内部种下的种子 (默认种子固定) */
+    rlcommon::nn::Rng probe;
+    const uint64_t seed = probe.next();
+    intl::ChessEnv env;
+    env.setPosition(b, history);
+    rlcommon::NetEvaluator ev(*net);
+    rlcommon::SearchOptions so;
+    so.iterations = 64;
+    so.c_puct = 1.5f;
+    so.temperature = 0.0f;
+    so.seed = seed;
+    rlcommon::SearchResult sr;
+    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    const Move expected = intl::nn::LegalSet::fromBoard(b).moveFor(action);
+    CHECK_MSG(mine == expected, "RlPlayer 选了 %s, 共用层同一搜索选 %s", mine.toUci().c_str(),
+              expected.toUci().c_str());
+    CHECK(env.hash() == h0);   /* 共用层搜索也不改环境 */
+
+    /* 3) 一步杀: 与网络质量无关, 只靠终局值 */
+    Board mate;
+    CHECK(mate.setFen("k7/2Q5/2K5/8/8/8/8/8 w - - 0 1"));
+    std::vector<Move> mateLegal;
+    mate.generateLegal(mateLegal);
+    std::ostringstream sink2;
+    intl::RlPlayer mplayer(net, intl::RlInferMode::MctsAZ, 200, 1.5f, "mate", sink2);
+    const Move mateMove =
+        mplayer.chooseMove(mate, mateLegal, { mate.hash() });
+    const std::string san = intl::moveToSan(mate, mateMove);
+    CHECK_MSG(intl::sanEquals(san, "Qb7#"), "RlPlayer 在一步杀局面选了 %s (期望 Qb7#)",
+              san.c_str());
+    CHECK_MSG(mplayer.lastValue() > 0.5f, "一步杀的 lastValue=%.3f (期望 >0.5)",
+              mplayer.lastValue());
+
+    /* 4) 同种子确定性: 两个 RlPlayer 的选择一致 */
+    std::ostringstream sink3, sink4;
+    intl::RlPlayer p1(net, intl::RlInferMode::MctsAZ, 32, 1.5f, "p1", sink3);
+    intl::RlPlayer p2(net, intl::RlInferMode::MctsAZ, 32, 1.5f, "p2", sink4);
+    CHECK(p1.chooseMove(b, legal, history) == p2.chooseMove(b, legal, history));
+
+    /* 5) PurePolicy 模式仍是"策略头 argmax" (这条路径不需要搜索) */
+    std::ostringstream sink5;
+    intl::RlPlayer pure(net, intl::RlInferMode::PurePolicy, 0, 1.5f, "pure", sink5);
+    const Move pm = pure.chooseMove(b, legal, history);
+    const rlcommon::nn::NetOut o = intl::nn::forwardPosition(*net, b, history);
+    const int idx = rlcommon::nn::maskedArgmax(o.policy, intl::nn::LegalSet::fromBoard(b).mask());
+    CHECK(pm == intl::nn::LegalSet::fromBoard(b).moveFor(idx));
+    CHECK(pure.lastNodes() == 0);
+}
+
+/* =========================================================================
+ *  性能对照: 共用层 (每次模拟 clone 一个环境) vs 旧实现 (make/unmake)
+ * =========================================================================
+ *  迁移的代价必须量出来, 而不是"感觉差不多": 共用层为了不依赖 undo 的正确性,
+ *  每次模拟都 clone 一份 ChessEnv (棋盘 + 历史 + 合法集), 旧实现沿路径 make/unmake。
+ *  规则 3: 只报同一轮内的比值。
+ */
+static void testSearchCost()
+{
+    std::printf("[common] 搜索开销对照 (同一次运行, 同网络, sims=64 x 3 次)\n");
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    cfg.hidden = 32;
+    cfg.stateDim = intl::nn::kStateDim;
+    cfg.auxDim = intl::nn::kAuxDim;
+    cfg.actionDim = intl::nn::kActionDim;
+    rlcommon::nn::Rng netRng(777);
+    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, netRng);
+
+    Board b;
+    b.reset();
+    const std::vector<uint64_t> history = { b.hash() };
+
+    double commonSec = 0.0, legacySec = 0.0;
+    int commonNodes = 0, legacyNodes = 0;
+    for (int rep = 0; rep < 3; rep++) {
+        {
+            intl::ChessEnv env;
+            env.setPosition(b, history);
+            rlcommon::NetEvaluator ev(*net);
+            rlcommon::SearchOptions so;
+            so.iterations = 64;
+            so.seed = 100 + (uint64_t)rep;
+            rlcommon::SearchResult sr;
+            const std::clock_t t0 = std::clock();
+            rlcommon::searchPuct(env, ev, so, sr);
+            commonSec += (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+            commonNodes += sr.expandedNodes;
+            if (rep == 0) {
+                std::printf("    共用层一次搜索: leafEvals=%d nodes=%d (%s)\n", sr.leafEvals,
+                            sr.expandedNodes, sr.note.c_str());
+            }
+        }
+        {
+            intl::mcts::MctsOptions opt;
+            opt.iterations = 64;
+            opt.seed = 100 + (uint64_t)rep;
+            const intl::mcts::LeafFn leaf = intl::mcts::makeNetLeaf(*net);
+            const std::clock_t t0 = std::clock();
+            const intl::mcts::MctsResult r = intl::mcts::searchOnce(b, history, leaf, opt);
+            legacySec += (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+            legacyNodes += r.expandedNodes;
+        }
+    }
+    const double totalSims = 64.0 * 3.0;
+    std::printf("    共用层: %.2f ms/模拟\n", commonSec * 1000.0 / totalSims);
+    std::printf("    旧实现: %.2f ms/模拟 (节点计数口径不同, 不可直接比)\n",
+                legacySec * 1000.0 / totalSims);
+    std::printf("    比值: %.2fx (共用层 / 旧实现)\n", commonSec / legacySec);
+
+    /* 分解: 一次模拟里到底哪一步贵 (200 次平均, 微秒) */
+    {
+        intl::ChessEnv env;
+        env.setPosition(b, history);
+        std::vector<float> feat((size_t)env.stateDim(), 0.0f);
+        const int N = 200;
+        double tClone = 0.0, tEncode = 0.0, tForward = 0.0, tLegal = 0.0;
+
+        std::clock_t t0 = std::clock();
+        for (int i = 0; i < N; i++) {
+            std::unique_ptr<rlcommon::IGameEnv> c(env.clone());
+        }
+        tClone = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+
+        t0 = std::clock();
+        for (int i = 0; i < N; i++) {
+            env.encodeState(feat.data());
+        }
+        tEncode = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+
+        t0 = std::clock();
+        for (int i = 0; i < N; i++) {
+            (void)net->forward(feat.data(), nullptr);
+        }
+        tForward = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+
+        t0 = std::clock();
+        for (int i = 0; i < N; i++) {
+            std::vector<int> acts;
+            for (int a : env.legalActions()) {
+                acts.push_back(a);
+            }
+        }
+        tLegal = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+
+        std::printf("    分解 (每 1000 次): clone %.1f ms / encode %.1f ms / forward %.1f ms / "
+                    "取合法集 %.1f ms\n",
+                    tClone * 1000.0 / N * 1000.0, tEncode * 1000.0 / N * 1000.0,
+                    tForward * 1000.0 / N * 1000.0, tLegal * 1000.0 / N * 1000.0);
+    }
+    CHECK(commonSec > 0.0 && legacySec > 0.0);
+}
+
 int main()
 {
     testEncoding();
@@ -363,6 +609,8 @@ int main()
     testValueFrame();
     testAgainstLegacyNet();
     testRepetitionIsDraw();
+    testRlPlayerUsesSharedSearch();
+    testSearchCost();
     std::printf("==== test_intl_search_common: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

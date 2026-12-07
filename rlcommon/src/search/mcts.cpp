@@ -246,12 +246,24 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
         std::unique_ptr<IGameEnv> curGame(game.clone());
         std::vector<Node *> path;
 
+        /* 下降 -> 在**第一个未展开的节点**上展开 -> 立刻回传。
+         *
+         * 这里的控制流被写错过一次: 原写法是"展开 child 后继续循环", 而 expand 会
+         * 给这个孩子建出 children, 于是"遇到空 children 才停"的条件永远不成立 ——
+         * 一次模拟从根一路下到终局 (国际象棋实测深度约 86 步, 每次模拟 86 次网络
+         * 前向, 慢 90 倍, `leafEvals=5531/64 次迭代`)。搜索因此退化成"用网络做一次
+         * 完整 rollout", 而表面上照样能选中正确的着法 (终局值仍被算进去), 所以
+         * 玩具环境里完全看不出来 —— 是"搜索开销对照"那一栏把它量出来的。
+         * 现在: 未展开 => 展开并 break; 已展开 => 按 PUCT 下降。 */
         auto *cur = &root;
         path.push_back(cur);
-        expand(*curGame, *cur);
         for (;;) {
-            if (cur->terminal || cur->children.empty()) {
+            if (!cur->expanded) {
+                expand(*curGame, *cur);
                 break;
+            }
+            if (cur->terminal || cur->children.empty()) {
+                break;   /* 终局节点没有孩子 */
             }
             /* PUCT (父方视角)
              * 节点存的是"**本节点**走子方视角"的值 (见 backup); 而选择要回答的
@@ -277,7 +289,6 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
             curGame->step(cur->actions[(size_t)best]);
             cur = cur->children[(size_t)best].get();
             path.push_back(cur);
-            expand(*curGame, *cur);
         }
 
         /* 回传: 叶值按"与叶子的距离"翻号; 节点值一律存本节点走子方视角 */

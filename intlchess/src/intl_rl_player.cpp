@@ -1,5 +1,10 @@
 /*
  * intl_rl_player.cpp - 训练好的网络接成 PlayerBase
+ *
+ * MctsAZ 模式走**共用层**的 `rlcommon::searchPuct` (rlcommon/src/search/mcts.cpp),
+ * 而不是本模块曾经的 `nn_mcts::searchOnce`。这一处切换是 S8 的关键:
+ * 搜索的语义 (值视角 / 先验归一 / 叶子在哪展开 / 终局只认 result()) 只有一份实现,
+ * 于是 CLI、GUI、评估、训练四条入口用的是同一棵树。
  */
 #include "intl_rl_player.h"
 
@@ -8,8 +13,9 @@
 #include <iostream>
 #include <sstream>
 
+#include "intl_chess_env.h"
 #include "nn_encode.h"
-#include "nn_mcts.h"
+#include "search/mcts.h"
 
 namespace intl {
 
@@ -40,22 +46,40 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
         }
         return legal[0];
     }
-    /* MctsAZ */
-    mcts::MctsOptions opt;
-    opt.iterations = m_sims;
-    opt.c_puct = m_c_puct;
-    opt.temperature = 0.0f;
-    opt.seed = m_rng.next();
-    const mcts::LeafFn leaf = mcts::makeNetLeaf(*m_net);
-    const mcts::MctsResult r = mcts::searchOnce(board, history, leaf, opt);
-    m_lastValue = r.bestValue;
-    m_lastNodes = r.expandedNodes;
-    if (!r.move.valid()) {
+    /* MctsAZ: 共用层的 PUCT。
+     * 三处口径由共用层负责 (以前这里靠 nn_mcts 各自实现):
+     *   * 值一律是"该节点走子方视角", 选择时换成父方视角;
+     *   * 先验在合法动作上归一 (没先验时退化为均匀);
+     *   * 终局只认 IGameEnv::result() —— ChessEnv 里三次重复也算和棋。
+     * 树的走子靠 env->clone() 的副本, 所以调用方的 board 不会被改动。 */
+    ChessEnv env;
+    env.setPosition(board, history);
+    rlcommon::NetEvaluator eval(*m_net);
+    rlcommon::SearchOptions so;
+    so.iterations = m_sims;
+    so.c_puct = m_c_puct;
+    so.temperature = 0.0f;
+    so.seed = m_rng.next();
+    rlcommon::SearchResult sr;
+    const int action = rlcommon::searchPuct(env, eval, so, sr);
+    m_lastValue = sr.bestValue;
+    m_lastNodes = sr.expandedNodes;
+    if (action < 0) {
         return legal[0];
     }
-    m_out << "[RL " << m_label << "] " << r.move.toUci() << " 值 " << r.bestValue
-          << " 节点 " << r.expandedNodes << " (" << r.note << ")\n";
-    return r.move;
+    const nn::LegalSet ls = nn::LegalSet::fromBoard(board);
+    const Move chosen = ls.moveFor(action);
+    if (!chosen.valid()) {
+        return legal[0];
+    }
+    /* 防御: 共用层的动作索引必须落在调用方给的合法走法里 (映射错会静默下错棋) */
+    if (std::find(legal.begin(), legal.end(), chosen) == legal.end()) {
+        m_out << "[RL " << m_label << "] 警告: 搜索返回的走法不在合法集里, 退回第一手\n";
+        return legal[0];
+    }
+    m_out << "[RL " << m_label << "] " << chosen.toUci() << " 值 " << sr.bestValue
+          << " 节点 " << sr.expandedNodes << " (" << sr.note << ")\n";
+    return chosen;
 }
 
 std::shared_ptr<rlcommon::nn::INet> RlPlayer::loadModel(const std::string &path,

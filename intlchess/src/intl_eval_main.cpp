@@ -17,7 +17,6 @@
 
 #include "intl_board.h"
 #include "intl_player_agents.h"
-#include "nn_mcts.h"
 #include "nn/nn_net.h"
 #include "intl_rl_player.h"
 
