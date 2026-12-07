@@ -197,6 +197,7 @@ S9 又补两处(P0 级, 都在算法层):
 | 9 | Transformer/MoE 骨干的 `forward()` 无条件 `std::copy(aux, aux+n)` | `aux == nullptr`(通用 `NetEvaluator` 的调用方式)直接空指针越界 ⇒ **transformer/moe 一开训练就 0xC0000005**; MLP 分支当时补了判空, 这两个分支漏了 | 三个骨干统一口径: 先建全 0 的 aux 张量, 非空才覆盖; `test_rlcommon_nn` 新增契约断言 `forward(feat,nullptr) == forward(feat,zeros)` (逐位 < 1e-6) |
 | 10 | MoE 辅助损失的梯度落点算错: 用了 **ffn** 的 paramCount 而不是**块**的 | 梯度写到专家权重的尾巴上 (实测区间 `[3472..3539]`, 正确是 `[4624..4691]`) ⇒ 训练时"损失不变、路由不变", 表面完全看不出来 | 用 `b.moe->paramCount()` 定位 (ffn 是块的最后一段); 测试新增两条自检: "扰动梯度非零位置 L 必须变" + "全部参数 x1.05 L 必须变" |
 | 11 | AVX2 点积的主循环按 8 个一轮却载入 `a+i` 与 `a+i+4` | `a[i+4..i+7]` 被算两遍、`a[i+8..i+11]` 重复进下一轮 ⇒ 与标量差 **5.8e-3**(不是末几位), 而且"更快"这件事会掩盖它 | 每轮吃 16 个 (两次 8-float 载入 = 4 个 4-double 部分和); 测试断言两通道差 <= 1e-5, 并对逐元素通道断言**逐位相同** |
+| 12 | `DQNMCTSAgent::evaluateLeaf` 返回绝对口径的 `max_a Q` | MCTS 回传按"与叶子的距离"翻号 (= 把叶值当成**该叶子走子方视角**), 而 Q 是"黑正是负"的绝对口径 ⇒ 红方走子的叶子把"黑方最好的那一手"当成自己的收益, **整棵子树的值符号反了** (与 `getUCB1` 同族, 但那一处只影响选择, 这一处影响值) | 抽出 `RL::leafValueInMoverFrame`: 黑方 = max_a Q, 红方 = max_a(−Q) = **−min_a Q**, 无合法位 −1, 钳到 [−1,1]; `test_dqn` 用手造 Q 钉住 (第一版写成 −maxQ, 被单测抓出来) |
 
 第 8 条是"性能对照"那一栏量出来的, 也是本轮最值得记的一条: **它不改变"能不能走对",
 只改变搜索是什么东西**。修完之后 AZ 的策略损失从 3.1957 掉到 **3.0254**(熵 3.202→3.031,
@@ -378,33 +379,19 @@ ctest --test-dir intlchess\build --output-on-failure
 intlchess\build\intlchess_train.exe --quick --backbone mlp
 ```
 
-本轮实测读数(2026-12, 同一次运行内, 旧 `nn_mcts`/`nn_train` 删除之后):
-`ctest rlcommon` **4/4**(`rlcommon_env` 14 断言 / `rlcommon_nn` 30 / `rlcommon_search` 84 /
-`rlcommon_alg` 17); `ctest intlchess` **5/5**(`intl_rules` 190 / `intl_nn` 322 /
-`intl_train` 169 / `intl_search_common` 677 / `intl_gui_selftest`)。
-训练冒烟 (共用层训练器 + 共用层搜索; 2 局 x 8 sims x 1 epoch, 12 手):
-
-| 骨干 | 训练目标 | policyLoss | valueLoss | entropy | clipFrac |
-|---|---|---|---|---|---|
-| MLP | az | 3.0254 | 0.1178 | 3.031 | 0 |
-| MLP | ppo | -0.0220 | 0.1171 | 3.031 | 0.984 |
-| Transformer | az | 3.1900 | 0.6772 | 3.208 | 0 |
-| Transformer | ppo | -0.1839 | 0.6772 | 3.208 | 1.000 |
-| MoE | az | 3.0962 | 0.5418 | 3.111 | 0 |
-| MoE | ppo | 0.3120 | 0.5418 | 3.111 | 1.000 |
-
-(Transformer/MoE 这两行是本轮才第一次能跑起来 —— 见 §4.1 第 9 条。
-`clipFrac≈1.0` 的 PPO 行是诚实的负面读数: 单批次更新过大, 要真训练得调 lr/多轮 minibatch。)
-
-`intlchess_eval --a rl:...:sims=32 --b random --games 2 --maxplies 60` → **1.56 s**
-(修掉 §4.1 第 8 条之前同为 53.2 s)。
-
-MoE 负载均衡 (`--moe-aux`): 单元测试 L 1.1418→1.0020 / 不均衡 1.662→1.015;
-训练冒烟里 w=0.01 看不出效果 (见 §4.3 的三行读数)。
-
-GUI 渲染 (`intl_gui_selftest`): 12 个棋子字形全部在字体里; 棋盘抓图像素
-深/浅格 22.7% / 22.6%(≈1:1), 非格子像素 54.7%(棋子+文字+边框); 截图存
-`gui_selftest_board.png` 供人眼复核(agent 读不了图)。
+本轮实测读数(2026-12, 全部代码改动之后):
+- `ctest --test-dir build-main` → **42/42 通过, 0 失败, 3259.8 s (54 min)**; 新增
+  `test_xiangqi_env`(45 条断言) 已在其中。
+- `ctest rlcommon` **4/4**(`rlcommon_env` 14 / `rlcommon_nn` 37 / `rlcommon_search` 84 /
+  `rlcommon_alg` 31); `ctest intlchess` **6/6**(`intl_rules` 190 / `intl_nn` 322 /
+  `intl_train` 169 / `intl_search_common` 677 / `intl_bench` 33 / `intl_gui_selftest`)。
+- 动作空间别名 (同一局面 44 个合法着法): **8100 双射 44 个互异 (别名 0)**;
+  **128 槽位哈希 38 个互异 (挤掉 6 手, 最挤 3 手/槽)**。
+- 编码上下文: 同一棋盘只翻走子方 —— 老 90 维编码**逐位差 0**(零通道);
+  adapter 183 维差 574.43, 三个上下文标量各自可观测。
+- 和棋分桶 (`intlchess_eval` 新输出行): `ab:1` 互下 40 手 x6 → 全截断;
+  300 手 x6 → **三次重复 6**、截断 0 (规则判和, 依赖 §4.1 第 5 条的 Zobrist 修复)。
+- 规模/锚点与 MoE/GUI 读数见 §4.3 / §4.4 的表格。
 
 > 如果改动过任何 `.h`, 先确认 `ninja -t deps CMakeFiles/<target>.dir/src/<file>.obj`
 > 里有非零 `#deps`(见 §4.2), 否则你测的是旧二进制。
