@@ -180,8 +180,15 @@ int main()
             const double tAvx = (double)(std::clock() - t1) / (double)CLOCKS_PER_SEC;
             const double perScalar = tScalar * 1e9 / (double)reps;
             const double perAvx = tAvx * 1e9 / (double)reps;
-            std::printf("    n=%-5zu scalar %7.1f ns / avx2 %7.1f ns  => %.2fx\n", n, perScalar,
-                        perAvx, perAvx > 0.0 ? perScalar / perAvx : 0.0);
+            if (perAvx < 0.5 || perScalar < 0.5) {
+                /* std::clock() 的粒度是毫秒级: reps 太少时会读到 0.0 ns, 比值就变成
+                 * 0.00x 或 +inf —— 这种读数不能进文档 (规则 3/4)。 */
+                std::printf("    n=%-5zu 读数粒度过粗 (scalar %.1f ns / avx2 %.1f ns), 跳过比值\n",
+                            n, perScalar, perAvx);
+            } else {
+                std::printf("    n=%-5zu scalar %7.1f ns / avx2 %7.1f ns  => %.2fx\n", n,
+                            perScalar, perAvx, perScalar / perAvx);
+            }
             /* 两条通道的数值必须几乎一致 (点积顺序变, 只允许最后几位差) */
             const float ds = dotF_scalar(a.data(), b.data(), n);
             const float da = dotF_avx2(a.data(), b.data(), n);
