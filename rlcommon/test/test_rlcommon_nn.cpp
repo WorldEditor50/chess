@@ -8,9 +8,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <vector>
 #include <memory>
 
 #include "nn/nn_net.h"
+#include "nn/nn_simd.h"
 #include "nn/nn_tensor.h"
 
 using namespace rlcommon::nn;
@@ -145,6 +148,79 @@ int main()
         }
         CHECK(diff < 1e-6);
         std::remove("rlcommon_roundtrip.dat");
+    }
+
+    /* ---- SIMD 通道基准: **同一进程内** scalar vs avx2 (规则 3: 只报同轮比值) ----
+     * 长度取自生产调用点 (规则 5b):
+     *   4096x128 策略头 (MLP, 每次前向) / 128x1284 第一层 (MLP)
+     *   64 与 16 = Transformer 的 per-token 投影 (dim) —— 短向量, AVX2 帮不上多少,
+     *   一起测出来, 免得把"长点积的加速"当成普适结论。 */
+    {
+        std::printf("  [simd] 实现: %s (编译期 AVX2=%d)\n", simdName(),
+                    simdCompiled() ? 1 : 0);
+        const size_t lens[5] = { 16, 64, 128, 1284, 4096 };
+        std::vector<float> a(4096), b(4096);
+        for (size_t i = 0; i < a.size(); i++) {
+            a[i] = 0.01f * (float)(i % 17) - 0.08f;
+            b[i] = 0.02f * (float)(i % 13) - 0.12f;
+        }
+        for (size_t li = 0; li < 5; li++) {
+            const size_t n = lens[li];
+            const int reps = (int)(4000000 / (n + 8));
+            volatile float sink = 0.0f;
+            const std::clock_t t0 = std::clock();
+            for (int r = 0; r < reps; r++) {
+                sink += dotF_scalar(a.data(), b.data(), n);
+            }
+            const double tScalar = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+            const std::clock_t t1 = std::clock();
+            for (int r = 0; r < reps; r++) {
+                sink += dotF_avx2(a.data(), b.data(), n);
+            }
+            const double tAvx = (double)(std::clock() - t1) / (double)CLOCKS_PER_SEC;
+            const double perScalar = tScalar * 1e9 / (double)reps;
+            const double perAvx = tAvx * 1e9 / (double)reps;
+            std::printf("    n=%-5zu scalar %7.1f ns / avx2 %7.1f ns  => %.2fx\n", n, perScalar,
+                        perAvx, perAvx > 0.0 ? perScalar / perAvx : 0.0);
+            /* 两条通道的数值必须几乎一致 (点积顺序变, 只允许最后几位差) */
+            const float ds = dotF_scalar(a.data(), b.data(), n);
+            const float da = dotF_avx2(a.data(), b.data(), n);
+            CHECK_MSG(std::fabs(ds - da) <= 1e-4f * std::max(1.0f, std::fabs(ds)),
+                      "n=%zu 两通道差 %.3e (scalar %.6f, avx2 %.6f)", n,
+                      (double)std::fabs(ds - da), (double)ds, (double)da);
+        }
+        /* 逐元素通道: 与标量必须**逐位相同** */
+        std::vector<float> dst0(1000, 0.0f), dst1(1000, 0.0f);
+        for (size_t i = 0; i < 1000; i++) {
+            dst0[i] = 0.001f * (float)i;
+            dst1[i] = 0.001f * (float)i;
+        }
+        scaleF(dst0.data(), a.data(), 1.7f, 1000);
+        for (size_t i = 0; i < 1000; i++) {
+            dst1[i] = 1.7f * a[i];
+        }
+        bool bitSame = true;
+        for (size_t i = 0; i < 1000; i++) {
+            if (dst0[i] != dst1[i]) {
+                bitSame = false;
+            }
+        }
+        CHECK_MSG(bitSame, "scaleF 与标量逐元素结果不是逐位相同");
+        for (size_t i = 0; i < 1000; i++) {
+            dst0[i] = 0.5f;
+            dst1[i] = 0.5f;
+        }
+        axpyF(dst0.data(), a.data(), -2.5f, 1000);
+        for (size_t i = 0; i < 1000; i++) {
+            dst1[i] += -2.5f * a[i];
+        }
+        bitSame = true;
+        for (size_t i = 0; i < 1000; i++) {
+            if (dst0[i] != dst1[i]) {
+                bitSame = false;
+            }
+        }
+        CHECK_MSG(bitSame, "axpyF 与标量逐元素结果不是逐位相同");
     }
 
     std::printf("==== 结果: 通过 %d, 失败 %d ====\n", g_pass, g_fail);

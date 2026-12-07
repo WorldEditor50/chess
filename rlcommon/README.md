@@ -14,8 +14,11 @@
 ```
 src/nn/                 神经内核 (从 intlchess/src 迁入)
   nn_tensor.{h,cpp}     张量 + 可复现 Rng
+  nn_simd.{h,cpp}       点积/逐元素的 AVX2 通道 + **标量对照通道**
+                        (运行时 RLCOMMON_NO_SIMD=1 切回标量, 一次运行就能量比值)
   nn_layers.{h,cpp}     Linear / LayerNorm / 多头注意力 / FFN
   nn_net.{h,cpp}        MLP / SeqTransformer / MoE 三种骨干 + 权重持久化
+                        (+ MoE 负载均衡损失 moeAuxLoss/backwardMoeAux)
 src/env/
   ienv.h                IEnv / IGameEnv: 游戏无关的一步交互接口
 src/search/             游戏无关的 PUCT 骨架 (S6)
@@ -51,6 +54,9 @@ test/
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
+
+:: SIMD: 默认开 (MSVC /arch:AVX2); 运行时可用 RLCOMMON_NO_SIMD=1 退回标量
+:: 想要一个"没有 AVX2 的老 CPU 也能跑"的构建: -DRLCOMMON_ENABLE_AVX2=OFF
 ```
 
 作为子项目被 include 时设 `-DRLCOMMON_BUILD_TESTS=OFF`(国际象棋的 CMake 已经这么做,

@@ -11,6 +11,8 @@
  */
 #include "nn_layers.h"
 
+#include "nn_simd.h"
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -61,10 +63,8 @@ Tensor Linear::backward(const Tensor &x, const Tensor &dy,
         if (g == 0.0f) {
             continue;
         }
-        float *rw = dW.data() + (size_t)o * (size_t)inDim;
-        for (int i = 0; i < inDim; i++) {
-            rw[i] = g * x[(size_t)i];
-        }
+        /* dW 行 = g·x : 逐元素, 走 SIMD 与走标量**逐位相同** (没有求和顺序变化) */
+        scaleF(dW.data() + (size_t)o * (size_t)inDim, x.data(), g, (size_t)inDim);
     }
     Tensor dx((size_t)inDim);
     float *dxd = dx.data();
@@ -73,10 +73,8 @@ Tensor Linear::backward(const Tensor &x, const Tensor &dy,
         if (g == 0.0f) {
             continue;
         }
-        const float *rw = w.data() + (size_t)o * (size_t)inDim;
-        for (int i = 0; i < inDim; i++) {
-            dxd[i] += g * rw[i];
-        }
+        /* dx += g·w 行 : 同上, 逐元素, 与标量逐位一致 */
+        axpyF(dxd, w.data() + (size_t)o * (size_t)inDim, g, (size_t)inDim);
     }
     return dx;
 }

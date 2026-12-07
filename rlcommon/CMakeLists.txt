@@ -37,16 +37,31 @@ else()
 endif()
 
 option(RLCOMMON_BUILD_TESTS "构建 rlcommon 自己的测试 (被当作子项目时可关)" ON)
+# SIMD: 默认开 (MSVC 用 /arch:AVX2)。关掉只在"要跑在没有 AVX2 的老 CPU 上"时有意义;
+# 运行时还能用环境变量 RLCOMMON_NO_SIMD=1 退回标量通道 (基准测试的对照通道)。
+option(RLCOMMON_ENABLE_AVX2 "编译 AVX2 内核 (需要 CPU 支持 AVX2)" ON)
 
 # --- 公共库: 神经内核 (张量 / 层 / 三种骨干) + 搜索骨架 + 训练器 ---
 add_library(rlcommon STATIC
     src/nn/nn_tensor.cpp
+    src/nn/nn_simd.cpp
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
     src/search/mcts.cpp
     src/alg/selfplay.cpp
 )
 target_include_directories(rlcommon PUBLIC src)
+
+if (RLCOMMON_ENABLE_AVX2 AND MSVC)
+    # 只作用于 rlcommon 这个目标 (不污染父工程/其他目标)
+    target_compile_options(rlcommon PRIVATE /arch:AVX2)
+    message(STATUS "rlcommon: AVX2 内核已启用 (/arch:AVX2); 运行时可用 RLCOMMON_NO_SIMD=1 退回标量")
+elseif (RLCOMMON_ENABLE_AVX2 AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+    target_compile_options(rlcommon PRIVATE -mavx2 -mfma)
+    message(STATUS "rlcommon: AVX2 内核已启用 (-mavx2 -mfma)")
+else()
+    message(STATUS "rlcommon: 未启用 AVX2, 全部走标量通道")
+endif()
 
 if (RLCOMMON_BUILD_TESTS)
     enable_testing()

@@ -3,6 +3,8 @@
  */
 #include "nn_tensor.h"
 
+#include "nn_simd.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -242,13 +244,10 @@ Tensor matVec(const Tensor &a, const Tensor &v)
     const float *ad = a.data();
     const float *vd = v.data();
     float *od = out.data();
+    /* 点积走 nn_simd 的通道 (AVX2 / 标量可在运行时切换, 见 nn_simd.h);
+     * 这是 Linear::forward 的热点: 策略头 (4096x128) 每次前向都要算一遍。 */
     for (size_t i = 0; i < m; i++) {
-        double acc = 0.0;
-        const float *row = ad + i * k;
-        for (size_t p = 0; p < k; p++) {
-            acc += (double)row[p] * (double)vd[p];
-        }
-        od[i] = (float)acc;
+        od[i] = dotF(ad + i * k, vd, k);
     }
     return out;
 }
