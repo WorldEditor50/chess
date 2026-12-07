@@ -55,6 +55,9 @@ public:
     Board &board() { return m_board; }
     /* 用具体走法落子 (界面/命令行用); 返回是否成功 */
     bool applyMove(const Move &m);
+    /* 直接摆一个局面 (测试 / 载入 FEN 用): history 的末尾必须是当前局面,
+     * 若为空或末尾不匹配则自动补上当前 hash。绝不改共用层接口。 */
+    void setPosition(const Board &b, const std::vector<uint64_t> &history);
     /* 当前局面的规矩历史哈希 (含当前) */
     const std::vector<uint64_t> &history() const { return m_history; }
     /* 三次重复 (规则层补充; IEnv::result 只管终局) */

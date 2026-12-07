@@ -66,16 +66,20 @@ add_executable(test_intl_rules test/test_intl_rules.cpp)
 add_executable(test_intl_nn test/test_intl_nn.cpp)
 add_executable(test_intl_mcts test/test_intl_mcts.cpp)
 add_executable(test_intl_train test/test_intl_train.cpp)
+add_executable(test_intl_search_common test/test_intl_search_common.cpp)
 target_link_libraries(test_intl_rules PRIVATE intlchess_core)
 target_link_libraries(test_intl_nn PRIVATE intlchess_core)
 target_link_libraries(test_intl_mcts PRIVATE intlchess_core)
 target_link_libraries(test_intl_train PRIVATE intlchess_core)
+target_link_libraries(test_intl_search_common PRIVATE intlchess_core)
 
 enable_testing()
 add_test(NAME intl_rules COMMAND test_intl_rules)
 add_test(NAME intl_nn COMMAND test_intl_nn)
 add_test(NAME intl_mcts COMMAND test_intl_mcts)
 add_test(NAME intl_train COMMAND test_intl_train)
+# 共用层搜索 + 国际象棋 adapter 的联对立项 (S8): 一步杀 / 值口径 / 与旧实现对比
+add_test(NAME intl_search_common COMMAND test_intl_search_common)
 
 # --- 可选: Qt6 图形界面 ---
 option(INTLCHESS_BUILD_GUI "构建 Qt6 图形界面 (intlchess_gui)" ON)

@@ -90,19 +90,22 @@ rlcommon/                          # 新增: 纯 C++17 静态库, 无 Qt/无游�
       nn_net.{h,cpp}               #   MLP / SeqTransformer / MoE 三种骨干
     env/
       ienv.h                       # IEnv: 游戏无关的"一步交互"接口
-      igame.h                      # IGameEnv: 在 IEnv 之上加"可搜索/可编码"
-    alg/                           # 训练器 (下一阶段迁入)
-      train_base.{h,cpp}           #   自对弈循环 + Adam + 落盘
-      az.{h,cpp} / ppo.{h,cpp}     #   两种训练目标
-    search/
-      mcts.{h,cpp}                 #   游戏无关的 PUCT 骨架 (下一阶段)
+                                   # IGameEnv: 在 IEnv 之上加"可搜索/可编码"
+    search/                        # (S6 ✅) 游戏无关的 PUCT 骨架
+      mcts.{h,cpp}                 #   Evaluator / NetEvaluator / RolloutEvaluator
+                                   #   SearchOptions / SearchResult / searchPuct
+                                   #   terminalValueFor (终局值换算, 只此一处)
+    alg/                           # (S5 ✅) 训练器
+      selfplay.{h,cpp}             #   自对弈循环 + Adam + 落盘 + AZ/PPO 两种目标
   test/
-    test_rlcommon_env.cpp          # IEnv 能驱动的随机对局 (本轮)
-    test_rlcommon_nn.cpp           # (迁入后保留 intlchess 的数值梯度测试)
+    test_rlcommon_env.cpp          # IEnv 能驱动的随机对局
+    test_rlcommon_nn.cpp           # 三种骨干前向 + 数值梯度 + 存/载往返
+    test_rlcommon_search.cpp       # 玩具环境(取石子)测 PUCT: 胜负判定/π 目标/收敛表
 ```
 
-`intlchess/` 保留: 规则内核、编码/动作空间、`nn_mcts`/`nn_train` 的**游戏侧实现**
-(它们调用 `rlcommon` 的神经内核), CLI/GUI。主工程 `src/rl/` 暂不动, 第二阶段接入。
+`intlchess/` 保留: 规则内核、编码/动作空间、`intl_chess_env` adapter、`nn_mcts`/`nn_train`
+的**游戏侧实现**(它们调用 `rlcommon` 的神经内核), CLI/GUI。主工程 `src/rl/` 暂不动,
+第二阶段接入。
 
 ---
 
@@ -154,15 +157,41 @@ public:
 | **S2** | 把 `nn_tensor/nn_layers/nn_net` 从 `intlchess/src` **移动**到 `rlcommon/src/nn/`; 去掉 `nn_net.h` 对 `nn_board.h` 的唯一依赖(`kActionDim` → `NetConfig.actionDim`) | ✅ 本轮 |
 | **S3** | `intlchess` 改为链接 `rlcommon`; 它的测试(数值梯度等)继续跑, 验证"搬家不破功能" | ✅ 本轮 |
 | **S4** | 落 `IEnv` / `IGameEnv` + 一个"随机对局驱动"测试(证明公共层能独立驱动一个游戏无关的循环) | ✅ 本轮 |
-| **S5** | 把 `nn_train` 的自对弈循环参数化到 `IGameEnv` 上(象棋/国际象棋各写 adapter) | ⬜ 下一阶段 |
-| **S6** | 迁 `nn_mcts` 的树骨架到 `rlcommon/src/search/`(叶子/合法集由 adapter 提供) | ⬜ 下一阶段 |
-| **S7** | 主工程接入: `add_subdirectory(rlcommon)` + `XiangqiEnv` adapter, 先只接 PPO 一条线 | ⬜ 第二阶段(需改主 CMake, 先做全量 ctest 基线) |
-| **S8** | 等价性测试: 同种子/同样本, 公共层与旧实现前向+梯度逐位一致 | ⬜ 第二阶段 |
-| **S9** | 把评估里的 P0 修复写进公共层(而不是先修旧栈再抽) | ⬜ 第二阶段 |
+| **S5** | 把 `nn_train` 的自对弈循环参数化到 `IGameEnv` 上(象棋/国际象棋各写 adapter) | ✅ 国际象棋侧已完成: `alg/selfplay` 通用训练器 + `intlchess/src/intl_chess_env` adapter; 中国象棋侧等 S7 |
+| **S6** | 迁 `nn_mcts` 的树骨架到 `rlcommon/src/search/`(叶子/合法集由 adapter 提供) | ✅ `search/mcts.{h,cpp}` + `test_rlcommon_search`(玩具环境); 见 §4.1 |
+| **S7** | 主工程接入: `add_subdirectory(rlcommon)` + `XiangqiEnv` adapter, 先只接 PPO 一条线 | ⬜ 本轮按用户要求**未动中国象棋代码**; 第二阶段(需改主 CMake, 先做全量 ctest 基线) |
+| **S8** | 等价性测试: 同种子/同样本, 公共层与旧实现前向+梯度逐位一致 | 🟡 神经内核已是**同一份代码**(S2 是 move 不是 copy), 逐位一致由构造保证; 搜索层已做对拍: `test_intl_search_common` (同一网络/128 迭代: 选点一致, 根访问分布 L1=0.1016)。旧 `nn_mcts`/`nn_train` 的**删除**仍待 `intl_rl_player`/`intl_player_agents` 全部改走 adapter |
+| **S9** | 把评估里的 P0 修复写进公共层(而不是先修旧栈再抽) | 🟡 三条"只有一个正确答案"的口径已写进 `search/mcts.h` 并被测试固定: 值一律走子方视角(选择时换父方视角)、终局只认 `result()`、π 只落合法动作且先验归一。B15/B16/B17 直接由这三条覆盖; C1/C2 属 adapter 责任, 见 §6 |
 
 **为什么按这个顺序**: S2/S3 是"移动文件"级别的低风险动作, 却建立起了"公共层
 可独立编译/可被两个项目链接"的事实; S5 之后才是真正让算法环境无关(那要动
 `nn_train` 的 600 行, 风险比搬家高一档)。
+
+### 4.1 S5/S6 实测抓到的 5 个 bug(全部是"旧实现里一直存在, 表面上跑得动")
+
+玩具环境 `rlcommon/test/test_rlcommon_search.cpp`(单堆取石子: 每次取 1..3, 取最后者胜;
+剩 4 的倍数为必败 —— 最优值有闭式解)把搜索骨架的语义钉死之后, 下面这些全部暴露:
+
+| # | Bug | 症状(实测读数) | 修法 |
+|---|---|---|---|
+| 1 | 叶子在**根局面**上展开(`expand` 用的是调用方的 `game` 而不是沿路径走到的局面) | 深度 >1 的子树全错: 每个叶子拿到根的先验/合法集/终局判定, 策略损失照样在下降 | `expand(IGameEnv&, Node&)` 显式收当前局面 |
+| 2 | 选择时漏负号(节点值存本节点走子方视角, PUCT 要父方视角) | 必败局面 `pile=4` 报 `bestValue=+1.000`; 搜索专挑对自己最差的一手 | `q = -(childValue)`; `bestValue` 也换成根方视角 |
+| 3 | `RolloutEvaluator` 用**终局**局面的 `sideToMove` 查终局值表 | 终局时走子方是输家 ⇒ 每次 rollout 都是 -1(调试输出里根到叶子整条路径全 -1) | 改成用**叶子局面**的 `sideToMove` |
+| 4 | 先验未在合法动作上归一 | rollout 叶子先验全 0 → 被 `1e-6` 兜住 → 探索项 u≈0 → 未访问兄弟与已访问节点打平, tie-break 永远选第一个孩子(pile=7 一直"取 1", visits=372,1,27) | 先验在合法动作上归一(无先验时退化为均匀) |
+| 5 | `Board::makeMove` 的增量 Zobrist: 侧键只在"**新**方为黑"时 XOR | 黑方走完后旧的黑方键没摘掉: ply2 增量=61d67c78dc125515 / 重算=4ec6332334faa8fa(差正好是 `g_sideKey`); 被 `unmakeMove` 的完整重算盖住, 但**历史里推的是错值** ⇒ 三次重复永远判不出来 | 侧键每手无条件 XOR 一次(与 `computeHash` 口径一致); 新增 200 手随机对局逐手对拍 |
+
+训练侧(S5)另外修了两处: `dpromo == nullptr` 时梯度布局缺 4×(hidden+1) 个元素(直接抛异常
+→ terminate/0xC0000409); `backward` 从"覆盖"改成"累加"(覆盖语义下"一个 batch"等于
+"最后一条样本", 白丢 63/64 的梯度)。
+
+收敛读数(同一次运行, `test_rlcommon_search` 打印):
+
+| 迭代数 | pile=7(必胜) bestValue | pile=8(必败) bestValue |
+|---|---|---|
+| 32 | +0.760 | -0.333 |
+| 128 | +0.914 | -0.702 |
+| 512 | +0.960 | -0.860 |
+| 1024 | +0.968 | -0.897 |
 
 ---
 
@@ -214,14 +243,26 @@ public:
 ## 7. 复现
 
 ```bat
-:: 公共层独立构建 + 测试
+:: 公共层独立构建 + 测试 (3 个套件: env / nn / search)
 cmake -S rlcommon -B rlcommon\build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build rlcommon\build
 ctest --test-dir rlcommon\build --output-on-failure
 
-:: 国际象棋(依赖公共层)
+:: 单独看搜索语义(打印收敛表; 加 RLCOMMON_MCTS_DBG=1 还能看根的各分支 Q/访问数)
+rlcommon\build\test_rlcommon_search.exe
+
+:: 国际象棋(依赖公共层; 6 个套件, 含 intl_search_common = 共用层搜索 + adapter 对拍)
 cmake -S intlchess -B intlchess\build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
       -DCMAKE_PREFIX_PATH=C:/Qt/6.9.2/msvc2022_64
 cmake --build intlchess\build
 ctest --test-dir intlchess\build --output-on-failure
+
+:: 走共用层训练器的一次冒烟 (AZ + MLP, 2 局 / 16 sims / 1 epoch)
+intlchess\build\intlchess_train.exe --quick --backbone mlp
 ```
+
+本轮实测读数(2026-12, 同一次运行内):
+`test_rlcommon_search` 83 条断言全过; `test_intl_search_common` 650 条断言全过
+(含 200 手随机对局的"增量哈希 == 重算哈希"逐手对拍); `ctest rlcommon` 3/3;
+`ctest intlchess` 6/6; `intlchess_train --quick --backbone mlp` →
+`policyLoss=3.1957 valueLoss=0.1219 entropy=3.202`(vs random 0W2D0L)。

@@ -1,4 +1,4 @@
-﻿# rlcommon - 两个游戏共用的深度学习 / RL 算法层
+# rlcommon - 两个游戏共用的深度学习 / RL 算法层
 
 中国象棋 (`src/rl/`) 与国际象棋 (`intlchess/`) 的 RL 算法共用这一层。
 
@@ -18,10 +18,31 @@ src/nn/                 神经内核 (从 intlchess/src 迁入)
   nn_net.{h,cpp}        MLP / SeqTransformer / MoE 三种骨干 + 权重持久化
 src/env/
   ienv.h                IEnv / IGameEnv: 游戏无关的一步交互接口
+src/search/             游戏无关的 PUCT 骨架 (S6)
+  mcts.{h,cpp}          Evaluator / NetEvaluator / RolloutEvaluator,
+                        SearchOptions / SearchResult / searchPuct,
+                        terminalValueFor (终局值换算, 全仓只此一处)
+src/alg/                训练循环 (S5)
+  selfplay.{h,cpp}      自对弈 + Adam + 落盘; AlphaZero / PPO 两种目标
 test/
   test_rlcommon_env.cpp "只认识 IEnv" 的循环能把一局走完 (契约回归)
   test_rlcommon_nn.cpp  神经内核冒烟 (三种骨干 / 确定性 / 往返)
+  test_rlcommon_search.cpp
+                        玩具环境(取石子: 每次取 1..3, 取最后者胜)测 PUCT:
+                        一步杀/必败局/π 目标/同种子确定/收敛表
 ```
+
+### 搜索的三条口径 (写进代码也写进测试)
+
+1. **值一律是"该节点走子方视角"**; 选择时换成父方视角 (`q = -childValue`)。
+   全树只有 backup 一处翻号。
+2. **终局只认 `IGameEnv::result()`** —— 不用"王还在不在"这种便宜判据;
+   和棋必须与"进行中"分开。
+3. **先验在合法动作上归一**; 没有先验时退化为均匀 (否则探索项 u≈0,
+   未访问兄弟会与已访问节点打平, 搜索退化成"只看第一个孩子")。
+
+`RLCOMMON_MCTS_DBG=1` 会打印根节点各分支的 prior/访问数/Q, 排查"搜索认为某手值多少"
+时最直接。
 
 ## 构建与测试
 
@@ -37,12 +58,17 @@ ctest --test-dir build --output-on-failure
 ## 怎么被别人用
 
 - 国际象棋: `intlchess/CMakeLists.txt` 里 `add_subdirectory(../rlcommon)` 并链接 `rlcommon`;
-  代码里 `#include "nn/nn_net.h"`, 用 `rlcommon::nn::` 命名空间。
+  代码里 `#include "nn/nn_net.h"` / `#include "search/mcts.h"`, 用 `rlcommon::` /
+  `rlcommon::nn::` 命名空间。环境侧只看 `intlchess/src/intl_chess_env.{h,cpp}`
+  (`ChessEnv : rlcommon::IGameEnv`), 训练入口 `intlchess_train` 已改走
+  `rlcommon::makeTrainer(cfg, net, envFactory)`。
 - 中国象棋: 下一阶段接入(见方案文档 S7), 目标是 `src/rl/` 只保留"象棋特有的
-  编码/动作空间/奖励", 张量/层/训练器从本层来。
+  编码/动作空间/奖励", 张量/层/搜索/训练器从本层来。
 
 ## 扩展规矩
 
 - 加新算子/新层 → 放进 `src/nn/`, 并补 `test_rlcommon_nn` 的断言。
 - 加新算法 (PPO/SAC/DQN…) → 放进 `src/alg/`, 接口只用 `IEnv`/`IGameEnv`。
+- 改搜索的语义 → **先补 `test_rlcommon_search` 的断言再改**; 那 83 条断言里
+  每一条都对应过一个真实 bug (见方案文档 §4.1)。
 - 任何"为了某个游戏方便"而加的快捷方式 → 拒绝, 放回那个游戏自己的 adapter。

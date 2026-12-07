@@ -59,7 +59,10 @@ rlcommon::EnvResult ChessEnv::result() const
     Board::DrawReason why = Board::NOT_DRAW;
     const Board::Result r = m_board.result(&why);
     if (r == Board::ONGOING) {
-        return rlcommon::EnvResult::ONGOING;
+        /* 三次重复必须算终局: 共用层的契约是"result() 区分和棋与进行中",
+         * 搜索/训练只看 result()。漏了这一条, 长将/重复局会被当成还没结束,
+         * 自对弈就一直下到 maxPlies 截断 (旧 nn_mcts 是靠外部传 history 补的)。 */
+        return repetitionDraw() ? rlcommon::EnvResult::DRAW : rlcommon::EnvResult::ONGOING;
     }
     if (r == Board::DRAW) {
         return rlcommon::EnvResult::DRAW;
@@ -164,6 +167,19 @@ bool ChessEnv::applyMove(const Move &mIn)
     m_ply++;
     refreshLegal();
     return true;
+}
+
+void ChessEnv::setPosition(const Board &b, const std::vector<uint64_t> &history)
+{
+    m_board = b;
+    m_moveStack.clear();
+    m_history = history;
+    /* history 的最后一个元素必须就是当前局面 (重复判定与编码都靠它) */
+    if (m_history.empty() || m_history.back() != m_board.hash()) {
+        m_history.push_back(m_board.hash());
+    }
+    m_ply = 0;
+    refreshLegal();
 }
 
 } // namespace intl

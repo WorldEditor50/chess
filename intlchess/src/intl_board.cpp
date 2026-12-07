@@ -803,9 +803,13 @@ void Board::makeMove(Move &m)
     if (m_epSquare != kNoSquare) {
         m_hash ^= g_epKey[(size_t)(fileOf(m_epSquare) & 7)];
     }
-    if (m_side == BLACK) {
-        m_hash ^= g_sideKey;
-    }
+    /* 走子方每手必翻号 => 侧键每手必翻转一次 (等价于无条件 XOR)。
+     * 这里曾经写成"只在**新**方为黑时 XOR", 于是黑方走完后(黑→白)旧的黑方键
+     * 没有摘掉: 增量哈希与 computeHash() 从第 2 个 ply 起就不一致 (实测
+     * ply2 增量=61d67c78dc125515 / 重算=4ec6332334faa8fa, 差正好是 g_sideKey)。
+     * 之前没被发现, 是因为 unmakeMove 里做了一次完整重算把它盖住了 ——
+     * 但重复局面判定读的是 push 进历史的那个值, 于是三次重复永远判定不出来。 */
+    m_hash ^= g_sideKey;
     m_states.push_back(st);
 }
 
