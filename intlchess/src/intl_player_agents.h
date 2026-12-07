@@ -57,6 +57,24 @@ private:
 std::unique_ptr<PlayerBase> makeAgentFromSpec(const std::string &spec,
                                               std::string *error);
 
+/* ---------------------------------------------------------------------------
+ *  配对赛 (棋力锚定用的那一层): 两个 agent 交替执白各跑一半,
+ *  返回 A 视角的胜负与截断数。评估 CLI 与测试共用这一份, 免得"评估口径"
+ *  在两边各写一遍 (仓库里被这类重复坑过)。
+ * ------------------------------------------------------------------------- */
+struct MatchResult
+{
+    int aWins = 0;
+    int draws = 0;
+    int bWins = 0;
+    int truncated = 0;       /* 被 maxPlies 截断, 记为和棋 */
+    int illegal = 0;         /* 走了非法着法, 判该方负 */
+    int games = 0;
+};
+
+/* games 必须是偶数才会严格配对 (奇数时最后一局 A 执白) */
+MatchResult playMatch(PlayerBase &a, PlayerBase &b, int games, int maxPlies, bool verbose);
+
 } // namespace intl
 
 #endif // INTL_PLAYER_AGENTS_H

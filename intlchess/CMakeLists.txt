@@ -76,10 +76,12 @@ add_executable(test_intl_rules test/test_intl_rules.cpp)
 add_executable(test_intl_nn test/test_intl_nn.cpp)
 add_executable(test_intl_train test/test_intl_train.cpp)
 add_executable(test_intl_search_common test/test_intl_search_common.cpp)
+add_executable(test_intl_bench test/test_intl_bench.cpp)
 target_link_libraries(test_intl_rules PRIVATE intlchess_core)
 target_link_libraries(test_intl_nn PRIVATE intlchess_core)
 target_link_libraries(test_intl_train PRIVATE intlchess_core)
 target_link_libraries(test_intl_search_common PRIVATE intlchess_core)
+target_link_libraries(test_intl_bench PRIVATE intlchess_core)
 
 enable_testing()
 add_test(NAME intl_rules COMMAND test_intl_rules)
@@ -90,6 +92,8 @@ add_test(NAME intl_train COMMAND test_intl_train)
 # 原 test_intl_mcts 的两个独有场景 (终局根 / 温度) 已并入本文件; 旧的 nn_mcts /
 # nn_train 已删除 —— 仓库里只留一套 PUCT 与一套训练器。
 add_test(NAME intl_search_common COMMAND test_intl_search_common)
+# 棋力锚定: Wilson 区间 / Elo 换算 / LOS 的闭式解断言 + 配对赛记账
+add_test(NAME intl_bench COMMAND test_intl_bench)
 
 # --- 可选: Qt6 图形界面 ---
 option(INTLCHESS_BUILD_GUI "构建 Qt6 图形界面 (intlchess_gui)" ON)

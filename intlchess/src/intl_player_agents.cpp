@@ -132,4 +132,73 @@ std::unique_ptr<PlayerBase> makeAgentFromSpec(const std::string &spec,
     return nullptr;
 }
 
+MatchResult playMatch(PlayerBase &a, PlayerBase &b, int games, int maxPlies, bool verbose)
+{
+    MatchResult res;
+    if (games < 1) {
+        return res;
+    }
+    for (int g = 0; g < games; g++) {
+        /* 配对: 偶数局 A 执白, 奇数局 B 执白 —— 这是 bench_anchor 的口径,
+         * 先手优势在同一对里被抵消掉。 */
+        const bool aIsWhite = (g % 2) == 0;
+        PlayerBase *white = aIsWhite ? &a : &b;
+        PlayerBase *black = aIsWhite ? &b : &a;
+
+        Board board;
+        board.reset();
+        std::vector<uint64_t> history;
+        history.push_back(board.hash());
+        Board::Result r = Board::ONGOING;
+        for (int ply = 0; ply < maxPlies; ply++) {
+            Board::DrawReason why = Board::NOT_DRAW;
+            r = board.result(&why);
+            if (r != Board::ONGOING) {
+                break;
+            }
+            if (board.repetitionCount(history) >= 3) {
+                r = Board::DRAW;
+                break;
+            }
+            std::vector<Move> legal;
+            board.generateLegal(legal);
+            if (legal.empty()) {
+                break;
+            }
+            PlayerBase *p = (board.sideToMove() == WHITE) ? white : black;
+            const Move m = p->chooseMove(board, legal, history);
+            Move c = m;
+            if (!m.valid() || !board.isLegal(m)) {
+                if (verbose) {
+                    std::printf("  [game %d] 非法走法, 判该方负\n", g + 1);
+                }
+                res.illegal++;
+                r = (board.sideToMove() == WHITE) ? Board::BLACK_WIN : Board::WHITE_WIN;
+                break;
+            }
+            board.makeMove(c);
+            history.push_back(board.hash());
+        }
+        if (r == Board::ONGOING) {
+            res.truncated++;   /* 截断按和棋记 (与 bench_anchor 一致) */
+        }
+        if (r == Board::DRAW || r == Board::ONGOING) {
+            res.draws++;
+        } else if ((r == Board::WHITE_WIN) == aIsWhite) {
+            res.aWins++;
+        } else {
+            res.bWins++;
+        }
+        res.games++;
+        if (verbose) {
+            std::printf("  [game %2d] A%s: %s\n", g + 1, aIsWhite ? "白" : "黑",
+                        (r == Board::DRAW || r == Board::ONGOING)
+                            ? "和"
+                            : (((r == Board::WHITE_WIN) == aIsWhite) ? "A 胜" : "B 胜"));
+            std::fflush(stdout);
+        }
+    }
+    return res;
+}
+
 } // namespace intl
