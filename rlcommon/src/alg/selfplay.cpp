@@ -1,11 +1,11 @@
 /*
- * selfplay.cpp - 游戏无关的 PUCT 搜索与训练循环
+ * selfplay.cpp - 游戏无关的自对弈 / 训练循环
  *
  * 结构 (与自对弈的物理过程一一对应):
- *   searchPuct():  一棵树; 每个节点只存"从父节点过来的动作索引"; 沿路径
- *                  make / undo 维护当前局面 (用 IGameEnv 的 clone + step + undo)。
- *   playGame():    从空局开始, 每 ply 一次 searchPuct, 把 (编码, π/oldPolicy, z) 收进样本。
+ *   playGame():    从空局开始, 每 ply 一次 searchPuct (在 search/mcts.cpp 里),
+ *                  把 (编码, π/oldPolicy, z) 收进样本。
  *   trainBatch():  批量 + 多 epoch 的 Adam; 梯度由子类按训练目标给。
+ *   run():         自对弈 -> 训练 -> 对 random 评估 -> 落盘。
  *
  * 所有"游戏相关"的东西都从 IGameEnv 来:
  *   encodeState / legalActions / step / undo / result / sideToMove / hash
@@ -49,289 +49,13 @@ void normalizeMasked(std::vector<float> &p, const std::vector<int> &legal)
     p.swap(tmp);
 }
 
-/* 采样: 按权重 (访问数^1/T) 抽一个 */
-int sampleByWeights(const std::vector<float> &w, nn::Rng &rng)
-{
-    double total = 0.0;
-    for (float x : w) {
-        total += x > 0.0f ? x : 0.0f;
-    }
-    if (total <= 0.0) {
-        return w.empty() ? -1 : 0;
-    }
-    const double u = (double)rng.uniform01() * total;
-    double acc = 0.0;
-    for (size_t i = 0; i < w.size(); i++) {
-        acc += w[i] > 0.0f ? w[i] : 0.0f;
-        if (u < acc) {
-            return (int)i;
-        }
-    }
-    return (int)w.size() - 1;
-}
-
 } // namespace
 
 /* =========================================================================
- *  Evaluator 实现
+ *  Evaluator / PUCT 搜索 / terminalValueFor 已迁到 search/mcts.{h,cpp} (S6)
+ *  本文件只留"自对弈 + 训练循环"; 搜索作为独立单元由
+ *  rlcommon/test/test_rlcommon_search.cpp 用游戏无关的玩具环境测过。
  * ========================================================================= */
-
-bool NetEvaluator::evaluate(IGameEnv &current, Evaluation &out)
-{
-    m_feat.resize((size_t)current.stateDim());
-    current.encodeState(m_feat.data());
-    const nn::NetOut o = m_net.forward(m_feat.data(), nullptr);
-    out.prior = o.policy.vec();
-    out.value = o.value;
-    out.fromNetwork = true;
-    if (!o.promo.empty()) {
-        out.promo = o.promo.vec();
-    }
-    return true;
-}
-
-int NetEvaluator::actionDim() const
-{
-    return (int)m_net.config().actionDim;
-}
-
-RolloutEvaluator::RolloutEvaluator(int maxPly, uint64_t seed)
-    : m_maxPly(maxPly > 0 ? maxPly : 200), m_seed(seed ? seed : 0x9E3779B9ull)
-{
-}
-
-bool RolloutEvaluator::evaluate(IGameEnv &current, Evaluation &out)
-{
-    /* 用 clone 滚随机对局: 不碰调用方的环境 */
-    std::unique_ptr<IGameEnv> sim(current.clone());
-    const int maxPly = m_maxPly;
-    const uint64_t call = ++m_calls;
-    nn::Rng rng(m_seed ^ (call * 0x9E3779B97F4A7C15ull));
-    std::vector<int> legal;
-    for (int ply = 0; ply < maxPly; ply++) {
-        if (sim->result() != EnvResult::ONGOING) {
-            break;
-        }
-        legal.clear();
-        for (int a : sim->legalActions()) {
-            legal.push_back(a);
-        }
-        if (legal.empty()) {
-            break;
-        }
-        const int pick = legal[(size_t)rng.randInt((int)legal.size())];
-        sim->step(pick);
-    }
-    /* 把终局值换算成"叶子局面走子方"视角 */
-    out.value = 0.0f;
-    if (sim->result() != EnvResult::ONGOING) {
-        out.value = terminalValueFor(sim->result(), sim->sideToMove());
-    }
-    out.prior.assign((size_t)actionDim(), 0.0f);
-    out.fromNetwork = false;
-    return true;
-}
-
-int RolloutEvaluator::actionDim() const
-{
-    return -1;   /* 未知: 由调用方从环境取 */
-}
-
-/* =========================================================================
- *  PUCT 搜索
- * ========================================================================= */
-
-int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
-               SearchResult &out)
-{
-    struct Node
-    {
-        int visits = 0;
-        float valueSum = 0.0f;    /* 本节点走子方视角累积 */
-        float value = 0.0f;       /* 展开时叶子给的值 (本节点走子方视角) */
-        float prior = 0.0f;
-        bool expanded = false;
-        bool terminal = false;
-        float terminalValue = 0.0f;
-        std::vector<std::unique_ptr<Node>> children;
-        std::vector<int> actions;   /* 与 children 对齐 */
-    };
-
-    out = SearchResult();
-    nn::Rng rng(opt.seed ? opt.seed : 1);
-    Node root;
-
-    int leafEvals = 0;
-    auto terminalOf = [](const IGameEnv &env) {
-        return env.result();
-    };
-
-    auto expand = [&](Node &node) {
-        if (node.expanded) {
-            return;
-        }
-        const EnvResult r = terminalOf(game);
-        if (r != EnvResult::ONGOING) {
-            node.terminal = true;
-            node.terminalValue = terminalValueFor(r, game.sideToMove());
-            node.value = node.terminalValue;
-            node.expanded = true;
-            return;
-        }
-        Evaluation ev;
-        if (!eval.evaluate(game, ev)) {
-            ev.prior.assign((size_t)game.actionDim(), 0.0f);
-            ev.value = 0.0f;
-        }
-        leafEvals++;
-        node.value = std::max(-1.0f, std::min(1.0f, ev.value));
-        const std::vector<int> &legal = game.legalActions();
-        if (legal.empty()) {
-            node.terminal = true;
-            node.terminalValue = 0.0f;
-            node.value = 0.0f;
-            node.expanded = true;
-            return;
-        }
-        std::vector<float> prior = ev.prior;
-        if ((int)prior.size() < game.stateDim()) {
-            prior.resize((size_t)game.stateDim(), 0.0f);
-        }
-        if (opt.addDirichlet) {
-            const float n = (float)legal.size();
-            for (int a : legal) {
-                if (a >= 0 && a < (int)prior.size()) {
-                    prior[(size_t)a] = prior[(size_t)a] * (1.0f - opt.dirichletEps) +
-                                       opt.dirichletEps / n;
-                }
-            }
-        }
-        /* 只保留合法动作 */
-        std::vector<std::pair<int, float>> items;
-        for (int a : legal) {
-            const float p = (a >= 0 && a < (int)prior.size()) ? prior[(size_t)a] : 0.0f;
-            items.emplace_back(a, std::max(p, 1e-6f));
-        }
-        std::stable_sort(items.begin(), items.end(),
-                         [](const std::pair<int, float> &x, const std::pair<int, float> &y) {
-                             return x.second > y.second;
-                         });
-        node.children.clear();
-        node.actions.clear();
-        for (auto &it : items) {
-            auto ch = std::make_unique<Node>();
-            ch->prior = it.second;
-            node.children.push_back(std::move(ch));
-            node.actions.push_back(it.first);
-        }
-        node.expanded = true;
-    };
-
-    for (int it = 0; it < opt.iterations; it++) {
-        /* 从根下降 (根的局面当前就是 game 的局面) */
-        std::vector<IGameEnv *> pathGame;   /* 每层一个克隆, pathGame[0] 是根局面的克隆 */
-        std::vector<Node *> path;
-
-        static thread_local std::unique_ptr<IGameEnv> rootCopy;
-        rootCopy.reset(game.clone());
-        auto *curGame = rootCopy.get();
-        auto *cur = &root;
-        path.push_back(cur);
-        for (;;) {
-            if (!cur->expanded || cur->terminal || cur->children.empty()) {
-                break;
-            }
-            /* PUCT (父方视角) */
-            const float parentQ = cur->visits > 0 ? cur->valueSum / (float)cur->visits : 0.0f;
-            const float sqrtPat = std::sqrt((float)cur->visits + 1.0f);
-            int best = 0;
-            float bestScore = -1e30f;
-            for (size_t i = 0; i < cur->children.size(); i++) {
-                const Node &ch = *cur->children[i];
-                float q;
-                if (ch.visits > 0) {
-                    q = ch.valueSum / (float)ch.visits;
-                } else if (ch.terminal) {
-                    q = ch.value;
-                } else {
-                    q = parentQ - opt.fpuReduction;
-                }
-                const float u = opt.c_puct * ch.prior * sqrtPat / (1.0f + (float)ch.visits);
-                if (q + u > bestScore) {
-                    bestScore = q + u;
-                    best = (int)i;
-                }
-            }
-            curGame->step(cur->actions[(size_t)best]);
-            cur = cur->children[(size_t)best].get();
-            path.push_back(cur);
-        }
-
-        expand(*cur);
-
-        /* 回传: 叶值按"与叶子的距离"翻号; 节点值一律存"本节点走子方视角" */
-        const int last = (int)path.size() - 1;
-        const float leafVal = cur->value;
-        for (int i = last; i >= 0; i--) {
-            const int dist = last - i;
-            const float v = ((dist % 2) == 0) ? leafVal : -leafVal;
-            path[(size_t)i]->visits++;
-            path[(size_t)i]->valueSum += v;
-        }
-        /* 恢复 (rootCopy 是克隆, 下一次迭代重建) */
-        (void)pathGame;
-    }
-
-    out.leafEvals = leafEvals;
-    double totalVisits = 0.0;
-    for (auto &ch : root.children) {
-        totalVisits += ch->visits;
-    }
-    out.expandedNodes = 1 + (int)root.children.size();
-    out.rootValue = root.visits > 0 ? root.valueSum / (float)root.visits : 0.0f;
-    if (root.children.empty()) {
-        out.note = "no legal action";
-        return -1;
-    }
-    out.rootPolicy.assign((size_t)game.actionDim(), 0.0f);
-    for (size_t i = 0; i < root.children.size(); i++) {
-        out.actions.push_back(root.actions[i]);
-        out.visits.push_back(root.children[i]->visits);
-        out.rootPolicy[(size_t)root.actions[i]] =
-            totalVisits > 0.0 ? (float)(root.children[i]->visits / totalVisits) : 0.0f;
-    }
-
-    int chosen = 0;
-    if (opt.temperature <= 1e-6f) {
-        for (size_t i = 1; i < out.visits.size(); i++) {
-            if (out.visits[i] > out.visits[(size_t)chosen]) {
-                chosen = (int)i;
-            }
-        }
-    } else {
-        const float invT = 1.0f / opt.temperature;
-        std::vector<float> w(out.visits.size(), 0.0f);
-        for (size_t i = 0; i < out.visits.size(); i++) {
-            w[i] = std::pow((float)out.visits[i], invT);
-        }
-        chosen = sampleByWeights(w, rng);
-        if (chosen < 0) {
-            chosen = 0;
-        }
-    }
-    out.action = out.actions[(size_t)chosen];
-    out.bestValue = root.children[(size_t)chosen]->terminal
-                        ? root.children[(size_t)chosen]->value
-                        : (root.children[(size_t)chosen]->visits > 0
-                               ? root.children[(size_t)chosen]->valueSum /
-                                     (float)root.children[(size_t)chosen]->visits
-                               : 0.0f);
-    out.note = "iters=" + std::to_string(opt.iterations) +
-               ", nodes=" + std::to_string(out.expandedNodes) +
-               ", leafEvals=" + std::to_string(leafEvals);
-    return out.action;
-}
-
 
 /* =========================================================================
  *  TrainerBase: 自对弈 + 训练循环
@@ -347,20 +71,6 @@ TrainerBase::TrainerBase(const TrainConfig &cfg, nn::INet &net, EnvFactory envFa
 {
     m_adamM.assign(net.paramCount(), 0.0f);
     m_adamV.assign(net.paramCount(), 0.0f);
-}
-
-float terminalValueFor(EnvResult r, int side)
-{
-    if (r == EnvResult::DRAW) {
-        return 0.0f;
-    }
-    if (r == EnvResult::FIRST_WINS) {
-        return side == 0 ? 1.0f : -1.0f;
-    }
-    if (r == EnvResult::SECOND_WINS) {
-        return side == 0 ? -1.0f : 1.0f;
-    }
-    return 0.0f;
 }
 
 std::vector<int> TrainerBase::legalOf(IGameEnv &env)
@@ -637,7 +347,6 @@ void TrainerBase::evalAgainstRandom(int games, int *wins, int *draws, int *losse
         }
     }
 }
-
 
 /* =========================================================================
  *  AlphaZero / PPO 两个训练目标

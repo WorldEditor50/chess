@@ -30,11 +30,12 @@ endif()
 
 option(RLCOMMON_BUILD_TESTS "构建 rlcommon 自己的测试 (被当作子项目时可关)" ON)
 
-# --- 公共库: 神经内核 (张量 / 层 / 三种骨干) ---
+# --- 公共库: 神经内核 (张量 / 层 / 三种骨干) + 搜索骨架 + 训练器 ---
 add_library(rlcommon STATIC
     src/nn/nn_tensor.cpp
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
+    src/search/mcts.cpp
     src/alg/selfplay.cpp
 )
 target_include_directories(rlcommon PUBLIC src)
@@ -51,4 +52,9 @@ if (RLCOMMON_BUILD_TESTS)
     add_executable(test_rlcommon_nn test/test_rlcommon_nn.cpp)
     target_link_libraries(test_rlcommon_nn PRIVATE rlcommon)
     add_test(NAME rlcommon_nn COMMAND test_rlcommon_nn)
+
+    # 搜索骨架: 用一个"游戏无关的玩具环境"(取石子)证明 PUCT 不依赖任何棋规则
+    add_executable(test_rlcommon_search test/test_rlcommon_search.cpp)
+    target_link_libraries(test_rlcommon_search PRIVATE rlcommon)
+    add_test(NAME rlcommon_search COMMAND test_rlcommon_search)
 endif()

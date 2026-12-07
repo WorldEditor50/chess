@@ -29,87 +29,11 @@
 
 #include "env/ienv.h"
 #include "nn/nn_net.h"
+/* 搜索骨架 (PUCT / Evaluator / terminalValueFor) 在 search/mcts.h 里;
+ * 本文件只做"自对弈 + 训练循环", 但沿用了它作为训练器的默认叶子估值器。 */
+#include "search/mcts.h"
 
 namespace rlcommon {
-
-/* ---------------------------------------------------------------------------
- *  Evaluator: 给定局面, 产出 (动作先验, 走子方视角价值)
- * ------------------------------------------------------------------------- */
-struct Evaluation
-{
-    std::vector<float> prior;   /* 长度 = actionDim(); 未过 mask */
-    float value = 0.0f;         /* 走子方视角, [-1, 1] */
-    bool fromNetwork = false;
-    std::vector<float> promo;   /* 可选: 升变辅助头 (国际象棋用) */
-};
-
-class Evaluator
-{
-public:
-    virtual ~Evaluator() = default;
-    /* current: 要评估的局面 (合法动作由环境给); 返回 false = 无法评估 */
-    virtual bool evaluate(IGameEnv &current, Evaluation &out) = 0;
-    /* 先验向量的长度 (与环境 actionDim 一致) */
-    virtual int actionDim() const = 0;
-};
-
-/* 网络叶子: 用 nn::INet 的策略/价值头; actionDim 来自环境 */
-class NetEvaluator : public Evaluator
-{
-public:
-    explicit NetEvaluator(nn::INet &net) : m_net(net) {}
-    bool evaluate(IGameEnv &current, Evaluation &out) override;
-    int actionDim() const override;
-private:
-    nn::INet &m_net;
-    std::vector<float> m_feat;
-};
-
-/* 随机 rollout 叶子: 随机走到终局, 终局值当价值; 不产先验 (均匀)。
- * 这是"没有网络的 MCTS"对照通道 (与 AZ 共用同一棵树)。 */
-class RolloutEvaluator : public Evaluator
-{
-public:
-    RolloutEvaluator(int maxPly, uint64_t seed);
-    bool evaluate(IGameEnv &current, Evaluation &out) override;
-    int actionDim() const override;
-private:
-    int m_maxPly;
-    uint64_t m_seed;
-    uint64_t m_calls = 0;
-};
-
-/* ---------------------------------------------------------------------------
- *  搜索配置 / 结果
- * ------------------------------------------------------------------------- */
-struct SearchOptions
-{
-    int iterations = 64;
-    float c_puct = 1.5f;
-    float fpuReduction = 0.0f;   /* 0 = AlphaZero 默认; >0 会压掉一步杀 (实测) */
-    bool addDirichlet = false;
-    float dirichletAlpha = 0.3f;
-    float dirichletEps = 0.25f;
-    float temperature = 0.0f;    /* 0 = argmax; >0 = 按访问数^(1/T) 采样 */
-    uint64_t seed = 0x5EEDC0DEull;
-};
-
-struct SearchResult
-{
-    int action = -1;             /* 选中的动作索引 (环境空间) */
-    float bestValue = 0.0f;      /* 被选中那一手的价值 (走子方视角) */
-    float rootValue = 0.0f;      /* 根平均价值 (注: 会被输掉的兄弟稀释) */
-    std::vector<int> visits;     /* 根各动作访问次数 */
-    std::vector<int> actions;    /* 与 visits 对齐的动作索引 */
-    std::vector<float> rootPolicy;  /* 归一化的根访问分布 (AZ 的 π 目标) */
-    int expandedNodes = 0;
-    int leafEvals = 0;
-    std::string note;
-};
-
-/* 选中的动作 (无合法动作时 -1) */
-int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
-               SearchResult &out);
 
 /* ---------------------------------------------------------------------------
  *  训练配置 / 样本 / 统计
@@ -209,9 +133,6 @@ protected:
 
 std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net,
                                          EnvFactory envFactory);
-
-/* 终局结果 -> 某方 (0=先手, 1=后手) 视角的值; 公开, 供 Evaluator/搜索共用 */
-float terminalValueFor(EnvResult r, int side);
 
 } // namespace rlcommon
 
