@@ -92,10 +92,39 @@ void RL::DQN::perceive(const Tensor& state,
                        const Tensor& action,
                        const Tensor& nextState,
                        float reward,
-                       bool done)
+                       bool done,
+                       const Tensor* nextMask)
 {
     memories.push_back(Transition(state, action, nextState, reward, done));
+    /* [2026-12 P0-2 后半] 把"下一个局面的合法掩码"随样本带走: TD 目标的 max 只在
+     * 合法后继上取 (Transition 里本来就有 nextLegalMask 这个字段, SAC 在用)。 */
+    if (nextMask != nullptr && nextMask->size() == actionDim) {
+        memories.back().nextLegalMask = *nextMask;
+    }
     return;
+}
+
+int RL::argmaxMasked(const Tensor &q, const Tensor *mask)
+{
+    const std::size_t n = q.size();
+    if (n == 0) {
+        return -1;
+    }
+    if (mask == nullptr || mask->size() != n) {
+        return q.argmax();   /* 没给掩码 = 旧行为 (全量口径) */
+    }
+    int best = -1;
+    float bestV = 0.0f;
+    for (std::size_t i = 0; i < n; i++) {
+        if ((*mask)[i] < 0.5f) {
+            continue;
+        }
+        if (best < 0 || q[i] > bestV) {
+            bestV = q[i];
+            best = (int)i;
+        }
+    }
+    return best;   /* -1 = 没有任何合法位, 调用方自己决定 */
 }
 
 RL::Tensor& RL::DQN::eGreedyAction(const Tensor &state)
@@ -190,11 +219,24 @@ void RL::DQN::experienceReplay(const Transition& x)
 
         /* Select best next action using QMainNet on SEPARATE network copy
            to avoid overwriting the cached x.state forward in QMainNet */
-        int k = QTargetNet.forward(x.nextState).argmax();
+        /*
+           [2026-12 P0-2 后半] 原来的写法是在**全部 actionDim 个槽位**上取 max:
+              int k = QTargetNet.forward(x.nextState).argmax();
+           128 槽位哈希在标准开局只覆盖 38 个 (DQN+MCTS 的自检报告), 于是 TD 目标
+           可能取自一个**走不出去的着法**的估值 —— 不崩不报错, 只是 Q 朝空气收敛。
+           现在按样本带来的 nextLegalMask 只在合法后继上取; 没有掩码(旧样本)时
+           退化为 argmax, 与改动前逐位相同。
+        */
+        const Tensor &vq = QTargetNet.forward(x.nextState);
+        const int k = argmaxMasked(vq, &x.nextLegalMask);
 
         /* Evaluate next-state value using QTargetNet */
-        Tensor &v = QTargetNet.forward(x.nextState);
-        qTarget[i] = x.reward + gamma * v[k];
+        if (k >= 0) {
+            qTarget[i] = x.reward + gamma * vq[k];
+        } else {
+            /* 后继没有任何合法动作 (棋局本应已终局): 只留即时奖励 */
+            qTarget[i] = x.reward;
+        }
 
         const double td = (double)out[i] - (double)qTarget[i];
         lossSum += td * td;

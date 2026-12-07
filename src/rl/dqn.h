@@ -31,16 +31,35 @@ namespace RL {
  */
 int bestActionInFrame(const Tensor &q, const Tensor &mask, int moverColor);
 
+/*
+ *  ============================================================================
+ *  argmaxMasked —— TD 目标里的 bootstrap 掩码 (2026-12 P0-2 后半)
+ *  ============================================================================
+ *  `perceive` 的非终局分支要算 max_a' Q(s',a'), 原实现直接
+ *  `QTargetNet.forward(x.nextState).argmax()` —— **在全部 128 个槽位上取 max**,
+ *  于是 TD 目标可能取自一个根本走不出去的着法 (128 槽位哈希在标准开局只覆盖 38 个,
+ *  见 DQN+MCTS 自检报告: "44 个合法着法 -> 38 个 Q 槽位")。
+ *  这类错误不会崩, 只会让 Q 朝"走不出的着法的估值"收敛。
+ *
+ *  mask 为 nullptr 或尺寸不符时退化为"全合法"(= 旧行为, 保证调用点逐个迁移时
+ *  不改变未迁移处的语义)。返回 -1 表示没有任何可选位 (调用方按旧行为处理)。
+ *  ============================================================================
+ */
+int argmaxMasked(const Tensor &q, const Tensor *mask);
+
 class DQN
 {
 public:
     DQN(){}
     explicit DQN(std::size_t stateDim, std::size_t hiddenDim, std::size_t actionDim);
+    /* nextMask: 下一个局面的**合法动作掩码** (nullptr = 不掩码, 与旧行为相同)。
+     * 给了它, TD 目标的 max 只在合法后继上取。 */
     void perceive(const Tensor& state,
                   const Tensor& action,
                   const Tensor& nextState,
                   float reward,
-                  bool done);
+                  bool done,
+                  const Tensor* nextMask = nullptr);
     Tensor& eGreedyAction(const Tensor& state);
     Tensor& noiseAction(const Tensor& state);
     Tensor& action(const Tensor &state);

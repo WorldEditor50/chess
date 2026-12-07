@@ -138,6 +138,39 @@ static void runFrameUnitTest()
     if (g_frameFails == 0) {
         printf("  [OK] P0-2 走子方视角取最优: 判据全过\n");
     }
+
+    /* ---- 后半: TD 目标的 bootstrap 掩码 (RL::argmaxMasked) ----
+     * 原来在**全部 128 槽位**上取 max, 非法后继也参与 (128 槽位哈希在标准开局只覆盖
+     * 38 个) —— TD 目标可能取自一个走不出去的着法。 */
+    {
+        RL::Tensor q2(5, 1);
+        RL::Tensor m2(5, 1);
+        q2[0] = 0.1f; q2[1] = 9.0f; q2[2] = 0.3f; q2[3] = 0.2f; q2[4] = 0.0f;
+        for (int i = 0; i < 5; i++) { m2[i] = 1.0f; }
+        m2[1] = 0.0f;   /* 1 号非法且 Q 最大: 掩码必须让它出局 */
+        const int masked = RL::argmaxMasked(q2, &m2);
+        printf("  bootstrap: 带掩码选 %d (期望 2: 合法位里最大 0.30), 不带掩码选 %d (期望 1)\n",
+               masked, RL::argmaxMasked(q2, nullptr));
+        FRAME_CHECK(masked == 2, "bootstrap 掩码没排掉非法位 (选了 %d)", masked);
+        FRAME_CHECK(RL::argmaxMasked(q2, nullptr) == 1,
+                    "不带掩码时应等于旧 argmax (选了 %d)", RL::argmaxMasked(q2, nullptr));
+
+        RL::Tensor emptyM2(5, 1);
+        emptyM2.zero();
+        FRAME_CHECK(RL::argmaxMasked(q2, &emptyM2) == -1,
+                    "全非法时 bootstrap 应返回 -1 (返回了 %d)", RL::argmaxMasked(q2, &emptyM2));
+        /* 空掩码张量 (旧样本没带掩码) -> 等于旧行为 */
+        RL::Tensor voidM2;
+        FRAME_CHECK(RL::argmaxMasked(q2, &voidM2) == 1,
+                    "空掩码张量应退化为旧 argmax");
+        /* 掩码尺寸不符 -> 退化为旧行为, 不许越界 */
+        RL::Tensor badM2(3, 1);
+        badM2.zero();
+        FRAME_CHECK(RL::argmaxMasked(q2, &badM2) == 1, "掩码尺寸不符时应退化为旧 argmax");
+        if (g_frameFails == 0) {
+            printf("  [OK] P0-2 bootstrap 掩码: 判据全过\n");
+        }
+    }
 }
 
 static void runInferenceTest(Chess &chess)

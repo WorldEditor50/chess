@@ -263,13 +263,25 @@ void DQNAgent::trainVsRandom(int episodes, int maxMoves, bool verbose)
 
                 RL::Tensor nextState(STATE_DIM, 1);
                 encodeState(nextState);
+                /* [2026-12 P0-2 后半] 下一局面的合法掩码: TD 目标的 max 只在这个集合上取 */
+                RL::Tensor nextMask(ACTION_DIM, 1);
+                RL::Tensor nextQ(ACTION_DIM, 1);
+                {
+                    std::vector<Step *> nextSteps;
+                    std::vector<int> nextIdx;
+                    getLegalActions((currentColor == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                                      : Stone::COLOR_RED,
+                                    nextSteps, nextIdx, nextMask);
+                    Steps::instance().put(nextSteps);
+                }
 
                 int gameResult = chess.isGameOver();
                 bool done = (gameResult != Stone::COLOR_NONE);
                 float terminalReward = (gameResult == Stone::COLOR_BLACK) ? 1.0f : -1.0f;
 
                 dqn.perceive(state, oneHotAction, nextState,
-                             done ? terminalReward : reward, done);
+                             done ? terminalReward : reward, done,
+                             done ? nullptr : &nextMask);
 
                 if (done) {
                     totalEpisodes++;
@@ -445,6 +457,17 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
             RL::Tensor nextState(STATE_DIM, 1);
             encodeState(nextState);
 
+            /* [2026-12 P0-2 后半] 下一局面的合法掩码: TD 目标的 max 只在这个集合上取 */
+            RL::Tensor nextMask(ACTION_DIM, 1);
+            {
+                std::vector<Step *> nextSteps;
+                std::vector<int> nextIdx;
+                getLegalActions((currentColor == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                                  : Stone::COLOR_RED,
+                                nextSteps, nextIdx, nextMask);
+                Steps::instance().put(nextSteps);
+            }
+
             int gameResult = chess.isGameOver();
             bool done = (gameResult != Stone::COLOR_NONE);
             float terminalReward;
@@ -456,7 +479,7 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
             }
 
             dqn.perceive(state, oneHotAction, nextState,
-                         done ? terminalReward : reward, done);
+                         done ? terminalReward : reward, done, done ? nullptr : &nextMask);
 
             if (done) {
                 totalEpisodes++;
@@ -606,7 +629,17 @@ void DQNAgent::warmupFromCurrent(int episodes, int maxMoves)
                 else reward = 0.0f;
             }
 
-            dqn.perceive(state, oneHotAction, nextState, reward, done);
+            /* [2026-12 P0-2 后半] 带上下一局面的合法掩码 */
+            RL::Tensor nextMask(ACTION_DIM, 1);
+            {
+                std::vector<Step *> nextSteps;
+                std::vector<int> nextIdx;
+                getLegalActions((currentColor == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                                  : Stone::COLOR_RED,
+                                nextSteps, nextIdx, nextMask);
+                Steps::instance().put(nextSteps);
+            }
+            dqn.perceive(state, oneHotAction, nextState, reward, done, done ? nullptr : &nextMask);
 
             if (done) {
                 totalEpisodes++;

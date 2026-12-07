@@ -39,6 +39,12 @@ float dotF_scalar(const float *a, const float *b, size_t n);
 /* AVX2 通道 (未编译时返回标量结果) */
 float dotF_avx2(const float *a, const float *b, size_t n);
 
+/* float 累加版点积 (注意: 与 dotF 的 double 累加**不同口径**)。
+ * 给注意力的 scores 用: 那里原本就是 float 累加, 换成 double 会改变训练读数,
+ * 所以单独给一条 float 累加的 8 路通道 (单路 float 累加 → 8 路部分和, 顺序变、
+ * 精度略升), 与标量版差约 1e-6 量级, 测试里有对照断言。 */
+float dotFf(const float *a, const float *b, size_t n);
+
 /* 逐元素: dst[i] = s * src[i] */
 void scaleF(float *dst, const float *src, float s, size_t n);
 /* 逐元素: acc[i] += s * src[i] */

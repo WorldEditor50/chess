@@ -3465,3 +3465,25 @@ if(CHESS_BUILD_TESTS)
     # (VC\Tools\MSVC\<ver>\bin\Hostx64\x64), 并设 ASAN_OPTIONS=detect_leaks=0
     # (Qt 自己的分配会被报成泄漏)。
 endif()
+
+# ===========================================================================
+# [2026-12 S7] 中国象棋接入共用层 lcommon (算法/搜索与规则分家的第一刀)
+# ===========================================================================
+#  这里只做两件事:
+#    1. 把 rlcommon 作为子目录编进来 (它自带 CMake, 关掉它自己的测试避免与主工程
+#       ctest 重名);
+#    2. 编 src/xiangqi_env.cpp —— Chess 的 IGameEnv 适配器 —— 并用
+#       	est_xiangqi_env 证明 rlcommon 的 PUCT 与训练器**不认识中国象棋的任何类型**
+#       也能把它下完 (183 维状态 / 8100 双射动作 / 44 个开局着法)。
+#  ⚠ 本轮**没有**替换主工程 PPO 的内部算法 (那要动 ppomcts_agent.cpp 的搜索/训练
+#    内核, 并用 41 个 ctest 基线兜底) —— 这一步只把"环境层"接通。
+# ===========================================================================
+set(RLCOMMON_BUILD_TESTS OFF CACHE BOOL "由主工程关闭 rlcommon 自己的测试")
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/rlcommon ${CMAKE_CURRENT_BINARY_DIR}/rlcommon)
+
+add_library(XIANGQI_ENV STATIC ${SRC_DIR}/xiangqi_env.cpp)
+target_link_libraries(XIANGQI_ENV PUBLIC CHESS_CORE rlcommon)
+
+add_executable(test_xiangqi_env ${CMAKE_CURRENT_SOURCE_DIR}/test/test_xiangqi_env_main.cpp)
+target_link_libraries(test_xiangqi_env PRIVATE XIANGQI_ENV)
+add_test(NAME test_xiangqi_env COMMAND test_xiangqi_env)

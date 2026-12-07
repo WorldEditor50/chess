@@ -285,25 +285,33 @@ Tensor MultiHeadAttention::forward(const Tensor &x) const
     const float scale = 1.0f / std::sqrt((float)headDim);
     for (int h = 0; h < heads; h++) {
         const size_t off = (size_t)h * (size_t)headDim;
-        /* scores (seq, seq) */
+        /* scores (seq, seq): 每一对 (a,bb) 是长度 headDim 的**连续**点积
+         * -> 走 float 累加通道 (这里原本就是 float 累加, 保持同一口径)。 */
         Tensor scores(seq, seq);
         for (size_t a = 0; a < seq; a++) {
+            const float *qa = qo.data() + a * qo.cols() + off;
             for (size_t bb = 0; bb < seq; bb++) {
-                float acc = 0.0f;
-                for (int d = 0; d < headDim; d++) {
-                    acc += qo.at(a, off + (size_t)d) * ko.at(bb, off + (size_t)d);
-                }
-                scores.at(a, bb) = acc * scale;
+                const float *kb = ko.data() + bb * ko.cols() + off;
+                scores.at(a, bb) = dotFf(qa, kb, (size_t)headDim) * scale;
             }
         }
         softmaxRows(scores);
-        for (size_t a = 0; a < seq; a++) {
+        /* out[a][d] = Σ_j scores[a][j] · vo[j][off+d]:
+         * 内层对 j 求和时 vo 的步长是 dim (strided), 直接算没法向量化。
+         * 先把本头切出来的 vo (seq, headDim) 转置成 (headDim, seq), 于是每一对
+         * (a,d) 又变成两段**连续**向量的点积, 内层变成 length=seq 的点积。 */
+        std::vector<float> voT((size_t)headDim * seq);
+        for (size_t j = 0; j < seq; j++) {
+            const float *src = vo.data() + j * vo.cols() + off;
             for (int d = 0; d < headDim; d++) {
-                float acc = 0.0f;
-                for (size_t j = 0; j < seq; j++) {
-                    acc += scores.at(a, j) * vo.at(j, off + (size_t)d);
-                }
-                attnOut.at(a, off + (size_t)d) = acc;
+                voT[(size_t)d * seq + j] = src[(size_t)d];
+            }
+        }
+        for (size_t a = 0; a < seq; a++) {
+            const float *srow = scores.data() + a * seq;
+            for (int d = 0; d < headDim; d++) {
+                attnOut.at(a, off + (size_t)d) =
+                    dotFf(srow, voT.data() + (size_t)d * seq, seq);
             }
         }
     }

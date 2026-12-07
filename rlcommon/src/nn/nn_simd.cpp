@@ -98,6 +98,34 @@ float dotF(const float *a, const float *b, size_t n)
     return useSimd() ? dotF_avx2(a, b, n) : dotF_scalar(a, b, n);
 }
 
+float dotFf(const float *a, const float *b, size_t n)
+{
+#if RLCOMMON_HAVE_AVX2
+    if (useSimd()) {
+        /* 8 路 float 部分和 + 尾部标量。与"单路 float 累加"相比只是求和顺序变了
+         * (精度通常略升), 与 double 累加的 dotF 不是同一口径 —— 所以单独一条。 */
+        __m256 acc = _mm256_setzero_ps();
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+        }
+        alignas(32) float lanes[8];
+        _mm256_store_ps(lanes, acc);
+        float s = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
+                  ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        for (; i < n; i++) {
+            s += a[i] * b[i];
+        }
+        return s;
+    }
+#endif
+    float s = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
 void scaleF(float *dst, const float *src, float s, size_t n)
 {
 #if RLCOMMON_HAVE_AVX2
