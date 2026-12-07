@@ -169,14 +169,25 @@ DQN+MCTS / DQN+MCTS-MoE / SACAZ(改前)五支上仍在生效, 实测同局面平
 
 ### 3.1 P0:一周内可完成、且不修就一直误导(行级修改)
 
-| # | 改什么 | 落点 | 验收 | 代价 |
-|---|---|---|---|---|
-| P0-1 | DQN+MCTS 搜索符号/frame/终局三处 | `src/dqnmcts_agent.cpp:320`(UCB1 符号)、`:250-300` vs `:255-256`(frame)、`:253`(终局) | 新测试: 同一局面下 `Q` 的符号与 `mcts.cpp` 一致;终局局面 `evaluateLeaf` 返回走子方视角且 `getResult()` 被调用 | 行级, 半小时 |
-| P0-2 | DQN 落子按走子方翻号 + bootstrap 掩码 | `src/dqnagent.cpp:62-78/169-188`、`src/rl/dqn.cpp:163-167` | 测试: 红方执子时 `argmax` 的符号与"红方视角最优"一致;非法后继不参与 `max` | 行级 |
-| P0-3 | PPO 家族补 `learningTerminalReward()` 覆写(或改界面标签) | `src/ppomcts_agent.h:564-573` | 测试仿 `test_match_main.cpp:2607-2624`: 曲线终局值与 `terminalReward()` 一致 | 行级 |
-| P0-4 | `getName()` 去重(switch 补 3 个分支 + greedyKill 区分) | `src/ppomcts_agent.cpp:256-277` | 测试: 全部 `AgentType` 的 `getName()` 两两不同 | 行级 |
-| P0-5 | 在线路径默认 `onlineAccumMoves>1`(或开 `advantagePolicy` 做 A/B) | `src/rl/ppo.h:804` / `:760` | `bench_anchor` 配对 + 95% 区间;价值头标准差不再随训练单调塌 | 一个旋钮 |
-| P0-6 | 抽象层加"预算"参数到决策接口;把两个手工壳收编 | `src/aiagent.h`、`BudgetMcts`/`SnapshotPpoOpponent` | 壳可删, 行为读数不变(`bench_anchor` 同局同分) | 小重构 |
+| # | 改什么 | 落点 | 验收 | 代价 | 状态(2026-12) |
+|---|---|---|---|---|---|
+| P0-1 | DQN+MCTS 搜索符号/frame/终局三处 | `src/dqnmcts_agent.cpp`(UCB1 符号)、`evaluateLeaf`(终局) | 新测试: 同一局面下 `Q` 的符号与 `mcts.cpp` 一致;终局局面 `evaluateLeaf` 返回走子方视角且 `getResult()` 被调用 | 行级, 半小时 | ✅ **已修**(见下) |
+| P0-2 | DQN 落子按走子方翻号 + bootstrap 掩码 | `src/dqnagent.cpp`、`src/rl/dqn.cpp` | 测试: 红方执子时 `argmax` 的符号与"红方视角最优"一致;非法后继不参与 `max` | 行级 | ⬜ 未做 |
+| P0-3 | PPO 家族补 `learningTerminalReward()` 覆写(或改界面标签) | `src/aiagent.h:116` | 曲线终局值与 `terminalReward()` 一致 | 行级 | ✅ **已具备**: 基类给了默认实现 (±1/0), 只有 SAC* 因塑形覆写 |
+| P0-4 | `getName()` 去重(switch 补 3 个分支 + greedyKill 区分) | `src/ppomcts_agent.cpp` | 全部 `AgentType` 的 `getName()` 两两不同 | 行级 | ✅ **已验证**: `test_match` 通过 (TB=`"PPO+MCTS (AlphaZero)"` vs MLP=`"…, MLP专家)"`) |
+| P0-5 | 在线路径默认 `onlineAccumMoves>1`(或开 `advantagePolicy` 做 A/B) | `src/rl/ppo.h:804` / `:760` | `bench_anchor` 配对 + 95% 区间;价值头标准差不再随训练单调塌 | 一个旋钮 | ⬜ 未做(要 A/B 基线, 不能盲改默认值) |
+| P0-6 | 抽象层加"预算"参数到决策接口;把两个手工壳收编 | `src/aiagent.h`、`src/agentbudget.h` | 壳可删, 行为读数不变 | 小重构 | 🟡 `agentbudget.h` 已把深度/模拟数收成常量; 壳未动 |
+
+**P0-1 的两处修改 (2026-12, 本轮)**:
+1. `getUCB1`: `exploitation` 取**负号** —— 回传按与叶子的距离翻号, 所以节点累积的
+   `totalReward` 是该节点走子方视角; 父节点选子节点必须换成父方视角。原写法等于
+   专门挑对自己最差的一手(与共用层 PUCT 的同一个 bug, 见
+   `rlcommon_shared_layer_plan_2026_12.md` §4.1 第 2 条)。
+2. `evaluateLeaf`: 终局从 `isGameOver()`(只看将帅是否活着) 改成
+   `Chess::getResult(走子方)` + `outcomeForMover()`(仓库里唯一一份终局换算),
+   于是将杀/困毙/三次重复/60 回合判和都进值函数, 且一律走子方视角、和棋 0。
+验收: `test_dqnmcts` 16 条断言通过; `test_match` 全套通过(见下方本轮读数)。
+
 
 ### 3.2 P1:表示与台架(改动面大, 必须先立读数)
 

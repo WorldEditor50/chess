@@ -249,11 +249,18 @@ float DQNMCTSAgent::computeReward(const Step &s, int color)
  * ------------------------------------------------------------------ */
 double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
 {
-    /* Check terminal state first */
-    int gameResult = chess.isGameOver();
-    if (gameResult != Stone::COLOR_NONE) {
-        /* Return ±1 from the current player's perspective */
-        return (gameResult == color) ? 1.0 : -1.0;
+    /*
+      [2026-12 P0-1 修] 终局走**完整**判定: `isGameOver()` 只看将帅是否还活着,
+      于是"被将死""困毙""三次重复/60 回合判和"都不是终局 —— 叶子会按"还能走"去估值,
+      价值目标里也就没有终局信号 (docs/rl_eval_2026_12_B_algorithms.md 的 B17)。
+      改用 Chess::getResult(走子方) + outcomeForMover (仓库里唯一一份终局换算),
+      返回值一律是**走子方视角**; 和棋 0。
+    */
+    int drawReasonIgnored = 0;
+    const int gameResult = chess.getResult(color, nullptr);
+    if (gameResult != Chess::RESULT_ONGOING) {
+        (void)drawReasonIgnored;
+        return (double)outcomeForMover(gameResult, color);
     }
 
     /* Encode state */
@@ -303,8 +310,8 @@ double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
 /* ------------------------------------------------------------------
  *  getUCB1:  UCB1 score for a child node
  *
- *  Formula:
- *    UCB1 = W/N + C * sqrt(ln(N_parent) / N)
+ *  Formula (父方视角):
+ *    UCB1 = -(W/N) + C * sqrt(ln(N_parent) / N)
  *
  *  Unvisited children return a very large score to ensure they
  *  are explored first.
@@ -317,7 +324,17 @@ double DQNMCTSAgent::getUCB1(int childID, int parentVisits) const
         return std::numeric_limits<double>::max();
     }
 
-    double exploitation = child.totalReward / (double)child.visitCount;
+    /*
+      [2026-12 P0-1 修] 这里**必须取负号**: 回传 (见 selectMove 的 BACKPROP) 按
+      "与叶子的距离"翻号, 所以每个节点累积的 totalReward 都是**该节点走子方视角**的;
+      父节点选子节点时问的是"这一步对**我**有多好", 得换成父方视角 => −(子节点均值)。
+
+      原写法直接用子节点均值, 等于专门挑对自己最差的一手, 而且表面上照样能下完一局
+      (值/访问数都还在动)。同一类 bug 在共用层的 PUCT 里被玩具环境钉死过:
+      docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 2 条 (pile=4 必败局却报
+      bestValue=+1.000)。
+    */
+    double exploitation = -child.totalReward / (double)child.visitCount;
     double exploration = C * std::sqrt(std::log((double)parentVisits) / (double)child.visitCount);
     return exploitation + exploration;
 }
