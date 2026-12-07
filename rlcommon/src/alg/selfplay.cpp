@@ -66,6 +66,60 @@ std::string trainerName(Trainer t)
     return t == Trainer::AlphaZero ? "alphazero" : "ppo";
 }
 
+/* ---------------------------------------------------------------------------
+ *  PPO 单样本目标梯度 (纯函数; 语义写在这里, 别处不许再写第二份)
+ * ------------------------------------------------------------------------- */
+void ppoPolicyGrad(const std::vector<float> &probs, const std::vector<float> &oldProbs,
+                   const std::vector<float> &mask, int action, float advantage,
+                   float clipEps, float scale, std::vector<float> &out)
+{
+    const size_t A = probs.size();
+    out.assign(A, 0.0f);
+    if (action < 0 || (size_t)action >= A || oldProbs.size() < A || mask.size() < A) {
+        return;
+    }
+    const float pOld = std::max(1e-8f, oldProbs[(size_t)action]);
+    const float rho = probs[(size_t)action] / pOld;
+    /* 裁剪: 只有"往有利方向继续走"的那些步才被卡住
+     * (A>0 时上界, A<0 时下界) —— 与 PPO 原论文的 min() 等价。 */
+    const bool clipped = (advantage > 0.0f && rho > 1.0f + clipEps) ||
+                         (advantage < 0.0f && rho < 1.0f - clipEps);
+    if (clipped) {
+        return;   /* 裁剪生效: 这一步不再产生策略梯度 */
+    }
+    const float g = rho * advantage * scale;
+    for (size_t i = 0; i < A; i++) {
+        if (mask[i] <= 0.0f) {
+            continue;
+        }
+        const float ind = (i == (size_t)action) ? 1.0f : 0.0f;
+        /* dJ/dlogit_i = rho*A*(1[a] - p_i); 损失梯度取负号 */
+        out[i] = -g * (ind - probs[i]);
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ *  GAE (单局; 视角必须统一)
+ * ------------------------------------------------------------------------- */
+std::vector<float> computeAdvantagesGae(const std::vector<float> &rewards,
+                                        const std::vector<float> &values, float bootstrap,
+                                        float gamma, float lambda)
+{
+    const size_t n = rewards.size();
+    std::vector<float> adv(n, 0.0f);
+    if (n == 0 || values.size() != n) {
+        return adv;
+    }
+    float nextAdv = 0.0f;
+    for (size_t i = n; i-- > 0;) {
+        const float vNext = (i + 1 < n) ? values[i + 1] : bootstrap;
+        const float delta = rewards[i] + gamma * vNext - values[i];
+        nextAdv = delta + gamma * lambda * nextAdv;
+        adv[i] = nextAdv;
+    }
+    return adv;
+}
+
 TrainerBase::TrainerBase(const TrainConfig &cfg, nn::INet &net, EnvFactory envFactory)
     : m_cfg(cfg), m_net(net), m_envFactory(std::move(envFactory)), m_rng(cfg.seed ? cfg.seed : 1)
 {
@@ -149,6 +203,7 @@ GameStats TrainerBase::playGame(std::vector<Sample> &out)
             s.mask[(size_t)a] = 1.0f;
         }
         s.policyTarget = sr.rootPolicy;
+        s.action = action;
         {
             NetEvaluator e2(m_net);
             Evaluation ev;
@@ -182,23 +237,28 @@ GameStats TrainerBase::playGame(std::vector<Sample> &out)
             (sides[i] == sides.front()) ? rootValue : -rootValue;
     }
 
-    /* PPO: 优势 = MC 回报 - oldValue, 按局标准化 */
+    /* PPO: 优势用 GAE(γ,λ), 而不是"MC 回报 - V"再按局标准化。
+     * 两步都是必须的:
+     *   a) GAE 需要**同一个视角**的价值序列, 而 oldValue 是"该局面走子方视角"
+     *      (每 ply 翻号), 所以先换算到根局面走子方视角再算, 最后翻回每个样本自己的
+     *      视角 —— PPO 的策略梯度是逐样本(逐走子方)定义的。
+     *   b) 时域差分比"只看终局"的通气更小: 一步棋的好坏不该由 40 手之后的
+     *      终局结果单独决定 (旧实现就是这么做的)。 */
     if (m_cfg.trainer == Trainer::PPO && !gameSamples.empty()) {
-        std::vector<float> adv(gameSamples.size());
-        double mean = 0.0;
-        for (size_t i = 0; i < gameSamples.size(); i++) {
-            adv[i] = gameSamples[i].valueTarget - gameSamples[i].oldValue;
-            mean += adv[i];
+        const size_t n = gameSamples.size();
+        std::vector<float> rewards(n, 0.0f);
+        std::vector<float> valuesRoot(n, 0.0f);
+        for (size_t i = 0; i < n; i++) {
+            valuesRoot[i] = (sides[i] == sides.front()) ? gameSamples[i].oldValue
+                                                        : -gameSamples[i].oldValue;
         }
-        mean /= (double)gameSamples.size();
-        double var = 0.0;
-        for (float a : adv) {
-            var += (a - mean) * (a - mean);
-        }
-        var /= (double)gameSamples.size();
-        const float invStd = var > 1e-8 ? (float)(1.0 / std::sqrt(var)) : 1.0f;
-        for (size_t i = 0; i < adv.size(); i++) {
-            gameSamples[i].advantage = (adv[i] - (float)mean) * invStd;
+        /* bootstrap: 终局用终局值(root 视角, 即 rootValue); 截断时 rootValue=0,
+         * 表示"没有可信的后续估值", 与旧实现的处理一致 */
+        const float bootstrap = rootValue;
+        const std::vector<float> advRoot =
+            computeAdvantagesGae(rewards, valuesRoot, bootstrap, m_cfg.gamma, m_cfg.gaeLambda);
+        for (size_t i = 0; i < n; i++) {
+            gameSamples[i].advantage = (sides[i] == sides.front()) ? advRoot[i] : -advRoot[i];
         }
     }
 
@@ -440,6 +500,7 @@ protected:
         std::vector<float> probs, dlogits((size_t)A);
         for (const Sample &s : samples) {
             const nn::NetOut o = m_net.forward(s.state.data(), nullptr);
+            /* 合法位上的 softmax */
             probs.assign((size_t)A, 0.0f);
             float best = -1e30f;
             bool any = false;
@@ -463,38 +524,31 @@ protected:
             double H = 0.0;
             for (int i = 0; i < A; i++) {
                 probs[(size_t)i] *= invD;
-                if (s.mask[(size_t)i] <= 0.0f || s.oldPolicy.empty()) {
-                    dlogits[(size_t)i] = 0.0f;
-                    continue;
-                }
-                const float pOld = std::max(1e-8f, s.oldPolicy[(size_t)i]);
-                const float rho = probs[(size_t)i] / pOld;
-                const float Aadv = s.advantage;
-                dlogits[(size_t)i] = -Aadv * rho * probs[(size_t)i] * invN;
-                if ((rho > 1.0f + m_cfg.clipEps && Aadv > 0.0f) ||
-                    (rho < 1.0f - m_cfg.clipEps && Aadv < 0.0f)) {
-                    dlogits[(size_t)i] = 0.0f;
-                    if (i == 0) { /* placeholder, clipped 在下面按样本统计 */ }
-                }
-                if (probs[(size_t)i] > 1e-12f) {
+                if (s.mask[(size_t)i] > 0.0f && probs[(size_t)i] > 1e-12f) {
                     H -= (double)probs[(size_t)i] * std::log((double)probs[(size_t)i]);
                 }
             }
             entropy += H * invN;
-            bool anyClipped = false;
-            for (int i = 0; i < A; i++) {
-                if (s.mask[(size_t)i] <= 0.0f || s.oldPolicy.empty()) {
-                    continue;
-                }
-                const float pOld = std::max(1e-8f, s.oldPolicy[(size_t)i]);
-                const float rho = probs[(size_t)i] / pOld;
-                if (rho > 1.0f + m_cfg.clipEps || rho < 1.0f - m_cfg.clipEps) {
-                    anyClipped = true;
+
+            /* 策略梯度: 只算"样本实际走过的动作"上的比率 (ppoPolicyGrad 已被
+             * test_rlcommon_alg 用数值差分钉住; 别处不许再写第二份公式) */
+            ppoPolicyGrad(probs, s.oldPolicy, s.mask, s.action, s.advantage, m_cfg.clipEps,
+                          invN, dlogits);
+
+            /* 读数: 裁剪比例与裁剪后的代理目标 (J = min(rho*A, clip(rho)*A)) */
+            if (s.action >= 0 && (size_t)s.action < probs.size() &&
+                s.oldPolicy.size() >= (size_t)A) {
+                const float pOld = std::max(1e-8f, s.oldPolicy[(size_t)s.action]);
+                const float rho = probs[(size_t)s.action] / pOld;
+                const float rhoC =
+                    std::min(std::max(rho, 1.0f - m_cfg.clipEps), 1.0f + m_cfg.clipEps);
+                policyLoss -= (double)std::min(rho * s.advantage, rhoC * s.advantage) * invN;
+                if (std::fabs(rho - 1.0f) > m_cfg.clipEps) {
+                    clipped++;
                 }
             }
-            if (anyClipped) {
-                clipped++;
-            }
+
+            /* 熵正则 (与上面统计的 H 是同一次前向的值) */
             if (m_cfg.entropyWeight > 0.0f) {
                 for (int i = 0; i < A; i++) {
                     if (s.mask[(size_t)i] <= 0.0f) {

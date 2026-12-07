@@ -18,6 +18,14 @@
 cmake_minimum_required(VERSION 3.16)
 project(rlcommon CXX)
 
+# --- 让 ninja 记到头文件依赖 (本机 cl.exe 的 /showIncludes 前缀是中文) ---
+# 与 intlchess/CMakeLists.txt 同一段: CMake 探测到的前缀是乱码, ninja 匹配不上
+# 编译器输出 -> `ninja -t deps` 显示 "#deps 0" -> 改 .h 不重编 -> 旧二进制看起来
+# 像"新代码崩溃"。这里把前缀显式写成编译器真正输出的字节。
+if (MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -57,4 +65,9 @@ if (RLCOMMON_BUILD_TESTS)
     add_executable(test_rlcommon_search test/test_rlcommon_search.cpp)
     target_link_libraries(test_rlcommon_search PRIVATE rlcommon)
     add_test(NAME rlcommon_search COMMAND test_rlcommon_search)
+
+    # 训练算法里的两个纯函数: PPO 裁剪目标梯度(数值差分) + GAE(手算级数)
+    add_executable(test_rlcommon_alg test/test_rlcommon_alg.cpp)
+    target_link_libraries(test_rlcommon_alg PRIVATE rlcommon)
+    add_test(NAME rlcommon_alg COMMAND test_rlcommon_alg)
 endif()

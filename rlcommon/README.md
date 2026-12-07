@@ -30,6 +30,7 @@ test/
   test_rlcommon_search.cpp
                         玩具环境(取石子: 每次取 1..3, 取最后者胜)测 PUCT:
                         一步杀/必败局/π 目标/同种子确定/收敛表
+  test_rlcommon_alg.cpp PPO 裁剪目标的梯度(数值差分) + GAE(手算级数)
 ```
 
 ### 搜索的三条口径 (写进代码也写进测试)

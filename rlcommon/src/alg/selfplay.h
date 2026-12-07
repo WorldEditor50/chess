@@ -57,6 +57,9 @@ struct TrainConfig
     float valueWeight = 0.5f;
     float entropyWeight = 0.01f;
     float clipEps = 0.2f;
+    /* PPO 的 GAE 参数 (AZ 训练不用; 留在配置里是为了"同一份自对弈代码") */
+    float gamma = 0.99f;
+    float gaeLambda = 0.95f;
     uint64_t seed = 20261201ull;
     std::string outPath;
     int evalGames = 0;
@@ -69,10 +72,40 @@ struct Sample
     std::vector<float> policyTarget;/* AZ: π_visit; PPO 不填 (用 oldPolicy) */
     std::vector<float> mask;        /* 合法掩码 (长度 = actionDim) */
     std::vector<float> oldPolicy;   /* PPO: 采样时的分布 */
+    int action = -1;                /* 实际走过的动作 (PPO 的比率要算它) */
     float valueTarget = 0.0f;       /* 该局面走子方视角的终局值 */
     float oldValue = 0.0f;
     float advantage = 0.0f;
 };
+
+/* ---------------------------------------------------------------------------
+ *  PPO 的单样本目标与 GAE —— 两个纯函数, 单独可测 (不需要网络)
+ * ---------------------------------------------------------------------------
+ *  为什么单独拿出来: 这两个公式是最容易"写反一个符号/漏一个 1/N 却照样能跑"的地方,
+ *  旧栈的稠密 CE 与稀疏 clip 两套 PPO 目标就是这么分叉的 (方案文档 §6 风险 3)。
+ *  现在只有一份语义, 且被 test_rlcommon_alg 用数值差分钉住。
+ */
+
+/* PPO 裁剪目标的**损失梯度** (对 logits):
+ *   rho   = p(a) / p_old(a)                (只在这个样本走过的动作 a 上定义)
+ *   J     = min(rho*A, clip(rho,1-eps,1+eps)*A)
+ *   dL/dlogit_i = -dJ/dlogit_i * scale
+ *   dJ/dlogit_i = rho*A*( [i==a] - p_i )   (未裁剪时; 裁剪生效时为 0)
+ * out 长度 = probs.size(); 非合法位 (mask<=0) 一律 0。
+ * scale 一般取 1/N (批平均)。 */
+void ppoPolicyGrad(const std::vector<float> &probs, const std::vector<float> &oldProbs,
+                   const std::vector<float> &mask, int action, float advantage,
+                   float clipEps, float scale, std::vector<float> &out);
+
+/* 广义优势估计 (单局, 视角必须统一到同一个走子方):
+ *   delta_t = r_t + gamma * V_{t+1} - V_t      (V_T = bootstrap)
+ *   A_t     = delta_t + gamma*lambda*A_{t+1}   (A_T = 0)
+ * rewards/values 长度 = n; bootstrap 是"最后一步之后"的价值
+ * (未终局被截断时传网络给的值; 终局传终局值)。返回长度 n 的优势。
+ * 注意: 内部按反向递推, 不做标准化 —— 标准化由调用方决定 (它改变优势的可比性)。 */
+std::vector<float> computeAdvantagesGae(const std::vector<float> &rewards,
+                                        const std::vector<float> &values, float bootstrap,
+                                        float gamma, float lambda);
 
 struct GameStats
 {

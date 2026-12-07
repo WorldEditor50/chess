@@ -161,7 +161,7 @@ public:
 | **S6** | 迁 `nn_mcts` 的树骨架到 `rlcommon/src/search/`(叶子/合法集由 adapter 提供) | ✅ `search/mcts.{h,cpp}` + `test_rlcommon_search`(玩具环境); 见 §4.1 |
 | **S7** | 主工程接入: `add_subdirectory(rlcommon)` + `XiangqiEnv` adapter, 先只接 PPO 一条线 | ⬜ 本轮按用户要求**未动中国象棋代码**; 第二阶段(需改主 CMake, 先做全量 ctest 基线) |
 | **S8** | 等价性测试: 同种子/同样本, 公共层与旧实现前向+梯度逐位一致 | 🟡 神经内核已是**同一份代码**(S2 是 move 不是 copy), 逐位一致由构造保证; 搜索层已做对拍: `test_intl_search_common` (同一网络/128 迭代: 选点一致, 根访问分布 L1=0.1016)。旧 `nn_mcts`/`nn_train` 的**删除**仍待 `intl_rl_player`/`intl_player_agents` 全部改走 adapter |
-| **S9** | 把评估里的 P0 修复写进公共层(而不是先修旧栈再抽) | 🟡 三条"只有一个正确答案"的口径已写进 `search/mcts.h` 并被测试固定: 值一律走子方视角(选择时换父方视角)、终局只认 `result()`、π 只落合法动作且先验归一。B15/B16/B17 直接由这三条覆盖; C1/C2 属 adapter 责任, 见 §6 |
+| **S9** | 把评估里的 P0 修复写进公共层(而不是先修旧栈再抽) | ✅ 三条"只有一个正确答案"的口径写进 `search/mcts.h` 并被测试固定(值一律走子方视角/终局只认 `result()`/π 只落合法动作且先验归一 → B15/B16/B17 覆盖); PPO 只留**一套**语义: `ppoPolicyGrad`(裁剪目标的解析梯度, 数值差分 3.1e-4 对齐)+ `computeAdvantagesGae`(与手算级数逐位一致), 见 `test_rlcommon_alg`; 价值/策略损失的读数补齐(旧实现里 PPO 的 policyLoss 恒为 0)。C1/C2 属 adapter 责任, 见 §6 |
 
 **为什么按这个顺序**: S2/S3 是"移动文件"级别的低风险动作, 却建立起了"公共层
 可独立编译/可被两个项目链接"的事实; S5 之后才是真正让算法环境无关(那要动
@@ -183,6 +183,31 @@ public:
 训练侧(S5)另外修了两处: `dpromo == nullptr` 时梯度布局缺 4×(hidden+1) 个元素(直接抛异常
 → terminate/0xC0000409); `backward` 从"覆盖"改成"累加"(覆盖语义下"一个 batch"等于
 "最后一条样本", 白丢 63/64 的梯度)。
+
+S9 又补两处(P0 级, 都在算法层):
+
+| # | Bug | 症状 | 修法 |
+|---|---|---|---|
+| 6 | PPO 的"策略梯度"写成 `-A·ρ·p_i`, 既不是软策略的策略梯度、也不是裁剪目标的梯度; 两套旧目标(稠密 CE / 稀疏 clip)分叉 | 能跑、损失会动, 但方向和幅度都不对 | 收成一份: `ppoPolicyGrad` = 裁剪代理目标 `min(ρA, clip(ρ)A)` 的解析梯度 `ρA(1[a]−p_i)`, 数值差分 **max\|Δ\|=3.1e-4** |
+| 7 | PPO 优势 = "终局回报 − V" 再按局标准化; AZ 的 policyLoss 也没算 | 40 手之后的结果去解释第 1 手; 读数缺失 | 换成 GAE(γ=0.99, λ=0.95), 视角先统一到根局面走子方再翻回; 与手算级数逐位一致 (A=[−0.9176, −0.8300, −1.0000]) |
+
+**PPO 冒烟读数**: `intlchess_train --quick --backbone mlp --trainer ppo` →
+`policyLoss=-0.0310 valueLoss=0.1206 entropy=3.202 clipFrac=0.969`。
+`clipFrac=0.969` 是个诚实的负面读数: 80 条样本、一次 Adam 之后 97% 的样本已出信任域,
+说明这个小网 + lr=1e-3 + 单 epoch 的更新过大。它不影响"实现正确性", 但说明**真要训练
+PPO 必须调 lr / 加 minibatch 多轮 / 用优势归一**, 否则裁剪项会把梯度全吃掉。
+
+### 4.2 构建陷阱: 本机 ninja 记不到头文件依赖(已修)
+
+`cl.exe` 的 `/showIncludes` 前缀是中文, CMake 探测时把 UTF-8 字节按 ANSI 读成了乱码
+(`娉ㄦ剰: 鍖呭惈鏂囦欢:`), 于是生成的 `msvc_deps_prefix` 永远匹配不上编译器输出 ⇒
+`ninja -t deps` 显示 **`#deps 0`** ⇒ **改 .h 不重编**, `cmake --build` 报 "no work to do",
+旧二进制被当成新代码调试。本轮被它骗了三次(链接错误找不到定义 / `Sample` 布局不一致
+导致 0xC0000005 / 测试其实早已编译不过却一直"通过")。
+
+修法: 两个 `CMakeLists.txt` 在 `project()` 之后显式把前缀写成编译器真正输出的字节
+(`set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")`)。修完 `#deps` 从 0 变成 9+,
+动一个 `.h` 立刻触发重编。**这条要留在文档里**: 它不会报错, 只会让所有验证结果变成假的。
 
 收敛读数(同一次运行, `test_rlcommon_search` 打印):
 
@@ -262,7 +287,13 @@ intlchess\build\intlchess_train.exe --quick --backbone mlp
 ```
 
 本轮实测读数(2026-12, 同一次运行内):
-`test_rlcommon_search` 83 条断言全过; `test_intl_search_common` 650 条断言全过
-(含 200 手随机对局的"增量哈希 == 重算哈希"逐手对拍); `ctest rlcommon` 3/3;
-`ctest intlchess` 6/6; `intlchess_train --quick --backbone mlp` →
-`policyLoss=3.1957 valueLoss=0.1219 entropy=3.202`(vs random 0W2D0L)。
+`test_rlcommon_search` 83 条断言全过; `test_rlcommon_alg` 17 条全过
+(PPO 梯度数值差分 max|Δ|=3.1e-4; GAE 与手算级数一致);
+`test_intl_search_common` 650 条断言全过(含 200 手随机对局的
+"增量哈希 == 重算哈希"逐手对拍); `ctest rlcommon` 4/4; `ctest intlchess` 6/6;
+`intlchess_train --quick --backbone mlp` → `policyLoss=3.1957 valueLoss=0.1219 entropy=3.202`
+(vs random 0W2D0L); 同配置 `--trainer ppo` → `policyLoss=-0.0310 valueLoss=0.1206
+entropy=3.202 clipFrac=0.969`。
+
+> 如果改动过任何 `.h`, 先确认 `ninja -t deps CMakeFiles/<target>.dir/src/<file>.obj`
+> 里有非零 `#deps`(见 §4.2), 否则你测的是旧二进制。

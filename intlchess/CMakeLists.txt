@@ -19,6 +19,18 @@
 cmake_minimum_required(VERSION 3.16)
 project(intlchess CXX)
 
+# --- 让 ninja 记到头文件依赖 (本机 cl.exe 的 /showIncludes 前缀是中文) ---
+# 现状: CMake 探测这个前缀时按 ANSI 读了一串 UTF-8 字节, 记下来的是乱码,
+# 于是 ninja 匹配不上编译器的输出 -> **一个头文件依赖都记不到** (`ninja -t deps`
+# 显示 "#deps 0")。后果极阴险: 改了 .h 之后 `cmake --build` 显示 "no work to do",
+# 二进制还是旧的, 还会被误判成"代码有 bug"(本轮实测坑了三次: 一次链接错误找不到
+# 定义, 一次 Sample 结构体布局不一致 -> 访问越界 0xC0000005)。
+# 修法: 把前缀写成编译器真正输出的那串字节 (CMakeLists 是 UTF-8, 写进 build.ninja
+# 也是那串 UTF-8 字节, 与 cl.exe 的输出逐字节相同)。
+if (MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

@@ -61,6 +61,8 @@ public:
         return (int)m_features.size();
     }
     int stateDim() const override { return m_n; }
+    /* 动作空间大小 = 候选数字的个数 (接口要求; 这个玩具环境里与状态维度相同) */
+    int actionDim() const override { return m_n; }
 
     const std::vector<int> &legalActions() const override { return m_remaining; }
 
