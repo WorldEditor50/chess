@@ -57,6 +57,8 @@ public:
     const Chess &chess() const { return m_chess; }
     /* 用具体着法落子 (界面/命令行用); 返回是否成功 */
     bool applyStep(const Step &s);
+    /* 与 legalActions() 对齐的 Step 列表 (调试/探针: 量动作空间别名率要用它) */
+    const std::vector<Step> &legalSteps() const { return m_legalSteps; }
     /* 棋盘状态签名 (调试/对拍: 撤销之后必须与走之前逐位相同) */
     uint64_t boardSignature() const;
 

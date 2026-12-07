@@ -105,8 +105,7 @@ void RL::DQN::perceive(const Tensor& state,
 }
 
 int RL::argmaxMasked(const Tensor &q, const Tensor *mask)
-{
-    const std::size_t n = q.size();
+{    const std::size_t n = q.size();
     if (n == 0) {
         return -1;
     }
@@ -125,6 +124,39 @@ int RL::argmaxMasked(const Tensor &q, const Tensor *mask)
         }
     }
     return best;   /* -1 = 没有任何合法位, 调用方自己决定 */
+}
+
+double RL::leafValueInMoverFrame(const Tensor &q, const Tensor &mask, int moverColor)
+{
+    const std::size_t n = q.size();
+    if (n == 0 || mask.size() != n) {
+        return 0.0;
+    }
+    /* 黑方视角 = max_a Q; 红方视角 = max_a(-Q) = **-min_a Q**。
+     * (注意不是 -max: 红方会挑让黑方最差的那一手, 也就是 Q 最小的那一手。) */
+    const bool redMoves = (moverColor == 0 /* Stone::COLOR_RED */);
+    double best = 0.0;
+    bool any = false;
+    for (std::size_t i = 0; i < n; i++) {
+        if (mask[i] < 0.5f) {
+            continue;
+        }
+        const double v = redMoves ? -(double)q[i] : (double)q[i];
+        if (!any || v > best) {
+            best = v;
+            any = true;
+        }
+    }
+    if (!any) {
+        return -1.0;   /* 没有合法位: 该方输 (与 evaluateLeaf 原约定一致) */
+    }
+    if (best > 1.0) {
+        best = 1.0;
+    }
+    if (best < -1.0) {
+        best = -1.0;
+    }
+    return best;
 }
 
 RL::Tensor& RL::DQN::eGreedyAction(const Tensor &state)

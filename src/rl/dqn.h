@@ -47,6 +47,23 @@ int bestActionInFrame(const Tensor &q, const Tensor &mask, int moverColor);
  */
 int argmaxMasked(const Tensor &q, const Tensor *mask);
 
+/*
+ *  ============================================================================
+ *  leafValueInMoverFrame —— 叶值必须是"走子方视角" (2026-12, P0-1 同族第三处)
+ *  ============================================================================
+ *  MCTS 的回传按"与叶子的距离"翻号, 也就是把叶值当成**该叶子走子方视角**。
+ *  但 `DQNMCTSAgent::evaluateLeaf` 原来返回的是 `max_a Q(s,a)` —— 而本 agent 的 Q
+ *  是**黑正是负的绝对口径**, 于是红方走子的叶子会把"黑方最好的那一手"当成自己的
+ *  收益, 整棵子树的符号都反了 (与 getUCB1 的符号 bug 同族, 但那一处只影响选择,
+ *  这一处影响**值**)。
+ *
+ *  口径: 黑方走子的叶子 -> +max_a Q(合法位); 红方走子的叶子 -> max_a(-Q) = **-min_a Q**
+ *        (红方会挑让黑方最差的那一手, 所以是"对 -Q 取 max", **不是** -maxQ);
+ *        没有合法位 -> -1 (该方输); 结果钳到 [-1, 1] 与 MCTS 的奖励量纲一致。
+ *  ============================================================================
+ */
+double leafValueInMoverFrame(const Tensor &q, const Tensor &mask, int moverColor);
+
 class DQN
 {
 public:

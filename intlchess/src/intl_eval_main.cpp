@@ -117,6 +117,11 @@ int main(int argc, char **argv)
     std::printf("A = %s\nB = %s\n", pa->name().c_str(), pb->name().c_str());
     std::printf("A 胜 %d / 和 %d / B 胜 %d   (截断 %d, 非法 %d, 共 %d 局)\n", m.aWins, m.draws,
                 m.bWins, m.truncated, m.illegal, m.games);
+    /* [2026-12 P1-4] 和棋分桶: 混在一起会把"棋力弱、分不出胜负"读成"规则判和" */
+    std::printf("和棋分桶: 三次重复 %d / 50 回合 %d / 困毙 %d / 子力不足 %d / 其他终局 %d"
+                " / 截断 %d\n",
+                m.drawsThreefold, m.drawsFiftyMove, m.drawsStalemate, m.drawsInsufficient,
+                m.drawsTerminalOther, m.truncated);
     std::printf("A 得分率 = %.3f  95%% CI [%.3f, %.3f]\n", rate, lo, hi);
     std::printf("Elo 差 (A-B) = %+.0f  95%% CI [%+.0f, %+.0f]\n", elo, eloLo, eloHi);
     std::printf("LOS (A 强于 B 的概率) = %.3f\n", los);

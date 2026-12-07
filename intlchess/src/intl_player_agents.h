@@ -70,6 +70,15 @@ struct MatchResult
     int truncated = 0;       /* 被 maxPlies 截断, 记为和棋 */
     int illegal = 0;         /* 走了非法着法, 判该方负 */
     int games = 0;
+    /* [2026-12 P1-4] 和棋按原因分桶: 三种规则和棋 + 截断分开记。
+     * 为什么要分: "全是和棋"里 60 回合、三次重复、截断的成因完全不同 —— 前两个是
+     * 双方都赢不了, 截断往往是"棋力弱到 120 手内分不出胜负"。混在一起会把
+     * "棋力问题"读成"规则判和"。bench_draw_stat 在主工程侧早就有这个口径。 */
+    int drawsStalemate = 0;      /* 困毙 */
+    int drawsFiftyMove = 0;      /* 50 回合无吃子/无兵动 */
+    int drawsThreefold = 0;      /* 三次重复 */
+    int drawsInsufficient = 0;   /* 子力不足 */
+    int drawsTerminalOther = 0;  /* 其他终局和棋 (棋盘自己判的) */
 };
 
 /* games 必须是偶数才会严格配对 (奇数时最后一局 A 执白) */

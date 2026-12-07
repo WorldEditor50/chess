@@ -171,6 +171,41 @@ static void runFrameUnitTest()
             printf("  [OK] P0-2 bootstrap 掩码: 判据全过\n");
         }
     }
+
+    /* ---- DQN+MCTS 的叶值也必须在走子方视角 (P0-1 同族第三处) ----
+     * 回传按与叶子的距离翻号 => 叶值要按"该叶子走子方"给; 而 Q 是黑正口径。 */
+    {
+        RL::Tensor q3(4, 1);
+        RL::Tensor m3(4, 1);
+        q3[0] = 0.2f; q3[1] = 0.7f; q3[2] = -0.5f; q3[3] = 0.9f;
+        for (int i = 0; i < 4; i++) { m3[i] = 1.0f; }
+        m3[3] = 0.0f;   /* 3 号非法且 Q 最高 */
+        const double blackLeaf = RL::leafValueInMoverFrame(q3, m3, Stone::COLOR_BLACK);
+        const double redLeaf = RL::leafValueInMoverFrame(q3, m3, Stone::COLOR_RED);
+        printf("  叶值: 黑方 %+.3f (期望 +0.700), 红方 %+.3f (期望 -0.700 或 -(-0.500)=+0.500?)\n",
+               blackLeaf, redLeaf);
+        FRAME_CHECK(std::fabs(blackLeaf - 0.7) < 1e-6, "黑方叶值应为合法位 maxQ=0.7 (得 %.3f)",
+                    blackLeaf);
+        /* 红方视角: 合法位里 Q 最小的是 -0.5 -> 取反 = +0.5 */
+        FRAME_CHECK(std::fabs(redLeaf - 0.5) < 1e-6,
+                    "红方叶值应为 -minQ = +0.5 (得 %.3f)", redLeaf);
+        /* 钳位: 极端 Q 也不能越界 */
+        RL::Tensor q4(2, 1), m4(2, 1);
+        q4[0] = 9.0f; q4[1] = 0.0f;
+        m4[0] = 1.0f; m4[1] = 0.0f;
+        FRAME_CHECK(std::fabs(RL::leafValueInMoverFrame(q4, m4, Stone::COLOR_BLACK) - 1.0) < 1e-9,
+                    "黑方叶值没钳到 +1");
+        FRAME_CHECK(std::fabs(RL::leafValueInMoverFrame(q4, m4, Stone::COLOR_RED) + 1.0) < 1e-9,
+                    "红方叶值没钳到 -1");
+        /* 没有合法位: 该方输 -> -1 (与 evaluateLeaf 原来的约定一致) */
+        RL::Tensor m5(2, 1);
+        m5.zero();
+        FRAME_CHECK(RL::leafValueInMoverFrame(q4, m5, Stone::COLOR_BLACK) == -1.0,
+                    "无合法位时叶值应为 -1");
+        if (g_frameFails == 0) {
+            printf("  [OK] DQN+MCTS 叶值走子方视角: 判据全过\n");
+        }
+    }
 }
 
 static void runInferenceTest(Chess &chess)

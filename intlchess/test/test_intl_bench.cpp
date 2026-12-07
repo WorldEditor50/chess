@@ -31,6 +31,17 @@ static int g_fail = 0;
         }                                                                    \
     } while (0)
 
+#define CHECK_MSG(cond, fmt, ...)                                            \
+    do {                                                                     \
+        if (cond) {                                                          \
+            g_pass++;                                                        \
+        } else {                                                             \
+            g_fail++;                                                        \
+            std::printf("  [FAIL] %s:%d  " fmt "\n", __FILE__, __LINE__,      \
+                        ##__VA_ARGS__);                                      \
+        }                                                                    \
+    } while (0)
+
 #define CHECK_NEAR(a, b, eps)                                                \
     do {                                                                     \
         const double va = (a), vb = (b);                                     \
@@ -136,12 +147,40 @@ static void testPlayMatch()
     CHECK(zn.games == 0);
 }
 
+/* ---- 5) 和棋分桶 (P1-4): 每种和棋必须能归因, 且总数自洽 ---- */
+static void testDrawBuckets()
+{
+    std::printf("[bench] 和棋分桶 (三次重复/50回合/困毙/子力不足/截断)\n");
+    /* 用 ab:1 vs ab:1 (同门对手, 极易走成重复/自然限着) 跑 6 局, 同时把上限压到
+     * 40 手: 里面必然同时出现"截断"和至少一种规则和棋, 用来验分桶。 */
+    std::string e1, e2;
+    std::unique_ptr<PlayerBase> a = makeAgentFromSpec("ab:1", &e1);
+    std::unique_ptr<PlayerBase> b = makeAgentFromSpec("ab:1", &e2);
+    CHECK(a != nullptr && b != nullptr);
+    if (!a || !b) {
+        return;
+    }
+    const MatchResult m = playMatch(*a, *b, 6, 40, false);
+    const int ruleDraws = m.drawsThreefold + m.drawsFiftyMove + m.drawsStalemate +
+                          m.drawsInsufficient + m.drawsTerminalOther;
+    std::printf("    和 %d = 三次重复 %d + 50回合 %d + 困毙 %d + 子力不足 %d + 其他 %d; 截断 %d\n",
+                m.draws, m.drawsThreefold, m.drawsFiftyMove, m.drawsStalemate,
+                m.drawsInsufficient, m.drawsTerminalOther, m.truncated);
+    /* 自洽: 规则和棋 + 截断 == 全部和棋 (截断按和棋记, 但不进规则桶) */
+    CHECK_MSG(ruleDraws + m.truncated == m.draws,
+              "分桶不平: 规则和棋 %d + 截断 %d != 和棋 %d", ruleDraws, m.truncated, m.draws);
+    CHECK(m.draws + m.aWins + m.bWins == m.games);
+    /* 40 手上限下必然有截断 (ab:1 几乎不可能 40 手内分出胜负) */
+    CHECK_MSG(m.truncated > 0, "40 手上限下竟然没有截断局, 分桶口径可能错了");
+}
+
 int main()
 {
     testWilson();
     testElo();
     testLos();
     testPlayMatch();
+    testDrawBuckets();
     std::printf("==== test_intl_bench: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

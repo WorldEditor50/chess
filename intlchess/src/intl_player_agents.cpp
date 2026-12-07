@@ -150,14 +150,19 @@ MatchResult playMatch(PlayerBase &a, PlayerBase &b, int games, int maxPlies, boo
         std::vector<uint64_t> history;
         history.push_back(board.hash());
         Board::Result r = Board::ONGOING;
+        /* [2026-12 P1-4] 和棋原因要记下来 (分桶在函数末尾) */
+        Board::DrawReason finalWhy = Board::NOT_DRAW;
+        bool byRepetition = false;
         for (int ply = 0; ply < maxPlies; ply++) {
             Board::DrawReason why = Board::NOT_DRAW;
             r = board.result(&why);
             if (r != Board::ONGOING) {
+                finalWhy = why;
                 break;
             }
             if (board.repetitionCount(history) >= 3) {
                 r = Board::DRAW;
+                byRepetition = true;
                 break;
             }
             std::vector<Move> legal;
@@ -184,6 +189,21 @@ MatchResult playMatch(PlayerBase &a, PlayerBase &b, int games, int maxPlies, boo
         }
         if (r == Board::DRAW || r == Board::ONGOING) {
             res.draws++;
+            /* [2026-12 P1-4] 和棋分桶: 截断 / 三次重复 / 困毙 / 50 回合 / 子力不足 /
+             * 其他终局和棋。截断不重复计入规则桶 —— 它根本不是规则判和。 */
+            if (r == Board::ONGOING) {
+                /* 已在上面记到 truncated */
+            } else if (byRepetition || finalWhy == Board::DRAW_THREEFOLD) {
+                res.drawsThreefold++;
+            } else if (finalWhy == Board::DRAW_STALEMATE) {
+                res.drawsStalemate++;
+            } else if (finalWhy == Board::DRAW_FIFTY_MOVE) {
+                res.drawsFiftyMove++;
+            } else if (finalWhy == Board::DRAW_INSUFFICIENT) {
+                res.drawsInsufficient++;
+            } else {
+                res.drawsTerminalOther++;
+            }
         } else if ((r == Board::WHITE_WIN) == aIsWhite) {
             res.aWins++;
         } else {

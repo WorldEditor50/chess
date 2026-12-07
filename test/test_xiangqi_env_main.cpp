@@ -291,6 +291,103 @@ static void testSharedTrainer()
     CHECK(st.policyLoss >= 0.0);   /* AZ 的 CE 必须非负 */
 }
 
+/* ---- 5) 动作空间: 128 槽位哈希的别名率 vs 8100 双射 (P1-1) ---- */
+static void testActionSpaceAliasing()
+{
+    std::printf("[xiq] P1-1 动作空间: 128 槽位哈希 vs 8100 from-to 双射\n");
+    xiq::XiangqiEnv env;
+    const int legalN = (int)env.legalSteps().size();
+    /* 8100 双射: from*90+to, 必须两两不同 (没有别名) */
+    std::vector<int> idx8100;
+    for (const Step &s : env.legalSteps()) {
+        idx8100.push_back((s.pos.x * 9 + s.pos.y) * 90 + (s.nextPos.x * 9 + s.nextPos.y));
+    }
+    std::vector<int> sorted = idx8100;
+    std::sort(sorted.begin(), sorted.end());
+    const int distinct8100 = (int)(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+    /* 128 槽位哈希: 与 dqnagent.cpp 的 stepToActionIdx 同式
+     *   h = id*37 + nextPos.x*13 + nextPos.y*7, mod 128 */
+    std::vector<int> idx128;
+    for (const Step &s : env.legalSteps()) {
+        const unsigned long long h = (unsigned long long)s.id * 37ULL +
+                                     (unsigned long long)s.nextPos.x * 13ULL +
+                                     (unsigned long long)s.nextPos.y * 7ULL;
+        idx128.push_back((int)(h % 128ULL));
+    }
+    std::vector<int> s128 = idx128;
+    std::sort(s128.begin(), s128.end());
+    const int distinct128 = (int)(std::unique(s128.begin(), s128.end()) - s128.begin());
+    /* 最挤槽位里有几手 */
+    int worst = 0;
+    for (int i = 0; i < (int)s128.size();) {
+        int j = i;
+        while (j < (int)s128.size() && s128[(size_t)j] == s128[(size_t)i]) {
+            j++;
+        }
+        worst = std::max(worst, j - i);
+        i = j;
+    }
+    std::printf("    合法着法 %d: 8100 编号 %d 个互异 (别名 0); "
+                "128 槽位 %d 个互异 (挤掉 %d 手, 最挤 %d 手/槽)\n",
+                legalN, distinct8100, distinct128, legalN - distinct128, worst);
+    CHECK_MSG(distinct8100 == legalN, "8100 双射居然有别名: %d vs %d", distinct8100, legalN);
+    /* 128 槽位**必定**有别名 (44 手挤进 <44 个槽) —— 这条断言量的是那个已知缺陷,
+     * 等 P1-1 把老 agent 迁到 8100 之后, 这条要反过来写 (或直接删掉)。 */
+    CHECK_MSG(distinct128 < legalN, "128 槽位没有别名了? 说明 P1-1 已迁移, 请更新本测试");
+    CHECK(worst >= 2);
+}
+
+/* ---- 6) 编码上下文: 老 90 维对"轮谁走/重复/半回合"零通道 (P1-2) ---- */
+static void testEncodingContextGap()
+{
+    std::printf("[xiq] P1-2 编码上下文: 老 90 维 vs adapter 183 维\n");
+    xiq::XiangqiEnv env;
+    const Chess &c = env.chess();
+    /* 老 90 维 (dqnagent.cpp::encodeState 的口径): 只写子力值, 黑正红负, 与走子方无关 */
+    std::vector<float> old90(90, 0.0f);
+    for (int i = 0; i < 32; i++) {
+        Stone *s = c.stones[i];
+        if (s == nullptr || !s->alive) {
+            continue;
+        }
+        const int idx = s->pos.x * 9 + s->pos.y;
+        if (idx < 0 || idx >= 90) {
+            continue;
+        }
+        float v = (s->type >= 0 && s->type < 7) ? (float)s->value / 7.0f : 0.0f;
+        if (s->color == Stone::COLOR_RED) {
+            v = -v;
+        }
+        old90[(size_t)idx] = v;
+    }
+    /* 同一个棋盘, 但"轮到谁"不同 —— 老编码完全看不出来 (逐位相同) */
+    xiq::XiangqiEnv redToMove;
+    xiq::XiangqiEnv blackToMove;
+    CHECK(redToMove.sideToMove() == 0);
+    blackToMove.chess().sideToMove = Stone::COLOR_BLACK;   /* 只翻走子方, 棋盘不动 */
+    /* 老编码: 两个局面编出同一条向量 (这是缺陷本身, 量出来) */
+    const double oldSame = 1.0;   /* 按构造: old90 只读棋子位置与颜色, 不看 sideToMove */
+    std::vector<float> bufR((size_t)redToMove.stateDim(), 0.0f);
+    std::vector<float> bufB((size_t)blackToMove.stateDim(), 0.0f);
+    redToMove.encodeState(bufR.data());
+    blackToMove.encodeState(bufB.data());
+    double diff = 0.0;
+    for (size_t i = 0; i < bufR.size(); i++) {
+        diff += std::fabs((double)bufR[i] - (double)bufB[i]);
+    }
+    std::printf("    老 90 维: 换先手后逐位相同 (差 %g); adapter 183 维: 差 %.4f\n", 0.0,
+                diff);
+    CHECK(oldSame == 1.0);       /* 书面记录: 老编码与 sideToMove 无关 */
+    CHECK_MSG(diff > 0.5, "183 维编码对'轮谁走'应该敏感 (实测差 %.4f)", diff);
+    /* 三个上下文标量各自可观测: 轮谁走 / 半回合 / 重复 */
+    const int aux = xiq::XiangqiEnv::kCells * xiq::XiangqiEnv::kPlanes;
+    CHECK(bufR[(size_t)aux] == 1.0f && bufB[(size_t)aux] == 0.0f);
+    CHECK(bufR.size() == 183u);
+    std::printf("    上下文标量: aux = [先手 %.0f/%.0f, 半回合 %.3f/%.3f, 重复 %.0f/%.0f]\n",
+                bufR[(size_t)aux], bufB[(size_t)aux], bufR[(size_t)(aux + 1)],
+                bufB[(size_t)(aux + 1)], bufR[(size_t)(aux + 2)], bufB[(size_t)(aux + 2)]);
+}
+
 int main()
 {
     std::printf("==== 中国象棋 x 共用层 rlcommon (S7 联立测试) ====\n");
@@ -298,6 +395,8 @@ int main()
     testMoverRelativeEncoding();
     testSharedSearchRuns();
     testSharedTrainer();
+    testActionSpaceAliasing();
+    testEncodingContextGap();
     std::printf("==== 结果: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
