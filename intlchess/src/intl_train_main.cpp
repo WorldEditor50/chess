@@ -30,6 +30,7 @@ static void usage()
         "  --batch N                       批大小 (默认 64)\n"
         "  --temps N                       前 N 手用温度采样 (默认 6)\n"
         "  --maxplies N                    一局手数上限 (默认 120)\n"
+        "  --moe-aux V                     MoE 负载均衡损失权重 (默认 0=关; 建议 0.01)\n"
         "  --eval N                        每代对 random 评估局数 (默认 0)\n"
         "  --out PATH                      权重输出 (默认 model_rl.dat)\n"
         "  --seed N                        随机种子 (默认 20261201)\n"
@@ -70,7 +71,12 @@ int main(int argc, char **argv)
         else if (a == "--batch") { if (!next(v)) return 2; cfg.batchSize = std::atoi(v.c_str()); }
         else if (a == "--temps") { if (!next(v)) return 2; cfg.temperatureMoves = std::atoi(v.c_str()); }
         else if (a == "--maxplies") { if (!next(v)) return 2; cfg.maxPlies = std::atoi(v.c_str()); }
-        else if (a == "--moe-aux") { if (!next(v)) return 2; /* 共用层训练器暂未使用 MoE 负载项 */ }
+        else if (a == "--moe-aux") {
+            if (!next(v)) return 2;
+            /* MoE 负载均衡辅助损失权重 (Switch Transformer: L = E·Σf·P; 典型 0.01)。
+             * 默认 0 = 关; 非 moe 骨干上它无效 (net 侧空操作)。 */
+            cfg.moeAuxWeight = (float)std::atof(v.c_str());
+        }
         else if (a == "--eval") { if (!next(v)) return 2; cfg.evalGames = std::atoi(v.c_str()); }
         else if (a == "--out") { if (!next(v)) return 2; cfg.outPath = v; }
         else if (a == "--seed") { if (!next(v)) return 2; cfg.seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10); }

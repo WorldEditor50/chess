@@ -55,6 +55,10 @@ struct MoEFFN
     std::vector<std::vector<float>> lastWeight;
     Tensor lastFx;                             /* (seq*expertsN, dim): 每 token 每专家的输出 */
     mutable std::vector<int> routeHistogram;
+    /* 每个 token 的门概率 (seq, expertsN): 负载均衡损失的 P_i 与它的梯度都要用 */
+    Tensor lastGateProb;
+    /* P_i 的 token 平均 (缓存, 免得每次重算) */
+    mutable std::vector<float> gateMeanProbs;
 
     void init(int dim_, int hidden_, int expertsN_, int topK_, Rng &rng)
     {
@@ -102,6 +106,7 @@ struct MoEFFN
         lastFx = Tensor(seq * (size_t)expertsN, (size_t)dim);
         lastSel.assign(seq, {});
         lastWeight.assign(seq, {});
+        lastGateProb = Tensor(seq, (size_t)expertsN);
         std::fill(routeHistogram.begin(), routeHistogram.end(), 0);
 
         /* 逐 token, 逐专家: 先把所有专家输出算出来 (seq*expertsN 次小前向;
@@ -115,6 +120,9 @@ struct MoEFFN
                           lastFx.data() + (t * (size_t)expertsN + (size_t)e) * (size_t)dim);
             }
             const Tensor gp = softmax(gate.forward(xr));
+            for (int e = 0; e < expertsN; e++) {
+                lastGateProb.at(t, (size_t)e) = gp[(size_t)e];
+            }
             std::vector<int> idx((size_t)expertsN);
             for (int e = 0; e < expertsN; e++) {
                 idx[(size_t)e] = e;
@@ -149,6 +157,92 @@ struct MoEFFN
             }
         }
         return out;
+    }
+
+    /* ---- 负载均衡辅助损失 (Switch Transformer) ----
+     *   L = E · Σ_i f_i · P_i
+     * f_i = 槽位占比 (routeHistogram / (seq*topK)), P_i = 门概率的 token 平均。
+     * 完全均匀时 L = 1; 全塌到一个专家时 L → E。所以它既是损失也是**读数**。 */
+    float loadBalanceLoss() const
+    {
+        const size_t seq = lastGateProb.rows();
+        if (seq == 0 || lastGateProb.cols() != (size_t)expertsN) {
+            return 0.0f;
+        }
+        const double slots = (double)(seq * (size_t)topK);
+        std::vector<double> f((size_t)expertsN, 0.0), p((size_t)expertsN, 0.0);
+        for (int e = 0; e < expertsN; e++) {
+            f[(size_t)e] = (double)routeHistogram[(size_t)e] / slots;
+        }
+        for (size_t t = 0; t < seq; t++) {
+            for (int e = 0; e < expertsN; e++) {
+                p[(size_t)e] += (double)lastGateProb.at(t, (size_t)e);
+            }
+        }
+        double total = 0.0;
+        for (int e = 0; e < expertsN; e++) {
+            p[(size_t)e] /= (double)seq;
+            total += f[(size_t)e] * p[(size_t)e];
+        }
+        return (float)((double)expertsN * total);
+    }
+
+    /* P_i 的独立读数 (调试/测试用) */
+    std::vector<float> meanGateProbs() const
+    {
+        std::vector<float> out((size_t)expertsN, 0.0f);
+        const size_t seq = lastGateProb.rows();
+        if (seq == 0) {
+            return out;
+        }
+        for (int e = 0; e < expertsN; e++) {
+            double acc = 0.0;
+            for (size_t t = 0; t < seq; t++) {
+                acc += (double)lastGateProb.at(t, (size_t)e);
+            }
+            out[(size_t)e] = (float)(acc / (double)seq);
+        }
+        return out;
+    }
+
+    /* dL/dθ_gate (θ = gate 的权重/偏置):
+     *   dL/dP_i   = E·f_i
+     *   dL/dp_ti  = E·f_i / T
+     *   p = softmax(z)  =>  dL/dz_tj = p_tj·(E·f_j/T − (E/T)Σ_k p_tk f_k)
+     *                              = (E/T)·p_tj·(f_j − Σ_k p_tk f_k)
+     * f_i 是路由的离散函数, 反向时当常数 (与 Switch Transformer 一致)。 */
+    void loadBalanceGrad(Tensor &gateW, Tensor &gateB) const
+    {
+        gateW = Tensor((size_t)gate.outDim, (size_t)gate.inDim);
+        gateB = Tensor((size_t)gate.outDim);
+        const size_t seq = lastGateProb.rows();
+        if (seq == 0 || lastGateProb.cols() != (size_t)expertsN) {
+            return;
+        }
+        const double slots = (double)(seq * (size_t)topK);
+        const double E = (double)expertsN;
+        const double T = (double)seq;
+        std::vector<double> f((size_t)expertsN, 0.0);
+        for (int e = 0; e < expertsN; e++) {
+            f[(size_t)e] = (double)routeHistogram[(size_t)e] / slots;
+        }
+        for (size_t t = 0; t < seq; t++) {
+            double dot = 0.0;
+            for (int e = 0; e < expertsN; e++) {
+                dot += (double)lastGateProb.at(t, (size_t)e) * f[(size_t)e];
+            }
+            const double scale = E / T;
+            const float *x = lastInput.data() + t * (size_t)dim;
+            for (int o = 0; o < expertsN; o++) {
+                const double p = (double)lastGateProb.at(t, (size_t)o);
+                const double dz = scale * p * (f[(size_t)o] - dot);
+                gateB[(size_t)o] += (float)dz;
+                float *row = gateW.data() + (size_t)o * (size_t)dim;
+                for (int i = 0; i < dim; i++) {
+                    row[i] += (float)dz * x[i];
+                }
+            }
+        }
     }
 
     /* 反向: 按"全部专家"的顺序输出参数梯度 (appendGradTo 依赖这个顺序) */
@@ -932,6 +1026,63 @@ public:
             return {};
         }
         return m_blocks[0].moe->ffn.routeHistogram;
+    }
+    /* MoE 负载均衡: 各层求和 (每层一个 MoE FFN, 每层都要推平) */
+    float moeAuxLoss() const override
+    {
+        if (!kMoE) {
+            return 0.0f;
+        }
+        float total = 0.0f;
+        for (const auto &b : m_blocks) {
+            if (b.moe) {
+                total += b.moe->ffn.loadBalanceLoss();
+            }
+        }
+        return total;
+    }
+    std::vector<float> lastGateMeanProbs() const override
+    {
+        if (!kMoE || m_blocks.empty()) {
+            return {};
+        }
+        return m_blocks[0].moe->ffn.meanGateProbs();
+    }
+    /* 把 dL/dθ_moe 累加进扁平梯度。必须按参数布局走: 只有 gate 的权重/偏置非零,
+     * 其余全零 —— 因为 m_params 的顺序是 [embTok, pos, cls, 各块..., norm, P, V, Pr],
+     * 每块内部又是 [专家0..N, gate] (见 MoEFFN::appendTo)。 */
+    void backwardMoeAux(float weight) override
+    {
+        if (!kMoE || weight == 0.0f || m_grad.size() != m_params.size()) {
+            return;
+        }
+        size_t off = m_embTok.count() + m_posEmb.count() + m_embCls.count();
+        for (auto &b : m_blocks) {
+            if (b.moe) {
+                MoEFFN &moe = b.moe->ffn;
+                /* 一定要用**块**的 paramCount (norm1+attn+norm2+ffn) 来定位:
+                 * ffn 是块的最后一段, 所以 gate 的绝对偏移 = 块起点 + (块参数数 − gate 参数数)。
+                 * 第一版误用了 ffn.paramCount(), 于是梯度落到了专家权重的尾巴上
+                 * (实测区间 [3472..3539] 而不是 [4624..4691]) —— 训练时"损失不变、
+                 * 路由不变", 表面完全看不出来。test_rlcommon_alg 的"只扰动梯度非零位置"
+                 * 那条自检就是专门抓这个的。 */
+                const size_t blockParams = b.moe->paramCount();
+                const size_t gateParams = moe.gate.paramCount();
+                const size_t gateOff = off + (blockParams - gateParams);
+                Tensor dW, dB;
+                moe.loadBalanceGrad(dW, dB);
+                size_t k = gateOff;
+                for (size_t i = 0; i < dW.count() && k < m_grad.size(); i++, k++) {
+                    m_grad[k] += weight * dW.data()[i];
+                }
+                for (size_t i = 0; i < dB.count() && k < m_grad.size(); i++, k++) {
+                    m_grad[k] += weight * dB.data()[i];
+                }
+                off += blockParams;
+            } else if (b.tf) {
+                off += b.tf->paramCount();
+            }
+        }
     }
     std::string describe() const override
     {

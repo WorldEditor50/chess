@@ -275,7 +275,7 @@ TrainStats TrainerBase::trainBatch(const std::vector<Sample> &samples)
         return st;
     }
     for (int epoch = 0; epoch < m_cfg.epochs; epoch++) {
-        double pAcc = 0.0, vAcc = 0.0, eAcc = 0.0, cAcc = 0.0;
+        double pAcc = 0.0, vAcc = 0.0, eAcc = 0.0, cAcc = 0.0, mAcc = 0.0;
         int batches = 0;
         for (size_t b = 0; b < samples.size(); b += (size_t)m_cfg.batchSize) {
             const size_t end = std::min(samples.size(), b + (size_t)m_cfg.batchSize);
@@ -287,12 +287,14 @@ TrainStats TrainerBase::trainBatch(const std::vector<Sample> &samples)
             vAcc += st.valueLoss;
             eAcc += st.entropy;
             cAcc += st.clipFraction;
+            mAcc += st.moeAuxLoss;
             batches++;
         }
         st.policyLoss = pAcc / std::max(1, batches);
         st.valueLoss = vAcc / std::max(1, batches);
         st.entropy = eAcc / std::max(1, batches);
         st.clipFraction = cAcc / std::max(1, batches);
+        st.moeAuxLoss = mAcc / std::max(1, batches);
     }
     return st;
 }
@@ -325,9 +327,18 @@ TrainStats TrainerBase::run()
     total.valueLoss = tr.valueLoss;
     total.entropy = tr.entropy;
     total.clipFraction = tr.clipFraction;
+    total.moeAuxLoss = tr.moeAuxLoss;
     if (m_cfg.verbose) {
-        std::printf("  [train] policyLoss=%.4f valueLoss=%.4f entropy=%.3f clipFrac=%.3f\n",
-                    total.policyLoss, total.valueLoss, total.entropy, total.clipFraction);
+        if (m_cfg.moeAuxWeight > 0.0f) {
+            /* MoE 负载均衡读数: 1 = 完全均匀, → E = 全塌到一个专家 */
+            std::printf("  [train] policyLoss=%.4f valueLoss=%.4f entropy=%.3f "
+                        "clipFrac=%.3f moeAux=%.4f (w=%g)\n",
+                        total.policyLoss, total.valueLoss, total.entropy, total.clipFraction,
+                        total.moeAuxLoss, m_cfg.moeAuxWeight);
+        } else {
+            std::printf("  [train] policyLoss=%.4f valueLoss=%.4f entropy=%.3f clipFrac=%.3f\n",
+                        total.policyLoss, total.valueLoss, total.entropy, total.clipFraction);
+        }
         std::fflush(stdout);
     }
     if (m_cfg.evalGames > 0) {
@@ -338,6 +349,25 @@ TrainStats TrainerBase::run()
         total.randomGames = w + d + l;
         if (m_cfg.verbose) {
             std::printf("  [eval] vs random: %dW %dD %dL (of %d)\n", w, d, l, total.randomGames);
+            std::fflush(stdout);
+        }
+    }
+    /* MoE 的路由直方图 (最后一手样本留下的): 负载是否塌到少数专家, 一眼可见 */
+    {
+        const std::vector<int> hist = m_net.lastRoutingHistogram();
+        if (!hist.empty() && m_cfg.verbose) {
+            int mx = 0, sum = 0;
+            for (int v : hist) {
+                mx = std::max(mx, v);
+                sum += v;
+            }
+            const double uniform = (double)sum / (double)hist.size();
+            std::printf("  [moe] 路由直方图 = [");
+            for (size_t i = 0; i < hist.size(); i++) {
+                std::printf("%s%d", i ? "," : "", hist[i]);
+            }
+            std::printf("]  最大/均匀 = %.2f (1.0 = 完全均匀)\n",
+                        uniform > 0.0 ? (double)mx / uniform : 0.0);
             std::fflush(stdout);
         }
     }
@@ -427,6 +457,7 @@ protected:
         }
         const float invN = 1.0f / (float)samples.size();
         double policyLoss = 0.0, valueLoss = 0.0, entropy = 0.0;
+        double moeAux = 0.0;
         const int A = (int)samples.front().mask.size();
         std::vector<float> dlogits((size_t)A);
         std::vector<float> probs;
@@ -473,11 +504,18 @@ protected:
             valueLoss += (double)(o.value - s.valueTarget) *
                          (double)(o.value - s.valueTarget) * invN;
             m_net.backward(dlogits.data(), dValue, nullptr);
+            if (m_cfg.moeAuxWeight > 0.0f) {
+                /* MoE 负载均衡: 只对 MoE 骨干有效 (net 侧非 MoE 是空操作)。
+                 * 用与主损失相同的 1/N 缩放, 免得批大小改变有效权重。 */
+                m_net.backwardMoeAux(m_cfg.moeAuxWeight * invN);
+                moeAux += (double)m_net.moeAuxLoss() * invN;
+            }
         }
         stats.policyLoss = policyLoss;
         stats.valueLoss = valueLoss;
         stats.entropy = entropy;
         stats.clipFraction = 0.0;
+        stats.moeAuxLoss = moeAux;
     }
 };
 
@@ -495,6 +533,7 @@ protected:
         }
         const float invN = 1.0f / (float)samples.size();
         double policyLoss = 0.0, valueLoss = 0.0, entropy = 0.0;
+        double moeAux = 0.0;
         int clipped = 0;
         const int A = (int)samples.front().mask.size();
         std::vector<float> probs, dlogits((size_t)A);
@@ -567,11 +606,18 @@ protected:
             valueLoss += (double)(o.value - s.valueTarget) *
                          (double)(o.value - s.valueTarget) * invN;
             m_net.backward(dlogits.data(), dValue, nullptr);
+            if (m_cfg.moeAuxWeight > 0.0f) {
+                /* MoE 负载均衡: 只对 MoE 骨干有效 (net 侧非 MoE 是空操作)。
+                 * 用与主损失相同的 1/N 缩放, 免得批大小改变有效权重。 */
+                m_net.backwardMoeAux(m_cfg.moeAuxWeight * invN);
+                moeAux += (double)m_net.moeAuxLoss() * invN;
+            }
         }
         stats.policyLoss = policyLoss;
         stats.valueLoss = valueLoss;
         stats.entropy = entropy;
         stats.clipFraction = samples.empty() ? 0.0 : (double)clipped / (double)samples.size();
+        stats.moeAuxLoss = moeAux;
     }
 };
 

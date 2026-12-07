@@ -14,9 +14,11 @@
  */
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <vector>
 
 #include "alg/selfplay.h"
+#include "nn/nn_net.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -233,11 +235,210 @@ static void testGae()
     CHECK(bad.size() == r2.size());
 }
 
+/* =========================================================================
+ *  4) MoE 负载均衡辅助损失 (Switch Transformer)
+ * =========================================================================
+ *  三条判据:
+ *   a) 非 MoE 骨干: moeAuxLoss()==0 且 backwardMoeAux() 不动梯度 (空操作);
+ *   b) MoE 骨干: moeAuxLoss() 必须等于"用独立路径从路由直方图 + 门概率均值重算"的值
+ *      (L = E·Σ f_i·P_i), 且 1 <= L <= E;
+ *   c) 行为: 只用这一项做几十步 SGD, 路由必须**更平** (最大专家占比下降) ——
+ *      这条才是"梯度方向对不对"的真正证据, 光看损失值不够。
+ */
+static void testMoeAuxLoss()
+{
+    std::printf("[alg] MoE 负载均衡损失 (L = E·Σf·P)\n");
+    /* --- a) 非 MoE: 空操作 --- */
+    {
+        rlcommon::nn::NetConfig cfg;
+        cfg.backbone = rlcommon::nn::Backbone::MLP;
+        cfg.actionDim = 32;
+        cfg.hidden = 16;
+        rlcommon::nn::Rng rng(11);
+        std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+        std::vector<float> feat((size_t)(cfg.stateDim + cfg.auxDim), 0.01f);
+        (void)net->forward(feat.data(), nullptr);
+        CHECK(net->moeAuxLoss() == 0.0f);
+        CHECK(net->lastGateMeanProbs().empty() || net->lastGateMeanProbs().size() == 0);
+        net->zeroGrad();
+        net->backwardMoeAux(0.5f);
+        double sum = 0.0;
+        for (size_t i = 0; i < net->paramCount(); i++) {
+            sum += std::fabs((double)net->grad()[i]);
+        }
+        CHECK_MSG(sum == 0.0, "非 MoE 骨干的 backwardMoeAux 改了梯度 (|g|=%.3e)", sum);
+    }
+
+    /* --- b) MoE: 与独立路径重算一致 --- */
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MoE;
+    cfg.actionDim = 32;
+    cfg.dim = 16;
+    cfg.layers = 1;
+    cfg.heads = 4;
+    cfg.ffnHidden = 16;
+    cfg.experts = 4;
+    cfg.topK = 2;
+    rlcommon::nn::Rng rng(4242);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    CHECK(net != nullptr);
+    if (!net) {
+        return;
+    }
+    std::vector<float> feat((size_t)(cfg.stateDim + cfg.auxDim), 0.0f);
+    for (size_t i = 0; i < feat.size(); i++) {
+        feat[i] = 0.013f * (float)((i * 7) % 11) - 0.06f;
+    }
+    (void)net->forward(feat.data(), nullptr);
+
+    const std::vector<int> hist = net->lastRoutingHistogram();
+    const std::vector<float> pMean = net->lastGateMeanProbs();
+    CHECK((int)hist.size() == cfg.experts);
+    CHECK((int)pMean.size() == cfg.experts);
+    /* 独立重算: f_i = hist_i / (T*topK), T = token 数 = 棋盘格数 + 1 个 CLS token
+     * (CLS 也过 MoE FFN, 所以也占路由槽位; 用 64 会差 65/64 —— 第一版就是这么错的) */
+    const double T = (double)cfg.boardSquares + 1.0;
+    const double slots = T * (double)cfg.topK;
+    double ref = 0.0;
+    for (int e = 0; e < cfg.experts; e++) {
+        ref += ((double)hist[(size_t)e] / slots) * (double)pMean[(size_t)e];
+    }
+    ref *= (double)cfg.experts;
+    const double got = (double)net->moeAuxLoss();
+    std::printf("    L(实现)=%.6f  L(独立重算)=%.6f  历史=[%d,%d,%d,%d]\n", got, ref,
+                hist[0], hist[1], hist[2], hist[3]);
+    CHECK_MSG(std::fabs(got - ref) < 1e-5, "L 与独立重算不一致: %.6f vs %.6f", got, ref);
+    CHECK(got >= 1.0 - 1e-3 && got <= (double)cfg.experts + 1e-3);
+
+    /* --- 写路径自检: 把全部扁平参数放大 5%, L 必须变化 (否则是 sync/forward 缓存问题) */
+    {
+        (void)net->forward(feat.data(), nullptr);
+        const double l0 = (double)net->moeAuxLoss();
+        float *p = net->parameters();
+        for (size_t i = 0; i < net->paramCount(); i++) {
+            p[i] *= 1.05f;
+        }
+        net->syncLayersFromFlat();
+        (void)net->forward(feat.data(), nullptr);
+        const double l1 = (double)net->moeAuxLoss();
+        std::printf("    [写路径自检] 全部参数 x1.05: L %.6f -> %.6f\n", l0, l1);
+        CHECK_MSG(std::fabs(l1 - l0) > 1e-6, "改了全部参数 L 却没变: sync/forward 缓存有问题");
+        /* 还原 */
+        for (size_t i = 0; i < net->paramCount(); i++) {
+            p[i] /= 1.05f;
+        }
+        net->syncLayersFromFlat();
+        (void)net->forward(feat.data(), nullptr);
+    }
+
+    /* --- 写路径自检 2: 只扰动"梯度非零的那 68 个位置", L 必须变化
+     * (不变化就说明 backwardMoeAux 写的位置不是 gate 的参数 —— 第一版就是 offset 错) */
+    {
+        (void)net->forward(feat.data(), nullptr);
+        net->zeroGrad();
+        net->backwardMoeAux(1.0f);
+        std::vector<size_t> nz;
+        for (size_t i = 0; i < net->paramCount(); i++) {
+            if (net->grad()[i] != 0.0f) {
+                nz.push_back(i);
+            }
+        }
+        const double l0 = (double)net->moeAuxLoss();
+        float *p = net->parameters();
+        /* 扰动必须**破坏对称性**: 给所有 gate 行加同一个常数只等价于给所有 logit
+         * 加同一个常数 (softmax 不变), L 当然不变 —— 第一版就是这么"通过"不了的。
+         * 这里按奇偶加 ±1.0。 */
+        for (size_t k = 0; k < nz.size(); k++) {
+            p[nz[k]] += (k % 2 == 0) ? 1.0f : -1.0f;
+        }
+        net->syncLayersFromFlat();
+        (void)net->forward(feat.data(), nullptr);
+        const double l1 = (double)net->moeAuxLoss();
+        std::printf("    [写路径自检 2] 只扰动梯度非零的 %zu 个位置 [%zu..%zu] ±1.0: "
+                    "L %.6f -> %.6f (paramCount=%zu)\n",
+                    nz.size(), nz.empty() ? 0 : nz.front(), nz.empty() ? 0 : nz.back(), l0, l1,
+                    net->paramCount());
+        CHECK_MSG(std::fabs(l1 - l0) > 1e-6,
+                  "扰动梯度非零位置 L 没变 => backwardMoeAux 写的不是 gate 参数");
+        for (size_t k = 0; k < nz.size(); k++) {
+            p[nz[k]] -= (k % 2 == 0) ? 1.0f : -1.0f;
+        }
+        net->syncLayersFromFlat();
+        (void)net->forward(feat.data(), nullptr);
+    }
+
+    /* --- c) 行为: 只用 aux 损失做 SGD, 路由必须更平 --- */
+    {
+        auto maxShare = [](const std::vector<int> &h, int experts, int topK, int tokens) {
+            int mx = 0;
+            for (int v : h) {
+                mx = std::max(mx, v);
+            }
+            return (double)mx / ((double)tokens * (double)topK / (double)experts);
+        };
+        const double before = maxShare(net->lastRoutingHistogram(), cfg.experts, cfg.topK,
+                                       cfg.boardSquares + 1);
+        const double lossBefore = (double)net->moeAuxLoss();
+        /* 梯度量级很小 (E/T 的因子), 所以步长给大一点、步数给够; 这里量的是
+         * "方向对不对", 不是"这份配方能不能直接用于训练"。 */
+        const float lr = 3.0f;
+        double gradSum0 = -1.0;
+        size_t nz0 = 0;
+        for (int step = 0; step < 200; step++) {
+            (void)net->forward(feat.data(), nullptr);
+            net->zeroGrad();
+            net->backwardMoeAux(1.0f);
+            float *p = net->parameters();
+            const float *g = net->grad();
+            if (step == 0) {
+                double s = 0.0;
+                for (size_t i = 0; i < net->paramCount(); i++) {
+                    s += std::fabs((double)g[i]);
+                    if (g[i] != 0.0f) {
+                        nz0++;
+                    }
+                }
+                gradSum0 = s;
+            }
+            for (size_t i = 0; i < net->paramCount(); i++) {
+                p[i] -= lr * g[i];
+            }
+            net->syncLayersFromFlat();
+            if (step == 0 || step == 4 || step == 199) {
+                (void)net->forward(feat.data(), nullptr);
+                std::printf("      step %3d: L=%.6f hist=[%d,%d,%d,%d]\n", step,
+                            (double)net->moeAuxLoss(), net->lastRoutingHistogram()[0],
+                            net->lastRoutingHistogram()[1], net->lastRoutingHistogram()[2],
+                            net->lastRoutingHistogram()[3]);
+            }
+        }
+        (void)net->forward(feat.data(), nullptr);
+        const double after = maxShare(net->lastRoutingHistogram(), cfg.experts, cfg.topK,
+                                      cfg.boardSquares + 1);
+        const double lossAfter = (double)net->moeAuxLoss();
+        std::printf("    |grad|_1(首步)=%.4e, 非零分量 %zu 个 (gate 参数应有 %d 个); "
+                    "最大专家占比 %.3f -> %.3f (1.0 = 完全均匀); L %.4f -> %.4f\n",
+                    gradSum0, nz0, cfg.experts * cfg.dim + cfg.experts, before, after,
+                    lossBefore, lossAfter);
+        CHECK(gradSum0 > 0.0);
+        /* 只有 gate 的权重+偏置该有非零梯度 (E*dim + E 个); 大于这个数说明
+         * 我们把梯度写到了别的参数上 (第一版就是 offset 错, 训了半天路由不变)。 */
+        CHECK_MSG((int)nz0 == cfg.experts * cfg.dim + cfg.experts,
+                  "梯度非零分量 %zu 个, 期望 %d 个 (只有 gate)", nz0,
+                  cfg.experts * cfg.dim + cfg.experts);
+        CHECK_MSG(lossAfter < lossBefore, "只训 aux 损失, L 没下降: %.4f -> %.4f", lossBefore,
+                  lossAfter);
+        CHECK_MSG(after <= before + 1e-6, "只训 aux 损失, 路由没变平: %.3f -> %.3f", before,
+                  after);
+    }
+}
+
 int main()
 {
     testPpoGradNumeric();
     testPpoGradClipped();
     testGae();
+    testMoeAuxLoss();
     std::printf("==== test_rlcommon_alg: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

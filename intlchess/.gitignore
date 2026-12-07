@@ -6,3 +6,6 @@ build/
 
 # 训练产物: 权重是二进制大文件, 不进仓库 (用 intlchess_train 现场生成)
 models/*.dat
+
+# GUI selftest 存的棋盘截图 (给人眼复核, 不进仓库)
+gui_selftest_board.png

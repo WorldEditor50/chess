@@ -60,6 +60,9 @@ struct TrainConfig
     /* PPO 的 GAE 参数 (AZ 训练不用; 留在配置里是为了"同一份自对弈代码") */
     float gamma = 0.99f;
     float gaeLambda = 0.95f;
+    /* MoE 负载均衡辅助损失的权重 (Switch Transformer: L = E·Σ f_i·P_i, 典型 0.01)。
+     * 0 = 关; 非 MoE 骨干上它无效 (net 侧是空操作)。 */
+    float moeAuxWeight = 0.0f;
     uint64_t seed = 20261201ull;
     std::string outPath;
     int evalGames = 0;
@@ -123,6 +126,9 @@ struct TrainStats
     double valueLoss = 0.0;
     double entropy = 0.0;
     double clipFraction = 0.0;
+    /* MoE 负载均衡损失 (已是 E·Σf·P 的值; 完全均匀 = 1, 全塌到一个专家 → E)。
+     * 非 MoE 骨干或 moeAuxWeight=0 时恒为 0。 */
+    double moeAuxLoss = 0.0;
     int randomWins = 0;
     int randomDraws = 0;
     int randomGames = 0;

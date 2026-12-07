@@ -108,6 +108,20 @@ public:
 
     /* 调试: MoE 的路由直方图 (非 MoE 返回空) */
     virtual std::vector<int> lastRoutingHistogram() const { return {}; }
+
+    /* ---- MoE 负载均衡辅助损失 (Switch Transformer 口径, 2026-12 接入) ----
+     *   L = E · Σ_i f_i · P_i
+     *     f_i = 最近一次前向里"路由到专家 i 的槽位占比" (离散量, 反向时当常数)
+     *     P_i = 最近一次前向里"门概率的 token 平均"
+     * 只靠主损失训练时门控会塌到少数专家上 (实测路由直方图 90% 落在一个专家),
+     * 等于把 MoE 退化成"一个更大的 FFN", 白花参数; 这一项把负载推平。
+     * 非 MoE 骨干: moeAuxLoss() 返回 0, backwardMoeAux() 是空操作。 */
+    virtual float moeAuxLoss() const { return 0.0f; }
+    /* 把 weight·dL/dθ 累加进 grad() (与 backward 共用同一块累加缓冲区)。
+     * 必须在一次 forward() 之后调用 —— 它用的是前向缓存的 token 门概率。 */
+    virtual void backwardMoeAux(float weight) { (void)weight; }
+    /* 每个专家的门概率均值 P_i (调试/测试用; 非 MoE 返回空) */
+    virtual std::vector<float> lastGateMeanProbs() const { return {}; }
 };
 
 std::unique_ptr<INet> makeNet(const NetConfig &cfg, Rng &rng);

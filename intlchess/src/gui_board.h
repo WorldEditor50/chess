@@ -58,6 +58,11 @@ public:
     /* 落点选择结果 (含升变选项) */
     std::function<void(Square)> onSquareClicked;
 
+    /* 棋盘配色 (公开: GUI selftest 要在像素层面验证"确实画成了棋盘"，
+     * 颜色散落在测试里会与实际渲染漂移) */
+    static QColor lightColor();
+    static QColor darkColor();
+
 signals:
     void squareClicked(int square);
     void dragStarted(int square);
@@ -78,8 +83,6 @@ private:
     void drawHints(QPainter &p);
     void drawThinking(QPainter &p);
     static QString pieceGlyph(int piece);
-    static QColor lightColor();
-    static QColor darkColor();
 
     Board m_board;                   /* 只用于绘制 (快照) */
     Square m_selected = kNoSquare;
