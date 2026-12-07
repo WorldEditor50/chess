@@ -34,6 +34,7 @@ static void usage()
         "  --eval N                        每代对 random 评估局数 (默认 0)\n"
         "  --out PATH                      权重输出 (默认 model_rl.dat)\n"
         "  --seed N                        随机种子 (默认 20261201)\n"
+        "  --init PATH                     从已有权重继续训练 (A/B 用: 同一起点)\n"
         "  --quick                         极小配置 (冒烟)\n");
 }
 int main(int argc, char **argv)
@@ -42,6 +43,7 @@ int main(int argc, char **argv)
     cfg.net.backbone = rlcommon::nn::Backbone::MLP;
     cfg.net.actionDim = intl::nn::kActionDim;   /* 4096: 国际象棋的 from-to 双射 */
     bool quick = false;
+    std::string initPath;   /* --init: 从已有权重继续训练 (A/B 的"同起点"口径) */
 
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -80,6 +82,10 @@ int main(int argc, char **argv)
         else if (a == "--eval") { if (!next(v)) return 2; cfg.evalGames = std::atoi(v.c_str()); }
         else if (a == "--out") { if (!next(v)) return 2; cfg.outPath = v; }
         else if (a == "--seed") { if (!next(v)) return 2; cfg.seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10); }
+        else if (a == "--init") {
+            if (!next(v)) return 2;
+            initPath = v;
+        }
         else if (a == "--quick") { quick = true; }
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::printf("未知参数: %s\n", a.c_str()); return 2; }
@@ -117,7 +123,16 @@ int main(int argc, char **argv)
 
     rlcommon::nn::Rng rng(cfg.seed);
     std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
-    std::printf("==== intlchess_train ====\n");
+    if (!initPath.empty()) {
+        /* 从已有权重继续: A/B 必须从**同一个起点**出发, 否则比的不是配方而是初始化 */
+        if (!net->load(initPath)) {
+            std::printf("权重载入失败: %s\n", initPath.c_str());
+            return 2;
+        }
+        std::printf("==== intlchess_train (init=%s) ====\n", initPath.c_str());
+    } else {
+        std::printf("==== intlchess_train ====\n");
+    }
     std::printf("backbone=%s trainer=%s games=%d sims=%d epochs=%d lr=%g maxPlies=%d\n",
                 net->describe().c_str(), rlcommon::trainerName(cfg.trainer).c_str(), cfg.games,
                 cfg.sims, cfg.epochs, cfg.lr, cfg.maxPlies);

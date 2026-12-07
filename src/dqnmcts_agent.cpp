@@ -308,6 +308,19 @@ double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
 }
 
 /* ------------------------------------------------------------------
+ *  legalMaskFor: 下一局面的合法动作掩码 (2026-12 P0-2 后半)
+ *  理由见头文件: TD 目标的 bootstrap 原来在全部 128 槽位上取 max。
+ * ------------------------------------------------------------------ */
+void DQNMCTSAgent::legalMaskFor(int color, RL::Tensor &mask)
+{
+    mask.zero();
+    std::vector<Step *> steps;
+    std::vector<int> idx;
+    getLegalActions(color, steps, idx, mask);
+    Steps::instance().put(steps);
+}
+
+/* ------------------------------------------------------------------
  *  getUCB1:  UCB1 score for a child node
  *
  *  Formula (父方视角):
@@ -319,7 +332,6 @@ double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
 double DQNMCTSAgent::getUCB1(int childID, int parentVisits) const
 {
     const DQNMCTSNode &child = nodes[childID];
-
     if (child.visitCount == 0) {
         return std::numeric_limits<double>::max();
     }
@@ -612,8 +624,14 @@ void DQNMCTSAgent::trainVsRandom(int episodes, int iterations,
                 const float terminalReward =
                     moverRewardToBlackFrame(outcomeMover, Stone::COLOR_BLACK);
 
+                /* [2026-12 P0-2 后半] 带上下一局面的合法掩码 (黑方刚走完 -> 轮到红)
+                 * —— TD 目标的 max 只在这个集合上取。 */
+                RL::Tensor nextMask(ACTION_DIM, 1);
+                if (!done) {
+                    legalMaskFor(Stone::COLOR_RED, nextMask);
+                }
                 dqn.perceive(state, oneHotAction, nextState,
-                             done ? terminalReward : reward, done);
+                             done ? terminalReward : reward, done, done ? nullptr : &nextMask);
 
                 if (done) {
                     totalEpisodes++;
@@ -789,8 +807,15 @@ void DQNMCTSAgent::trainSelfPlay(int episodes, int iterations,
             const float terminalReward =
                 moverRewardToBlackFrame(outcomeMover, Stone::COLOR_BLACK);
 
+            /* [2026-12 P0-2 后半] 下一局面的合法掩码 (走子方是对手) */
+            RL::Tensor nextMask(ACTION_DIM, 1);
+            if (!done) {
+                legalMaskFor((currentColor == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                                : Stone::COLOR_RED,
+                             nextMask);
+            }
             dqn.perceive(state, oneHotAction, nextState,
-                         done ? terminalReward : reward, done);
+                         done ? terminalReward : reward, done, done ? nullptr : &nextMask);
 
             if (done) {
                 /* 注意: 自检计数**不在这里** —— 一局只记一条, 所以放在循环外
@@ -971,8 +996,15 @@ void DQNMCTSAgent::recordExperience(const Step &chosenStep, int color)
     const float terminalReward =
         moverRewardToBlackFrame(outcomeMover, Stone::COLOR_BLACK);
 
+    /* [2026-12 P0-2 后半] 下一局面的合法掩码 (recordExperience 的 color = 刚走的那一方) */
+    RL::Tensor nextMask(ACTION_DIM, 1);
+    if (!done) {
+        legalMaskFor((color == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED,
+                     nextMask);
+    }
+
     dqn.perceive(m_cachedState, oneHotAction, nextState,
-                 done ? terminalReward : reward, done);
+                 done ? terminalReward : reward, done, done ? nullptr : &nextMask);
 
     /* Update the cached state for the next step */
     m_cachedState = nextState;
@@ -1169,7 +1201,20 @@ bool DQNMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
         RL::Tensor oneHot(ACTION_DIM, 1);
         oneHot.zero();
         oneHot[actionIdx] = 1.0f;
-        dqn.perceive(s, oneHot, ns, moverRewardToBlackFrame(r, chosen), done);
+        /* [2026-12 P0-2 后半] 带的走子方从 chosen.id 认出 (rollout 里没有 color 参数),
+         * 下一局面的走子方是它对手; 终局不带掩码。 */
+        RL::Tensor nextMask(ACTION_DIM, 1);
+        if (!done) {
+            Stone *mover = chess.m_children[chosen.id];
+            const int moverColor =
+                (mover != nullptr) ? mover->color
+                                   : ((chosen.pos.x >= 5) ? Stone::COLOR_RED : Stone::COLOR_BLACK);
+            legalMaskFor((moverColor == Stone::COLOR_RED) ? Stone::COLOR_BLACK
+                                                          : Stone::COLOR_RED,
+                         nextMask);
+        }
+        dqn.perceive(s, oneHot, ns, moverRewardToBlackFrame(r, chosen), done,
+                     done ? nullptr : &nextMask);
     };
 
     /* 局部副本: rolloutFromCurrent 会把"真用了几手对手着法"回填到它里面 (P1) */

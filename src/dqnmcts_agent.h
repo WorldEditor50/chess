@@ -117,6 +117,16 @@ public:
     /* UCB1 score for a child node */
     double getUCB1(int childID, int parentVisits) const;
 
+    /*
+     *  [2026-12 P0-2 后半] 下一局面的合法动作掩码 (1 = 合法)。
+     *  为什么要它: TD 目标的 bootstrap 原来是
+     *      int k = QTargetNet.forward(nextState).argmax();
+     *  在**全部 128 个槽位**上取 max —— 128 槽位哈希在标准开局只覆盖 38 个, 于是
+     *  目标可能取自一个走不出去的着法。给了掩码之后 `RL::argmaxMasked` 只在合法
+     *  后继上取。color = **下一局面的走子方**(= 刚走完那一方的对手)。
+     */
+    void legalMaskFor(int color, RL::Tensor &mask);
+
 public:
     DQNMCTSAgent(Chess &chess_,
                  int hiddenDim = 64,

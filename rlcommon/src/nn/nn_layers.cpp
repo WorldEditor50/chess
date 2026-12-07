@@ -241,12 +241,25 @@ Tensor linearRows(const Linear &lin, const Tensor &x)
     /* 1D 张量的 rows() 是 0: 这里按 1 行处理 (Linear 天然逐行作用) */
     const size_t seq = std::max<size_t>(1, x.rows());
     Tensor out(seq, (size_t)lin.outDim);
-    for (size_t t = 0; t < seq; t++) {
-        Tensor xr((size_t)lin.inDim);
-        const float *src = x.data() + t * x.cols();
-        std::copy(src, src + lin.inDim, xr.data());
-        const Tensor y = lin.forward(xr);
-        std::copy(y.data(), y.data() + lin.outDim, out.data() + t * out.cols());
+    /*
+     *  2026-12: batched GEMM (o 在外, t 在内)。
+     *
+     *  原来的写法是"逐行" —— 每个 t 调一次 `lin.forward(xr)`, 也就是**每一行都
+     *  把整个 W 重新流一遍**(65 行 = 65 遍 W)。现在的顺序让权重行 W_o 在 L1 里被
+     *  seq 次复用, x 行流式读:
+     *      for o: for t: out[t][o] = dotF(x_t, W_o, inDim) + b_o
+     *  点积仍是 nn_simd 的 dotF (double 累加), 累加顺序没变, 所以结果与旧写法
+     *  **逐位相同** —— 顺便省掉了 xr 的整行拷贝。
+     */
+    const float *xd = x.data();
+    const size_t xCols = (x.cols() > 0) ? x.cols() : (size_t)lin.inDim;
+    const size_t inDim = (size_t)lin.inDim;
+    for (int o = 0; o < lin.outDim; o++) {
+        const float *wrow = lin.w.data() + (size_t)o * inDim;
+        const float bias = lin.b[(size_t)o];
+        for (size_t t = 0; t < seq; t++) {
+            out.at(t, (size_t)o) = dotF(xd + t * xCols, wrow, inDim) + bias;
+        }
     }
     return out;
 }
