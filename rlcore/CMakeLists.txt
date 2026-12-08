@@ -142,4 +142,13 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_io test/test_rlcore_io.cpp)
     target_link_libraries(test_rlcore_io PRIVATE rlcore)
     add_test(NAME rlcore_io COMMAND test_rlcore_io)
+
+    # P-A1: 掩码 softmax / 反向 / 软价值, 闸门是"与 chess 现实现逐位相同"
+    add_executable(test_rlcore_masked test/test_rlcore_masked.cpp)
+    target_link_libraries(test_rlcore_masked PRIVATE rlcore)
+    add_test(NAME rlcore_masked COMMAND test_rlcore_masked)
+
+    # 探针 (不进 ctest): "按值返回 Tensor" 与 "出参" 的开销差
+    add_executable(probe_rlcore_layer_cost test/probe_layer_return_cost.cpp)
+    target_link_libraries(probe_rlcore_layer_cost PRIVATE rlcore)
 endif()
