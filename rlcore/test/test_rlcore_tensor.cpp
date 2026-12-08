@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  test_rlcore_tensor.cpp - rlcore::Tensor 的语义测试 (T1)
+ *  test_rlcore_tensor.cpp - RL::Tensor 的语义测试 (T1)
  * ============================================================================
  *
  *  用例来源: **从 chinesechess/test 的内核探针迁移过来** —— 那些探针里的形状表
@@ -25,8 +25,8 @@
 #include "data/tensor.h"
 #include "data_copy/device_buffer.h"
 
-using rlcore::Shape;
-using rlcore::Tensor;
+using RL::Shape;
+using RL::Tensor;
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -404,19 +404,19 @@ static void testCopyAliasVersion()
     CHECK(a.contiguous().sharesStorageWith(a));
 
     /* to(CPU) = 拷贝 (与设备无关的语义, T1 就钉住) */
-    Tensor cpuCopy = a.to(rlcore::Device::CPU);
+    Tensor cpuCopy = a.to(RL::Device::CPU);
     CHECK(!cpuCopy.sharesStorageWith(a));
 
     /* to(GPU): 有设备时往返逐位相同; 没设备时必须响亮失败 (两条都要断, 不能静默跳过)。
        设备维度的完整用例在 test_rlcore_device.cpp (T3)。 */
-    if (rlcore::data_copy::available()) {
-        Tensor g = a.to(rlcore::Device::GPU);
-        CHECK(g.device() == rlcore::Device::GPU);
-        Tensor gback = g.to(rlcore::Device::CPU);
+    if (RL::data_copy::available()) {
+        Tensor g = a.to(RL::Device::GPU);
+        CHECK(g.device() == RL::Device::GPU);
+        Tensor gback = g.to(RL::Device::CPU);
         CHECK(!gback.sharesStorageWith(a));
         CHECK(gback.at(1, 1) == a.at(1, 1));
     } else {
-        CHECK_THROWS(a.to(rlcore::Device::GPU), std::runtime_error);
+        CHECK_THROWS(a.to(RL::Device::GPU), std::runtime_error);
     }
 
     /* fromHost: 别名外部缓冲, 不接管所有权 */
@@ -480,7 +480,7 @@ static void testContiguousValues()
 
 int main()
 {
-    std::printf("==== rlcore::Tensor 语义测试 (T1; 形状表迁移自 chinesechess/test) ====\n");
+    std::printf("==== RL::Tensor 语义测试 (T1; 形状表迁移自 chinesechess/test) ====\n");
     testShapeStride();
     testMatMulShapeTable();
     testGemvShapeTable();

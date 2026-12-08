@@ -32,7 +32,7 @@
 #include "data/shape.h"
 #include "data_copy/device_buffer.h"
 
-namespace rlcore {
+namespace RL {
 
 enum class Device : std::uint8_t { CPU = 0, GPU = 1 };
 
@@ -106,7 +106,7 @@ struct Block {
     static std::shared_ptr<Block> allocate(std::int64_t elements, DType dt, Device dev)
     {
         if (elements < 0) {
-            throw std::invalid_argument("rlcore::Block::allocate: 元素数为负");
+            throw std::invalid_argument("RL::Block::allocate: 元素数为负");
         }
         auto b = std::make_shared<Block>();
         b->bytes = elements * (std::int64_t)dtypeBytes(dt);
@@ -133,7 +133,7 @@ public:
             b->dtype = dt;
             b->handle = data_copy::allocDevice((std::size_t)(b->bytes > 0 ? b->bytes : 1));
             if (b->handle == nullptr) {
-                throw std::runtime_error(std::string("rlcore::Storage: 设备缓冲分配失败 — ") +
+                throw std::runtime_error(std::string("RL::Storage: 设备缓冲分配失败 — ") +
                                          (data_copy::lastError() != nullptr
                                               ? data_copy::lastError()
                                               : "unknown"));
@@ -160,14 +160,14 @@ public:
     float *f32()
     {
         if (!m_block || m_block->device != Device::CPU) {
-            throw std::runtime_error("rlcore::Storage: 设备缓冲不可在主机侧寻址 (T3)");
+            throw std::runtime_error("RL::Storage: 设备缓冲不可在主机侧寻址 (T3)");
         }
         return reinterpret_cast<float *>(static_cast<char *>(m_block->data)) + m_offset;
     }
     const float *f32() const
     {
         if (!m_block || m_block->device != Device::CPU) {
-            throw std::runtime_error("rlcore::Storage: 设备缓冲不可在主机侧寻址 (T3)");
+            throw std::runtime_error("RL::Storage: 设备缓冲不可在主机侧寻址 (T3)");
         }
         return reinterpret_cast<const float *>(static_cast<const char *>(m_block->data)) + m_offset;
     }
@@ -187,6 +187,6 @@ private:
     std::int64_t m_offset = 0;
 };
 
-} // namespace rlcore
+} // namespace RL
 
 #endif /* RLCORE_DATA_STORAGE_H */

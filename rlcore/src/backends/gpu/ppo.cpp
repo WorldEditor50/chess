@@ -7,7 +7,7 @@
 #include <chrono>
 #include <cmath>
 
-namespace rlcore {
+namespace RL {
 namespace gpu {
 
 namespace {
@@ -280,4 +280,4 @@ bool HeadTrainer::applyUpdate(float lr, float rho, float eps, float decay, bool 
 }
 
 }  // namespace gpu
-}  // namespace rlcore
+}  // namespace RL

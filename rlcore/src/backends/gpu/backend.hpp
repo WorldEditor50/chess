@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace rlcore {
+namespace RL {
 namespace gpu {
 
 struct DeviceInfo
@@ -94,7 +94,7 @@ public:
     std::size_t cols_pad() const;
     const char* last_error() const;
 
-    /* 设备缓冲句柄（仅供 rlcore::gpu 内部的自由算子使用，例如 attention 的小矩阵核）。
+    /* 设备缓冲句柄（仅供 RL::gpu 内部的自由算子使用，例如 attention 的小矩阵核）。
        类型是 void*：本头文件刻意不暴露 OpenCL 的类型，调用方不要把它外传。 */
     void* native_handle() const;
 
@@ -305,6 +305,6 @@ bool gelu_backward(const GpuAct& xPre, const GpuAct& g, GpuAct& dx);
 bool vec_add(const GpuAct& src, GpuAct& dst);          /* dst += src（残差连接） */
 
 }  // namespace gpu
-}  // namespace rlcore
+}  // namespace RL
 
 #endif  // RL_GPU_BACKEND_HPP

@@ -16,7 +16,7 @@
 #include <cmath>
 #include <cstdio>
 
-namespace rlcore {
+namespace RL {
 
 namespace {
 
@@ -642,4 +642,4 @@ std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net,
     return std::unique_ptr<TrainerBase>(
         new AlphaZeroTrainer(cfg, net, std::move(envFactory)));
 }
-} // namespace rlcore
+} // namespace RL

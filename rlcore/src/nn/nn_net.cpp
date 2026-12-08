@@ -19,7 +19,7 @@
 
 #include "nn_layers.h"
 
-namespace rlcore { namespace nn {
+namespace RL { namespace nn {
 
 std::string backboneName(Backbone b)
 {
@@ -1291,4 +1291,4 @@ bool INet::load(const std::string &path)
     return f.good();
 }
 
-} } // namespace rlcore
+} } // namespace RL

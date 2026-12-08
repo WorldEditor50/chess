@@ -16,12 +16,12 @@
 #include <string>
 #include <vector>
 
-namespace rlcore {
+namespace RL {
 
 void Tensor::init(const Shape &shape, DType dt, Device dev)
 {
     if (dt == DType::Q8_0) {
-        throw std::invalid_argument("rlcore::Tensor: Q8_0 是打包权重格式, 不作为 Tensor 的元素类型");
+        throw std::invalid_argument("RL::Tensor: Q8_0 是打包权重格式, 不作为 Tensor 的元素类型");
     }
     m_shape = shape;
     m_stride = Stride::contiguous(shape);
@@ -46,7 +46,7 @@ Tensor Tensor::zeros(const Shape &shape, DType dt, Device dev)
 Tensor Tensor::fromHost(float *base, const Shape &shape)
 {
     if (base == nullptr) {
-        throw std::invalid_argument("rlcore::Tensor::fromHost: base 为空");
+        throw std::invalid_argument("RL::Tensor::fromHost: base 为空");
     }
     Tensor t;
     auto b = std::make_shared<Block>();
@@ -75,15 +75,15 @@ static inline std::int64_t uncheckedOffset(const int *ids, const Stride &st, int
 std::int64_t Tensor::offsetOf(const int *ids, int n) const
 {
     if (!valid()) {
-        throw std::logic_error("rlcore::Tensor: 空张量不可访问");
+        throw std::logic_error("RL::Tensor: 空张量不可访问");
     }
     if (n != rank()) {
-        throw std::invalid_argument("rlcore::Tensor: 下标个数 " + std::to_string(n) +
+        throw std::invalid_argument("RL::Tensor: 下标个数 " + std::to_string(n) +
                                     " 与秩 " + std::to_string(rank()) + " 不符");
     }
     for (int d = 0; d < n; ++d) {
         if (ids[d] < 0 || ids[d] >= m_shape[d]) {
-            throw std::out_of_range("rlcore::Tensor: 下标 " + std::to_string(ids[d]) +
+            throw std::out_of_range("RL::Tensor: 下标 " + std::to_string(ids[d]) +
                                     " 越界 (第 " + std::to_string(d) + " 维, 尺寸 " +
                                     std::to_string(m_shape[d]) + ")");
         }
@@ -93,18 +93,18 @@ std::int64_t Tensor::offsetOf(const int *ids, int n) const
 
 float *Tensor::data()
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor: 空张量没有数据"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor: 空张量没有数据"); }
     if (m_device != Device::CPU) {
-        throw std::runtime_error("rlcore::Tensor: GPU 缓冲不可在主机侧直接访问 (T3 才支持)");
+        throw std::runtime_error("RL::Tensor: GPU 缓冲不可在主机侧直接访问 (T3 才支持)");
     }
     return m_storage.f32() + m_offset;
 }
 
 const float *Tensor::data() const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor: 空张量没有数据"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor: 空张量没有数据"); }
     if (m_device != Device::CPU) {
-        throw std::runtime_error("rlcore::Tensor: GPU 缓冲不可在主机侧直接访问 (T3 才支持)");
+        throw std::runtime_error("RL::Tensor: GPU 缓冲不可在主机侧直接访问 (T3 才支持)");
     }
     return m_storage.f32() + m_offset;
 }
@@ -112,7 +112,7 @@ const float *Tensor::data() const
 float *Tensor::flat()
 {
     if (!isContiguous()) {
-        throw std::logic_error("rlcore::Tensor: flat() 要求连续张量, 先调用 contiguous()");
+        throw std::logic_error("RL::Tensor: flat() 要求连续张量, 先调用 contiguous()");
     }
     return data();
 }
@@ -120,19 +120,19 @@ float *Tensor::flat()
 const float *Tensor::flat() const
 {
     if (!isContiguous()) {
-        throw std::logic_error("rlcore::Tensor: flat() 要求连续张量, 先调用 contiguous()");
+        throw std::logic_error("RL::Tensor: flat() 要求连续张量, 先调用 contiguous()");
     }
     return data();
 }
 
 Tensor Tensor::view(const Shape &shape) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::view: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::view: 空张量"); }
     if (!isContiguous()) {
-        throw std::logic_error("rlcore::Tensor::view: 源张量不连续, 先调用 contiguous()");
+        throw std::logic_error("RL::Tensor::view: 源张量不连续, 先调用 contiguous()");
     }
     if (shape.numel() != numel()) {
-        throw std::invalid_argument("rlcore::Tensor::view: 元素数不匹配, 源 " +
+        throw std::invalid_argument("RL::Tensor::view: 元素数不匹配, 源 " +
                                     std::to_string(numel()) + " 目标 " +
                                     std::to_string(shape.numel()));
     }
@@ -148,9 +148,9 @@ Tensor Tensor::view(const Shape &shape) const
 
 Tensor Tensor::transpose(int d0, int d1) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::transpose: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::transpose: 空张量"); }
     if (d0 < 0 || d0 >= rank() || d1 < 0 || d1 >= rank()) {
-        throw std::out_of_range("rlcore::Tensor::transpose: 维下标越界 (" + std::to_string(d0) +
+        throw std::out_of_range("RL::Tensor::transpose: 维下标越界 (" + std::to_string(d0) +
                                 "," + std::to_string(d1) + "), 秩 " + std::to_string(rank()));
     }
     Tensor t = *this;
@@ -161,16 +161,16 @@ Tensor Tensor::transpose(int d0, int d1) const
 
 Tensor Tensor::permute(std::initializer_list<int> dims) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::permute: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::permute: 空张量"); }
     if ((int)dims.size() != rank()) {
-        throw std::invalid_argument("rlcore::Tensor::permute: 维数个数与秩不符");
+        throw std::invalid_argument("RL::Tensor::permute: 维数个数与秩不符");
     }
     bool seen[kMaxRank] = {false};
     int idx[kMaxRank] = {0};
     int i = 0;
     for (int d : dims) {
         if (d < 0 || d >= rank() || seen[d]) {
-            throw std::invalid_argument("rlcore::Tensor::permute: " + std::to_string(d) +
+            throw std::invalid_argument("RL::Tensor::permute: " + std::to_string(d) +
                                         " 不是合法排列");
         }
         seen[d] = true;
@@ -194,12 +194,12 @@ Tensor Tensor::permute(std::initializer_list<int> dims) const
 
 Tensor Tensor::slice(int dim, int begin, int end) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::slice: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::slice: 空张量"); }
     if (dim < 0 || dim >= rank()) {
-        throw std::out_of_range("rlcore::Tensor::slice: 维下标越界");
+        throw std::out_of_range("RL::Tensor::slice: 维下标越界");
     }
     if (begin < 0 || end > m_shape[dim] || begin > end) {
-        throw std::out_of_range("rlcore::Tensor::slice: 区间 [" + std::to_string(begin) + "," +
+        throw std::out_of_range("RL::Tensor::slice: 区间 [" + std::to_string(begin) + "," +
                                 std::to_string(end) + ") 越界 (该维尺寸 " +
                                 std::to_string(m_shape[dim]) + ")");
     }
@@ -216,7 +216,7 @@ Tensor Tensor::slice(int dim, int begin, int end) const
 
 Tensor Tensor::squeeze() const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::squeeze: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::squeeze: 空张量"); }
     std::vector<int> v;
     int steps[kMaxRank] = {0};
     int keep = 0;
@@ -234,9 +234,9 @@ Tensor Tensor::squeeze() const
 
 Tensor Tensor::unsqueeze(int dim) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::unsqueeze: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::unsqueeze: 空张量"); }
     if (dim < 0 || dim > rank()) {
-        throw std::out_of_range("rlcore::Tensor::unsqueeze: 维下标越界 " + std::to_string(dim));
+        throw std::out_of_range("RL::Tensor::unsqueeze: 维下标越界 " + std::to_string(dim));
     }
     std::vector<int> v;
     int steps[kMaxRank] = {0};
@@ -259,9 +259,9 @@ Tensor Tensor::unsqueeze(int dim) const
 
 Tensor Tensor::broadcastTo(const Shape &shape) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::broadcastTo: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::broadcastTo: 空张量"); }
     if (shape.rank() != rank()) {
-        throw std::invalid_argument("rlcore::Tensor::broadcastTo: T1 只支持同秩广播");
+        throw std::invalid_argument("RL::Tensor::broadcastTo: T1 只支持同秩广播");
     }
     int steps[kMaxRank] = {0};
     for (int d = 0; d < rank(); ++d) {
@@ -270,7 +270,7 @@ Tensor Tensor::broadcastTo(const Shape &shape) const
         } else if (m_shape[d] == 1) {
             steps[d] = 0;                       /* 广播维: stride 0 */
         } else {
-            throw std::invalid_argument("rlcore::Tensor::broadcastTo: 第 " + std::to_string(d) +
+            throw std::invalid_argument("RL::Tensor::broadcastTo: 第 " + std::to_string(d) +
                                         " 维 " + std::to_string(m_shape[d]) + " -> " +
                                         std::to_string(shape[d]) + " 不可广播");
         }
@@ -283,11 +283,11 @@ Tensor Tensor::broadcastTo(const Shape &shape) const
 
 Tensor Tensor::contiguous() const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::contiguous: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::contiguous: 空张量"); }
     if (m_device != Device::CPU) {
         if (!isContiguous()) {
             throw std::runtime_error(
-                "rlcore::Tensor::contiguous: T3 不做设备侧连续化, 先 to(Device::CPU) 再拷回");
+                "RL::Tensor::contiguous: T3 不做设备侧连续化, 先 to(Device::CPU) 再拷回");
         }
         return *this;
     }
@@ -313,10 +313,10 @@ Tensor Tensor::contiguous() const
 
 Tensor Tensor::clone() const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::clone: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::clone: 空张量"); }
     if (m_device != Device::CPU) {
         throw std::runtime_error(
-            "rlcore::Tensor::clone: T3 不支持设备侧克隆; 先 to(Device::CPU), clone 之后再 to(GPU)");
+            "RL::Tensor::clone: T3 不支持设备侧克隆; 先 to(Device::CPU), clone 之后再 to(GPU)");
     }
     Tensor out(m_shape, m_dtype, m_device);
     const int64_t n = numel();
@@ -343,9 +343,9 @@ Tensor Tensor::clone() const
 
 void Tensor::fill(float v)
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::fill: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::fill: 空张量"); }
     if (m_device != Device::CPU) {
-        throw std::runtime_error("rlcore::Tensor::fill: T3 不支持设备侧填充 (先 to(CPU) 填好再上传)");
+        throw std::runtime_error("RL::Tensor::fill: T3 不支持设备侧填充 (先 to(CPU) 填好再上传)");
     }
     float *base = data();
     const int64_t n = numel();
@@ -371,23 +371,23 @@ void Tensor::markMutated() { m_storage.bumpVersion(); }
 
 void *Tensor::deviceHandle() const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::deviceHandle: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::deviceHandle: 空张量"); }
     if (m_device != Device::GPU) {
-        throw std::logic_error("rlcore::Tensor::deviceHandle: 该张量在主机侧 (device()==CPU)");
+        throw std::logic_error("RL::Tensor::deviceHandle: 该张量在主机侧 (device()==CPU)");
     }
     return m_storage.block()->handle;
 }
 
 Tensor Tensor::to(Device dev) const
 {
-    if (!valid()) { throw std::logic_error("rlcore::Tensor::to: 空张量"); }
+    if (!valid()) { throw std::logic_error("RL::Tensor::to: 空张量"); }
 
     if (dev == m_device) {
         /* 同设备: GPU 侧直接共享 (设备张量必须是连续的); CPU 侧保持"拷贝"语义
            —— `to(CPU)` 一直是 clone(): 既有调用点把它当独立副本用 */
         if (dev == Device::GPU) {
             if (!isContiguous()) {
-                throw std::runtime_error("rlcore::Tensor::to: 设备张量必须是连续的 (T3)");
+                throw std::runtime_error("RL::Tensor::to: 设备张量必须是连续的 (T3)");
             }
             return *this;
         }
@@ -397,7 +397,7 @@ Tensor Tensor::to(Device dev) const
     /* ---- 主机 -> 设备: 先保证连续, 再按字节上传 ---- */
     if (dev == Device::GPU) {
         if (!data_copy::available()) {
-            throw std::runtime_error(std::string("rlcore::Tensor::to(GPU): 无可用设备 — ") +
+            throw std::runtime_error(std::string("RL::Tensor::to(GPU): 无可用设备 — ") +
                                      (data_copy::lastError() != nullptr ? data_copy::lastError()
                                                                        : "unknown"));
         }
@@ -405,13 +405,13 @@ Tensor Tensor::to(Device dev) const
         const std::size_t bytes = (std::size_t)src.numel() * dtypeBytes(src.m_dtype);
         void *handle = data_copy::allocDevice(bytes);
         if (handle == nullptr) {
-            throw std::runtime_error(std::string("rlcore::Tensor::to(GPU): 设备缓冲分配失败 — ") +
+            throw std::runtime_error(std::string("RL::Tensor::to(GPU): 设备缓冲分配失败 — ") +
                                      (data_copy::lastError() != nullptr ? data_copy::lastError()
                                                                        : "unknown"));
         }
         if (!data_copy::uploadDevice(handle, src.data(), bytes)) {
             data_copy::releaseDevice(handle);
-            throw std::runtime_error(std::string("rlcore::Tensor::to(GPU): 上传失败 — ") +
+            throw std::runtime_error(std::string("RL::Tensor::to(GPU): 上传失败 — ") +
                                      (data_copy::lastError() != nullptr ? data_copy::lastError()
                                                                        : "unknown"));
         }
@@ -434,22 +434,22 @@ Tensor Tensor::to(Device dev) const
 
     /* ---- 设备 -> 主机 ---- */
     if (!data_copy::available()) {
-        throw std::runtime_error(std::string("rlcore::Tensor::to(CPU): 无可用设备 — ") +
+        throw std::runtime_error(std::string("RL::Tensor::to(CPU): 无可用设备 — ") +
                                  (data_copy::lastError() != nullptr ? data_copy::lastError()
                                                                    : "unknown"));
     }
     if (!isContiguous()) {
         throw std::runtime_error(
-            "rlcore::Tensor::to(CPU): T3 只回读连续的设备张量 (先别取不连续视图)");
+            "RL::Tensor::to(CPU): T3 只回读连续的设备张量 (先别取不连续视图)");
     }
     Tensor out(m_shape, m_dtype, Device::CPU);
     const std::size_t bytes = (std::size_t)numel() * dtypeBytes(m_dtype);
     if (!data_copy::downloadDevice(m_storage.block()->handle, out.data(), bytes)) {
-        throw std::runtime_error(std::string("rlcore::Tensor::to(CPU): 回读失败 — ") +
+        throw std::runtime_error(std::string("RL::Tensor::to(CPU): 回读失败 — ") +
                                  (data_copy::lastError() != nullptr ? data_copy::lastError()
                                                                    : "unknown"));
     }
     return out;
 }
 
-} // namespace rlcore
+} // namespace RL

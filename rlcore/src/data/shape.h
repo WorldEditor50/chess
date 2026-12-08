@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-namespace rlcore {
+namespace RL {
 
 /* 秩上限: 与 chinesechess/src/rl/tensor.hpp 的 RL_SHAPE_MAX 一致 */
 constexpr int kMaxRank = 8;
@@ -79,7 +79,7 @@ private:
     {
         if (n < 0 || n > kMaxRank) {
             throw std::invalid_argument(
-                "rlcore::Shape: 秩 " + std::to_string(n) + " 超过 kMaxRank=" +
+                "RL::Shape: 秩 " + std::to_string(n) + " 超过 kMaxRank=" +
                 std::to_string(kMaxRank) + " (与 RL_SHAPE_MAX 保持一致; 需要更大的秩请调大它)");
         }
         for (int i = 0; i < n; ++i) { m_dims[(std::size_t)i] = src[i]; }
@@ -166,6 +166,6 @@ inline std::ostream &operator<<(std::ostream &out, const Stride &st)
     return out << "]";
 }
 
-} // namespace rlcore
+} // namespace RL
 
 #endif /* RLCORE_DATA_SHAPE_H */

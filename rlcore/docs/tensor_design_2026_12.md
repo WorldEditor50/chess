@@ -1,11 +1,14 @@
 # rlcore Tensor 设计（参考 simple-tensor，2026-12 评估稿）
 
-> 状态：**T1 / T3 已实现**（2026-12）—— T1 代码在 `rlcore/src/data/{shape.h, storage.h,
-> tensor.h, tensor.cpp}`，测试在 `rlcore/test/test_rlcore_tensor.cpp`（形状表迁移自
-> `chinesechess/test` 的 `probe_matmul64_bitexact` / `probe_gemv_bits` / `probe_alloc`），
-> **1308 条断言 0 失败**；T3 的 `data_copy` + 设备维度在 `rlcore/src/data_copy/` 与
-> `rlcore/src/backends/gpu/`，测试 `rlcore/test/test_rlcore_device.cpp` 在 RTX 4060 上
-> **5851 条断言 0 失败**。T2（视图接入热路径）与 T4（旧类降级为 shim）仍未实施。
+> 状态：**T1 / T3 已实现，v1 已弃用**（2026-12）—— 新张量在 `rlcore/src/data/{shape.h,
+> storage.h, tensor.h, tensor.cpp}`，**命名空间统一为 `RL`、类名就是 `RL::Tensor`**
+> （`Shape` / `Stride` / `Storage` / `Block` 同样用正式名）。旧的 v1 值语义张量
+> （`tensor_v1.hpp`，含 MM 内核与 codec）已按用户口径**删除**：它与新类同名同签名，
+> 共存会造成 chess.exe 里两份 `RL::Tensor`（ODR 冲突）。
+> 测试：`rlcore/test/test_rlcore_tensor.cpp`（1308 断言）与 `test_rlcore_device.cpp`
+> （真机 RTX 4060 上 5851 断言）全部通过；rlcore ctest 6/6。
+> **已知破坏**：`chinesechess` 侧因 API 未迁移而**编译不过**（待 T2 重接，用户口径是
+> 先专注 rlcore）。T2（视图接入热路径）与 chess 侧重接仍未实施。
 > 参考实现：`E:\home\code\simple-tensor`（C++17，约 4 k 行：`Storage` + `Shape/IndexArray`
 > + 表达式模板 + 动态图 autograd）。本文只吸收它**关于 Tensor 本体的设计**，
 > 数据层（MNIST/Cifar）与 `nn/` 模块不借鉴。

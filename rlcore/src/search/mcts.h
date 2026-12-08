@@ -38,7 +38,7 @@
 #include "env/ienv.h"
 #include "nn/nn_net.h"
 
-namespace rlcore {
+namespace RL {
 
 /* ---------------------------------------------------------------------------
  *  终局结果 -> 某方 (0 = 先手, 1 = 后手) 视角的值
@@ -145,6 +145,10 @@ struct SearchResult
 int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
                SearchResult &out);
 
-} // namespace rlcore
+} // namespace RL
+
+
+/* 兼容别名 (2026-12): 本库统一用 RL 命名空间; 老调用点 `rlcore::X` 继续可用 */
+namespace rlcore = RL;
 
 #endif // RLCORE_SEARCH_MCTS_H

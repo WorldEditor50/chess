@@ -31,7 +31,7 @@
 #include "block.hpp"
 #include "mlp.hpp"
 
-namespace rlcore {
+namespace RL {
 namespace gpu {
 
 /* ============================ 生产层 ↔ 设备 ============================ */
@@ -276,6 +276,6 @@ private:
 };
 
 }  // namespace gpu
-}  // namespace rlcore
+}  // namespace RL
 
 #endif  // RL_GPU_PPO_HPP

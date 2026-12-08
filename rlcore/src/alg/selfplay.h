@@ -33,7 +33,7 @@
  * 本文件只做"自对弈 + 训练循环", 但沿用了它作为训练器的默认叶子估值器。 */
 #include "search/mcts.h"
 
-namespace rlcore {
+namespace RL {
 
 /* ---------------------------------------------------------------------------
  *  训练配置 / 样本 / 统计
@@ -176,6 +176,10 @@ protected:
 std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net,
                                          EnvFactory envFactory);
 
-} // namespace rlcore
+} // namespace RL
+
+
+/* 兼容别名 (2026-12): 本库统一用 RL 命名空间; 老调用点 `rlcore::X` 继续可用 */
+namespace rlcore = RL;
 
 #endif // RLCORE_SELFPLAY_H

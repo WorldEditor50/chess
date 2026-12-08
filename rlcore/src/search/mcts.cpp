@@ -15,7 +15,7 @@
 #include <memory>
 #include <utility>
 
-namespace rlcore {
+namespace RL {
 
 namespace {
 
@@ -450,4 +450,4 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
     return out.action;
 }
 
-} // namespace rlcore
+} // namespace RL

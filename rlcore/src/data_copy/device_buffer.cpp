@@ -20,7 +20,7 @@
 
 #include "backends/gpu/opencl_dyn.hpp"
 
-namespace rlcore {
+namespace RL {
 namespace data_copy {
 
 namespace {
@@ -217,4 +217,4 @@ void stats(std::uint64_t *liveBytes, std::uint64_t *peakBytes, std::uint64_t *al
 }
 
 }  // namespace data_copy
-}  // namespace rlcore
+}  // namespace RL

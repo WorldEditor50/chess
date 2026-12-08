@@ -9,7 +9,7 @@
  *      不链接任何 OpenCL SDK; 缺设备时 available()==false, 上层回退 CPU);
  *    * 缓冲句柄以 `void*` 外露, 类型是 cl_mem —— 本头文件**不**引入任何 OpenCL
  *      类型/头文件, 免得把设备依赖漏给上层 (同 backend.hpp 的纪律);
- *    * 只认 `CL_DEVICE_TYPE_GPU` (与 `rlcore::gpu::probe()` 同口径)。
+ *    * 只认 `CL_DEVICE_TYPE_GPU` (与 `RL::gpu::probe()` 同口径)。
  */
 #ifndef RLCORE_DATA_COPY_DEVICE_BUFFER_H
 #define RLCORE_DATA_COPY_DEVICE_BUFFER_H
@@ -17,7 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace rlcore {
+namespace RL {
 namespace data_copy {
 
 /* 设备是否可用: OpenCL 运行时加载成功 + 枚举到 GPU 设备 + context/queue 建好 */
@@ -40,6 +40,6 @@ const char* lastError();
 void stats(std::uint64_t* liveBytes, std::uint64_t* peakBytes, std::uint64_t* allocCount);
 
 }  // namespace data_copy
-}  // namespace rlcore
+}  // namespace RL
 
 #endif  // RLCORE_DATA_COPY_DEVICE_BUFFER_H

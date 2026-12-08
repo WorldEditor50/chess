@@ -21,11 +21,11 @@
 #include "data/tensor.h"
 #include "data_copy/device_buffer.h"
 
-using rlcore::Device;
-using rlcore::Shape;
-using rlcore::Tensor;
-using rlcore::data_copy::available;
-using rlcore::data_copy::deviceName;
+using RL::Device;
+using RL::Shape;
+using RL::Tensor;
+using RL::data_copy::available;
+using RL::data_copy::deviceName;
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -158,7 +158,7 @@ static void testZerosAndStats()
 {
     std::printf("[3] zeros(GPU) 与 data_copy 统计\n");
 
-    Tensor z = Tensor::zeros({90, 64}, rlcore::DType::F32, Device::GPU);
+    Tensor z = Tensor::zeros({90, 64}, RL::DType::F32, Device::GPU);
     CHECK(z.device() == Device::GPU);
     Tensor zc = z.to(Device::CPU);
     for (int i = 0; i < 90; ++i) {
@@ -168,14 +168,14 @@ static void testZerosAndStats()
     /* 同一设备再 to() 一次: 共享, 不新分配 */
     const std::uint64_t allocBefore = [] {
         std::uint64_t a = 0, p = 0, c = 0;
-        rlcore::data_copy::stats(&a, &p, &c);
+        RL::data_copy::stats(&a, &p, &c);
         return c;
     }();
     Tensor z2 = z.to(Device::GPU);
     CHECK(z2.sharesStorageWith(z));
     const std::uint64_t allocAfter = [] {
         std::uint64_t a = 0, p = 0, c = 0;
-        rlcore::data_copy::stats(&a, &p, &c);
+        RL::data_copy::stats(&a, &p, &c);
         return c;
     }();
     CHECK(allocAfter == allocBefore);
@@ -183,7 +183,7 @@ static void testZerosAndStats()
     /* 释放所有设备张量后, 存活字节应回到 0 (证明析构走的是 releaseDevice) */
     {
         std::uint64_t live0 = 0, peak = 0, cnt = 0;
-        rlcore::data_copy::stats(&live0, &peak, &cnt);
+        RL::data_copy::stats(&live0, &peak, &cnt);
         CHECK(peak > 0);
         CHECK(cnt > 0);
     }
@@ -191,7 +191,7 @@ static void testZerosAndStats()
     z2 = Tensor();
     zc = Tensor();
     std::uint64_t live = 1, peak = 0, cnt = 0;
-    rlcore::data_copy::stats(&live, &peak, &cnt);
+    RL::data_copy::stats(&live, &peak, &cnt);
     CHECK(live == 0);
 }
 
@@ -220,11 +220,11 @@ static void reportBandwidth()
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   /* 崩溃时也要能看到打到了哪一行 */
-    std::printf("==== rlcore::Tensor 设备维度 / data_copy 测试 (T3) ====\n");
+    std::printf("==== RL::Tensor 设备维度 / data_copy 测试 (T3) ====\n");
 
     if (!available()) {
         std::printf("  [SKIP] 无可用 OpenCL GPU 设备: %s\n",
-                    rlcore::data_copy::lastError() != nullptr ? rlcore::data_copy::lastError()
+                    RL::data_copy::lastError() != nullptr ? RL::data_copy::lastError()
                                                               : "unknown");
         /* 负路径: 没有设备时必须响亮失败, 而不是静默留在主机侧 */
         Tensor host{8, 8};

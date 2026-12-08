@@ -26,7 +26,7 @@
 
 #include "backend.hpp"
 
-namespace rlcore {
+namespace RL {
 namespace gpu {
 
 enum class Act
@@ -95,6 +95,6 @@ private:
 };
 
 }  // namespace gpu
-}  // namespace rlcore
+}  // namespace RL
 
 #endif  // RL_GPU_MLP_HPP

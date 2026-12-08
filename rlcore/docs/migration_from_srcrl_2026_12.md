@@ -107,7 +107,7 @@
 | **P3** | L2 组件类化：`iOptimizer` / Loss 类 / 组件接口收敛 | 每类一个有限差分单测；默认路径逐位不变 | 2–3 轮 |
 | **P4** | L3 骨干 + `Net` 组装器；消灭硬编码维度 | 骨干参数数与迁移前逐位相同；`test_ppo_backbone`/`test_transformer` 全绿 | 2–3 轮 |
 | **P5** | L4 算法 + `ActionSpace` 抽象落地；chinesechess 改接线 | 42 项 ctest + 关键读数（每模拟耗时 / 参数量）不劣化 | 3–5 轮 |
-| **T4** ✅ | 旧 `Tensor_` 降级为 shim、`src/rl` 内不再有实现体 | **已完成 (2026-12, 减配版)**：`tensor.hpp`(2 000 行) + `tensor_codec.hpp` 迁入 `rlcore/src/data/{tensor_v1.hpp, tensor_codec.h}`，象棋侧 `rl/tensor.hpp` 只剩 `#include` 转发；86 处 `Tensor_` 类型引用与全部调用点零改动、命名空间仍为 `RL`。**仍未做**：`using Tensor = rlcore::Tensor` 与删掉拷贝型 `block/tr/flatten` —— 那需要先把 MM 内核/codec 移植进新 `rlcore::Tensor`（属 T2），否则会改动 86 处类型与全部语义 | ✅ 完成（减配） |
+| **T4** ✅ | 旧 `Tensor_` 弃用；张量只剩一个 `RL::Tensor` | **已完成 (2026-12, 用户口径)**：v1（`tensor_v1.hpp`，2 000 行值语义 + MM 内核 + codec）**删除**；新张量命名还原为 `RL::Tensor` / `RL::Shape` / `RL::Stride` / `RL::Storage` / `RL::Block`，rlcore 全部命名空间统一到 `RL`（旧调用点靠 `namespace rlcore = RL;` 别名）。**代价（已确认）**：`chinesechess` 的 `rl/` 层目前编译不过 —— 86 处 `Tensor_` 与全家调用点要换成新 API，属 chess 侧重接（T2 之后）。rlcore 自身 ctest 6/6 通过 | ✅ 完成（rlcore） |
 
 **做法纪律**：一次一项、逐项编译、默认路径逐位不变、没有读数不算完成（仓库既有约定）。
 

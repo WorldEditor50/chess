@@ -22,7 +22,7 @@
 
 #include "backend.hpp"
 
-namespace rlcore {
+namespace RL {
 namespace gpu {
 
 /* ---- 一个 TB 专家 ---- */
@@ -143,6 +143,6 @@ private:
 };
 
 }  // namespace gpu
-}  // namespace rlcore
+}  // namespace RL
 
 #endif  // RL_GPU_BLOCK_HPP

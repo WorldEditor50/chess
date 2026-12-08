@@ -26,7 +26,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace rlcore {
+namespace RL {
 
 /* 终局结果 (与具体棋种无关的粗分类; 细原因由游戏侧自己给) */
 enum class EnvResult : int {
@@ -99,6 +99,10 @@ public:
     virtual IGameEnv *clone() const = 0;
 };
 
-} // namespace rlcore
+} // namespace RL
+
+
+/* 兼容别名 (2026-12): 本库统一用 RL 命名空间; 老调用点 `rlcore::X` 继续可用 */
+namespace rlcore = RL;
 
 #endif // RLCORE_ENV_IENV_H

@@ -27,7 +27,7 @@
 #include "data/shape.h"
 #include "data/storage.h"
 
-namespace rlcore {
+namespace RL {
 
 class Tensor
 {
@@ -120,6 +120,6 @@ private:
     Device m_device = Device::CPU;
 };
 
-} // namespace rlcore
+} // namespace RL
 
 #endif /* RLCORE_DATA_TENSOR_H */

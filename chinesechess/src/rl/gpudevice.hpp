@@ -37,7 +37,7 @@
      * 失败原因取 `DeviceInfo::error`(静态字符串), 不构造异常、不 throw。
    ================================================================ */
 
-namespace rlcore {
+namespace RL {
 namespace gpu {
 
 /* 有没有可用的 GPU 型 OpenCL 设备。没编 OpenCL ⇒ 恒 false (不是错误, 是构建口径)。 */
@@ -76,6 +76,6 @@ inline std::string deviceSummary()
 }
 
 } // namespace gpu
-} // namespace rlcore
+} // namespace RL
 
 #endif // RL_GPU_DEVICE_HPP

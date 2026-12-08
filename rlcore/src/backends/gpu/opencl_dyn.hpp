@@ -29,7 +29,7 @@
 #  include <dlfcn.h>
 #endif
 
-namespace rlcore {
+namespace RL {
 namespace ocl {
 
 // ---- 最小类型集（与 cl.h 的 ABI 一致；只保留本工程用到的） ----
@@ -275,6 +275,6 @@ inline const char* error_name(cl_int e)
 }
 
 }  // namespace ocl
-}  // namespace rlcore
+}  // namespace RL
 
 #endif  // RL_OPENCL_DYN_HPP

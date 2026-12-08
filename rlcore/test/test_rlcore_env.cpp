@@ -34,7 +34,7 @@ static int g_fail = 0;
  *  step 只能选"还没被排除"的数字; 选错就结束, 选对就赢.
  *  它满足 IEnv 的全部契约, 但不含任何棋类概念.
  * ========================================================================= */
-class GuessEnv : public rlcore::IEnv
+class GuessEnv : public RL::IEnv
 {
 public:
     explicit GuessEnv(int n = 20) : m_n(n), m_target(7) { reset(); }
@@ -47,7 +47,7 @@ public:
         }
         m_ply = 0;
         m_done = false;
-        m_result = rlcore::EnvResult::ONGOING;
+        m_result = RL::EnvResult::ONGOING;
         m_reward = 0.0f;
         m_features.assign(static_cast<size_t>(stateDim()), 0.0f);
         for (int i = 0; i < m_n; i++) {
@@ -66,9 +66,9 @@ public:
 
     const std::vector<int> &legalActions() const override { return m_remaining; }
 
-    rlcore::StepResult step(int action) override
+    RL::StepResult step(int action) override
     {
-        rlcore::StepResult r;
+        RL::StepResult r;
         /* 校验: 必须是 legalActions 里的 */
         bool ok = false;
         for (int a : m_remaining) {
@@ -77,7 +77,7 @@ public:
             }
         }
         if (!ok) {
-            r.result = rlcore::EnvResult::ONGOING;
+            r.result = RL::EnvResult::ONGOING;
             return r;   /* 非法动作: 不推进 (调用方 bug, 但接口要可观测) */
         }
         m_ply++;
@@ -91,11 +91,11 @@ public:
         }
         if (action == m_target) {
             m_done = true;
-            m_result = rlcore::EnvResult::FIRST_WINS;
+            m_result = RL::EnvResult::FIRST_WINS;
             r.reward = 1.0f;
         } else if (m_remaining.empty()) {
             m_done = true;
-            m_result = rlcore::EnvResult::DRAW;
+            m_result = RL::EnvResult::DRAW;
             r.reward = 0.0f;
         } else {
             r.reward = -0.01f;   /* 每步一点代价 */
@@ -106,7 +106,7 @@ public:
         return r;
     }
 
-    rlcore::EnvResult result() const override { return m_result; }
+    RL::EnvResult result() const override { return m_result; }
     int sideToMove() const override { return (m_ply % 2); }
     uint64_t hash() const override
     {
@@ -127,7 +127,7 @@ private:
     std::vector<int> m_remaining;
     std::vector<float> m_features;
     bool m_done = false;
-    rlcore::EnvResult m_result = rlcore::EnvResult::ONGOING;
+    RL::EnvResult m_result = RL::EnvResult::ONGOING;
     float m_reward = 0.0f;
 };
 
@@ -142,12 +142,12 @@ struct PlayOutcome
     bool sawIllegal = false;
 };
 
-static PlayOutcome playLoop(rlcore::IEnv &env, int seed)
+static PlayOutcome playLoop(RL::IEnv &env, int seed)
 {
     PlayOutcome out;
     env.reset();
     uint64_t state = (uint64_t)seed * 6364136223846793005ull + 1442695040888963407ull;
-    while (env.result() == rlcore::EnvResult::ONGOING) {
+    while (env.result() == RL::EnvResult::ONGOING) {
         const std::vector<int> &legal = env.legalActions();
         if (legal.empty()) {
             out.sawIllegal = true;
@@ -155,10 +155,10 @@ static PlayOutcome playLoop(rlcore::IEnv &env, int seed)
         }
         state = state * 6364136223846793005ull + 1442695040888963407ull;
         const int pick = legal[(size_t)((state >> 33) % legal.size())];
-        const rlcore::StepResult r = env.step(pick);
+        const RL::StepResult r = env.step(pick);
         out.totalReward += r.reward;
         out.plies++;
-        if (!r.done && env.result() == rlcore::EnvResult::ONGOING) {
+        if (!r.done && env.result() == RL::EnvResult::ONGOING) {
             continue;
         }
         break;
@@ -187,7 +187,7 @@ int main()
     const PlayOutcome o = playLoop(env, 12345);
     CHECK(o.plies > 0);
     CHECK(!o.sawIllegal);
-    CHECK(o.result != (int)rlcore::EnvResult::ONGOING);
+    CHECK(o.result != (int)RL::EnvResult::ONGOING);
 
     /* 3) 同种子的两次对局逐项一致 (接口不引入隐藏状态) */
     {
@@ -203,8 +203,8 @@ int main()
     {
         GuessEnv g;
         const int n0 = (int)g.legalActions().size();
-        rlcore::StepResult r = g.step(999);   /* 不在合法集里 */
-        CHECK(r.result == rlcore::EnvResult::ONGOING);
+        RL::StepResult r = g.step(999);   /* 不在合法集里 */
+        CHECK(r.result == RL::EnvResult::ONGOING);
         CHECK((int)g.legalActions().size() == n0);
     }
 
@@ -221,17 +221,17 @@ int main()
     {
         GuessEnv g;
         int guard = 0;
-        while (g.result() == rlcore::EnvResult::ONGOING && !g.legalActions().empty() &&
+        while (g.result() == RL::EnvResult::ONGOING && !g.legalActions().empty() &&
                guard++ < 64) {
             g.step(g.legalActions().back());
         }
-        CHECK(g.result() != rlcore::EnvResult::ONGOING);
+        CHECK(g.result() != RL::EnvResult::ONGOING);
     }
     /* 6b) 候选被耗光 (没猜中) 时 legalActions 必须为空 */
     {
         GuessEnv g;
         int guard = 0;
-        while (g.result() == rlcore::EnvResult::ONGOING && !g.legalActions().empty() &&
+        while (g.result() == RL::EnvResult::ONGOING && !g.legalActions().empty() &&
                guard++ < 64) {
             int pick = -1;
             for (int a : g.legalActions()) {
@@ -249,7 +249,7 @@ int main()
         std::printf("  [dbg] case6b result=%d remaining=%zu first=%d\n", (int)g.result(),
                     g.legalActions().size(),
                     g.legalActions().empty() ? -1 : g.legalActions()[0]);
-        CHECK(g.result() == rlcore::EnvResult::ONGOING);
+        CHECK(g.result() == RL::EnvResult::ONGOING);
         CHECK(g.legalActions().size() == 1 && g.legalActions()[0] == 7);
     }
     std::printf("==== 结果: 通过 %d, 失败 %d ====\n", g_pass, g_fail);

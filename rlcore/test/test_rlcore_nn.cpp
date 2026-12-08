@@ -16,7 +16,7 @@
 #include "nn/nn_simd.h"
 #include "nn/nn_tensor.h"
 
-using namespace rlcore::nn;
+using namespace RL::nn;
 
 static int g_pass = 0;
 static int g_fail = 0;

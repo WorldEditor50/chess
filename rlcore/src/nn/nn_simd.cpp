@@ -12,7 +12,7 @@
 #define RLCORE_HAVE_AVX2 0
 #endif
 
-namespace rlcore {
+namespace RL {
 namespace nn {
 
 namespace {
@@ -170,4 +170,4 @@ void axpyF(float *acc, const float *src, float s, size_t n)
 }
 
 } // namespace nn
-} // namespace rlcore
+} // namespace RL

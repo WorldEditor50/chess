@@ -24,7 +24,7 @@
 
 #include <cstddef>
 
-namespace rlcore {
+namespace RL {
 namespace nn {
 
 /* 当前进程实际使用的实现名: "avx2" / "scalar" */
@@ -51,6 +51,6 @@ void scaleF(float *dst, const float *src, float s, size_t n);
 void axpyF(float *acc, const float *src, float s, size_t n);
 
 } // namespace nn
-} // namespace rlcore
+} // namespace RL
 
 #endif // RLCORE_NN_SIMD_H
