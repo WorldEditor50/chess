@@ -20,7 +20,10 @@ namespace rlcommon {
 
 namespace {
 
-/* 把动作索引映射成"1..N"的局部分布 (只对合法动作), 供 π 目标用 */
+/* 把动作索引映射成"1..N"的局部分布 (只对合法动作), 供 π 目标与 p_old 用。
+ * ⚠ 输入必须是**非负的、已经是概率**的向量 (网络策略头要先过 maskedSoftmax)。
+ * 这个函数只会"截负值 + 归一", 不会做 softmax —— 把 logits 直接喂进来会得到
+ * 一个与真实分布无关的东西 (2026-12 的 PPO ratio bug 就是这么来的)。 */
 void normalizeMasked(std::vector<float> &p, const std::vector<int> &legal)
 {
     double total = 0.0;
@@ -208,6 +211,10 @@ GameStats TrainerBase::playGame(std::vector<Sample> &out)
             NetEvaluator e2(m_net);
             Evaluation ev;
             if (e2.evaluate(*env, ev) && (int)ev.prior.size() == env->actionDim()) {
+                /* NetEvaluator 现在给的就是"合法位上的 softmax 概率"(见 mcts.cpp),
+                 * 这里的归一是一次防御性重算 (和 = 1 时是恒等操作), 保留是因为
+                 * PPO 的 rho 完全依赖 p_old 的正确性: 若哪天换了 Evaluator 实现而
+                 * 忘了这个契约, 归一至少能让它仍是合法概率, 而不是负值/原始 logits。 */
                 normalizeMasked(ev.prior, legalOf(*env));
                 s.oldPolicy = ev.prior;
                 s.oldValue = ev.value;

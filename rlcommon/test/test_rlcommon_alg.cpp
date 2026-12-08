@@ -433,12 +433,213 @@ static void testMoeAuxLoss()
     }
 }
 
+/* =========================================================================
+ *  极小环境 (只为了让 TrainerBase / Evaluator 有一个真环境可用)
+ * =========================================================================
+ *  状态 4 维 (步数的 one-hot), 3 个动作, 走满 6 手判和。它不区分棋种 —— 这两条
+ *  断言要钉的是**共用层的契约**, 不是某个游戏的规则。
+ * ========================================================================= */
+class MiniEnv : public rlcommon::IGameEnv
+{
+public:
+    void reset() override { m_ply = 0; }
+    int encodeState(float *out) const override
+    {
+        for (int i = 0; i < 4; i++) {
+            out[i] = (i == (m_ply % 4)) ? 1.0f : 0.0f;
+        }
+        return 4;
+    }
+    int stateDim() const override { return 4; }
+    int actionDim() const override { return 3; }
+    const std::vector<int> &legalActions() const override
+    {
+        m_legal.clear();
+        for (int a = 0; a < 3; a++) {
+            m_legal.push_back(a);
+        }
+        return m_legal;
+    }
+    rlcommon::StepResult step(int action) override
+    {
+        rlcommon::StepResult r;
+        r.reward = 0.0f;
+        r.done = (++m_ply >= 6);
+        (void)action;
+        return r;
+    }
+    rlcommon::EnvResult result() const override
+    {
+        return m_ply >= 6 ? rlcommon::EnvResult::DRAW : rlcommon::EnvResult::ONGOING;
+    }
+    int sideToMove() const override { return m_ply % 2; }
+    uint64_t hash() const override { return 0xC0FFEEull + (uint64_t)m_ply; }
+    int moveToAction(int moveIndex) const override { return moveIndex; }
+    int actionToMove(int action) const override { return action; }
+    void undo() override
+    {
+        if (m_ply > 0) {
+            m_ply--;
+        }
+    }
+    rlcommon::IGameEnv *clone() const override { return new MiniEnv(*this); }
+
+private:
+    int m_ply = 0;
+    mutable std::vector<int> m_legal;
+};
+
+/* =========================================================================
+ *  A) NetEvaluator 必须先做 softmax: prior 是**概率**, 不是 logits
+ * =========================================================================
+ *  精确判据 (不是"看起来像分布"): 对合法动作 a,
+ *      logits[a] - ln(prior[a])  必须是同一个常数  (softmax 的定义式本身)
+ *  另外: 非法位 == 0; 合法位之和 == 1; 每个合法位 > 0。
+ *
+ *  历史: 这一格曾经是反的 (直接返回 logits), 后果不是"先验略差" ——
+ *  PPO 的 p_old 用 normalizeMasked 处理它 (负值截 0 再归一), 于是 rho 在
+ *  **第一次参数更新之前**就不是 1, 实测 clipFrac=0.975。B 段断言就是那个症状。
+ */
+static void testNetEvaluatorEmitsProbabilities()
+{
+    std::printf("[alg] NetEvaluator: prior 必须是合法位上的 softmax 概率\n");
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    cfg.stateDim = 4;
+    cfg.auxDim = 0;
+    cfg.actionDim = 3;
+    cfg.hidden = 8;
+    rlcommon::nn::Rng rng(2026);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    CHECK(net != nullptr);
+    if (!net) {
+        return;
+    }
+
+    MiniEnv env;
+    env.reset();
+    for (int ply = 0; ply < 3; ply++) {
+        rlcommon::NetEvaluator ev(*net);
+        rlcommon::Evaluation out;
+        CHECK(ev.evaluate(env, out));
+        CHECK_MSG((int)out.prior.size() == env.actionDim(), "prior 长度 %zu != actionDim %d",
+                  out.prior.size(), env.actionDim());
+        CHECK(out.fromNetwork);
+
+        /* 原始 logits (直接从网络取, 不走 Evaluator) */
+        std::vector<float> feat((size_t)env.stateDim());
+        env.encodeState(feat.data());
+        const rlcommon::nn::NetOut o = net->forward(feat.data(), nullptr);
+
+        double sum = 0.0;
+        double minP = 1e9;
+        for (int a : env.legalActions()) {
+            sum += (double)out.prior[(size_t)a];
+            minP = std::min(minP, (double)out.prior[(size_t)a]);
+        }
+        CHECK_MSG(std::fabs(sum - 1.0) < 1e-5, "合法位之和 = %.6f (应为 1)", sum);
+        CHECK_MSG(minP > 0.0, "合法位上有概率 0 (先验被饿死): min=%.3e", minP);
+
+        /* softmax 定义式: logits - ln(p) 在合法位上恒等 */
+        double c0 = 1e30, spread = 0.0;
+        for (int a : env.legalActions()) {
+            const double c = (double)o.policy[(size_t)a] - std::log((double)out.prior[(size_t)a]);
+            if (c0 > 1e29) {
+                c0 = c;
+            }
+            spread = std::max(spread, std::fabs(c - c0));
+        }
+        if (spread > 1e-4) {
+            std::printf("    logits=[%.4f %.4f %.4f] prior=[%.4f %.4f %.4f] "
+                        "logits-ln(p)=[%.4f ...] 偏差 %.3e\n",
+                        (double)o.policy[0], (double)o.policy[1], (double)o.policy[2],
+                        (double)out.prior[0], (double)out.prior[1], (double)out.prior[2], c0,
+                        spread);
+        }
+        CHECK_MSG(spread < 1e-4,
+                  "prior 不是 logits 的 softmax (logits-ln(p) 的跨度 %.3e) —— 说明还在直接"
+                  "返回 logits",
+                  spread);
+        env.step(0);
+    }
+}
+
+/* =========================================================================
+ *  B) PPO 的第一次更新之前, ratio 必须恒为 1 (clipFrac == 0)
+ * =========================================================================
+ *  这是"p_old 与采样时的策略是否同一分布"的端到端判据, 也是 2026-12 那个
+ *  logits/p_old 混用 bug 的**唯一**能自动发现的信号:
+ *    epochs=1 + batch 覆盖全部样本 => 这一次更新之前网络一个参数都没动
+ *    =>  rho = p(a)/p_old(a) ≡ 1  =>  |rho-1| > eps 的样本数必须是 0。
+ *  1 epoch 内 clipFrac 非 0 只可能是"p_old 不是采样时的分布", 不可能是"更新幅度大"。
+ */
+static void testPpoRatioFreshSamples()
+{
+    std::printf("[alg] PPO: 首次更新前 clipFrac 必须为 0 (rho≡1)\n");
+    rlcommon::TrainConfig cfg;
+    cfg.trainer = rlcommon::Trainer::PPO;
+    cfg.net.backbone = rlcommon::nn::Backbone::MLP;
+    cfg.net.stateDim = 4;
+    cfg.net.auxDim = 0;
+    cfg.net.actionDim = 3;
+    cfg.net.hidden = 8;
+    cfg.games = 1;
+    cfg.sims = 8;
+    cfg.maxPlies = 6;
+    cfg.epochs = 1;
+    cfg.batchSize = 100000;    /* 1 个 batch = 更新前只前向一次 */
+    cfg.lr = 3e-4f;
+    cfg.verbose = false;
+    rlcommon::nn::Rng rng(777);
+    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
+    CHECK(net != nullptr);
+    if (!net) {
+        return;
+    }
+    std::unique_ptr<rlcommon::TrainerBase> tr = rlcommon::makeTrainer(
+        cfg, *net, [] { return std::unique_ptr<rlcommon::IGameEnv>(new MiniEnv()); });
+    CHECK(tr != nullptr);
+    if (!tr) {
+        return;
+    }
+    std::vector<rlcommon::Sample> samples;
+    const rlcommon::GameStats gs = tr->playGame(samples);
+    std::printf("    自对弈: plies=%d samples=%d result=%d\n", gs.plies, gs.samples,
+                (int)gs.result);
+    CHECK(gs.samples > 0);
+    CHECK((int)samples.size() == gs.samples);
+    if (samples.empty()) {
+        return;
+    }
+
+    /* p_old 必须是"采样时那一手的概率", 至少得是个正的合法概率 */
+    double worstP = 1e9;
+    for (const rlcommon::Sample &s : samples) {
+        CHECK(s.oldPolicy.size() == s.mask.size());
+        if (s.action < 0) {
+            continue;
+        }
+        worstP = std::min(worstP, (double)s.oldPolicy[(size_t)s.action]);
+    }
+    CHECK_MSG(worstP > 1e-4, "样本动作上的 p_old 最小只有 %.3e (说明 p_old 不是概率分布)",
+              worstP);
+
+    const rlcommon::TrainStats st = tr->trainBatch(samples);
+    std::printf("    policyLoss=%.4f valueLoss=%.4f entropy=%.3f clipFrac=%.3f\n",
+                st.policyLoss, st.valueLoss, st.entropy, st.clipFraction);
+    CHECK_MSG(st.clipFraction == 0.0, "首次更新前 clipFrac=%.3f (必须为 0; 非 0 表示 p_old "
+                                      "不是采样时的分布)",
+              st.clipFraction);
+}
+
 int main()
 {
     testPpoGradNumeric();
     testPpoGradClipped();
     testGae();
     testMoeAuxLoss();
+    testNetEvaluatorEmitsProbabilities();
+    testPpoRatioFreshSamples();
     std::printf("==== test_rlcommon_alg: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

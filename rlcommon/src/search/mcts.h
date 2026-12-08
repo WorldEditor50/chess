@@ -51,7 +51,10 @@ float terminalValueFor(EnvResult r, int side);
  * ------------------------------------------------------------------------- */
 struct Evaluation
 {
-    std::vector<float> prior;   /* 长度 = actionDim(); 未过 mask */
+    std::vector<float> prior;   /* 长度 = actionDim(); **概率分布**: 合法位之和 = 1,
+                                 * 非法位 = 0 (网络侧由 maskedSoftmax 保证)。
+                                 * ⚠ 别把 logits 直接放进来 —— 下游 (PUCT 先验归一、
+                                 * PPO 的 p_old) 都按概率用, 混用会让先验/比率全错。 */
     float value = 0.0f;         /* 走子方视角, [-1, 1] */
     bool fromNetwork = false;
     std::vector<float> promo;   /* 可选: 升变辅助头 (国际象棋用) */
@@ -67,7 +70,8 @@ public:
     virtual int actionDim() const = 0;
 };
 
-/* 网络叶子: 用 nn::INet 的策略/价值头 (aux 传 nullptr = 全 0 辅助输入) */
+/* 网络叶子: 用 nn::INet 的策略/价值头 (aux 传 nullptr = 全 0 辅助输入)。
+ * 输出的是**合法位上的 softmax 概率**, 不是策略头的 logits —— 契约见 Evaluation。 */
 class NetEvaluator : public Evaluator
 {
 public:
@@ -77,6 +81,7 @@ public:
 private:
     nn::INet &m_net;
     std::vector<float> m_feat;
+    std::vector<float> m_mask;   /* 合法掩码 (0/1), 复用避免每次分配 4096 个 float */
 };
 
 /* 随机 rollout 叶子: 随机走到终局, 终局值当价值; 不产先验 (均匀)。

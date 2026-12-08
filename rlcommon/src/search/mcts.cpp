@@ -72,7 +72,33 @@ bool NetEvaluator::evaluate(IGameEnv &current, Evaluation &out)
      * stateDim 个当输入; 对国际象棋 (1284 = 64*20 + 4) 等价于"辅助输入全 0",
      * 与旧训练器的行为一致。 */
     const nn::NetOut o = m_net.forward(m_feat.data(), nullptr);
-    out.prior = o.policy.vec();
+
+    /* ------------------------------------------------------------------
+     *  策略头是 logits, 而 `Evaluation::prior` 的契约是**概率分布** ——
+     *  这里必须过"合法位上的 softmax"。直接把 logits 交出去曾经是两个 bug 的
+     *  同一个根因 (2026-12 查出, 症状见 test_rlcommon_alg 的 PPO 门禁):
+     *    * PUCT 的先验归一 (searchPuct) 按"概率"处理: 只累加正值再除以总和
+     *      => 负 logit 的走法先验恒为 0 (永远不被探索), 正 logit 之间也不成比例;
+     *    * PPO 的 p_old 走 normalizeMasked (负值截 0 再归一)
+     *      => rho 在**第一次参数更新之前**就偏离 1, 实测 clipFrac=0.975
+     *      (epochs=1, 单 batch, 理论上必为 0)。也就是说那段时间里"PPO"其实
+     *      不是 PPO: 比率错、裁剪一直在生效、策略梯度方向被截断。
+     *  两种下游用法都只认概率, 所以修在这里 (一处), 不在两个调用点各修一遍。
+     * ------------------------------------------------------------------ */
+    const size_t A = (size_t)current.actionDim();
+    out.prior.assign(A, 0.0f);
+    const std::vector<int> &legal = current.legalActions();
+    m_mask.assign(A, 0.0f);
+    for (int a : legal) {
+        if (a >= 0 && (size_t)a < A) {
+            m_mask[(size_t)a] = 1.0f;
+        }
+    }
+    if (!nn::maskedSoftmax(o.policy, m_mask, out.prior)) {
+        /* 无合法动作 (终局根): 交给 searchPuct 的"无先验"分支处理 */
+        out.prior.assign(A, 0.0f);
+    }
+
     out.value = o.value;
     out.fromNetwork = true;
     if (!o.promo.empty()) {
