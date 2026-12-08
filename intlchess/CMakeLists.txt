@@ -56,11 +56,11 @@ add_library(intlchess_core STATIC
     src/intl_player_agents.cpp
 )
 target_include_directories(intlchess_core PUBLIC src)
-# 神经内核 (张量/层/骨干) 来自共用层 rlcommon; 本模块只提供编码/动作空间与接线
-set(RLCOMMON_BUILD_TESTS OFF CACHE BOOL "由 intlchess 关闭 rlcommon 自己的测试, 避免测试名冲突")
-set(RLCOMMON_BUILD_TESTS OFF)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../rlcommon ${CMAKE_CURRENT_BINARY_DIR}/rlcommon)
-target_link_libraries(intlchess_core PUBLIC rlcommon)
+# 神经内核 (张量/层/骨干) 来自共用层 rlcore; 本模块只提供编码/动作空间与接线
+set(RLCORE_BUILD_TESTS OFF CACHE BOOL "由 intlchess 关闭 rlcore 自己的测试, 避免测试名冲突")
+set(RLCORE_BUILD_TESTS OFF)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../rlcore ${CMAKE_CURRENT_BINARY_DIR}/rlcore)
+target_link_libraries(intlchess_core PUBLIC rlcore)
 
 # --- 命令行对弈程序 ---
 add_executable(intlchess_cli src/intl_console_main.cpp)

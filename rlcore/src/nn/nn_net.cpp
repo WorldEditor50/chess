@@ -19,7 +19,7 @@
 
 #include "nn_layers.h"
 
-namespace rlcommon { namespace nn {
+namespace rlcore { namespace nn {
 
 std::string backboneName(Backbone b)
 {
@@ -674,7 +674,7 @@ public:
 
         /* 促销头 Pr4: dpromo == nullptr 表示"本步该头不参与损失"。但扁平梯度
          * **永远**要按参数布局给出 Pr4 的全零梯度 —— 否则少追加 4*(hidden+1)
-         * 个元素, g.size() != m_grad.size() 会抛异常。通用训练器 (rlcommon)
+         * 个元素, g.size() != m_grad.size() 会抛异常。通用训练器 (rlcore)
          * 只优化 P/V, 走的正是这条 dpromo == nullptr 的路。 */
         Tensor dWpr, dBpr;
         if (m_cfg.usePromoHead) {
@@ -1064,7 +1064,7 @@ public:
                  * ffn 是块的最后一段, 所以 gate 的绝对偏移 = 块起点 + (块参数数 − gate 参数数)。
                  * 第一版误用了 ffn.paramCount(), 于是梯度落到了专家权重的尾巴上
                  * (实测区间 [3472..3539] 而不是 [4624..4691]) —— 训练时"损失不变、
-                 * 路由不变", 表面完全看不出来。test_rlcommon_alg 的"只扰动梯度非零位置"
+                 * 路由不变", 表面完全看不出来。test_rlcore_alg 的"只扰动梯度非零位置"
                  * 那条自检就是专门抓这个的。 */
                 const size_t blockParams = b.moe->paramCount();
                 const size_t gateParams = moe.gate.paramCount();
@@ -1291,4 +1291,4 @@ bool INet::load(const std::string &path)
     return f.good();
 }
 
-} } // namespace rlcommon
+} } // namespace rlcore

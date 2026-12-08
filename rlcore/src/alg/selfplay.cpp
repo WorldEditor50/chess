@@ -16,7 +16,7 @@
 #include <cmath>
 #include <cstdio>
 
-namespace rlcommon {
+namespace rlcore {
 
 namespace {
 
@@ -57,7 +57,7 @@ void normalizeMasked(std::vector<float> &p, const std::vector<int> &legal)
 /* =========================================================================
  *  Evaluator / PUCT 搜索 / terminalValueFor 已迁到 search/mcts.{h,cpp} (S6)
  *  本文件只留"自对弈 + 训练循环"; 搜索作为独立单元由
- *  rlcommon/test/test_rlcommon_search.cpp 用游戏无关的玩具环境测过。
+ *  rlcore/test/test_rlcore_search.cpp 用游戏无关的玩具环境测过。
  * ========================================================================= */
 
 /* =========================================================================
@@ -579,7 +579,7 @@ protected:
             entropy += H * invN;
 
             /* 策略梯度: 只算"样本实际走过的动作"上的比率 (ppoPolicyGrad 已被
-             * test_rlcommon_alg 用数值差分钉住; 别处不许再写第二份公式) */
+             * test_rlcore_alg 用数值差分钉住; 别处不许再写第二份公式) */
             ppoPolicyGrad(probs, s.oldPolicy, s.mask, s.action, s.advantage, m_cfg.clipEps,
                           invN, dlogits);
 
@@ -642,4 +642,4 @@ std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net,
     return std::unique_ptr<TrainerBase>(
         new AlphaZeroTrainer(cfg, net, std::move(envFactory)));
 }
-} // namespace rlcommon
+} // namespace rlcore

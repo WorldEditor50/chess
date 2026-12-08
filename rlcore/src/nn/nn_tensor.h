@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-namespace rlcommon { namespace nn {
+namespace rlcore { namespace nn {
 
 class Tensor
 {
@@ -187,6 +187,6 @@ void initNormal(Tensor &t, float stdDev, Rng &rng);
 void initZero(Tensor &t);
 void initConst(Tensor &t, float v);
 
-} } // namespace rlcommon
+} } // namespace rlcore
 
 #endif // INTL_TENSOR_H

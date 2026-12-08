@@ -354,7 +354,7 @@ double DQNMCTSAgent::getUCB1(int childID, int parentVisits) const
 
       原写法直接用子节点均值, 等于专门挑对自己最差的一手, 而且表面上照样能下完一局
       (值/访问数都还在动)。同一类 bug 在共用层的 PUCT 里被玩具环境钉死过:
-      chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 2 条 (pile=4 必败局却报
+      rlcore/docs/rlcore_shared_layer_plan_2026_12.md §4.1 第 2 条 (pile=4 必败局却报
       bestValue=+1.000)。
     */
     double exploitation = -child.totalReward / (double)child.visitCount;

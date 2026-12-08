@@ -24,7 +24,7 @@
 
 using namespace intl;
 using namespace intl::nn;
-using namespace rlcommon::nn;
+using namespace rlcore::nn;
 
 static int g_pass = 0;
 static int g_fail = 0;

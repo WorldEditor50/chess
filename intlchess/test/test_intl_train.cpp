@@ -1,5 +1,5 @@
 /*
- * test_intl_train.cpp - 训练链路冒烟测试 (走共用层 rlcommon 的通用训练器)
+ * test_intl_train.cpp - 训练链路冒烟测试 (走共用层 rlcore 的通用训练器)
  *
  * 判据 (与 intlchess/docs/agent_design.md §6 对齐):
  *   * 三种骨干 x 两种训练目标 都能跑完"自对弈 -> 训练 -> 落盘 -> 载入"且损失有限;
@@ -8,7 +8,7 @@
  *   * PPO 的 clipFraction 在 [0,1] 内且 logits 不塌 (熵 > 0)。
  *
  * 这里**不再**出现 intlchess 自己的训练器 (`nn_train.*` 已删): 训练循环在
- * `rlcommon/src/alg/selfplay.cpp`, 本测试只提供一个 `ChessEnv` 工厂。
+ * `rlcore/src/alg/selfplay.cpp`, 本测试只提供一个 `ChessEnv` 工厂。
  * 为了快, 用极小配置 (2 局 x 8 sims x 1 epoch)。
  */
 #include <cmath>
@@ -40,9 +40,9 @@ static int g_fail = 0;
         }                                                                    \
     } while (0)
 
-static rlcommon::TrainConfig makeCfg(rlcommon::nn::Backbone bb, rlcommon::Trainer tr)
+static rlcore::TrainConfig makeCfg(rlcore::nn::Backbone bb, rlcore::Trainer tr)
 {
-    rlcommon::TrainConfig cfg;
+    rlcore::TrainConfig cfg;
     cfg.net.backbone = bb;
     cfg.net.actionDim = nn::kActionDim;
     cfg.net.stateDim = nn::kStateDim;
@@ -57,7 +57,7 @@ static rlcommon::TrainConfig makeCfg(rlcommon::nn::Backbone bb, rlcommon::Traine
     cfg.evalGames = 0;
     cfg.verbose = false;
     cfg.seed = 2026;
-    if (bb == rlcommon::nn::Backbone::MLP) {
+    if (bb == rlcore::nn::Backbone::MLP) {
         cfg.net.hidden = 32;
     } else {
         cfg.net.dim = 16;
@@ -70,66 +70,66 @@ static rlcommon::TrainConfig makeCfg(rlcommon::nn::Backbone bb, rlcommon::Traine
     return cfg;
 }
 
-static const char *bbName(rlcommon::nn::Backbone b)
+static const char *bbName(rlcore::nn::Backbone b)
 {
-    return b == rlcommon::nn::Backbone::MLP ? "mlp"
-         : (b == rlcommon::nn::Backbone::Transformer ? "transformer" : "moe");
+    return b == rlcore::nn::Backbone::MLP ? "mlp"
+         : (b == rlcore::nn::Backbone::Transformer ? "transformer" : "moe");
 }
 
 /* 每局一个新环境 (共用层的约定: 环境由工厂给) */
-static rlcommon::EnvFactory chessEnvFactory()
+static rlcore::EnvFactory chessEnvFactory()
 {
-    return []() { return std::unique_ptr<rlcommon::IGameEnv>(new ChessEnv()); };
+    return []() { return std::unique_ptr<rlcore::IGameEnv>(new ChessEnv()); };
 }
 
-static void testTrainEach(rlcommon::nn::Backbone bb, rlcommon::Trainer tr,
+static void testTrainEach(rlcore::nn::Backbone bb, rlcore::Trainer tr,
                           const std::string &path)
 {
     std::printf("[train] %s x %s (共用层训练器)\n", bbName(bb),
-                rlcommon::trainerName(tr).c_str());
-    const rlcommon::TrainConfig cfg = makeCfg(bb, tr);
-    rlcommon::nn::Rng rng(cfg.seed);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
+                rlcore::trainerName(tr).c_str());
+    const rlcore::TrainConfig cfg = makeCfg(bb, tr);
+    rlcore::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg.net, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;
     }
-    std::unique_ptr<rlcommon::TrainerBase> trainer =
-        rlcommon::makeTrainer(cfg, *net, chessEnvFactory());
+    std::unique_ptr<rlcore::TrainerBase> trainer =
+        rlcore::makeTrainer(cfg, *net, chessEnvFactory());
     CHECK(trainer != nullptr);
-    const rlcommon::TrainStats st = trainer->run();
+    const rlcore::TrainStats st = trainer->run();
     CHECK(st.gamesPlayed == cfg.games);
     CHECK(st.samplesCollected > 0);
     CHECK(std::isfinite(st.policyLoss));
     CHECK(std::isfinite(st.valueLoss));
     CHECK(std::isfinite(st.entropy));
     /* PPO 的 policyLoss 是"裁剪后的代理目标"(-J), 符号不保证; AZ 的 CE 必须非负 */
-    if (tr == rlcommon::Trainer::AlphaZero) {
+    if (tr == rlcore::Trainer::AlphaZero) {
         CHECK(st.policyLoss >= 0.0);
     }
     CHECK(st.valueLoss >= 0.0);
-    if (tr == rlcommon::Trainer::PPO) {
+    if (tr == rlcore::Trainer::PPO) {
         CHECK(st.clipFraction >= 0.0 && st.clipFraction <= 1.0);
         CHECK(st.entropy > 0.0);
     }
 
     /* 保存 + 载入往返: 权重逐位一致, 前向输出差 < 1e-5 */
     CHECK(net->save(path));
-    rlcommon::nn::Rng rng2(999);
-    std::unique_ptr<rlcommon::nn::INet> net2 = rlcommon::nn::makeNet(cfg.net, rng2);
+    rlcore::nn::Rng rng2(999);
+    std::unique_ptr<rlcore::nn::INet> net2 = rlcore::nn::makeNet(cfg.net, rng2);
     CHECK(net2 != nullptr);
     CHECK(net2->load(path));
     Board b;
     b.setFen(Board::startFen());
-    const rlcommon::nn::NetOut o1 = nn::forwardPosition(*net, b, {});
-    const rlcommon::nn::NetOut o2 = nn::forwardPosition(*net2, b, {});
+    const rlcore::nn::NetOut o1 = nn::forwardPosition(*net, b, {});
+    const rlcore::nn::NetOut o2 = nn::forwardPosition(*net2, b, {});
     double diff = 0.0;
     for (size_t i = 0; i < o1.policy.count(); i++) {
         diff = std::max(diff, (double)std::fabs(o1.policy[i] - o2.policy[i]));
     }
     if (diff >= 1e-5) {
         std::printf("  [dbg] %s x %s roundtrip diff=%.3e\n", bbName(bb),
-                    rlcommon::trainerName(tr).c_str(), diff);
+                    rlcore::trainerName(tr).c_str(), diff);
     }
     CHECK(diff < 1e-5);
     double pDiff = 0.0;
@@ -144,17 +144,17 @@ static void testTrainEach(rlcommon::nn::Backbone bb, rlcommon::Trainer tr,
 static void testRlPlayerPlays()
 {
     std::printf("[play] RL 玩家 (纯策略/MCTS) 能下完一局\n");
-    rlcommon::TrainConfig cfg =
-        makeCfg(rlcommon::nn::Backbone::MLP, rlcommon::Trainer::AlphaZero);
+    rlcore::TrainConfig cfg =
+        makeCfg(rlcore::nn::Backbone::MLP, rlcore::Trainer::AlphaZero);
     cfg.games = 1;
     cfg.sims = 4;
     cfg.maxPlies = 16;
-    rlcommon::nn::Rng rng(cfg.seed);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
-    std::unique_ptr<rlcommon::TrainerBase> trainer =
-        rlcommon::makeTrainer(cfg, *net, chessEnvFactory());
+    rlcore::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg.net, rng);
+    std::unique_ptr<rlcore::TrainerBase> trainer =
+        rlcore::makeTrainer(cfg, *net, chessEnvFactory());
     trainer->run();
-    std::shared_ptr<rlcommon::nn::INet> shared(net.release());
+    std::shared_ptr<rlcore::nn::INet> shared(net.release());
     for (RlInferMode mode : { RlInferMode::PurePolicy, RlInferMode::MctsAZ }) {
         RlPlayer p(shared, mode, 8, 1.5f, "test", std::cout);
         Board b;
@@ -186,13 +186,13 @@ int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   /* 崩溃时也要看到进度 */
     std::printf("==== intlchess 训练链路测试 (共用层训练器) ====\n");
-    for (rlcommon::nn::Backbone bb : { rlcommon::nn::Backbone::MLP,
-                                       rlcommon::nn::Backbone::Transformer,
-                                       rlcommon::nn::Backbone::MoE }) {
-        for (rlcommon::Trainer tr :
-             { rlcommon::Trainer::AlphaZero, rlcommon::Trainer::PPO }) {
+    for (rlcore::nn::Backbone bb : { rlcore::nn::Backbone::MLP,
+                                       rlcore::nn::Backbone::Transformer,
+                                       rlcore::nn::Backbone::MoE }) {
+        for (rlcore::Trainer tr :
+             { rlcore::Trainer::AlphaZero, rlcore::Trainer::PPO }) {
             testTrainEach(bb, tr, std::string("./test_model_") + bbName(bb) + "_" +
-                                      rlcommon::trainerName(tr) + ".dat");
+                                      rlcore::trainerName(tr) + ".dat");
         }
     }
     testRlPlayerPlays();

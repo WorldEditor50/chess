@@ -1,5 +1,5 @@
 /*
- * test_rlcommon_nn.cpp - 公共神经内核的冒烟测试
+ * test_rlcore_nn.cpp - 公共神经内核的冒烟测试
  *
  * 这里只做"搬家之后仍然能用"的冒烟 (张量基础 + 三种骨干的前向有限性 +
  * 同种子确定性 + 保存/载入往返)。逐参数的数值梯度对照留在国际象棋模块的
@@ -16,7 +16,7 @@
 #include "nn/nn_simd.h"
 #include "nn/nn_tensor.h"
 
-using namespace rlcommon::nn;
+using namespace rlcore::nn;
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -55,7 +55,7 @@ static int g_fail = 0;
 
 int main()
 {
-    std::printf("==== rlcommon 神经内核冒烟测试 ====\n");
+    std::printf("==== rlcore 神经内核冒烟测试 ====\n");
 
     /* 张量: 矩阵乘 / softmax */
     Tensor a(2, 3);
@@ -135,9 +135,9 @@ int main()
         cfg.hidden = 16;
         Rng rng(3);
         auto a1 = makeNet(cfg, rng);
-        CHECK(a1->save("rlcommon_roundtrip.dat"));
+        CHECK(a1->save("rlcore_roundtrip.dat"));
         auto a2 = makeNet(cfg, Rng(9));
-        CHECK(a2->load("rlcommon_roundtrip.dat"));
+        CHECK(a2->load("rlcore_roundtrip.dat"));
         float f2[1284] = { 0 };
         const float aux2[4] = { 0 };
         const NetOut x1 = a1->forward(f2, aux2);
@@ -147,7 +147,7 @@ int main()
             diff = std::max(diff, (double)std::fabs(x1.policy[i] - x2.policy[i]));
         }
         CHECK(diff < 1e-6);
-        std::remove("rlcommon_roundtrip.dat");
+        std::remove("rlcore_roundtrip.dat");
     }
 
     /* ---- SIMD 通道基准: **同一进程内** scalar vs avx2 (规则 3: 只报同轮比值) ----

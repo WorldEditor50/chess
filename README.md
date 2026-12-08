@@ -54,7 +54,7 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build chinesechess/build/Desktop_Qt_6_9_2_M
 > **目录结构（2026-12 重组）**：两个游戏现在是两个对等的独立工程 ——
 > `chinesechess/`（本文件描述的 Qt 主工程：`src/`、`test/`、`tools/` 与运行期
 > `weights/` 都在这一层）与 `intlchess/`（国际象棋，独立构建、不需要 Qt）；
-> 共用层在 `rlcommon/`。根目录的 `CMakeLists.txt` 只是聚合入口，**构建命令与
+> 共用层在 `rlcore/`。根目录的 `CMakeLists.txt` 只是聚合入口，**构建命令与
 > 产物位置都没变**（`cmake -S . -B chinesechess/build/...`，`chess.exe` 在
 > `chinesechess/build/...` 根）。
 
@@ -891,7 +891,7 @@ chess/
 │   ├── weights/                # 运行期权重 (被 .gitignore 忽略; 每个文件约 15 MB)
 │   └── docs/                   # 设计/审查/同步/理论分析 (见下)
 ├── intlchess/              # 国际象棋 (独立工程, 不依赖 Qt; 自己一份 CMakeLists)
-└── rlcommon/               # 两个工程共用的深度强化学习 / 搜索层
+└── rlcore/               # 两个工程共用的深度强化学习 / 搜索层
 ```
 
 代码量：`chinesechess/src/` 约 **2.9 万行**，`chinesechess/test/` 约 **0.5 万行**。

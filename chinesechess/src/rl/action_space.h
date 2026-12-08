@@ -20,7 +20,7 @@
  *    * 索引与着法一一对应 (无别名);
  *    * 反解 (idx -> 着法) 只需要棋盘来补棋子 id。
  *
- *  迁移一个 agent 需要动的东西 (清单见 chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md §6):
+ *  迁移一个 agent 需要动的东西 (清单见 rlcore/docs/rlcore_shared_layer_plan_2026_12.md §6):
  *    1) ACTION_DIM 128 -> 8100 (网络输出维、回放池、自检面板、测试断言);
  *    2) stepToActionIdx -> indexOf;
  *    3) 所有按 idx 反查着法的地方 -> stepOf(棋盘, idx);

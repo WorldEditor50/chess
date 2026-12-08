@@ -1,5 +1,5 @@
-#ifndef RLCOMMON_NN_NET_H
-#define RLCOMMON_NN_NET_H
+#ifndef RLCORE_NN_NET_H
+#define RLCORE_NN_NET_H
 
 /*
  * ============================================================================
@@ -30,7 +30,7 @@
 /* 动作空间大小由调用方通过 NetConfig.actionDim 指定 —— 公共层不假设 4096 或 8100。 */
 #include "nn_tensor.h"
 
-namespace rlcommon { namespace nn {
+namespace rlcore { namespace nn {
 
 /* 默认动作空间大小 (4096 = 64x64 from-to 双射)。具体游戏/族由 NetConfig.actionDim 指定,`n * 这里只是"训练 CLI 没给配置时"的缺省值。 */
 constexpr int kDefaultActionDim = 4096;
@@ -133,6 +133,6 @@ bool maskedSoftmax(const Tensor &logits, const std::vector<float> &mask,
 int maskedSample(const Tensor &logits, const std::vector<float> &mask, Rng &rng);
 int maskedArgmax(const Tensor &logits, const std::vector<float> &mask);
 
-} } // namespace rlcommon
+} } // namespace rlcore
 
-#endif // RLCOMMON_NN_NET_H
+#endif // RLCORE_NN_NET_H

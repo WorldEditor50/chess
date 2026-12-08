@@ -6,13 +6,13 @@
 #include <cstdlib>
 
 #if defined(_M_AVX2) || defined(__AVX2__)
-#define RLCOMMON_HAVE_AVX2 1
+#define RLCORE_HAVE_AVX2 1
 #include <immintrin.h>
 #else
-#define RLCOMMON_HAVE_AVX2 0
+#define RLCORE_HAVE_AVX2 0
 #endif
 
-namespace rlcommon {
+namespace rlcore {
 namespace nn {
 
 namespace {
@@ -20,10 +20,10 @@ namespace {
 bool useSimd()
 {
     static const bool v = [] {
-        if (!RLCOMMON_HAVE_AVX2) {
+        if (!RLCORE_HAVE_AVX2) {
             return false;
         }
-        const char *e = std::getenv("RLCOMMON_NO_SIMD");
+        const char *e = std::getenv("RLCORE_NO_SIMD");
         return !(e != nullptr && e[0] != '0');
     }();
     return v;
@@ -33,7 +33,7 @@ bool useSimd()
 
 bool simdCompiled()
 {
-    return RLCOMMON_HAVE_AVX2 != 0;
+    return RLCORE_HAVE_AVX2 != 0;
 }
 
 const char *simdName()
@@ -52,7 +52,7 @@ float dotF_scalar(const float *a, const float *b, size_t n)
 
 float dotF_avx2(const float *a, const float *b, size_t n)
 {
-#if RLCOMMON_HAVE_AVX2
+#if RLCORE_HAVE_AVX2
     /* 每轮吃 16 个 float: 两个 8-float 载入 = 4 个 4-double 部分和。
      * (第一版只按 8 个一轮却载入了 a+i 与 a+i+4, 于是 a[i+4..i+7] 被算了两遍、
      *  a[i+8..i+11] 被重复计入下一轮 —— 结果和标量差 5.8e-3 而不是末几位。
@@ -100,7 +100,7 @@ float dotF(const float *a, const float *b, size_t n)
 
 float dotFf(const float *a, const float *b, size_t n)
 {
-#if RLCOMMON_HAVE_AVX2
+#if RLCORE_HAVE_AVX2
     if (useSimd()) {
         /* 8 路 float 部分和 + 尾部标量。与"单路 float 累加"相比只是求和顺序变了
          * (精度通常略升), 与 double 累加的 dotF 不是同一口径 —— 所以单独一条。 */
@@ -128,7 +128,7 @@ float dotFf(const float *a, const float *b, size_t n)
 
 void scaleF(float *dst, const float *src, float s, size_t n)
 {
-#if RLCOMMON_HAVE_AVX2
+#if RLCORE_HAVE_AVX2
     if (useSimd()) {
         const __m256 vs = _mm256_set1_ps(s);
         size_t i = 0;
@@ -149,7 +149,7 @@ void scaleF(float *dst, const float *src, float s, size_t n)
 
 void axpyF(float *acc, const float *src, float s, size_t n)
 {
-#if RLCOMMON_HAVE_AVX2
+#if RLCORE_HAVE_AVX2
     if (useSimd()) {
         const __m256 vs = _mm256_set1_ps(s);
         size_t i = 0;
@@ -170,4 +170,4 @@ void axpyF(float *acc, const float *src, float s, size_t n)
 }
 
 } // namespace nn
-} // namespace rlcommon
+} // namespace rlcore

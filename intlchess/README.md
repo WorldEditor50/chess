@@ -41,8 +41,8 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 | `intl_chess_env` | `IGameEnv` 适配器: 把棋盘/合法集/终局包成共用层认识的接口 |
 | `intl_*_main` | `intlchess_train` / `intlchess_eval` 两个命令行 |
 
-**搜索与训练器不在本模块**: 它们在共用层 `rlcommon/src/search/mcts` 与
-`rlcommon/src/alg/selfplay` —— 2026-12 起 `nn_mcts` / `nn_train` 两份实现已删除,
+**搜索与训练器不在本模块**: 它们在共用层 `rlcore/src/search/mcts` 与
+`rlcore/src/alg/selfplay` —— 2026-12 起 `nn_mcts` / `nn_train` 两份实现已删除,
 CLI(`rl:`)、GUI 下拉、`intlchess_eval`、`intlchess_train` 用的是同一棵树与同一个训练器。
 
 ### agent 清单 (本轮范围)
@@ -52,11 +52,11 @@ CLI(`rl:`)、GUI 下拉、`intlchess_eval`、`intlchess_train` 用的是同一�
 
 | 要求的 agent | 落点 | spec / 命令行 | 验收 |
 |---|---|---|---|
-| **PPO** | `rlcommon/src/alg/selfplay.cpp`(`PpoTrainer`) | `intlchess_train --trainer ppo` | 3 骨干 × PPO 冒烟训练全过 (`clipFrac` 读数见下) |
+| **PPO** | `rlcore/src/alg/selfplay.cpp`(`PpoTrainer`) | `intlchess_train --trainer ppo` | 3 骨干 × PPO 冒烟训练全过 (`clipFrac` 读数见下) |
 | **MCTS**(无网络) | `intl_player_agents.cpp`(`MctsPlayer`) + 共用层 `searchPuct` | `mcts:<sims>[:c_puct=V][:rollout=N][:temp=T]` | `test_intl_search_common` 一步杀 Qb7# + 整局 0 非法 |
-| **AlphaZero** | `rlcommon/src/alg/selfplay.cpp`(`AzTrainer`) + `intl_rl_player.cpp`(`MctsAZ`) | `intlchess_train --trainer az` / `rl:<path>:<骨干>:sims=N` | 同上一行 + 训练→载入→对弈闭环 |
-| **MoE** | `rlcommon/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡辅助损失) | `--backbone moe` / `rl:<path>:moe:spec` | 冒烟训练 + 模型载入对弈 |
-| **SeqTransformer** | `rlcommon/src/nn/nn_layers.cpp`(64 格 token, 多头注意力) | `--backbone transformer` / `rl:<path>:transformer:...` | 同上 |
+| **AlphaZero** | `rlcore/src/alg/selfplay.cpp`(`AzTrainer`) + `intl_rl_player.cpp`(`MctsAZ`) | `intlchess_train --trainer az` / `rl:<path>:<骨干>:sims=N` | 同上一行 + 训练→载入→对弈闭环 |
+| **MoE** | `rlcore/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡辅助损失) | `--backbone moe` / `rl:<path>:moe:spec` | 冒烟训练 + 模型载入对弈 |
+| **SeqTransformer** | `rlcore/src/nn/nn_layers.cpp`(64 格 token, 多头注意力) | `--backbone transformer` / `rl:<path>:transformer:...` | 同上 |
 | **MLP** | 同上(稠密) | `--backbone mlp` / `rl:<path>:mlp:...` | 同上 |
 
 **范围声明**: `intlchess` 侧**不做** SAC / DQN / EVAB / DQN+MCTS 等 agent。
@@ -67,7 +67,7 @@ CLI(`rl:`)、GUI 下拉、`intlchess_eval`、`intlchess_train` 用的是同一�
   多出来的 off-policy agent 会引入 replay buffer / 目标网络 / ε 调度三套超参,
   在 CPU 上根本跑不到能分辨的规模 (现有 3000 局自对弈的结果本身就是"分辨不出"),
   加了只会把**无法归因的差异**引进棋盘力对比。
-* 要复现 SAC/DQN 的结论, 用主工程 `src/rl/` 的那一套 (同一套 `rlcommon` 内核),
+* 要复现 SAC/DQN 的结论, 用主工程 `src/rl/` 的那一套 (同一套 `rlcore` 内核),
   不必也不应该在 `intlchess` 里重写。
 
 **无网络 MCTS 为什么单独给一个 agent**: 它和 `rl:...:mcts` 用**同一棵树、同一个
@@ -201,5 +201,5 @@ build\intlchess_gui_selftest.exe   :: 点 e2 -> e4 -> 悔棋 -> 跳开局 -> 新
 * AI 搜索在后台线程 (QtConcurrent), UI 不再卡; 但"悔棋/新局"期间回来的过期结果靠 generation 计数丢弃。
 * 撤销走"整盘重算哈希";深度 4 足够快,更深时会偏慢(可换增量方案)。
 * 棋子字形依赖系统字体;字体缺了会退化成方框。
-* **未完成项统一记在 `chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md` §8**(每条带现状证据 /
+* **未完成项统一记在 `rlcore/docs/rlcore_shared_layer_plan_2026_12.md` §8**(每条带现状证据 /
   阻塞 / 代价 / 验收标准);本模块相关的 U1~U5 在那里,不要另立清单。

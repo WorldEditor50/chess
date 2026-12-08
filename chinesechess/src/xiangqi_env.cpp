@@ -33,7 +33,7 @@ void XiangqiEnv::refreshLegal()
 {
     m_legal.clear();
     m_legalSteps.clear();
-    if (result() != rlcommon::EnvResult::ONGOING) {
+    if (result() != rlcore::EnvResult::ONGOING) {
         return;
     }
     std::vector<Step *> steps;
@@ -107,24 +107,24 @@ int XiangqiEnv::sideToMove() const
     return (m_chess.sideToMove == Stone::COLOR_RED) ? 0 : 1;   /* 0 = 先手 = 红 */
 }
 
-rlcommon::EnvResult XiangqiEnv::result() const
+rlcore::EnvResult XiangqiEnv::result() const
 {
     const int r = const_cast<Chess &>(m_chess).getResult(m_chess.sideToMove);
     switch (r) {
-    case Chess::RESULT_RED_WIN: return rlcommon::EnvResult::FIRST_WINS;
-    case Chess::RESULT_BLACK_WIN: return rlcommon::EnvResult::SECOND_WINS;
-    case Chess::RESULT_DRAW: return rlcommon::EnvResult::DRAW;
-    default: return rlcommon::EnvResult::ONGOING;
+    case Chess::RESULT_RED_WIN: return rlcore::EnvResult::FIRST_WINS;
+    case Chess::RESULT_BLACK_WIN: return rlcore::EnvResult::SECOND_WINS;
+    case Chess::RESULT_DRAW: return rlcore::EnvResult::DRAW;
+    default: return rlcore::EnvResult::ONGOING;
     }
 }
 
 uint64_t XiangqiEnv::hash() const { return m_hash; }
 
-rlcommon::StepResult XiangqiEnv::step(int action)
+rlcore::StepResult XiangqiEnv::step(int action)
 {
-    rlcommon::StepResult r;
+    rlcore::StepResult r;
     r.result = result();
-    if (r.result != rlcommon::EnvResult::ONGOING) {
+    if (r.result != rlcore::EnvResult::ONGOING) {
         return r;   /* 终局之后不再接受落子 */
     }
     const auto it = std::lower_bound(m_legal.begin(), m_legal.end(), action);
@@ -139,7 +139,7 @@ rlcommon::StepResult XiangqiEnv::step(int action)
     m_ply++;
     refreshHash();
     refreshLegal();
-    r.done = (result() != rlcommon::EnvResult::ONGOING);
+    r.done = (result() != rlcore::EnvResult::ONGOING);
     r.result = result();
     r.reward = 0.0f;   /* 即时奖励交给训练器; 终局值在样本里 */
     return r;
@@ -176,7 +176,7 @@ void XiangqiEnv::undo()
     refreshLegal();
 }
 
-rlcommon::IGameEnv *XiangqiEnv::clone() const
+rlcore::IGameEnv *XiangqiEnv::clone() const
 {
     /* Chess 自带深拷贝构造 (棋子对象也在里面重建), 所以直接拷贝即可 */
     return new XiangqiEnv(*this);
@@ -184,7 +184,7 @@ rlcommon::IGameEnv *XiangqiEnv::clone() const
 
 bool XiangqiEnv::applyStep(const Step &s)
 {
-    if (result() != rlcommon::EnvResult::ONGOING) {
+    if (result() != rlcore::EnvResult::ONGOING) {
         return false;
     }
     const int idx = cellOf(s.pos) * kCells + cellOf(s.nextPos);

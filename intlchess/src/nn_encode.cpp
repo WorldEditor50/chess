@@ -122,7 +122,7 @@ void encodePosition(const Board &b, const std::vector<uint64_t> &history,
     encodePosition(b, history, feat.data(), aux.data());
 }
 
-rlcommon::nn::NetOut forwardPosition(rlcommon::nn::INet &net, const Board &board,
+rlcore::nn::NetOut forwardPosition(rlcore::nn::INet &net, const Board &board,
                                         const std::vector<uint64_t> &history)
 {
     static thread_local std::vector<float> feat;

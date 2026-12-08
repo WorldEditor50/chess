@@ -30,7 +30,7 @@ class RlPlayer : public PlayerBase
 {
 public:
     /* 共享网络 (不拥有); label 只影响日志 */
-    RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
+    RlPlayer(std::shared_ptr<rlcore::nn::INet> net, RlInferMode mode, int sims,
              float c_puct, std::string label, std::ostream &out,
              float priorTemperature = 1.0f, float actionTemperature = 0.0f);
 
@@ -45,12 +45,12 @@ public:
     int lastNodes() const { return m_lastNodes; }
 
     /* 从文件载入网络 (返回空 = 失败); 需要给出骨干的 NetConfig */
-    static std::shared_ptr<rlcommon::nn::INet> loadModel(const std::string &path,
-                                               const rlcommon::nn::NetConfig &cfg,
+    static std::shared_ptr<rlcore::nn::INet> loadModel(const std::string &path,
+                                               const rlcore::nn::NetConfig &cfg,
                                                std::string *error);
 
 private:
-    std::shared_ptr<rlcommon::nn::INet> m_net;
+    std::shared_ptr<rlcore::nn::INet> m_net;
     RlInferMode m_mode;
     int m_sims;
     float m_c_puct;
@@ -58,7 +58,7 @@ private:
     std::ostream &m_out;
     float m_priorTemperature = 1.0f;
     float m_actionTemperature = 0.0f;
-    rlcommon::nn::Rng m_rng;
+    rlcore::nn::Rng m_rng;
     float m_lastValue = 0.0f;
     int m_lastNodes = 0;
 };
@@ -68,7 +68,7 @@ private:
 struct RlSpec
 {
     std::string path;
-    rlcommon::nn::Backbone backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::Backbone backbone = rlcore::nn::Backbone::MLP;
     RlInferMode mode = RlInferMode::MctsAZ;
     int sims = 64;
     float c_puct = 1.5f;

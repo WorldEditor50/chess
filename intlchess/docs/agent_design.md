@@ -40,19 +40,19 @@ agent    = backbone + trainer 的产物, 推理时可选 { 纯策略, PUCT=MCTS+
 
 | agent | 代码落点 | 入口 |
 |---|---|---|
-| PPO | `rlcommon/src/alg/selfplay.cpp`(`PpoTrainer`) | `intlchess_train --trainer ppo` |
-| MCTS(无网络) | `intl_player_agents.cpp`(`MctsPlayer`) + `rlcommon/src/search/mcts` | `mcts:<sims>` (cli / eval / GUI) |
-| AlphaZero | `rlcommon/src/alg/selfplay.cpp`(`AzTrainer`) + `intl_rl_player.cpp` | `intlchess_train --trainer az`、`rl:<path>:<骨干>:sims=N` |
-| MoE | `rlcommon/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡 aux) | `--backbone moe` / `rl:...:moe:...` |
-| SeqTransformer | `rlcommon/src/nn/nn_layers.cpp`(64 token) | `--backbone transformer` / `rl:...:transformer:...` |
+| PPO | `rlcore/src/alg/selfplay.cpp`(`PpoTrainer`) | `intlchess_train --trainer ppo` |
+| MCTS(无网络) | `intl_player_agents.cpp`(`MctsPlayer`) + `rlcore/src/search/mcts` | `mcts:<sims>` (cli / eval / GUI) |
+| AlphaZero | `rlcore/src/alg/selfplay.cpp`(`AzTrainer`) + `intl_rl_player.cpp` | `intlchess_train --trainer az`、`rl:<path>:<骨干>:sims=N` |
+| MoE | `rlcore/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡 aux) | `--backbone moe` / `rl:...:moe:...` |
+| SeqTransformer | `rlcore/src/nn/nn_layers.cpp`(64 token) | `--backbone transformer` / `rl:...:transformer:...` |
 | MLP | 同上(稠密) | `--backbone mlp` / `rl:...:mlp:...` |
 
 **不做**: SAC / DQN / DQN+MCTS / EVAB 等 off-policy 或值学习方法。三条理由, 都是
 本模块的具体约束, 不是"没时间":
 
 1. **重复实现的风险大于收益**。它们在中国象棋主工程 `src/rl/` 里已经存在, 且与本模块
-   共用 `rlcommon` 内核; 在 `intlchess` 再写一份等于第二套实现 —— 仓库对"两套 PUCT"
-   已经付过账 (`rlcommon_shared_layer_plan_2026_12.md` §4.1 的 12 条 bug 台账)。
+   共用 `rlcore` 内核; 在 `intlchess` 再写一份等于第二套实现 —— 仓库对"两套 PUCT"
+   已经付过账 (`rlcore_shared_layer_plan_2026_12.md` §4.1 的 12 条 bug 台账)。
 2. **收益点在本模块不成立**。off-policy 的价值主张是"样本复用", 前提是能采到**足量、
    有分布变化**的样本; 而这里的现实是 3000 局自对弈就已经"分辨不出"两个超参配方
    (§6.3), 再叠 replay buffer / 目标网络 / ε 调度三套超参, 只会把**无法归因的差异**
@@ -61,7 +61,7 @@ agent    = backbone + trainer 的产物, 推理时可选 { 纯策略, PUCT=MCTS+
    干净的对照 (同一棵树、同一动作空间, 见 §3.3); DQN 会同时改变树、叶值与目标,
    差值是三项混在一起。
 
-要复现 SAC/DQN 的结论, 用主工程那一套 (同一 `rlcommon` 内核), 不要在 `intlchess` 重写。
+要复现 SAC/DQN 的结论, 用主工程那一套 (同一 `rlcore` 内核), 不要在 `intlchess` 重写。
 
 ---
 
@@ -176,7 +176,7 @@ out  = Σ_{e∈top2} (softmax_e / Σ softmax) * Expert_e(x)
 
 ---
 
-## 3. 搜索(`rlcommon/src/search/mcts` — 旧 `nn_mcts` 已于 2026-12 删除)
+## 3. 搜索(`rlcore/src/search/mcts` — 旧 `nn_mcts` 已于 2026-12 删除)
 
 ### 3.1 PUCT(与 AlphaZero 一致, 数值口径写死)
 
@@ -226,7 +226,7 @@ mcts:<sims>[:c_puct=V][:rollout=N][:temp=T]      # 例: mcts:64 / mcts:128:rollo
 
 | 决定 | 为什么 |
 |---|---|
-| **复用 `rlcommon::searchPuct`**, 不自写 UCB1 树 | "两套 PUCT"是本仓库已经踩过的坑; 状态/值视角/先验归一的 4 个老 bug 全部修在这棵树里 |
+| **复用 `rlcore::searchPuct`**, 不自写 UCB1 树 | "两套 PUCT"是本仓库已经踩过的坑; 状态/值视角/先验归一的 4 个老 bug 全部修在这棵树里 |
 | **叶子用 `RolloutEvaluator`**(随机走到底), 不用启发式评估 | 要和 `rl:...:mcts` 保持**唯一差异 = 叶子有没有网络**。掺进手工评估函数, 差值就变成"网络 vs 我写的评估函数" |
 | **spec 解析遇错必须报错**, 不退回默认值 | 打错一个字符 (`mcts:abc`) 若静默变成 `sims=64`, 会把"A/B 配置错误"读成"两种配置没差别" —— 本仓库在训练分辨率上已经吃过这个亏 (600 局仍分辨不出) |
 
@@ -266,7 +266,7 @@ p_i ← p_i^(1/T) / Σ_j p_j^(1/T)      T 夹在 [0.05, 20]
   对 softmax 输出恰好等价于 `softmax(z/T)`; T=1 是逐位不变的空操作 (有断言钉住);
 - 入口: 训练 `intlchess_train --prior-temp V`、推理 `rl:<path>:<骨干>:sims=N:priortemp=V`
   (label 会变成 `...@T0.50`, 免得 A/B 两臂读串);
-- 判据 (`test_rlcommon_search`): 与 `p^(1/T)` 归一**逐项**比 (最坏点打印), 归一化和仍为 1,
+- 判据 (`test_rlcore_search`): 与 `p^(1/T)` 归一**逐项**比 (最坏点打印), 归一化和仍为 1,
   T<1 最大先验变大 / T>1 变小, 极端值被夹住后依然归一。
 
 > 这一节的存在本身就是一条教训: 修正语义错误之后, 之前**靠错误获得的效果**必须
@@ -286,7 +286,7 @@ Sample { feat[1284], aux[4], policyTarget[4096](访问分布/采样分布), valu
 
 `z` 一律取**该局面走子方视角**的终局结果(±1 / 0)。
 
-### 4.2 AlphaZero 目标(`rlcommon/src/alg/selfplay`, trainer=az; 旧 `nn_train` 已删)
+### 4.2 AlphaZero 目标(`rlcore/src/alg/selfplay`, trainer=az; 旧 `nn_train` 已删)
 
 ```
 L = CE(π_visit ‖ p_θ) + λ_v · MSE(v_θ, z) + λ_moe · aux_loss
@@ -297,7 +297,7 @@ L = CE(π_visit ‖ p_θ) + λ_v · MSE(v_θ, z) + λ_moe · aux_loss
 - **验收判据**: ① 10 局自对弈后的策略 CE 低于训练前(拿同一批样本当验证集);
   ② 对 random agent 胜率 ≥ 90%; ③ 对 depth-2 AB 不要求赢, 但**不能输得太难看**(< 30% 胜率记 No-Go)。
 
-### 4.3 PPO 目标(`rlcommon/src/alg/selfplay` 的 `PPOTrainer`, trainer=ppo)
+### 4.3 PPO 目标(`rlcore/src/alg/selfplay` 的 `PPOTrainer`, trainer=ppo)
 
 与 §4.2 的差别只有三处, 都是为了"真的叫 PPO":
 
@@ -311,7 +311,7 @@ L = -min(ρ·A, clip(ρ,1±0.2)·A) 的均值 + λ_v·MSE(V, G) - β·entropy
   `Evaluation::prior` 的契约)。这一条 2026-12 之前是错的 —— 当时把策略头 logits 直接
   当概率存进 `oldPolicy`, ρ 在**第一次更新之前**就不是 1, 实测 `clipFrac`
   (epochs=1 / 单 batch, 理论上必为 0) 是 **0.975**。修在 `NetEvaluator` 一处,
-  门禁见 `test_rlcommon_alg` 的两条新断言 (`logits − ln p` 恒等 + 首更新前 `clipFrac==0`),
+  门禁见 `test_rlcore_alg` 的两条新断言 (`logits − ln p` 恒等 + 首更新前 `clipFrac==0`),
   回退修复会让它们分别报"跨度 6.7e-02"与 `clipFrac=1.000`。
 - **验收判据**: clip 比例落在 0.02~0.4(太低=没在学, 太高=步子太大), 熵不塌到 0;
   同一批样本上**多 epoch 更新**(默认 4), 这是与"蒸馏式 PPO"的关键区别。
@@ -360,8 +360,8 @@ for gen in 1..G:
 | `test_intl_search_common` | 共用层搜索 + adapter 联立: 一步杀(规则式/rollout 叶子)/ 终局根(将杀·困毙)/ 温度可复现 / 值口径 / RlPlayer 与共用层同一选点 / **`mcts:` agent (spec 解析 + 一步杀 + 整局 0 非法)** / 200 手增量哈希逐手对拍 | 693/693 |
 | `test_intl_train` | 3 骨干 × 2 训练目标(走共用层训练器): 自对弈→训练→落盘→载入往返(前向差 < 1e-5) | 169/169 |
 | `intl_gui_selftest` | GUI 点 e2 → e4, 棋谱出现 `e4`; **8 个固定 agent 项全部可构造** | 通过 |
-| (共用层) `test_rlcommon_alg` | ppoPolicyGrad 数值差分 / GAE / MoE aux / **NetEvaluator 的 prior 必须是 softmax 概率** / **PPO 首更新前 clipFrac==0** | 62/62 |
-| (共用层) `test_rlcommon_search` | 玩具环境的 PUCT 判据 + **先验温度 p^(1/T) 逐项对拍 / T=1 零影响 / 极端值夹紧** | 96/96 |
+| (共用层) `test_rlcore_alg` | ppoPolicyGrad 数值差分 / GAE / MoE aux / **NetEvaluator 的 prior 必须是 softmax 概率** / **PPO 首更新前 clipFrac==0** | 62/62 |
+| (共用层) `test_rlcore_search` | 玩具环境的 PUCT 判据 + **先验温度 p^(1/T) 逐项对拍 / T=1 零影响 / 极端值夹紧** | 96/96 |
 
 ### 6.2 训练实跑(CPU, 本机实测)
 
@@ -540,7 +540,7 @@ temp=0 只有 1 种走法, temp=2 出现多种"。
 3. **MoE 的验收只到"专家没塌"**: 不承诺"MoE 比 MLP 强"——样本量不够支撑这个结论。
 4. **PPO 的价值目标用 Monte-Carlo 回报**(γ=1): 对局有终局 ±1, 这种设定下 GAE 等价于
    带 λ 平滑的 MC;选它是因为"值目标不依赖自举"能避开评审里 B5(自举+自指)那类问题。
-5. **未完成项有一个统一台账**: 见 `chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md` §8
+5. **未完成项有一个统一台账**: 见 `rlcore/docs/rlcore_shared_layer_plan_2026_12.md` §8
    (每条都带"现状证据 / 阻塞 / 代价 / 验收标准")。与本模块直接相关的是 §8.1 的
    U1(修好先验后重跑 3000 局)、U2(PPO 超参重标定)、U3(MoE aux 训练 A/B)、
    U4(没有验证集)、U5(GUI 人眼复核)。**不要在本文件里另立一份清单** —— 两份清单

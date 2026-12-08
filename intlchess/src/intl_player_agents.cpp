@@ -77,7 +77,7 @@ Move RandomPlayer::chooseMove(const Board &board, const std::vector<Move> &legal
  * =========================================================================
  *  实现只有三步: 摆局面(ChessEnv::setPosition) -> 共用层 PUCT -> 动作索引换走法。
  *  刻意**不**自己写搜索: 仓库里已经有"两套 PUCT"的教训 (2026-12 删掉 nn_mcts),
- *  所以这里复用 rlcommon::searchPuct, 与 RlPlayer 的 MctsAZ 用同一棵树。
+ *  所以这里复用 rlcore::searchPuct, 与 RlPlayer 的 MctsAZ 用同一棵树。
  * ========================================================================= */
 
 MctsPlayer::MctsPlayer(int sims, float c_puct, int rolloutPlies, float temperature,
@@ -120,14 +120,14 @@ Move MctsPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
 
     ChessEnv env;
     env.setPosition(board, history);
-    rlcommon::RolloutEvaluator eval(m_rolloutPlies, z);
-    rlcommon::SearchOptions so;
+    rlcore::RolloutEvaluator eval(m_rolloutPlies, z);
+    rlcore::SearchOptions so;
     so.iterations = m_sims;
     so.c_puct = m_cPuct;
     so.temperature = m_temperature;
     so.seed = z;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, eval, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, eval, so, sr);
     m_lastLeafEvals = sr.leafEvals;
     if (action < 0) {
         return legal[0];
@@ -214,12 +214,12 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
     }
     /* 骨干的尺寸必须与训练时一致; 这里用与训练 CLI 相同的默认尺寸.
      * ⚠ 如果训练时改过 --hidden/--dim/--layers, 这里也要跟着给 (见 README). */
-    rlcommon::nn::NetConfig cfg;
+    rlcore::nn::NetConfig cfg;
     cfg.backbone = rs.backbone;
     cfg.actionDim = nn::kActionDim;
-    if (rs.backbone == rlcommon::nn::Backbone::MLP) {
+    if (rs.backbone == rlcore::nn::Backbone::MLP) {
         cfg.hidden = 128;
-    } else if (rs.backbone == rlcommon::nn::Backbone::Transformer) {
+    } else if (rs.backbone == rlcore::nn::Backbone::Transformer) {
         cfg.dim = 32;
         cfg.layers = 2;
         cfg.heads = 4;
@@ -232,7 +232,7 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
         cfg.experts = 4;
         cfg.topK = 2;
     }
-    std::shared_ptr<rlcommon::nn::INet> net = RlPlayer::loadModel(rs.path, cfg, error);
+    std::shared_ptr<rlcore::nn::INet> net = RlPlayer::loadModel(rs.path, cfg, error);
     if (!net) {
         return nullptr;
     }

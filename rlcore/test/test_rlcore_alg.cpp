@@ -1,5 +1,5 @@
 /*
- * test_rlcommon_alg.cpp - 训练算法里两个"最容易写反符号却照样能跑"的纯函数
+ * test_rlcore_alg.cpp - 训练算法里两个"最容易写反符号却照样能跑"的纯函数
  *
  *   ppoPolicyGrad()        PPO 裁剪目标的损失梯度 (对 logits)
  *   computeAdvantagesGae() 广义优势估计
@@ -103,7 +103,7 @@ static void testPpoGradNumeric()
 
     const std::vector<float> probs = maskedSoftmax(logits, mask);
     std::vector<float> analytic;
-    rlcommon::ppoPolicyGrad(probs, oldProbs, mask, action, (float)adv, (float)clipEps, scale,
+    rlcore::ppoPolicyGrad(probs, oldProbs, mask, action, (float)adv, (float)clipEps, scale,
                             analytic);
 
     /* 解析梯度 = -dJ/dlogit */
@@ -158,7 +158,7 @@ static void testPpoGradClipped()
     const std::vector<float> probs = { 0.05f, 0.05f, 0.90f };
     const std::vector<float> oldProbs = { 0.45f, 0.45f, 0.10f };
     std::vector<float> g;
-    rlcommon::ppoPolicyGrad(probs, oldProbs, mask, 2, 1.0f, 0.2f, 1.0f, g);
+    rlcore::ppoPolicyGrad(probs, oldProbs, mask, 2, 1.0f, 0.2f, 1.0f, g);
     bool allZero = true;
     for (float v : g) {
         if (v != 0.0f) {
@@ -170,7 +170,7 @@ static void testPpoGradClipped()
     /* 反方向 (A<0 且 rho<1-eps) 同样被裁掉 */
     const std::vector<float> probs2 = { 0.45f, 0.45f, 0.10f };
     const std::vector<float> oldProbs2 = { 0.05f, 0.05f, 0.90f };
-    rlcommon::ppoPolicyGrad(probs2, oldProbs2, mask, 2, -1.0f, 0.2f, 1.0f, g);
+    rlcore::ppoPolicyGrad(probs2, oldProbs2, mask, 2, -1.0f, 0.2f, 1.0f, g);
     allZero = true;
     for (float v : g) {
         if (v != 0.0f) {
@@ -180,7 +180,7 @@ static void testPpoGradClipped()
     CHECK(allZero);
 
     /* 但 A>0 而 rho<1 (变差) 时**不**裁剪: 该步仍然要产生梯度 */
-    rlcommon::ppoPolicyGrad(probs2, oldProbs2, mask, 2, 1.0f, 0.2f, 1.0f, g);
+    rlcore::ppoPolicyGrad(probs2, oldProbs2, mask, 2, 1.0f, 0.2f, 1.0f, g);
     bool anyNonZero = false;
     for (float v : g) {
         if (v != 0.0f) {
@@ -207,7 +207,7 @@ static void testGae()
     const std::vector<float> rewards = { 0.0f, 0.0f, 0.0f };
     const std::vector<float> values = { 0.5f, 0.2f, 0.1f };
     const std::vector<float> a =
-        rlcommon::computeAdvantagesGae(rewards, values, -1.0f, gamma, lambda);
+        rlcore::computeAdvantagesGae(rewards, values, -1.0f, gamma, lambda);
     std::printf("    A = [%.4f, %.4f, %.4f] (手算 [%.4f, %.4f, %.4f])\n", a[0], a[1], a[2],
                 -0.9176, -0.83, -1.0);
     CHECK(a.size() == 3);
@@ -219,7 +219,7 @@ static void testGae()
      * (纯蒙特卡洛的"回报 - 基线") —— 这是最容易核对的一致性 */
     const std::vector<float> r2 = { 0.0f, 1.0f, 0.0f, 0.0f };
     const std::vector<float> v2 = { 0.2f, 0.2f, 0.2f, 0.2f };
-    const std::vector<float> a2 = rlcommon::computeAdvantagesGae(r2, v2, 0.0f, 1.0f, 1.0f);
+    const std::vector<float> a2 = rlcore::computeAdvantagesGae(r2, v2, 0.0f, 1.0f, 1.0f);
     /* A0 = (0+1+0+0) + 0 - 0.2 = 0.8; A1 = 1.0 - 0.2 = 0.8; A2 = 0 - 0.2 = -0.2;
      * A3 = 0 - 0.2 = -0.2 */
     CHECK(std::fabs(a2[0] - 0.8f) < 1e-5f);
@@ -228,9 +228,9 @@ static void testGae()
     CHECK(std::fabs(a2[3] - (-0.2f)) < 1e-5f);
 
     /* 空输入 / 长度不一致: 返回同长度全 0, 不崩 */
-    const std::vector<float> empty = rlcommon::computeAdvantagesGae({}, {}, 0.0f, gamma, lambda);
+    const std::vector<float> empty = rlcore::computeAdvantagesGae({}, {}, 0.0f, gamma, lambda);
     CHECK(empty.empty());
-    const std::vector<float> bad = rlcommon::computeAdvantagesGae(r2, { 0.0f }, 0.0f, gamma,
+    const std::vector<float> bad = rlcore::computeAdvantagesGae(r2, { 0.0f }, 0.0f, gamma,
                                                                  lambda);
     CHECK(bad.size() == r2.size());
 }
@@ -250,12 +250,12 @@ static void testMoeAuxLoss()
     std::printf("[alg] MoE 负载均衡损失 (L = E·Σf·P)\n");
     /* --- a) 非 MoE: 空操作 --- */
     {
-        rlcommon::nn::NetConfig cfg;
-        cfg.backbone = rlcommon::nn::Backbone::MLP;
+        rlcore::nn::NetConfig cfg;
+        cfg.backbone = rlcore::nn::Backbone::MLP;
         cfg.actionDim = 32;
         cfg.hidden = 16;
-        rlcommon::nn::Rng rng(11);
-        std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+        rlcore::nn::Rng rng(11);
+        std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
         std::vector<float> feat((size_t)(cfg.stateDim + cfg.auxDim), 0.01f);
         (void)net->forward(feat.data(), nullptr);
         CHECK(net->moeAuxLoss() == 0.0f);
@@ -270,8 +270,8 @@ static void testMoeAuxLoss()
     }
 
     /* --- b) MoE: 与独立路径重算一致 --- */
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MoE;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MoE;
     cfg.actionDim = 32;
     cfg.dim = 16;
     cfg.layers = 1;
@@ -279,8 +279,8 @@ static void testMoeAuxLoss()
     cfg.ffnHidden = 16;
     cfg.experts = 4;
     cfg.topK = 2;
-    rlcommon::nn::Rng rng(4242);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    rlcore::nn::Rng rng(4242);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;
@@ -439,7 +439,7 @@ static void testMoeAuxLoss()
  *  状态 4 维 (步数的 one-hot), 3 个动作, 走满 6 手判和。它不区分棋种 —— 这两条
  *  断言要钉的是**共用层的契约**, 不是某个游戏的规则。
  * ========================================================================= */
-class MiniEnv : public rlcommon::IGameEnv
+class MiniEnv : public rlcore::IGameEnv
 {
 public:
     void reset() override { m_ply = 0; }
@@ -460,17 +460,17 @@ public:
         }
         return m_legal;
     }
-    rlcommon::StepResult step(int action) override
+    rlcore::StepResult step(int action) override
     {
-        rlcommon::StepResult r;
+        rlcore::StepResult r;
         r.reward = 0.0f;
         r.done = (++m_ply >= 6);
         (void)action;
         return r;
     }
-    rlcommon::EnvResult result() const override
+    rlcore::EnvResult result() const override
     {
-        return m_ply >= 6 ? rlcommon::EnvResult::DRAW : rlcommon::EnvResult::ONGOING;
+        return m_ply >= 6 ? rlcore::EnvResult::DRAW : rlcore::EnvResult::ONGOING;
     }
     int sideToMove() const override { return m_ply % 2; }
     uint64_t hash() const override { return 0xC0FFEEull + (uint64_t)m_ply; }
@@ -482,7 +482,7 @@ public:
             m_ply--;
         }
     }
-    rlcommon::IGameEnv *clone() const override { return new MiniEnv(*this); }
+    rlcore::IGameEnv *clone() const override { return new MiniEnv(*this); }
 
 private:
     int m_ply = 0;
@@ -503,14 +503,14 @@ private:
 static void testNetEvaluatorEmitsProbabilities()
 {
     std::printf("[alg] NetEvaluator: prior 必须是合法位上的 softmax 概率\n");
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.stateDim = 4;
     cfg.auxDim = 0;
     cfg.actionDim = 3;
     cfg.hidden = 8;
-    rlcommon::nn::Rng rng(2026);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    rlcore::nn::Rng rng(2026);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;
@@ -519,8 +519,8 @@ static void testNetEvaluatorEmitsProbabilities()
     MiniEnv env;
     env.reset();
     for (int ply = 0; ply < 3; ply++) {
-        rlcommon::NetEvaluator ev(*net);
-        rlcommon::Evaluation out;
+        rlcore::NetEvaluator ev(*net);
+        rlcore::Evaluation out;
         CHECK(ev.evaluate(env, out));
         CHECK_MSG((int)out.prior.size() == env.actionDim(), "prior 长度 %zu != actionDim %d",
                   out.prior.size(), env.actionDim());
@@ -529,7 +529,7 @@ static void testNetEvaluatorEmitsProbabilities()
         /* 原始 logits (直接从网络取, 不走 Evaluator) */
         std::vector<float> feat((size_t)env.stateDim());
         env.encodeState(feat.data());
-        const rlcommon::nn::NetOut o = net->forward(feat.data(), nullptr);
+        const rlcore::nn::NetOut o = net->forward(feat.data(), nullptr);
 
         double sum = 0.0;
         double minP = 1e9;
@@ -576,9 +576,9 @@ static void testNetEvaluatorEmitsProbabilities()
 static void testPpoRatioFreshSamples()
 {
     std::printf("[alg] PPO: 首次更新前 clipFrac 必须为 0 (rho≡1)\n");
-    rlcommon::TrainConfig cfg;
-    cfg.trainer = rlcommon::Trainer::PPO;
-    cfg.net.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::TrainConfig cfg;
+    cfg.trainer = rlcore::Trainer::PPO;
+    cfg.net.backbone = rlcore::nn::Backbone::MLP;
     cfg.net.stateDim = 4;
     cfg.net.auxDim = 0;
     cfg.net.actionDim = 3;
@@ -590,20 +590,20 @@ static void testPpoRatioFreshSamples()
     cfg.batchSize = 100000;    /* 1 个 batch = 更新前只前向一次 */
     cfg.lr = 3e-4f;
     cfg.verbose = false;
-    rlcommon::nn::Rng rng(777);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
+    rlcore::nn::Rng rng(777);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg.net, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;
     }
-    std::unique_ptr<rlcommon::TrainerBase> tr = rlcommon::makeTrainer(
-        cfg, *net, [] { return std::unique_ptr<rlcommon::IGameEnv>(new MiniEnv()); });
+    std::unique_ptr<rlcore::TrainerBase> tr = rlcore::makeTrainer(
+        cfg, *net, [] { return std::unique_ptr<rlcore::IGameEnv>(new MiniEnv()); });
     CHECK(tr != nullptr);
     if (!tr) {
         return;
     }
-    std::vector<rlcommon::Sample> samples;
-    const rlcommon::GameStats gs = tr->playGame(samples);
+    std::vector<rlcore::Sample> samples;
+    const rlcore::GameStats gs = tr->playGame(samples);
     std::printf("    自对弈: plies=%d samples=%d result=%d\n", gs.plies, gs.samples,
                 (int)gs.result);
     CHECK(gs.samples > 0);
@@ -614,7 +614,7 @@ static void testPpoRatioFreshSamples()
 
     /* p_old 必须是"采样时那一手的概率", 至少得是个正的合法概率 */
     double worstP = 1e9;
-    for (const rlcommon::Sample &s : samples) {
+    for (const rlcore::Sample &s : samples) {
         CHECK(s.oldPolicy.size() == s.mask.size());
         if (s.action < 0) {
             continue;
@@ -624,7 +624,7 @@ static void testPpoRatioFreshSamples()
     CHECK_MSG(worstP > 1e-4, "样本动作上的 p_old 最小只有 %.3e (说明 p_old 不是概率分布)",
               worstP);
 
-    const rlcommon::TrainStats st = tr->trainBatch(samples);
+    const rlcore::TrainStats st = tr->trainBatch(samples);
     std::printf("    policyLoss=%.4f valueLoss=%.4f entropy=%.3f clipFrac=%.3f\n",
                 st.policyLoss, st.valueLoss, st.entropy, st.clipFraction);
     CHECK_MSG(st.clipFraction == 0.0, "首次更新前 clipFrac=%.3f (必须为 0; 非 0 表示 p_old "
@@ -640,6 +640,6 @@ int main()
     testMoeAuxLoss();
     testNetEvaluatorEmitsProbabilities();
     testPpoRatioFreshSamples();
-    std::printf("==== test_rlcommon_alg: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
+    std::printf("==== test_rlcore_alg: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

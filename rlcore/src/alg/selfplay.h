@@ -1,5 +1,5 @@
-#ifndef RLCOMMON_SELFPLAY_H
-#define RLCOMMON_SELFPLAY_H
+#ifndef RLCORE_SELFPLAY_H
+#define RLCORE_SELFPLAY_H
 
 /*
  * ============================================================================
@@ -9,7 +9,7 @@
  *  这一层只认两个接口: `IGameEnv`(环境) 与 `Evaluator`(叶子估值)。
  *  ****不允许** include 任何游戏头文件** —— 两个游戏分别实现 adapter:
  *    * 国际象棋: `intlchess/src/intl_chess_env.{h,cpp}` (4096 双射动作空间)
- *    * 中国象棋: 下一阶段 (8100/128 两套动作空间, 见 chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md)
+ *    * 中国象棋: 下一阶段 (8100/128 两套动作空间, 见 rlcore/docs/rlcore_shared_layer_plan_2026_12.md)
  *
  *  从这里开始, "算法"与"规则"彻底分家:
  *    * 算法 (本文件): PUCT 树、终局裁决、π 目标、GAE/优势、Adam、落盘;
@@ -33,7 +33,7 @@
  * 本文件只做"自对弈 + 训练循环", 但沿用了它作为训练器的默认叶子估值器。 */
 #include "search/mcts.h"
 
-namespace rlcommon {
+namespace rlcore {
 
 /* ---------------------------------------------------------------------------
  *  训练配置 / 样本 / 统计
@@ -89,7 +89,7 @@ struct Sample
  * ---------------------------------------------------------------------------
  *  为什么单独拿出来: 这两个公式是最容易"写反一个符号/漏一个 1/N 却照样能跑"的地方,
  *  旧栈的稠密 CE 与稀疏 clip 两套 PPO 目标就是这么分叉的 (方案文档 §6 风险 3)。
- *  现在只有一份语义, 且被 test_rlcommon_alg 用数值差分钉住。
+ *  现在只有一份语义, 且被 test_rlcore_alg 用数值差分钉住。
  */
 
 /* PPO 裁剪目标的**损失梯度** (对 logits):
@@ -176,6 +176,6 @@ protected:
 std::unique_ptr<TrainerBase> makeTrainer(const TrainConfig &cfg, nn::INet &net,
                                          EnvFactory envFactory);
 
-} // namespace rlcommon
+} // namespace rlcore
 
-#endif // RLCOMMON_SELFPLAY_H
+#endif // RLCORE_SELFPLAY_H

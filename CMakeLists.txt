@@ -9,8 +9,8 @@
 #                    →  chinesechess/CMakeLists.txt
 #    intlchess/      国际象棋 (独立工程, 不依赖主工程的 Qt)
 #                    →  intlchess/CMakeLists.txt
-#    rlcommon/       两个游戏共用的深度强化学习 / 搜索层
-#                    →  rlcommon/CMakeLists.txt  (由 chinesechess 与 intlchess 各编一份)
+#    rlcore/       两个游戏共用的深度强化学习 / 搜索层
+#                    →  rlcore/CMakeLists.txt  (由 chinesechess 与 intlchess 各编一份)
 #    chinesechess/docs/           台账与设计文档
 #
 #  构建 (从仓库根; 产物落在 chinesechess/build/<配置>/ 根目录):

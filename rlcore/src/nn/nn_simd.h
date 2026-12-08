@@ -1,5 +1,5 @@
-#ifndef RLCOMMON_NN_SIMD_H
-#define RLCOMMON_NN_SIMD_H
+#ifndef RLCORE_NN_SIMD_H
+#define RLCORE_NN_SIMD_H
 
 /*
  * ============================================================================
@@ -8,7 +8,7 @@
  *
  *  为什么要保留**标量对照**: 规则 3 规定"只报同一轮内的比值"。跨二进制比
  *  "AVX2 版 vs 标量版"会被本机负载漂移污染 (±25%), 所以这里把两条实现编进
- *  **同一个二进制**, 用环境变量 `RLCOMMON_NO_SIMD=1` 在运行时切回标量,
+ *  **同一个二进制**, 用环境变量 `RLCORE_NO_SIMD=1` 在运行时切回标量,
  *  一次运行就能量出干净的比值。
  *
  *  数值口径 (写清楚, 因为"同种子逐位一致"是仓库的硬要求):
@@ -24,12 +24,12 @@
 
 #include <cstddef>
 
-namespace rlcommon {
+namespace rlcore {
 namespace nn {
 
 /* 当前进程实际使用的实现名: "avx2" / "scalar" */
 const char *simdName();
-/* 编译期是否带 AVX2 通道 (与运行时是否被 RLCOMMON_NO_SIMD 关掉无关) */
+/* 编译期是否带 AVX2 通道 (与运行时是否被 RLCORE_NO_SIMD 关掉无关) */
 bool simdCompiled();
 
 /* 点积: 长度 n 的两段连续 float */
@@ -51,6 +51,6 @@ void scaleF(float *dst, const float *src, float s, size_t n);
 void axpyF(float *acc, const float *src, float s, size_t n);
 
 } // namespace nn
-} // namespace rlcommon
+} // namespace rlcore
 
-#endif // RLCOMMON_NN_SIMD_H
+#endif // RLCORE_NN_SIMD_H

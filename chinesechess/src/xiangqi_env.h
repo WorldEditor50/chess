@@ -3,7 +3,7 @@
 
 /*
  * ============================================================================
- *  xiangqi_env.h - 中国象棋的 IGameEnv 适配器 (S7: 主工程接入共用层 rlcommon)
+ *  xiangqi_env.h - 中国象棋的 IGameEnv 适配器 (S7: 主工程接入共用层 rlcore)
  * ============================================================================
  *
  *  这一层只做"规则 <-> 算法接口"的翻译, 没有一行学习算法:
@@ -16,7 +16,7 @@
  *    3. 一步交互: 落子 / 撤销 / 终局 / 哈希 —— 全部委托给 Chess。
  *
  *  与 intlchess 的 ChessEnv 是同构的两份 adapter, 这正是共用层存在的理由:
- *  算法层 (rlcommon/src/search, rlcommon/src/alg) 一行都不用改就能驱动中国象棋。
+ *  算法层 (rlcore/src/search, rlcore/src/alg) 一行都不用改就能驱动中国象棋。
  *
  *  ⚠ 本轮只做"环境接线 + 联立测试"。把主工程 PPO 的内部算法换成本层是下一步
  *    (那要动 ppomcts_agent.cpp 的搜索/训练内核, 且要用 41 个 ctest 基线兜底)。
@@ -30,7 +30,7 @@
 
 namespace xiq {
 
-class XiangqiEnv : public rlcommon::IGameEnv
+class XiangqiEnv : public rlcore::IGameEnv
 {
 public:
     XiangqiEnv();
@@ -41,8 +41,8 @@ public:
     int stateDim() const override;
     int actionDim() const override;
     const std::vector<int> &legalActions() const override;
-    rlcommon::StepResult step(int action) override;
-    rlcommon::EnvResult result() const override;
+    rlcore::StepResult step(int action) override;
+    rlcore::EnvResult result() const override;
     int sideToMove() const override;
     uint64_t hash() const override;
 
@@ -50,7 +50,7 @@ public:
     int moveToAction(int moveIndex) const override;
     int actionToMove(int action) const override;
     void undo() override;
-    rlcommon::IGameEnv *clone() const override;
+    rlcore::IGameEnv *clone() const override;
 
     /* --- 给前端用的具体接口 (不属于共用层) --- */
     Chess &chess() { return m_chess; }

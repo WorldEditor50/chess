@@ -6,7 +6,7 @@
 > **目录（2026-12 重组）**：中国象棋（本文件主要描述的主工程）的 `src/`、`test/`、
 > `tools/`、`weights/`、`docs/` 都在 **`chinesechess/`** 下（构建产物在
 > `chinesechess/build/`）；国际象棋在 `intlchess/`（独立构建，不依赖 Qt）；两个游戏共用
-> `rlcommon/`。下文所有路径都以**仓库根**为基准书写。
+> `rlcore/`。下文所有路径都以**仓库根**为基准书写。
 
 ---
 
@@ -158,10 +158,67 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 
 ---
 
+## 规则 9 · rlcore 的分层与类实现（参考 MetaNN 的组织方式）
+
+**为什么**：`chinesechess/src/rl` 现在 36 995 行挤在一层里 —— 算法（`ppo.h`+`ppo.cpp` 4.7 k 行）
+同时管建网、损失、编排与动作维度；优化器还是 `optimize.h` 里 8 个自由函数；
+`8100` 这种动作维度硬编码在 44 处 / 12 个文件里；GPU/SIMD 内核没地方放。
+要能"任意组装、便于维护"，必须先把**分层与类**定死，挪代码才有落点。
+
+**规则**（目录树与类契约见 `rlcore/docs/architecture.md`；迁移路线见
+`rlcore/docs/migration_from_srcrl_2026_12.md`）：
+
+- **目录骨架照 MetaNN 的分区**：`data / data_copy / evaluate / facilities / operation /
+  layers / policies / model / loss / alg / search / env / actions / backends`；
+  `operation/` 与 `layers/` 用**同一套子树**（math / nn / tensor / conv / moe / recurrent /
+  composite）—— 改一个组件时，算子和层在对应位置各找得到。
+- **一个实现 = 一个类**：RL 算法（PPO / SAC / DQN / PG 家族 / BC）、骨干（MLP / ConvResNet /
+  Transformer / LoopTransformer / SharedTrunk / TokenMoE）、组件（Linear / LayerNorm /
+  Concat / MHA / Conv2d / MoE）各成一类。**变体靠新增类或派生类**，禁止用 `#ifdef` 或
+  模式字符串在一条路径里堆分支 —— 这类开关走 `policies/` 的编译期策略标签。
+- **激活类必须同时给 `f(x)` 与 `df(x)`**（一阶微分），生产路径禁止数值差分；
+  精度闸门按规则 4 打印最坏点。
+- **Loss 与 Optimizer 必须是类**：算法类只持有接口引用（现状 `optimize.h` 的 8 个自由函数
+  要类化，状态放对象里）。
+- **装配与执行分离**：`Net`/`LayerGraph` 只做装配与参数注册，执行计划与 buffer 复用归
+  `evaluate/`（MetaNN 的 `eval_plan` 思路）。
+- **rlcore 的任何层都不许** include 游戏头文件、依赖 Qt、或硬编码动作维度 / 状态编码
+  （`8100` 这类常量由游戏侧 `ActionSpace` 注入）。
+- **GPU / SIMD 只进 `backends/`**：内核只认 `float*` + 显式形状 + 布局约定，不依赖 Tensor 类型；
+  新增后端 = 加一份内核 + 分派表加一项，**不改组件与算法**。
+- **迁移/重组必须默认路径逐位不变**：一次一项、逐项编译、没有读数不算完成（同规则 2）。
+
+---
+
+## 规则 10 · 先评估方案，再执行（结构性改动）
+
+**为什么**：2026-12 这一轮把 `src/test/tools/weights/build/docs` 逐个搬进 `chinesechess/`、
+把 `rlcommon` 改名 `rlcore`、并准备把 37 k 行的 `src/rl` 迁进 `rlcore` —— 这类改动同时动
+构建入口、路径引用、两个工程与几百个文件。边想边改时，"引用改全了但构建入口没改"、
+"文件内容改了但文件名没改"真实发生过（本轮 `rlcore` 的 4 个测试文件名就漏改，
+直接构建报 `No SOURCES given to target`）；而改到一半的树既不能提交也不好回退。
+
+**规则**：凡是**结构性改动**（搬目录、改模块边界、改构建入口、跨工程改名、动公共层 API），
+**先写评估、再动手**，评估至少包含四段：
+
+1. **现状测绘** —— 用实测数字（文件数 / 行数 / 引用处数 / 耦合点），不写印象；
+2. **落点与契约** —— 新位置、目标形态、接口与类契约；
+3. **分阶段计划 + 每阶段验收** —— 每阶段都要有可复跑的读数（构建步数、ctest 项数、逐位对拍）；
+4. **风险与边界 + 待决策点** —— 需要人拍板的单列，不替用户决定。
+
+- 方案写进对应模块的 `docs/`（例：`rlcore/docs/migration_from_srcrl_2026_12.md`），
+  回复里给出结论摘要；**确认后再执行**。用户明确说"直接做 / 照着搬"时从其指令，
+  但"测绘结论 + 分阶段验收"仍要落成文字。
+- 执行按阶段推进，每阶段完成即按规则 2 提交（提交信息带该阶段读数）。
+
+---
+
 ## 相关文档
 
 | 文件 | 内容 |
 |---|---|
 | `chinesechess/docs/encoding_safety_for_agents_2026_11.md` | 编码安全（本文件规则 8 的展开） |
 | `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` | 优化台账；Part 17 是唯一权威台账，Part 0 是一句话结论 |
+| `rlcore/docs/architecture.md` | rlcore 分层与类契约（本文件规则 9 的展开，参考 MetaNN 组织） |
+| `rlcore/docs/migration_from_srcrl_2026_12.md` | `chinesechess/src/rl` → rlcore 的迁移路线与可行性评估（规则 10 的样板） |
 | `CLAUDE.md` / `README.md` | 构建方式与总体结构 |

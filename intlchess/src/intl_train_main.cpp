@@ -1,9 +1,9 @@
 /*
- * intl_train_main.cpp - 训练命令行 (走共用层 rlcommon 的通用训练器)
+ * intl_train_main.cpp - 训练命令行 (走共用层 rlcore 的通用训练器)
  *
- * 与旧实现的区别: 训练循环/搜索/优化器都在 `rlcommon` 里, 本文件只做
+ * 与旧实现的区别: 训练循环/搜索/优化器都在 `rlcore` 里, 本文件只做
  *   1) 解析参数; 2) 构造网络; 3) 用 `ChessEnv` 工厂喂给通用训练器。
- * 这样"算法"与"规则"彻底分家 —— 同一个 rlcommon 训练器也能直接训练中国象棋
+ * 这样"算法"与"规则"彻底分家 —— 同一个 rlcore 训练器也能直接训练中国象棋
  * (只要那边提供一个 IGameEnv adapter)。
  */
 #include <cstdio>
@@ -40,8 +40,8 @@ static void usage()
 }
 int main(int argc, char **argv)
 {
-    rlcommon::TrainConfig cfg;
-    cfg.net.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::TrainConfig cfg;
+    cfg.net.backbone = rlcore::nn::Backbone::MLP;
     cfg.net.actionDim = intl::nn::kActionDim;   /* 4096: 国际象棋的 from-to 双射 */
     bool quick = false;
     std::string initPath;   /* --init: 从已有权重继续训练 (A/B 的"同起点"口径) */
@@ -58,14 +58,14 @@ int main(int argc, char **argv)
         std::string v;
         if (a == "--backbone") {
             if (!next(v)) return 2;
-            if (v == "mlp") cfg.net.backbone = rlcommon::nn::Backbone::MLP;
-            else if (v == "transformer") cfg.net.backbone = rlcommon::nn::Backbone::Transformer;
-            else if (v == "moe") cfg.net.backbone = rlcommon::nn::Backbone::MoE;
+            if (v == "mlp") cfg.net.backbone = rlcore::nn::Backbone::MLP;
+            else if (v == "transformer") cfg.net.backbone = rlcore::nn::Backbone::Transformer;
+            else if (v == "moe") cfg.net.backbone = rlcore::nn::Backbone::MoE;
             else { std::printf("未知骨干: %s\n", v.c_str()); return 2; }
         } else if (a == "--trainer") {
             if (!next(v)) return 2;
-            if (v == "az" || v == "alphazero") cfg.trainer = rlcommon::Trainer::AlphaZero;
-            else if (v == "ppo") cfg.trainer = rlcommon::Trainer::PPO;
+            if (v == "az" || v == "alphazero") cfg.trainer = rlcore::Trainer::AlphaZero;
+            else if (v == "ppo") cfg.trainer = rlcore::Trainer::PPO;
             else { std::printf("未知训练目标: %s\n", v.c_str()); return 2; }
         } else if (a == "--games") { if (!next(v)) return 2; cfg.games = std::atoi(v.c_str()); }
         else if (a == "--sims") { if (!next(v)) return 2; cfg.sims = std::atoi(v.c_str()); }
@@ -114,9 +114,9 @@ int main(int argc, char **argv)
     cfg.verbose = true;
 
     /* 骨干的默认尺寸: 小网 (CPU 上几十秒能跑完一轮冒烟) */
-    if (cfg.net.backbone == rlcommon::nn::Backbone::MLP) {
+    if (cfg.net.backbone == rlcore::nn::Backbone::MLP) {
         cfg.net.hidden = 128;
-    } else if (cfg.net.backbone == rlcommon::nn::Backbone::Transformer) {
+    } else if (cfg.net.backbone == rlcore::nn::Backbone::Transformer) {
         cfg.net.dim = 32;
         cfg.net.layers = 2;
         cfg.net.heads = 4;
@@ -130,8 +130,8 @@ int main(int argc, char **argv)
         cfg.net.topK = 2;
     }
 
-    rlcommon::nn::Rng rng(cfg.seed);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
+    rlcore::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg.net, rng);
     if (!initPath.empty()) {
         /* 从已有权重继续: A/B 必须从**同一个起点**出发, 否则比的不是配方而是初始化 */
         if (!net->load(initPath)) {
@@ -143,15 +143,15 @@ int main(int argc, char **argv)
         std::printf("==== intlchess_train ====\n");
     }
     std::printf("backbone=%s trainer=%s games=%d sims=%d epochs=%d lr=%g maxPlies=%d priorTemp=%g\n",
-                net->describe().c_str(), rlcommon::trainerName(cfg.trainer).c_str(), cfg.games,
+                net->describe().c_str(), rlcore::trainerName(cfg.trainer).c_str(), cfg.games,
                 cfg.sims, cfg.epochs, cfg.lr, cfg.maxPlies, (double)cfg.priorTemperature);
     std::fflush(stdout);
 
     /* 环境工厂: 每局一个新 ChessEnv (共用层只认 IGameEnv) */
-    auto envFactory = []() { return std::unique_ptr<rlcommon::IGameEnv>(new ChessEnv()); };
-    std::unique_ptr<rlcommon::TrainerBase> trainer =
-        rlcommon::makeTrainer(cfg, *net, envFactory);
-    const rlcommon::TrainStats st = trainer->run();
+    auto envFactory = []() { return std::unique_ptr<rlcore::IGameEnv>(new ChessEnv()); };
+    std::unique_ptr<rlcore::TrainerBase> trainer =
+        rlcore::makeTrainer(cfg, *net, envFactory);
+    const rlcore::TrainStats st = trainer->run();
 
     std::printf("\n==== 汇总 ====\n");
     std::printf("games=%d samples=%d avgPlies=%.1f\n", st.gamesPlayed,

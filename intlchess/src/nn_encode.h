@@ -65,7 +65,7 @@ inline int inputDim() { return kInputDim; }
 bool allFinite(const float *v, int n);
 
 /* 便捷: 从局面直接做一次网络前向 (编码 + forward)。游戏侧用, 所以留在这里`n * 而不是公共层 —— 公共层不认识 Board。 */
-rlcommon::nn::NetOut forwardPosition(rlcommon::nn::INet &net, const Board &board,
+rlcore::nn::NetOut forwardPosition(rlcore::nn::INet &net, const Board &board,
                                         const std::vector<uint64_t> &history);
 
 } // namespace nn

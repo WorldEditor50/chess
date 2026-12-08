@@ -54,7 +54,7 @@ int ChessEnv::actionDim() const { return nn::kActionDim; }
 
 const std::vector<int> &ChessEnv::legalActions() const { return m_legal; }
 
-rlcommon::EnvResult ChessEnv::result() const
+rlcore::EnvResult ChessEnv::result() const
 {
     Board::DrawReason why = Board::NOT_DRAW;
     const Board::Result r = m_board.result(&why);
@@ -62,13 +62,13 @@ rlcommon::EnvResult ChessEnv::result() const
         /* 三次重复必须算终局: 共用层的契约是"result() 区分和棋与进行中",
          * 搜索/训练只看 result()。漏了这一条, 长将/重复局会被当成还没结束,
          * 自对弈就一直下到 maxPlies 截断 (旧 nn_mcts 是靠外部传 history 补的)。 */
-        return repetitionDraw() ? rlcommon::EnvResult::DRAW : rlcommon::EnvResult::ONGOING;
+        return repetitionDraw() ? rlcore::EnvResult::DRAW : rlcore::EnvResult::ONGOING;
     }
     if (r == Board::DRAW) {
-        return rlcommon::EnvResult::DRAW;
+        return rlcore::EnvResult::DRAW;
     }
-    return (r == Board::WHITE_WIN) ? rlcommon::EnvResult::FIRST_WINS
-                                   : rlcommon::EnvResult::SECOND_WINS;
+    return (r == Board::WHITE_WIN) ? rlcore::EnvResult::FIRST_WINS
+                                   : rlcore::EnvResult::SECOND_WINS;
 }
 
 bool ChessEnv::repetitionDraw() const
@@ -83,9 +83,9 @@ int ChessEnv::sideToMove() const
 
 uint64_t ChessEnv::hash() const { return m_board.hash(); }
 
-rlcommon::StepResult ChessEnv::step(int action)
+rlcore::StepResult ChessEnv::step(int action)
 {
-    rlcommon::StepResult r;
+    rlcore::StepResult r;
     /* 找 action 对应的默认走法 (升变共用索引, 默认升后) */
     Move m;
     bool found = false;
@@ -105,7 +105,7 @@ rlcommon::StepResult ChessEnv::step(int action)
     m_history.push_back(m_board.hash());
     m_ply++;
     refreshLegal();
-    r.done = (result() != rlcommon::EnvResult::ONGOING) || repetitionDraw();
+    r.done = (result() != rlcore::EnvResult::ONGOING) || repetitionDraw();
     r.result = result();
     r.reward = 0.0f;   /* 即时奖励交给训练器 (终局值在样本里) */
     return r;
@@ -144,7 +144,7 @@ void ChessEnv::undo()
     refreshLegal();
 }
 
-rlcommon::IGameEnv *ChessEnv::clone() const
+rlcore::IGameEnv *ChessEnv::clone() const
 {
     /* 用隐式拷贝构造: 合法动作集/索引/走法栈也一起复制, 不需要再生成一次。
      * 第一版写成 `new ChessEnv()` (reset 会跑一次完整合法走法生成) 再赋成员、

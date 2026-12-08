@@ -1,5 +1,5 @@
 /*
- * test_rlcommon_search.cpp - 搜索骨架 (search/mcts) 的回归测试
+ * test_rlcore_search.cpp - 搜索骨架 (search/mcts) 的回归测试
  *
  * 关键: 这里**不用任何棋规则**, 用一个"取石子"玩具环境 (单堆, 每次取 1..3,
  * 取到最后一个者胜)。它对搜索提出的要求与围棋/象棋完全同构:
@@ -48,7 +48,7 @@ static int g_fail = 0;
  *  玩具环境: 单堆取石子 (take-away)
  *    动作 0/1/2 = 取 1/2/3 个; 取走最后一个者胜; pile=0 时对走子方是输。
  * ========================================================================= */
-class TakeAwayEnv : public rlcommon::IGameEnv
+class TakeAwayEnv : public rlcore::IGameEnv
 {
 public:
     static constexpr int kActionDim = 3;
@@ -60,7 +60,7 @@ public:
     {
         m_pile = pile;
         m_side = side;
-        m_res = rlcommon::EnvResult::ONGOING;
+        m_res = rlcore::EnvResult::ONGOING;
         m_ply = 0;
         m_stack.clear();
         m_legal.clear();
@@ -77,9 +77,9 @@ public:
     int actionDim() const override { return kActionDim; }
     const std::vector<int> &legalActions() const override { return m_legal; }
 
-    rlcommon::StepResult step(int action) override
+    rlcore::StepResult step(int action) override
     {
-        rlcommon::StepResult r;
+        rlcore::StepResult r;
         bool ok = false;
         for (int a : m_legal) {
             if (a == action) {
@@ -87,7 +87,7 @@ public:
                 break;
             }
         }
-        if (!ok || m_res != rlcommon::EnvResult::ONGOING) {
+        if (!ok || m_res != rlcore::EnvResult::ONGOING) {
             return r;   /* 非法/已终局: 不改局面 (可观测的调用方 bug) */
         }
         Snapshot s{ m_pile, m_side, m_res, m_ply };
@@ -97,17 +97,17 @@ public:
         m_ply++;
         if (m_pile == 0) {
             /* 刚走完的一方赢 (side 已经翻了, 所以赢家是 1 - m_side) */
-            m_res = (1 - m_side) == 0 ? rlcommon::EnvResult::FIRST_WINS
-                                      : rlcommon::EnvResult::SECOND_WINS;
+            m_res = (1 - m_side) == 0 ? rlcore::EnvResult::FIRST_WINS
+                                      : rlcore::EnvResult::SECOND_WINS;
             r.reward = 1.0f;
         }
         refreshLegal();
-        r.done = m_res != rlcommon::EnvResult::ONGOING;
+        r.done = m_res != rlcore::EnvResult::ONGOING;
         r.result = m_res;
         return r;
     }
 
-    rlcommon::EnvResult result() const override { return m_res; }
+    rlcore::EnvResult result() const override { return m_res; }
     int sideToMove() const override { return m_side; }
     uint64_t hash() const override
     {
@@ -131,21 +131,21 @@ public:
         refreshLegal();
     }
 
-    rlcommon::IGameEnv *clone() const override { return new TakeAwayEnv(*this); }
+    rlcore::IGameEnv *clone() const override { return new TakeAwayEnv(*this); }
 
 private:
     struct Snapshot
     {
         int pile;
         int side;
-        rlcommon::EnvResult res;
+        rlcore::EnvResult res;
         int ply;
     };
 
     void refreshLegal()
     {
         m_legal.clear();
-        if (m_res != rlcommon::EnvResult::ONGOING) {
+        if (m_res != rlcore::EnvResult::ONGOING) {
             return;
         }
         for (int a = 0; a < kActionDim; a++) {
@@ -157,7 +157,7 @@ private:
 
     int m_pile = 7;
     int m_side = 0;
-    rlcommon::EnvResult m_res = rlcommon::EnvResult::ONGOING;
+    rlcore::EnvResult m_res = rlcore::EnvResult::ONGOING;
     std::vector<int> m_legal;
     std::vector<Snapshot> m_stack;
 };
@@ -177,10 +177,10 @@ static float exactValue(int pile)
     return (pile % 4 == 0) ? -1.0f : 1.0f;
 }
 
-class ExactEvaluator : public rlcommon::Evaluator
+class ExactEvaluator : public rlcore::Evaluator
 {
 public:
-    bool evaluate(rlcommon::IGameEnv &current, rlcommon::Evaluation &out) override
+    bool evaluate(rlcore::IGameEnv &current, rlcore::Evaluation &out) override
     {
         /* 环境编码只给了 pile/8 与 side; 用 step 的副作用反推 pile 不方便,
          * 所以这里按契约直接读环境: 编码第 0 位 * 8 = pile */
@@ -212,10 +212,10 @@ public:
  *  2026-12 修 prior 口径之前, 旧代码 (clamp(logit,0) 再归一) 意外等价于
  *  "温度≈0.2", 那种锐化在 400 局规模上反而更有效 —— 于是把锐化做成显式参数。
  * ========================================================================= */
-class FixedPriorEvaluator : public rlcommon::Evaluator
+class FixedPriorEvaluator : public rlcore::Evaluator
 {
 public:
-    bool evaluate(rlcommon::IGameEnv &current, rlcommon::Evaluation &out) override
+    bool evaluate(rlcore::IGameEnv &current, rlcore::Evaluation &out) override
     {
         const std::vector<int> &legal = current.legalActions();
         out.prior.assign((size_t)current.actionDim(), 0.0f);
@@ -230,23 +230,23 @@ public:
     int actionDim() const override { return TakeAwayEnv::kActionDim; }
 };
 
-static std::vector<float> rootPriorAt(float temp, rlcommon::SearchResult &sr)
+static std::vector<float> rootPriorAt(float temp, rlcore::SearchResult &sr)
 {
     TakeAwayEnv env(9);
     FixedPriorEvaluator ev;
-    rlcommon::SearchOptions so;
+    rlcore::SearchOptions so;
     so.iterations = 32;
     so.temperature = 0.0f;
     so.priorTemperature = temp;
     so.seed = 20261212;
-    rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::searchPuct(env, ev, so, sr);
     return sr.rootPrior;
 }
 
 static void testPriorTemperature()
 {
     std::printf("[search] 先验温度: p^(1/T) 归一 (独立重算) + T=1 零影响\n");
-    rlcommon::SearchResult base, t1;
+    rlcore::SearchResult base, t1;
     const std::vector<float> pBase = rootPriorAt(1.0f, base);
     const std::vector<float> pOne = rootPriorAt(1.0f, t1);
     CHECK(pBase.size() == 3);
@@ -263,7 +263,7 @@ static void testPriorTemperature()
     /* T=0.5 / T=2: 与 p^(1/T) 归一逐项比 (最坏点打出来) */
     const float temps[2] = { 0.5f, 2.0f };
     for (int k = 0; k < 2; k++) {
-        rlcommon::SearchResult sr;
+        rlcore::SearchResult sr;
         const std::vector<float> got = rootPriorAt(temps[k], sr);
         double ref[3], sumRef = 0.0;
         const double raw[3] = { 0.6, 0.3, 0.1 };
@@ -303,7 +303,7 @@ static void testPriorTemperature()
     }
 
     /* 极端值被夹住 (0.05..20), 不能让 pow 下溢把树弄成"无先验" */
-    rlcommon::SearchResult srLo, srHi;
+    rlcore::SearchResult srLo, srHi;
     const std::vector<float> lo = rootPriorAt(0.0001f, srLo);
     const std::vector<float> hi = rootPriorAt(1e6f, srHi);
     double sl = (double)lo[0] + (double)lo[1] + (double)lo[2];
@@ -320,7 +320,7 @@ static void testPriorTemperature()
 
 int main()
 {
-    using namespace rlcommon;
+    using namespace rlcore;
 
     /* ---- 0) 终局值换算 ---- */
     CHECK(terminalValueFor(EnvResult::FIRST_WINS, 0) == 1.0f);
@@ -547,6 +547,6 @@ int main()
 
     testPriorTemperature();
 
-    std::printf("==== test_rlcommon_search: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
+    std::printf("==== test_rlcore_search: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

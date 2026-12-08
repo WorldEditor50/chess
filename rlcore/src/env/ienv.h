@@ -1,5 +1,5 @@
-#ifndef RLCOMMON_ENV_IENV_H
-#define RLCOMMON_ENV_IENV_H
+#ifndef RLCORE_ENV_IENV_H
+#define RLCORE_ENV_IENV_H
 
 /*
  * ============================================================================
@@ -8,7 +8,7 @@
  *
  *  两个游戏 (中国象棋 / 国际象棋) 的 RL 算法共用本层。规矩只有一条:
  *  **本文件与 alg/ 下的任何代码都不允许 include 游戏头文件**
- *  (Chess / Step / Board / Move 出现在 rlcommon/ 里都算回归)。
+ *  (Chess / Step / Board / Move 出现在 rlcore/ 里都算回归)。
  *
  *  契约 (按踩坑频率排序, 每条都对应仓库里真实发生过的问题):
  *
@@ -26,7 +26,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace rlcommon {
+namespace rlcore {
 
 /* 终局结果 (与具体棋种无关的粗分类; 细原因由游戏侧自己给) */
 enum class EnvResult : int {
@@ -99,6 +99,6 @@ public:
     virtual IGameEnv *clone() const = 0;
 };
 
-} // namespace rlcommon
+} // namespace rlcore
 
-#endif // RLCOMMON_ENV_IENV_H
+#endif // RLCORE_ENV_IENV_H

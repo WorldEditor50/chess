@@ -1,7 +1,7 @@
 /*
  * test_intl_search_common.cpp - 共用层搜索 + 国际象棋 adapter 的联对立项 (S8)
  *
- * 玩具环境 (rlcommon/test/test_rlcommon_search.cpp) 证明的是"搜索骨架本身对不对";
+ * 玩具环境 (rlcore/test/test_rlcore_search.cpp) 证明的是"搜索骨架本身对不对";
  * 这里证明的是**国际象棋 adapter 真的能驱动它**, 而且是"按象棋语义"驱动:
  *
  *   1. 一步杀: 共用层 searchPuct + 规则式叶子 (Oracle) 必须选中 Qb7#;
@@ -26,7 +26,7 @@
 #include <string>
 #include <vector>
 
-#include "alg/selfplay.h"        /* rlcommon::TrainConfig 等 (本文件不用, 但保证头能一起编) */
+#include "alg/selfplay.h"        /* rlcore::TrainConfig 等 (本文件不用, 但保证头能一起编) */
 #include "intl_board.h"
 #include "intl_chess_env.h"
 #include "intl_notation.h"
@@ -76,19 +76,19 @@ using intl::BLACK;
  *  规则式叶子: 终局给 ±1, 未终局给 0 (先验均匀)。
  *  这就是"不靠网络、只靠规则 + 搜索"的对照通道。
  * ========================================================================= */
-class OracleEvaluator : public rlcommon::Evaluator
+class OracleEvaluator : public rlcore::Evaluator
 {
 public:
-    bool evaluate(rlcommon::IGameEnv &current, rlcommon::Evaluation &out) override
+    bool evaluate(rlcore::IGameEnv &current, rlcore::Evaluation &out) override
     {
         out.prior.assign((size_t)current.actionDim(), 0.0f);
         for (int a : current.legalActions()) {
             out.prior[(size_t)a] = 1.0f;
         }
-        const rlcommon::EnvResult r = current.result();
-        out.value = (r == rlcommon::EnvResult::ONGOING)
+        const rlcore::EnvResult r = current.result();
+        out.value = (r == rlcore::EnvResult::ONGOING)
                         ? 0.0f
-                        : rlcommon::terminalValueFor(r, current.sideToMove());
+                        : rlcore::terminalValueFor(r, current.sideToMove());
         out.fromNetwork = false;
         return true;
     }
@@ -112,12 +112,12 @@ static void testMateInOneWithOracle()
     intl::ChessEnv env;
     env.setPosition(b, { b.hash() });
     OracleEvaluator ev;
-    rlcommon::SearchOptions so;
+    rlcore::SearchOptions so;
     so.iterations = 200;
     so.temperature = 0.0f;
     so.seed = 1234;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, ev, so, sr);
 
     CHECK(action >= 0);
     const Move chosen = moveOfAction(b, action);
@@ -133,13 +133,13 @@ static void testMateInOneWithRollout()
     CHECK(b.setFen("k7/2Q5/2K5/8/8/8/8/8 w - - 0 1"));
     intl::ChessEnv env;
     env.setPosition(b, { b.hash() });
-    rlcommon::RolloutEvaluator ev(60, 99);
-    rlcommon::SearchOptions so;
+    rlcore::RolloutEvaluator ev(60, 99);
+    rlcore::SearchOptions so;
     so.iterations = 200;
     so.temperature = 0.0f;
     so.seed = 1234;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, ev, so, sr);
     CHECK(action >= 0);
     const std::string san = intl::moveToSan(b, moveOfAction(b, action));
     CHECK_MSG(intl::sanEquals(san, "Qb7#"), "选中 %s, 期望 Qb7#", san.c_str());
@@ -156,13 +156,13 @@ static void testValueFrame()
     envB.setPosition(bb, { bb.hash() });
 
     OracleEvaluator ev;
-    rlcommon::SearchOptions so;
+    rlcore::SearchOptions so;
     so.iterations = 96;
     so.temperature = 0.0f;
     so.seed = 7;
-    rlcommon::SearchResult sw, sb;
-    const int aw = rlcommon::searchPuct(envW, ev, so, sw);
-    const int ab = rlcommon::searchPuct(envB, ev, so, sb);
+    rlcore::SearchResult sw, sb;
+    const int aw = rlcore::searchPuct(envW, ev, so, sw);
+    const int ab = rlcore::searchPuct(envB, ev, so, sb);
     /* 白方一步杀: 白方视角为正 */
     CHECK(aw >= 0);
     CHECK(sw.bestValue > 0.9f);
@@ -181,28 +181,28 @@ static void testValueFrame()
  * ========================================================================= */
 static void testSearchStructureOnChess()
 {
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.hidden = 32;
     cfg.stateDim = intl::nn::kStateDim;
     cfg.auxDim = intl::nn::kAuxDim;
     cfg.actionDim = intl::nn::kActionDim;
-    rlcommon::nn::Rng rng(20261207);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    rlcore::nn::Rng rng(20261207);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
 
     std::printf("[common] 随机网络下的结构判据 (合法性 / π 归一 / 一次模拟一个节点)\n");
     Board b;
     b.reset();
     intl::ChessEnv env;
     env.setPosition(b, { b.hash() });
-    rlcommon::NetEvaluator ev(*net);
-    rlcommon::SearchOptions so;
+    rlcore::NetEvaluator ev(*net);
+    rlcore::SearchOptions so;
     so.iterations = 128;
     so.c_puct = 1.5f;
     so.temperature = 0.0f;
     so.seed = 42;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, ev, so, sr);
 
     CHECK(action >= 0);
     const Move mine = moveOfAction(b, action);
@@ -236,12 +236,12 @@ static void testSearchStructureOnChess()
         intl::ChessEnv penv;
         penv.setPosition(pos, { pos.hash() });
         OracleEvaluator oracle;
-        rlcommon::SearchOptions pso;
+        rlcore::SearchOptions pso;
         pso.iterations = 200;
         pso.temperature = 0.0f;
         pso.seed = 1234;
-        rlcommon::SearchResult psr;
-        const int paction = rlcommon::searchPuct(penv, oracle, pso, psr);
+        rlcore::SearchResult psr;
+        const int paction = rlcore::searchPuct(penv, oracle, pso, psr);
         CHECK_MSG(paction >= 0, "fen#%d 搜索没给出走法", i);
         if (paction < 0) {
             continue;
@@ -260,16 +260,16 @@ static void testSearchStructureOnChess()
 static void testTerminalRoots()
 {
     std::printf("[common] 终局根局面 (将杀 / 困毙)\n");
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.hidden = 32;
     cfg.stateDim = intl::nn::kStateDim;
     cfg.auxDim = intl::nn::kAuxDim;
     cfg.actionDim = intl::nn::kActionDim;
-    rlcommon::nn::Rng rng(3);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
-    rlcommon::NetEvaluator ev(*net);
-    rlcommon::SearchOptions so;
+    rlcore::nn::Rng rng(3);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
+    rlcore::NetEvaluator ev(*net);
+    rlcore::SearchOptions so;
     so.iterations = 16;
     const char *fens[2] = {
         "k7/1Q6/2K5/8/8/8/8/8 b - - 0 1",   /* 黑被将杀 */
@@ -282,8 +282,8 @@ static void testTerminalRoots()
         intl::ChessEnv env;
         env.setPosition(pos, { pos.hash() });
         CHECK(env.legalActions().empty());
-        rlcommon::SearchResult sr;
-        const int action = rlcommon::searchPuct(env, ev, so, sr);
+        rlcore::SearchResult sr;
+        const int action = rlcore::searchPuct(env, ev, so, sr);
         CHECK_MSG(action == -1, "fen#%d 终局局面返回了走法 %d", i, action);
         CHECK(sr.bestValue <= 0.0f);
     }
@@ -293,35 +293,35 @@ static void testTerminalRoots()
 static void testTemperature()
 {
     std::printf("[common] 温度: 0 = argmax; >0 同种子可复现\n");
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.hidden = 32;
     cfg.stateDim = intl::nn::kStateDim;
     cfg.auxDim = intl::nn::kAuxDim;
     cfg.actionDim = intl::nn::kActionDim;
-    rlcommon::nn::Rng rng(3);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    rlcore::nn::Rng rng(3);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
     Board b;
     b.setFen(Board::startFen());
     intl::ChessEnv env;
     env.setPosition(b, { b.hash() });
-    rlcommon::NetEvaluator ev(*net);
-    rlcommon::SearchOptions so;
+    rlcore::NetEvaluator ev(*net);
+    rlcore::SearchOptions so;
     so.iterations = 64;
     so.temperature = 0.0f;
     so.seed = 42;
-    rlcommon::SearchResult a, a2;
-    const int actA = rlcommon::searchPuct(env, ev, so, a);
-    const int actA2 = rlcommon::searchPuct(env, ev, so, a2);
+    rlcore::SearchResult a, a2;
+    const int actA = rlcore::searchPuct(env, ev, so, a);
+    const int actA2 = rlcore::searchPuct(env, ev, so, a2);
     CHECK(actA >= 0);
     CHECK(actA == actA2);
     CHECK(a.visits == a2.visits);
 
     so.temperature = 1.5f;
     so.seed = 43;
-    rlcommon::SearchResult c, d;
-    const int actC = rlcommon::searchPuct(env, ev, so, c);
-    const int actD = rlcommon::searchPuct(env, ev, so, d);
+    rlcore::SearchResult c, d;
+    const int actC = rlcore::searchPuct(env, ev, so, c);
+    const int actD = rlcore::searchPuct(env, ev, so, d);
     CHECK(actC >= 0 && actD >= 0);
     CHECK(actC == actD);
 }
@@ -330,7 +330,7 @@ static void testRepetitionIsDraw()
 {
     std::printf("[common] 终局判定: 三次重复必须是和棋\n");
     intl::ChessEnv env;   /* 标准开局 */
-    CHECK(env.result() == rlcommon::EnvResult::ONGOING);
+    CHECK(env.result() == rlcore::EnvResult::ONGOING);
     const int g1 = intl::makeSquare(6, 0), f3 = intl::makeSquare(5, 2);
     const int g8 = intl::makeSquare(6, 7), f6 = intl::makeSquare(5, 5);
     /* 只走两只马来回: 1.Nf3 Nf6 2.Ng1 Ng8 3.Nf3 Nf6 4.Ng1 Ng8
@@ -350,14 +350,14 @@ static void testRepetitionIsDraw()
                 env.history().size(), env.board().halfmoveClock(),
                 env.board().repetitionCount(env.history()));
     CHECK(env.repetitionDraw());
-    CHECK(env.result() == rlcommon::EnvResult::DRAW);
+    CHECK(env.result() == rlcore::EnvResult::DRAW);
 
     /* 和棋局面: 搜索必须返回 -1 (没有合法动作可说), 且不崩 */
     OracleEvaluator ev;
-    rlcommon::SearchOptions so;
+    rlcore::SearchOptions so;
     so.iterations = 16;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, ev, so, sr);
     CHECK(action == -1);
 }
 
@@ -401,10 +401,10 @@ static void testIncrementalHash()
 {
     std::printf("[common] 增量哈希 == 重算哈希 (每一手都查, 200 手随机对局)\n");
     intl::ChessEnv env;
-    rlcommon::nn::Rng rng(13579);
+    rlcore::nn::Rng rng(13579);
     int checked = 0;
     for (int ply = 0; ply < 200; ply++) {
-        if (env.result() != rlcommon::EnvResult::ONGOING) {
+        if (env.result() != rlcore::EnvResult::ONGOING) {
             break;
         }
         const auto legal = env.legalActions();
@@ -444,14 +444,14 @@ static void testIncrementalHash()
 static void testRlPlayerUsesSharedSearch()
 {
     std::printf("[common] RlPlayer(MctsAZ) == 共用层 searchPuct (同种子)\n");
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.hidden = 32;
     cfg.stateDim = intl::nn::kStateDim;
     cfg.auxDim = intl::nn::kAuxDim;
     cfg.actionDim = intl::nn::kActionDim;
-    rlcommon::nn::Rng netRng(4242);
-    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, netRng);
+    rlcore::nn::Rng netRng(4242);
+    std::shared_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, netRng);
 
     Board b;
     b.reset();
@@ -472,18 +472,18 @@ static void testRlPlayerUsesSharedSearch()
               "RlPlayer 选了非法走法 %s", mine.toUci().c_str());
 
     /* 1) 复现: 新 Rng 的首个 next() 就是 player 内部种下的种子 (默认种子固定) */
-    rlcommon::nn::Rng probe;
+    rlcore::nn::Rng probe;
     const uint64_t seed = probe.next();
     intl::ChessEnv env;
     env.setPosition(b, history);
-    rlcommon::NetEvaluator ev(*net);
-    rlcommon::SearchOptions so;
+    rlcore::NetEvaluator ev(*net);
+    rlcore::SearchOptions so;
     so.iterations = 64;
     so.c_puct = 1.5f;
     so.temperature = 0.0f;
     so.seed = seed;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, ev, so, sr);
     const Move expected = intl::nn::LegalSet::fromBoard(b).moveFor(action);
     CHECK_MSG(mine == expected, "RlPlayer 选了 %s, 共用层同一搜索选 %s", mine.toUci().c_str(),
               expected.toUci().c_str());
@@ -514,8 +514,8 @@ static void testRlPlayerUsesSharedSearch()
     std::ostringstream sink5;
     intl::RlPlayer pure(net, intl::RlInferMode::PurePolicy, 0, 1.5f, "pure", sink5);
     const Move pm = pure.chooseMove(b, legal, history);
-    const rlcommon::nn::NetOut o = intl::nn::forwardPosition(*net, b, history);
-    const int idx = rlcommon::nn::maskedArgmax(o.policy, intl::nn::LegalSet::fromBoard(b).mask());
+    const rlcore::nn::NetOut o = intl::nn::forwardPosition(*net, b, history);
+    const int idx = rlcore::nn::maskedArgmax(o.policy, intl::nn::LegalSet::fromBoard(b).mask());
     CHECK(pm == intl::nn::LegalSet::fromBoard(b).moveFor(idx));
     CHECK(pure.lastNodes() == 0);
 }
@@ -530,14 +530,14 @@ static void testRlPlayerUsesSharedSearch()
 static void testSearchCost()
 {
     std::printf("[common] 搜索开销 (同一次运行, 同网络, sims=64 x 3 次)\n");
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.hidden = 32;
     cfg.stateDim = intl::nn::kStateDim;
     cfg.auxDim = intl::nn::kAuxDim;
     cfg.actionDim = intl::nn::kActionDim;
-    rlcommon::nn::Rng netRng(777);
-    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, netRng);
+    rlcore::nn::Rng netRng(777);
+    std::shared_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, netRng);
 
     Board b;
     b.reset();
@@ -547,13 +547,13 @@ static void testSearchCost()
     for (int rep = 0; rep < 3; rep++) {
         intl::ChessEnv env;
         env.setPosition(b, history);
-        rlcommon::NetEvaluator ev(*net);
-        rlcommon::SearchOptions so;
+        rlcore::NetEvaluator ev(*net);
+        rlcore::SearchOptions so;
         so.iterations = 64;
         so.seed = 100 + (uint64_t)rep;
-        rlcommon::SearchResult sr;
+        rlcore::SearchResult sr;
         const std::clock_t t0 = std::clock();
-        rlcommon::searchPuct(env, ev, so, sr);
+        rlcore::searchPuct(env, ev, so, sr);
         commonSec += (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
         CHECK_MSG(sr.leafEvals <= so.iterations, "leafEvals=%d > iterations=%d", sr.leafEvals,
                   so.iterations);
@@ -574,7 +574,7 @@ static void testSearchCost()
         const int N = 200;
         std::clock_t t0 = std::clock();
         for (int i = 0; i < N; i++) {
-            std::unique_ptr<rlcommon::IGameEnv> c(env.clone());
+            std::unique_ptr<rlcore::IGameEnv> c(env.clone());
         }
         const double tClone = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
         t0 = std::clock();
@@ -701,14 +701,14 @@ static void testRlSpecTemperatures()
     b.reset();
     std::vector<Move> legal;
     b.generateLegal(legal);
-    rlcommon::nn::NetConfig cfg;
-    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::nn::NetConfig cfg;
+    cfg.backbone = rlcore::nn::Backbone::MLP;
     cfg.hidden = 16;
     cfg.stateDim = intl::nn::kStateDim;
     cfg.auxDim = intl::nn::kAuxDim;
     cfg.actionDim = intl::nn::kActionDim;
-    rlcommon::nn::Rng rng(4242);
-    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    rlcore::nn::Rng rng(4242);
+    std::shared_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;

@@ -15,7 +15,7 @@
 #include <memory>
 #include <utility>
 
-namespace rlcommon {
+namespace rlcore {
 
 namespace {
 
@@ -70,7 +70,7 @@ namespace {
 bool legacyPriorEnabled()
 {
     static const bool on = [] {
-        const char *v = std::getenv("RLCOMMON_PRIOR_LEGACY");
+        const char *v = std::getenv("RLCORE_PRIOR_LEGACY");
         return v != nullptr && v[0] == '1';
     }();
     return on;
@@ -90,7 +90,7 @@ bool NetEvaluator::evaluate(IGameEnv &current, Evaluation &out)
     /* ------------------------------------------------------------------
      *  策略头是 logits, 而 `Evaluation::prior` 的契约是**概率分布** ——
      *  这里必须过"合法位上的 softmax"。直接把 logits 交出去曾经是两个 bug 的
-     *  同一个根因 (2026-12 查出, 症状见 test_rlcommon_alg 的 PPO 门禁):
+     *  同一个根因 (2026-12 查出, 症状见 test_rlcore_alg 的 PPO 门禁):
      *    * PUCT 的先验归一 (searchPuct) 按"概率"处理: 只累加正值再除以总和
      *      => 负 logit 的走法先验恒为 0 (永远不被探索), 正 logit 之间也不成比例;
      *    * PPO 的 p_old 走 normalizeMasked (负值截 0 再归一)
@@ -114,12 +114,12 @@ bool NetEvaluator::evaluate(IGameEnv &current, Evaluation &out)
     }
 
     /* ------------------------------------------------------------------
-     *  [实验通道] RLCOMMON_PRIOR_LEGACY=1 ⇒ 退回"直接交 logits"的旧行为。
+     *  [实验通道] RLCORE_PRIOR_LEGACY=1 ⇒ 退回"直接交 logits"的旧行为。
      *  存在的唯一目的: 给 §4.1 第 13 条做**同轮对照** —— 同一台机器、同一份代码、
      *  只差先验口径, 各训一臂再配对打。没有这条通道, "修复让训练变好了吗"就只能
      *  拿跨轮/跨预算的两个模型比, 那种比较说明不了任何事 (本仓库的规则 3)。
      *  与 `CHESS_DQNMCTS_LEGACY_LEAF` 是同一个套路。生产路径不要设这个变量;
-     *  设了之后 `test_rlcommon_alg` 的两条门禁会当场红 (那是刻意的)。
+     *  设了之后 `test_rlcore_alg` 的两条门禁会当场红 (那是刻意的)。
      * ------------------------------------------------------------------ */
     if (legacyPriorEnabled()) {
         out.prior = o.policy.vec();
@@ -149,7 +149,7 @@ bool RolloutEvaluator::evaluate(IGameEnv &current, Evaluation &out)
     std::unique_ptr<IGameEnv> sim(current.clone());
     /* 值的视角是**叶子局面的走子方**, 不是滚到最后那个终局局面的走子方!
      * 终局局面的 sideToMove 是输家, 拿它去查表会让每一次 rollout 都返回 -1
-     * (test_rlcommon_search 的 rollout 用例就是这么抓到根节点全是 -1 的)。 */
+     * (test_rlcore_search 的 rollout 用例就是这么抓到根节点全是 -1 的)。 */
     const int leafSide = current.sideToMove();
     const int maxPly = m_maxPly;
     const uint64_t call = ++m_calls;
@@ -253,7 +253,7 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
          *      搜索退化成"只看 Q";
          *   2) 这时未访问的兄弟节点 q = parentQ - fpu 与已访问节点打平,
          *      tie-break 按索引走, 于是永远只走第一个孩子 ——
-         *      test_rlcommon_search 的 rollout 用例(一直挑"取 1")就是这么抓到的。 */
+         *      test_rlcore_search 的 rollout 用例(一直挑"取 1")就是这么抓到的。 */
         double priorSum = 0.0;
         for (int a : legal) {
             if (a >= 0 && a < (int)prior.size() && prior[(size_t)a] > 0.0f) {
@@ -350,7 +350,7 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
              * 节点存的是"**本节点**走子方视角"的值 (见 backup); 而选择要回答的
              * 问题是"父方走哪一步对我最好" —— 所以必须取负号。漏掉这个负号,
              * 搜索会专门挑对自己**最差**的那一手, 而且表面上照样跑得动
-             * (test_rlcommon_search 的 "pile=4 必败应得 -1" 断言就是抓这个的)。 */
+             * (test_rlcore_search 的 "pile=4 必败应得 -1" 断言就是抓这个的)。 */
             const float parentQ = cur->visits > 0 ? cur->valueSum / (float)cur->visits : 0.0f;
             const float sqrtPat = std::sqrt((float)cur->visits + 1.0f);
             int best = 0;
@@ -388,7 +388,7 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
     out.rootValue = root.visits > 0 ? root.valueSum / (float)root.visits : 0.0f;
     /* 调试出口 (不设环境变量时零成本): 打印根的各分支访问数与均值,
      * 排查"搜索认为某手值多少"时唯一靠得住的读数 */
-    if (std::getenv("RLCOMMON_MCTS_DBG") != nullptr) {
+    if (std::getenv("RLCORE_MCTS_DBG") != nullptr) {
         std::printf("[mcts] root visits=%d vsum=%.3f value=%.3f iters=%d\n", root.visits,
                     root.valueSum, out.rootValue, opt.iterations);
         for (size_t i = 0; i < root.children.size(); i++) {
@@ -450,4 +450,4 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
     return out.action;
 }
 
-} // namespace rlcommon
+} // namespace rlcore

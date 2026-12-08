@@ -14,7 +14,7 @@
  *    3. 一步交互 (落子/撤销/终局/重复) —— 算法层拿到的只有索引。
  *
  *  与旧实现 (`nn_mcts.cpp` + `nn_train.cpp`) 的关系: 那两个文件把搜索/训练
- *  直接写在 Board 上; 本适配器把这些"游戏知识"收拢到一处, 于是 rlcommon 的
+ *  直接写在 Board 上; 本适配器把这些"游戏知识"收拢到一处, 于是 rlcore 的
  *  搜索/训练可以完全不认识国际象棋。
  */
 
@@ -28,7 +28,7 @@
 
 namespace intl {
 
-class ChessEnv : public rlcommon::IGameEnv
+class ChessEnv : public rlcore::IGameEnv
 {
 public:
     ChessEnv();
@@ -39,8 +39,8 @@ public:
     int  stateDim() const override;
     int  actionDim() const override;
     const std::vector<int> &legalActions() const override;
-    rlcommon::StepResult step(int action) override;
-    rlcommon::EnvResult result() const override;
+    rlcore::StepResult step(int action) override;
+    rlcore::EnvResult result() const override;
     int  sideToMove() const override;
     uint64_t hash() const override;
 
@@ -48,7 +48,7 @@ public:
     int  moveToAction(int moveIndex) const override;
     int  actionToMove(int action) const override;
     void undo() override;
-    rlcommon::IGameEnv *clone() const override;
+    rlcore::IGameEnv *clone() const override;
 
     /* --- 给"训练/对弈"前端用的具体接口 (不属于共用层) --- */
     const Board &board() const { return m_board; }

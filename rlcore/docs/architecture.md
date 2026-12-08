@@ -1,0 +1,166 @@
+# rlcore 分层架构与类契约（2026-12，参考 MetaNN 的组织方式）
+
+> 这是 **rlcore 的目标架构与硬性契约**，也是 `AGENTS.md` 规则 9 的展开。
+> 目录骨架参考 `E:\home\github\MetaNN`（C++17 模板 DL 框架）的组织方式，
+> 但**只借组织与策略化分层，不照搬其模板元编程深度**（理由见 §4）。
+> 迁移路线与可行性评估见同目录 `migration_from_srcrl_2026_12.md`。
+
+---
+
+## 0. 一句话目标（用户口径）
+
+**可任意组装、便于维护。** GPU / SIMD 这类"内核级优化"收拢到 rlcore；
+算法、骨干、组件、激活、损失、优化器**各自都有类实现**；实现细节不许糅在一起；
+有变体就新增类或扩展类，而不是在同一条代码路径里堆分支。
+
+---
+
+## 1. 目录组织（骨架取自 MetaNN）
+
+MetaNN 的分区是 `data / data_copy / evaluate / facilities / operation / layers / policies / model`，
+外加一个 umbrella 头 `meta_nn.h`。rlcore 按同一思路组织：
+
+```
+rlcore/
+├── include/rlcore/rlcore.h      # umbrella: 一个 include 拿到全部公开接口 (MetaNN: meta_nn.h)
+├── data/                        # 数据表示 (只描述数据, 不做计算)
+│   ├── tensor.{h,cpp}           #   张量: shape / strides / storage / 视图
+│   └── facilities/              #   allocator(对齐) / shape / category_tags / device_tags / traits
+├── data_copy/                   # 拷贝路径: host<->device (MetaNN: data_copy/)
+├── evaluate/                    # 惰性求值: eval_plan / eval_item / eval_group / eval_handle
+│   │                            #   (MetaNN: evaluate/ —— 把"层图"编成计划再执行, buffer 复用)
+├── operation/                   # 张量级算子 (前向 + 反向), 与 layers 同构子树
+│   ├── math/                    #   add/multiply/exp/sigmoid/tanh/... (逐元素)
+│   ├── tensor/                  #   dot/permute/reshape/slice/tile/...
+│   ├── nn/                      #   softmax/relu/nll_loss/...
+│   └── facilities/              #   operation_frame / organizer / tags / tail_calculator
+├── backends/                    # ★ 应用户要求收拢进来的优化内核 (MetaNN 只有 CPU, 我们用 device tag)
+│   ├── simd/                    #   avx2func / sse2func / dispatch  (从 src/rl/simd 迁)
+│   └── gpu/                     #   OpenCL 运行期加载: backend/block/mlp/ppo + opencl_dyn (从 src/rl/gpu 迁)
+├── facilities/                  # 通用工具: traits / type_id / var_type_dict / cont_metafuns
+├── policies/                    # 编译期策略标签 (MetaNN: policies/ + policy_container + 宏批量生成)
+├── layers/                      # ★ 组件类: 每个实现一个类, 与 operation/ 同构
+│   ├── math/                    #   Act 类 (含 f 与 df): Sigmoid/Tanh/Relu/Gelu/Swish/Mish/Selu/Softplus/...
+│   ├── nn/                      #   Linear / LayerNorm / RMSNorm / TanhNorm / Dropout / Softmax-head
+│   ├── tensor/                  #   Concat / ScaledConcat / Attention / MultiHeadAttention / PositionalEncoder
+│   ├── conv/                    #   Conv2d / MaxPool2d / AvgPool2d / ConvResNet 块
+│   ├── moe/                     #   SparseMoE / TokenMoE / 专家池
+│   ├── composite/               #   由上面几类拼出来的骨干: MLP / SeqTransformer / LoopTransformer / SharedTrunk
+│   └── recurrent/               #   GRU / LSTM / Mamba / SSM 步进单元
+├── model/                       # 参数与训练状态 (MetaNN: model/)
+│   ├── param_initializer/       #   constant / uniform / gaussian / var_scale 初始化器
+│   ├── weight_cont/             #   grad_collector / load_buffer / weight_buffer (存盘与载入)
+│   └── optimizer/               #   ★ Optimizer 类: SGD/SGDM/Adagrad/AdaDelta/RMSProp/Adam/GradClip
+├── loss/                        # ★ Loss 类: MSE / CrossEntropy / BCE / PPOClip / KL / MoE 均衡
+├── alg/                         # ★ 算法类: PPO / SAC(AZ) / DQN / PG 家族(DPG·DDPG·DRPG·MPG·ConvPG) / BC
+├── search/                      # 游戏无关 PUCT 骨架 (已有)
+├── env/                         # IEnv / IGameEnv (已有)
+├── actions/                     # ★ ActionSpace 抽象: 动作维度 / 合法掩码 / 双射映射 (游戏侧实现)
+├── docs/                        # 本目录
+└── test/                        # 与各层一一对应的测试
+```
+
+**为什么 `operation/` 与 `layers/` 用同一套子树**（MetaNN 的关键做法）：
+一个组件类必然对应一组算子（`Conv2d` ↔ `conv` 前向/反向；`MultiHeadAttention` ↔ `dot/softmax/permute`）。
+目录同构 ⇒ 改一个组件时，算子与层在同样的位置各找得到，不会一个在 `nn/`、一个在 `math/`。
+
+---
+
+## 2. 分层：依赖只能自上而下
+
+```
+L5 应用接线   chinesechess / intlchess 各自的 ActionSpace / 编码器 / agent / GUI
+──────────────────────────────────────────────────────────────
+L4 算法与训练 alg/ (PPO/SAC/DQN/PG/BC) + loss/ + model/optimizer/ + env/ + search/
+──────────────────────────────────────────────────────────────
+L3 组合与骨干 layers/composite (MLP/SeqTransformer/ConvResNet/SharedTrunk) + evaluate/ (Net 计算图)
+──────────────────────────────────────────────────────────────
+L2 组件类     layers/{math,nn,tensor,conv,moe,recurrent} —— 每类一个实现, Act 自带 f + df
+──────────────────────────────────────────────────────────────
+L1 数据与调度 data/ + data_copy/ + backend 分派 (标量 / AVX2 / GPU 由 device tag 决定)
+──────────────────────────────────────────────────────────────
+L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布局约定, 不依赖 Tensor 类型
+```
+
+铁律：**L0–L4 任何一层都不许 include 游戏头文件、不许依赖 Qt**。游戏侧只实现
+`IEnv`、状态编码器与 `ActionSpace`。
+
+---
+
+## 3. 类契约
+
+### 3.1 一个实现 = 一个类
+- 算法：PPO / SAC / DQN / 各 PG 变体 / BC，各自一个类（**现状已大体满足**）。
+- 骨干：MLP / ConvResNet / Transformer(Seq) / LoopTransformer / SharedTrunk / TokenMoE 各自一个类。
+- 组件：Linear / LayerNorm / Concat / MHA / Conv2d / MoE 等各自一个类，实现统一
+  `iLayer` 风格接口（`forward` / `backward` / `paramCount` / 参数与超参自描述）。
+- **变体**：新增类或派生扩展。禁止 `#ifdef` 堆成"一个类里 8 条路径"，
+  禁止用模式字符串在运行期散落分支（这类分支交给 `policies/`）。
+
+### 3.2 激活类必须自带解析一阶微分
+- 每个激活类同时提供 `f(x)` 与 `df(x)`；**生产路径禁止数值差分**；
+  正确性由有限差分闸门把关（AGENTS 规则 4：打印最坏点自变量与两侧值）。
+- 现状是既有资产：`activate.h` 的 13 个 struct 均已带 `f`/`df`，迁移时保持形状。
+
+### 3.3 损失与优化器必须是类
+- Loss：`MSE`/`CrossEntropy`/`BCE` 已是 struct；PPO 裁剪目标、KL 正则、MoE 均衡损失
+  都要以类出现，不得内联在算法类里。
+- Optimizer：目前是 `optimize.h` 的 **8 个自由函数** → 统一 `iOptimizer`
+  （`step(param, grad)` + 自身状态一阶/二阶矩），算法类只持有 `iOptimizer&`。
+
+### 3.4 Net 是组装器，求值交给 evaluate
+- `Net`（或 `LayerGraph`）只负责"按描述装配 + 参数注册 + 存盘/载入"；
+  前反向的执行顺序由 `evaluate/` 编成计划执行（MetaNN 的 `eval_plan` 思路），
+  buffer 复用、避免每步重建。
+- 维度、层数、专家数一律来自配置对象；**动作维度由 `ActionSpace` 注入**
+  （现状 `8100` 在 `src/rl` 仍有 44 处 / 12 文件 —— 迁移必须消灭）。
+
+### 3.5 后端可切换，上层无感
+- 组件/算法只调张量算子；走标量、AVX2 还是 GPU 由 device tag + 分派表决定
+  （运行期开关沿用 `RLCORE_NO_SIMD` 之类环境变量）。
+- 新增后端 = `backends/` 加一份内核 + 分派表加一项，**不改组件与算法**。
+
+### 3.6 默认路径逐位不变
+- 任何重组/迁移/类化，默认路径必须与迁移前**逐位相同**（可回归对拍）。
+- 新增能力走显式开关或新类；"顺手改语义"与"搬家"不许混在一次改动里。
+
+---
+
+## 4. 从 MetaNN 借鉴什么、不借鉴什么
+
+**借鉴（组织与思想）**
+
+| MetaNN 的做法 | rlcore 的对应 |
+|---|---|
+| `data/` 只描述数据，计算在别处 | `data/` 只有 Tensor/形状/分配器/标签 |
+| `evaluate/` 把层图编成 `eval_plan` 再执行 | `evaluate/` 负责 Net 的执行计划与 buffer 复用 |
+| `operation/` 与 `layers/` 同构子树（math/nn/tensor/recurrent/composite） | 同名同构，改组件时算子与层位置可预期 |
+| `policies/` 用编译期标签（IsFeedbackOutput / IsResetOutput / IsInplaceOperation…） | 变体与开关走标签类，替换 `#ifdef` 与散落分支 |
+| `model/` 集中参数初始化 / grad_collector / weight_buffer | `model/{param_initializer,weight_cont,optimizer}` |
+| `data_copy/` 单独一条拷贝路径 | host↔device 拷贝独立（GPU 迁移的关键接缝） |
+| `meta_nn.h` umbrella | `include/rlcore/rlcore.h` |
+| `DeviceTags::CPU/GPU` 作为模板参数 | backend tag（标量 / AVX2 / GPU），上层无感 |
+
+**不借鉴（明确理由）**
+
+1. **不照搬模板元编程深度**：MetaNN 用 category/expression 模板在编译期消解整个图，
+   代价是编译时间与报错可读性（其 readme 自己也承认只在 g++/clang 特定版本实测）。
+   我们的内核已有明确的 AVX2/GPU 后端与逐位不变的硬要求，**值语义类 + 显式接口**更可控。
+2. **不做多设备/多精度模板矩阵**：MetaNN 为扩展性把 elem/device 都做成模板参数；
+   我们只保留 backend 一维（fp16/Q8 是后端内核的存储格式，不是类型维度）。
+
+---
+
+## 5. 现状 vs 目标（2026-12 扫描）
+
+| 目标 | 现状 | 差距 |
+|---|---|---|
+| L0 后端独立于 Tensor | `gpu/` 自包含（只 include 自身头文件 + `<std*>`；`RL::` 仅 4 处注释） | 位置还在 `chinesechess/src/rl` |
+| 组件类化 | `iLayer`/`iFcLayer` 抽象已有；Linear/LayerNorm/RMSNorm/TanhNorm/Concat/MHA/Conv2d/MoE/Net 已是类 | 未迁入 `layers/`，未按 MetaNN 子树分类 |
+| 激活 f + df | 13 个激活 struct 均带 `f`/`df` | 已达标 |
+| Loss 类化 | MSE/CE/BCE 是 struct | 算法内联部分要抽类 |
+| Optimizer 类化 | **8 个自由函数**（`optimize.h`） | 需改 class + 状态对象 |
+| 算法一类一实现 | PPO/SAC/DQN/DPG/DDPG/DRPG/MPG/ConvPG 已是类 | `ppo.h/.cpp` 合计 4.7 k 行，组件/损失/编排仍混 |
+| 动作维度可注入 | `8100` 硬编码 44 处 / 12 文件；合法性掩码 105 处 / 7 文件 | 需 `ActionSpace` + mask 参数化 |
+| 单一 Tensor | `src/rl/tensor.hpp`（1 677 行，含分派）与 `rlcore/src/nn/nn_tensor.*` 两套并存 | 必须二选一 |
+| 无 Qt / 无游戏头 | Qt 命中 0、`#include "../` 命中 0、游戏类型引用 15 处 | 游戏耦合集中在算法层少量点位 |

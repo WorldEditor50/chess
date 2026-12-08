@@ -1,7 +1,7 @@
 /*
  * intl_rl_player.cpp - 训练好的网络接成 PlayerBase
  *
- * MctsAZ 模式走**共用层**的 `rlcommon::searchPuct` (rlcommon/src/search/mcts.cpp),
+ * MctsAZ 模式走**共用层**的 `rlcore::searchPuct` (rlcore/src/search/mcts.cpp),
  * 而不是本模块曾经的 `nn_mcts::searchOnce`。这一处切换是 S8 的关键:
  * 搜索的语义 (值视角 / 先验归一 / 叶子在哪展开 / 终局只认 result()) 只有一份实现,
  * 于是 CLI、GUI、评估、训练四条入口用的是同一棵树。
@@ -19,7 +19,7 @@
 
 namespace intl {
 
-RlPlayer::RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
+RlPlayer::RlPlayer(std::shared_ptr<rlcore::nn::INet> net, RlInferMode mode, int sims,
                    float c_puct, std::string label, std::ostream &out, float priorTemperature,
                    float actionTemperature)
     : m_net(std::move(net)), m_mode(mode), m_sims(sims), m_c_puct(c_puct),
@@ -39,9 +39,9 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
         return legal[(size_t)m_rng.randInt((int)legal.size())];
     }
     if (m_mode == RlInferMode::PurePolicy) {
-        const rlcommon::nn::NetOut o = nn::forwardPosition(*m_net, board, history);
+        const rlcore::nn::NetOut o = nn::forwardPosition(*m_net, board, history);
         const nn::LegalSet ls = nn::LegalSet::fromBoard(board);
-        const int idx = rlcommon::nn::maskedArgmax(o.policy, ls.mask());
+        const int idx = rlcore::nn::maskedArgmax(o.policy, ls.mask());
         m_lastValue = o.value;
         m_lastNodes = 0;
         if (idx >= 0) {
@@ -57,16 +57,16 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
      * 树的走子靠 env->clone() 的副本, 所以调用方的 board 不会被改动。 */
     ChessEnv env;
     env.setPosition(board, history);
-    rlcommon::NetEvaluator eval(*m_net);
-    rlcommon::SearchOptions so;
+    rlcore::NetEvaluator eval(*m_net);
+    rlcore::SearchOptions so;
     so.iterations = m_sims;
     so.c_puct = m_c_puct;
     /* 选点温度: 0 = 访问数 argmax; >0 = 按 visits^(1/T) 采样 (打破对局重复) */
     so.temperature = m_actionTemperature;
     so.priorTemperature = m_priorTemperature;
     so.seed = m_rng.next();
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, eval, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, eval, so, sr);
     m_lastValue = sr.bestValue;
     m_lastNodes = sr.expandedNodes;
     if (action < 0) {
@@ -87,12 +87,12 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
     return chosen;
 }
 
-std::shared_ptr<rlcommon::nn::INet> RlPlayer::loadModel(const std::string &path,
-                                              const rlcommon::nn::NetConfig &cfg,
+std::shared_ptr<rlcore::nn::INet> RlPlayer::loadModel(const std::string &path,
+                                              const rlcore::nn::NetConfig &cfg,
                                               std::string *error)
 {
-    rlcommon::nn::Rng rng(1);
-    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    rlcore::nn::Rng rng(1);
+    std::shared_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg, rng);
     if (!net) {
         if (error) {
             *error = "无法创建网络";
@@ -140,11 +140,11 @@ bool parseRlSpec(const std::string &spec, RlSpec &out, std::string *error)
     for (size_t i = 1; i < parts.size(); i++) {
         const std::string &p = parts[i];
         if (p == "moe") {
-            out.backbone = rlcommon::nn::Backbone::MoE;
+            out.backbone = rlcore::nn::Backbone::MoE;
         } else if (p == "transformer") {
-            out.backbone = rlcommon::nn::Backbone::Transformer;
+            out.backbone = rlcore::nn::Backbone::Transformer;
         } else if (p == "mlp") {
-            out.backbone = rlcommon::nn::Backbone::MLP;
+            out.backbone = rlcore::nn::Backbone::MLP;
         } else if (p == "pure") {
             out.mode = RlInferMode::PurePolicy;
         } else if (p == "mcts") {

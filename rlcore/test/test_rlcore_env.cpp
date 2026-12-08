@@ -1,5 +1,5 @@
 /*
- * test_rlcommon_env.cpp - 公共环境接口 (IEnv / IGameEnv) 的回归测试
+ * test_rlcore_env.cpp - 公共环境接口 (IEnv / IGameEnv) 的回归测试
  *
  * 目的只有一个: 证明**一个完全游戏无关的循环** (只认识 IEnv) 能真的把一局棋
  * 从开始下到结束。两边的真实环境 (XiangqiEnv / ChessEnv) 由各自的模块实现,
@@ -34,7 +34,7 @@ static int g_fail = 0;
  *  step 只能选"还没被排除"的数字; 选错就结束, 选对就赢.
  *  它满足 IEnv 的全部契约, 但不含任何棋类概念.
  * ========================================================================= */
-class GuessEnv : public rlcommon::IEnv
+class GuessEnv : public rlcore::IEnv
 {
 public:
     explicit GuessEnv(int n = 20) : m_n(n), m_target(7) { reset(); }
@@ -47,7 +47,7 @@ public:
         }
         m_ply = 0;
         m_done = false;
-        m_result = rlcommon::EnvResult::ONGOING;
+        m_result = rlcore::EnvResult::ONGOING;
         m_reward = 0.0f;
         m_features.assign(static_cast<size_t>(stateDim()), 0.0f);
         for (int i = 0; i < m_n; i++) {
@@ -66,9 +66,9 @@ public:
 
     const std::vector<int> &legalActions() const override { return m_remaining; }
 
-    rlcommon::StepResult step(int action) override
+    rlcore::StepResult step(int action) override
     {
-        rlcommon::StepResult r;
+        rlcore::StepResult r;
         /* 校验: 必须是 legalActions 里的 */
         bool ok = false;
         for (int a : m_remaining) {
@@ -77,7 +77,7 @@ public:
             }
         }
         if (!ok) {
-            r.result = rlcommon::EnvResult::ONGOING;
+            r.result = rlcore::EnvResult::ONGOING;
             return r;   /* 非法动作: 不推进 (调用方 bug, 但接口要可观测) */
         }
         m_ply++;
@@ -91,11 +91,11 @@ public:
         }
         if (action == m_target) {
             m_done = true;
-            m_result = rlcommon::EnvResult::FIRST_WINS;
+            m_result = rlcore::EnvResult::FIRST_WINS;
             r.reward = 1.0f;
         } else if (m_remaining.empty()) {
             m_done = true;
-            m_result = rlcommon::EnvResult::DRAW;
+            m_result = rlcore::EnvResult::DRAW;
             r.reward = 0.0f;
         } else {
             r.reward = -0.01f;   /* 每步一点代价 */
@@ -106,7 +106,7 @@ public:
         return r;
     }
 
-    rlcommon::EnvResult result() const override { return m_result; }
+    rlcore::EnvResult result() const override { return m_result; }
     int sideToMove() const override { return (m_ply % 2); }
     uint64_t hash() const override
     {
@@ -127,7 +127,7 @@ private:
     std::vector<int> m_remaining;
     std::vector<float> m_features;
     bool m_done = false;
-    rlcommon::EnvResult m_result = rlcommon::EnvResult::ONGOING;
+    rlcore::EnvResult m_result = rlcore::EnvResult::ONGOING;
     float m_reward = 0.0f;
 };
 
@@ -142,12 +142,12 @@ struct PlayOutcome
     bool sawIllegal = false;
 };
 
-static PlayOutcome playLoop(rlcommon::IEnv &env, int seed)
+static PlayOutcome playLoop(rlcore::IEnv &env, int seed)
 {
     PlayOutcome out;
     env.reset();
     uint64_t state = (uint64_t)seed * 6364136223846793005ull + 1442695040888963407ull;
-    while (env.result() == rlcommon::EnvResult::ONGOING) {
+    while (env.result() == rlcore::EnvResult::ONGOING) {
         const std::vector<int> &legal = env.legalActions();
         if (legal.empty()) {
             out.sawIllegal = true;
@@ -155,10 +155,10 @@ static PlayOutcome playLoop(rlcommon::IEnv &env, int seed)
         }
         state = state * 6364136223846793005ull + 1442695040888963407ull;
         const int pick = legal[(size_t)((state >> 33) % legal.size())];
-        const rlcommon::StepResult r = env.step(pick);
+        const rlcore::StepResult r = env.step(pick);
         out.totalReward += r.reward;
         out.plies++;
-        if (!r.done && env.result() == rlcommon::EnvResult::ONGOING) {
+        if (!r.done && env.result() == rlcore::EnvResult::ONGOING) {
             continue;
         }
         break;
@@ -169,7 +169,7 @@ static PlayOutcome playLoop(rlcommon::IEnv &env, int seed)
 
 int main()
 {
-    std::printf("==== rlcommon 环境接口测试 ====\n");
+    std::printf("==== rlcore 环境接口测试 ====\n");
 
     /* 1) 编码形状与只读 */
     GuessEnv env;
@@ -187,7 +187,7 @@ int main()
     const PlayOutcome o = playLoop(env, 12345);
     CHECK(o.plies > 0);
     CHECK(!o.sawIllegal);
-    CHECK(o.result != (int)rlcommon::EnvResult::ONGOING);
+    CHECK(o.result != (int)rlcore::EnvResult::ONGOING);
 
     /* 3) 同种子的两次对局逐项一致 (接口不引入隐藏状态) */
     {
@@ -203,8 +203,8 @@ int main()
     {
         GuessEnv g;
         const int n0 = (int)g.legalActions().size();
-        rlcommon::StepResult r = g.step(999);   /* 不在合法集里 */
-        CHECK(r.result == rlcommon::EnvResult::ONGOING);
+        rlcore::StepResult r = g.step(999);   /* 不在合法集里 */
+        CHECK(r.result == rlcore::EnvResult::ONGOING);
         CHECK((int)g.legalActions().size() == n0);
     }
 
@@ -221,17 +221,17 @@ int main()
     {
         GuessEnv g;
         int guard = 0;
-        while (g.result() == rlcommon::EnvResult::ONGOING && !g.legalActions().empty() &&
+        while (g.result() == rlcore::EnvResult::ONGOING && !g.legalActions().empty() &&
                guard++ < 64) {
             g.step(g.legalActions().back());
         }
-        CHECK(g.result() != rlcommon::EnvResult::ONGOING);
+        CHECK(g.result() != rlcore::EnvResult::ONGOING);
     }
     /* 6b) 候选被耗光 (没猜中) 时 legalActions 必须为空 */
     {
         GuessEnv g;
         int guard = 0;
-        while (g.result() == rlcommon::EnvResult::ONGOING && !g.legalActions().empty() &&
+        while (g.result() == rlcore::EnvResult::ONGOING && !g.legalActions().empty() &&
                guard++ < 64) {
             int pick = -1;
             for (int a : g.legalActions()) {
@@ -249,7 +249,7 @@ int main()
         std::printf("  [dbg] case6b result=%d remaining=%zu first=%d\n", (int)g.result(),
                     g.legalActions().size(),
                     g.legalActions().empty() ? -1 : g.legalActions()[0]);
-        CHECK(g.result() == rlcommon::EnvResult::ONGOING);
+        CHECK(g.result() == rlcore::EnvResult::ONGOING);
         CHECK(g.legalActions().size() == 1 && g.legalActions()[0] == 7);
     }
     std::printf("==== 结果: 通过 %d, 失败 %d ====\n", g_pass, g_fail);

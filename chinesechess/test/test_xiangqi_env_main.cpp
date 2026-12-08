@@ -1,8 +1,8 @@
 /*
- * test_xiangqi_env_main.cpp - S7: 中国象棋接进共用层 rlcommon 的联立测试
+ * test_xiangqi_env_main.cpp - S7: 中国象棋接进共用层 rlcore 的联立测试
  *
- * 这条测试要证明的**只有一件事**: 共用层 (rlcommon/src/search 的 PUCT 与
- * rlcommon/src/alg 的训练器) 不认识中国象棋的任何一个类型, 但仍然能把它下完、
+ * 这条测试要证明的**只有一件事**: 共用层 (rlcore/src/search 的 PUCT 与
+ * rlcore/src/alg 的训练器) 不认识中国象棋的任何一个类型, 但仍然能把它下完、
  * 能搜到一步杀、能跑完一次自对弈训练。判据:
  *
  *   1. 适配器契约: 状态 183 维 / 动作 8100 双射 / 开局 44 个合法着法 /
@@ -50,18 +50,18 @@ static int g_fail = 0;
     } while (0)
 
 /* ---- 规则式叶子: 终局给 ±1, 否则用子力差 (走子方视角) ---- */
-class MaterialEvaluator : public rlcommon::Evaluator
+class MaterialEvaluator : public rlcore::Evaluator
 {
 public:
-    bool evaluate(rlcommon::IGameEnv &current, rlcommon::Evaluation &out) override
+    bool evaluate(rlcore::IGameEnv &current, rlcore::Evaluation &out) override
     {
         out.prior.assign((size_t)current.actionDim(), 0.0f);
         for (int a : current.legalActions()) {
             out.prior[(size_t)a] = 1.0f;
         }
-        const rlcommon::EnvResult r = current.result();
-        if (r != rlcommon::EnvResult::ONGOING) {
-            out.value = rlcommon::terminalValueFor(r, current.sideToMove());
+        const rlcore::EnvResult r = current.result();
+        if (r != rlcore::EnvResult::ONGOING) {
+            out.value = rlcore::terminalValueFor(r, current.sideToMove());
             out.fromNetwork = false;
             return true;
         }
@@ -90,7 +90,7 @@ static void testContract()
     CHECK(env.actionDim() == 8100);
     CHECK(env.sideToMove() == 0);            /* 红先 */
     CHECK((int)env.legalActions().size() == 44);
-    CHECK(env.result() == rlcommon::EnvResult::ONGOING);
+    CHECK(env.result() == rlcore::EnvResult::ONGOING);
 
     /* 动作索引都在 [0, 8100) 且互不相同 (双射, 不许有别名) */
     bool inRange = true, distinct = true;
@@ -140,7 +140,7 @@ static void testContract()
     CHECK(env.boardSignature() == sig1);
 
     /* clone 独立: 改 clone 不影响原局面 */
-    std::unique_ptr<rlcommon::IGameEnv> copy(env.clone());
+    std::unique_ptr<rlcore::IGameEnv> copy(env.clone());
     copy->step(copy->legalActions()[0]);
     CHECK(copy->sideToMove() != env.sideToMove());
     CHECK(env.boardSignature() == sig1);
@@ -219,12 +219,12 @@ static void testSharedSearchRuns()
     std::printf("[xiq] 共用层 searchPuct + 规则叶子 (子力+终局)\n");
     xiq::XiangqiEnv env;
     MaterialEvaluator ev;
-    rlcommon::SearchOptions so;
+    rlcore::SearchOptions so;
     so.iterations = 400;
     so.temperature = 0.0f;
     so.seed = 7;
-    rlcommon::SearchResult sr;
-    const int action = rlcommon::searchPuct(env, ev, so, sr);
+    rlcore::SearchResult sr;
+    const int action = rlcore::searchPuct(env, ev, so, sr);
     CHECK(action >= 0);
     /* 选中的必须是合法动作, 且 π 只落在合法动作上 */
     bool legal = false;
@@ -244,8 +244,8 @@ static void testSharedSearchRuns()
               so.iterations);
     /* 搜索不改调用方局面 */
     const uint64_t sig = env.boardSignature();
-    rlcommon::SearchResult sr2;
-    rlcommon::searchPuct(env, ev, so, sr2);
+    rlcore::SearchResult sr2;
+    rlcore::searchPuct(env, ev, so, sr2);
     CHECK(env.boardSignature() == sig);
     std::printf("    选中动作 idx=%d, 根值 %+.3f, 展开叶子 %d, 根儿子 %d\n", action,
                 sr.rootValue, sr.leafEvals, (int)sr.actions.size());
@@ -255,13 +255,13 @@ static void testSharedSearchRuns()
 static void testSharedTrainer()
 {
     std::printf("[xiq] 共用层 AlphaZero 训练器: 2 局 x 8 sims x 1 epoch\n");
-    rlcommon::TrainConfig cfg;
-    cfg.net.backbone = rlcommon::nn::Backbone::MLP;
+    rlcore::TrainConfig cfg;
+    cfg.net.backbone = rlcore::nn::Backbone::MLP;
     cfg.net.stateDim = xiq::XiangqiEnv::kStateDim;      /* 183 */
     cfg.net.auxDim = 0;                                  /* 上下文已编进 feat */
     cfg.net.actionDim = xiq::XiangqiEnv::kActionDim;     /* 8100 */
     cfg.net.hidden = 32;
-    cfg.trainer = rlcommon::Trainer::AlphaZero;
+    cfg.trainer = rlcore::Trainer::AlphaZero;
     cfg.games = 2;
     cfg.sims = 8;
     cfg.epochs = 1;
@@ -271,17 +271,17 @@ static void testSharedTrainer()
     cfg.verbose = false;
     cfg.seed = 2026;
 
-    rlcommon::nn::Rng rng(cfg.seed);
-    std::unique_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg.net, rng);
+    rlcore::nn::Rng rng(cfg.seed);
+    std::unique_ptr<rlcore::nn::INet> net = rlcore::nn::makeNet(cfg.net, rng);
     CHECK(net != nullptr);
     if (!net) {
         return;
     }
-    auto factory = []() { return std::unique_ptr<rlcommon::IGameEnv>(new xiq::XiangqiEnv()); };
-    std::unique_ptr<rlcommon::TrainerBase> trainer =
-        rlcommon::makeTrainer(cfg, *net, factory);
+    auto factory = []() { return std::unique_ptr<rlcore::IGameEnv>(new xiq::XiangqiEnv()); };
+    std::unique_ptr<rlcore::TrainerBase> trainer =
+        rlcore::makeTrainer(cfg, *net, factory);
     CHECK(trainer != nullptr);
-    const rlcommon::TrainStats st = trainer->run();
+    const rlcore::TrainStats st = trainer->run();
     std::printf("    games=%d samples=%d avgPlies=%.1f policyLoss=%.4f valueLoss=%.4f\n",
                 st.gamesPlayed, st.samplesCollected, st.avgPlies, st.policyLoss, st.valueLoss);
     CHECK(st.gamesPlayed == cfg.games);
@@ -390,7 +390,7 @@ static void testEncodingContextGap()
 
 int main()
 {
-    std::printf("==== 中国象棋 x 共用层 rlcommon (S7 联立测试) ====\n");
+    std::printf("==== 中国象棋 x 共用层 rlcore (S7 联立测试) ====\n");
     testContract();
     testMoverRelativeEncoding();
     testSharedSearchRuns();
