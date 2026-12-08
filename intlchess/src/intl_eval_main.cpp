@@ -28,10 +28,33 @@ static void usage()
 {
     std::printf(
         "intlchess_eval --a <spec> --b <spec> [--games N | --pairs N] [--maxplies N] [--seed N]\n"
+        "               [--temp T]\n"
         "spec: ab:<depth> | random | mcts:<sims>[:c_puct=V][:rollout=N][:temp=T]\n"
-        "      | rl:<path>:<mlp|transformer|moe>:sims=N[:pure]\n"
+        "      | rl:<path>:<mlp|transformer|moe>:sims=N[:pure][:priortemp=V][:temp=T]\n"
         "  配对: 默认按 \"A 白 / A 黑\" 轮流 (g%%2); --pairs N 表示跑 N 对 (2N 局),\n"
-        "        每对里同一对手各执一色, 这是 bench_anchor 的口径 (消掉先手优势)。\n");
+        "        每对里同一对手各执一色, 这是 bench_anchor 的口径 (消掉先手优势)。\n"
+        "  --temp T: 给两侧的 mcts:/rl: 都加选点采样温度 (0 = argmax, 默认)。\n"
+        "        为什么需要: temperature=0 时两个弱 agent 会对出大量重复局面, 结果\n"
+        "        全落在\"三重重复判和\", A/B 分辨率被和棋吃掉 (实测 120 局里 105 局)。\n"
+        "        ab:/random 没有采样, 给了也只在日志里提示 (不静默忽略)。\n");
+}
+
+/* 给 spec 追加 ":temp=T"; 已经有 temp= 的不动 (命令行不该覆盖 spec 里的显式设置) */
+static std::string withTemp(const std::string &spec, double temp, bool *applied)
+{
+    *applied = false;
+    const bool isMcts = spec.rfind("mcts:", 0) == 0;
+    const bool isRl = spec.rfind("rl:", 0) == 0;
+    if (!isMcts && !isRl) {
+        return spec;
+    }
+    if (spec.find("temp=") != std::string::npos) {
+        return spec;
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), ":temp=%g", temp);
+    *applied = true;
+    return spec + buf;
 }
 
 int main(int argc, char **argv)
@@ -41,6 +64,7 @@ int main(int argc, char **argv)
     int pairs = 0;              /* >0 时 games = 2*pairs */
     int maxPlies = 120;
     uint64_t seed = 20261201;
+    double temp = 0.0;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&](std::string &out) -> bool {
@@ -67,6 +91,13 @@ int main(int argc, char **argv)
         } else if (a == "--seed") {
             if (!next(v)) return 2;
             seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
+        } else if (a == "--temp") {
+            if (!next(v)) return 2;
+            temp = std::atof(v.c_str());
+            if (temp < 0.0) {
+                std::printf("--temp 必须 >= 0 (0 = argmax)\n");
+                return 2;
+            }
         } else if (a == "--help" || a == "-h") {
             usage();
             return 0;
@@ -85,6 +116,25 @@ int main(int argc, char **argv)
     if (specA.empty() || specB.empty()) {
         usage();
         return 2;
+    }
+
+    /* --temp 只对"有采样"的 agent 生效 (mcts:/rl:); 对 ab:/random 必须说出来,
+     * 否则用户会以为"加了温度怎么结果没变"。 */
+    if (temp > 0.0) {
+        bool appliedA = false, appliedB = false;
+        const std::string origA = specA, origB = specB;
+        specA = withTemp(specA, temp, &appliedA);
+        specB = withTemp(specB, temp, &appliedB);
+        if (!appliedA && origA.find("temp=") == std::string::npos) {
+            std::printf("提示: A 的 spec 不支持选点温度 (只有 mcts:/rl: 有): %s\n",
+                        origA.c_str());
+        }
+        if (!appliedB && origB.find("temp=") == std::string::npos) {
+            std::printf("提示: B 的 spec 不支持选点温度 (只有 mcts:/rl: 有): %s\n",
+                        origB.c_str());
+        }
+        std::printf("选点采样温度 --temp %g 已应用到: A=%s B=%s\n", temp,
+                    appliedA ? "是" : "没有", appliedB ? "是" : "没有");
     }
 
     std::string errA, errB;

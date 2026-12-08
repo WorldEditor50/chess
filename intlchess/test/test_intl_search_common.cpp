@@ -37,6 +37,7 @@
 #include "search/mcts.h"         /* 共用层: 被测对象 */
 
 #include <algorithm>
+#include <set>
 #include <ctime>
 #include <memory>
 #include <sstream>
@@ -664,6 +665,73 @@ static void testRolloutMctsAgent()
     }
 }
 
+/* =========================================================================
+ *  rl: spec 的两个温度 (先验温度 priortemp= / 选点温度 temp=)
+ * =========================================================================
+ *  只测解析这一层: 造 RlPlayer 需要真实权重, 而解析是"配置打错"最容易静默变默认值的
+ *  地方 (本仓库已经吃过"打错一个字符 → 变成默认配置 → 结论是没差别"的亏)。
+ * ========================================================================= */
+static void testRlSpecTemperatures()
+{
+    std::printf("[common] rl: spec 的 priortemp= / temp= 解析\n");
+    std::string err;
+    intl::RlSpec rs;
+    CHECK(intl::parseRlSpec("rl:m.dat:mlp:sims=8", rs, &err));
+    CHECK(rs.priorTemperature == 1.0f);
+    CHECK(rs.actionTemperature == 0.0f);
+
+    err.clear();
+    CHECK(intl::parseRlSpec("rl:m.dat:mlp:sims=8:priortemp=0.5:temp=1.5", rs, &err));
+    CHECK_MSG(std::fabs(rs.priorTemperature - 0.5f) < 1e-6f, "priortemp=%.3f",
+              (double)rs.priorTemperature);
+    CHECK_MSG(std::fabs(rs.actionTemperature - 1.5f) < 1e-6f, "temp=%.3f",
+              (double)rs.actionTemperature);
+
+    /* 非法值必须拒绝 (priortemp<=0 / temp<0) */
+    err.clear();
+    CHECK(!intl::parseRlSpec("rl:m.dat:mlp:priortemp=0", rs, &err));
+    CHECK_MSG(err.find("priortemp") != std::string::npos, "错误信息没提 priortemp: %s",
+              err.c_str());
+    err.clear();
+    CHECK(!intl::parseRlSpec("rl:m.dat:mlp:temp=-1", rs, &err));
+    CHECK_MSG(err.find("temp") != std::string::npos, "错误信息没提 temp: %s", err.c_str());
+
+    /* 选点温度真的会改选点: 同一局面 temp=0 必然每次都一样, temp>0 在换种子后应出现不同 */
+    Board b;
+    b.reset();
+    std::vector<Move> legal;
+    b.generateLegal(legal);
+    rlcommon::nn::NetConfig cfg;
+    cfg.backbone = rlcommon::nn::Backbone::MLP;
+    cfg.hidden = 16;
+    cfg.stateDim = intl::nn::kStateDim;
+    cfg.auxDim = intl::nn::kAuxDim;
+    cfg.actionDim = intl::nn::kActionDim;
+    rlcommon::nn::Rng rng(4242);
+    std::shared_ptr<rlcommon::nn::INet> net = rlcommon::nn::makeNet(cfg, rng);
+    CHECK(net != nullptr);
+    if (!net) {
+        return;
+    }
+    std::ostringstream sink;
+    /* 用 UCI 字符串做集合: Move 没有 operator<, 而这里只关心"有没有出现第二种走法"。
+     * 注意必须**复用同一个 agent**: 每个 RlPlayer 内部的 Rng 是同一个默认种子,
+     * 新建实例会得到同样的 so.seed —— 那样连 temp>0 也"看起来没有随机性"
+     * (第一版就是这么错的: 12 个新实例只选出 1 种走法)。 */
+    std::set<std::string> greedy, sampled;
+    intl::RlPlayer g(net, intl::RlInferMode::MctsAZ, 24, 1.5f, "g", sink, 1.0f, 0.0f);
+    intl::RlPlayer s(net, intl::RlInferMode::MctsAZ, 24, 1.5f, "s", sink, 1.0f, 2.0f);
+    for (int rep = 0; rep < 12; rep++) {
+        greedy.insert(g.chooseMove(b, legal, { b.hash() }).toUci());
+        sampled.insert(s.chooseMove(b, legal, { b.hash() }).toUci());
+    }
+    std::printf("    temp=0 选过的走法 %d 种, temp=2 选过的走法 %d 种 (各 12 次)\n",
+                (int)greedy.size(), (int)sampled.size());
+    CHECK_MSG(greedy.size() == 1, "temp=0 不是确定性的: %d 种走法", (int)greedy.size());
+    CHECK_MSG(sampled.size() > 1, "temp=2 没有产生采样多样性: %d 种走法",
+              (int)sampled.size());
+}
+
 int main()
 {
     testEncoding();
@@ -677,6 +745,7 @@ int main()
     testRepetitionIsDraw();
     testRlPlayerUsesSharedSearch();
     testRolloutMctsAgent();
+    testRlSpecTemperatures();
     testSearchCost();
     std::printf("==== test_intl_search_common: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

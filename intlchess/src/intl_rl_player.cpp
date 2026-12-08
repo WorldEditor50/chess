@@ -20,10 +20,12 @@
 namespace intl {
 
 RlPlayer::RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
-                   float c_puct, std::string label, std::ostream &out, float priorTemperature)
+                   float c_puct, std::string label, std::ostream &out, float priorTemperature,
+                   float actionTemperature)
     : m_net(std::move(net)), m_mode(mode), m_sims(sims), m_c_puct(c_puct),
       m_label(std::move(label)), m_out(out),
-      m_priorTemperature(priorTemperature > 0.0f ? priorTemperature : 1.0f)
+      m_priorTemperature(priorTemperature > 0.0f ? priorTemperature : 1.0f),
+      m_actionTemperature(actionTemperature > 0.0f ? actionTemperature : 0.0f)
 {
 }
 
@@ -59,7 +61,8 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
     rlcommon::SearchOptions so;
     so.iterations = m_sims;
     so.c_puct = m_c_puct;
-    so.temperature = 0.0f;
+    /* 选点温度: 0 = 访问数 argmax; >0 = 按 visits^(1/T) 采样 (打破对局重复) */
+    so.temperature = m_actionTemperature;
     so.priorTemperature = m_priorTemperature;
     so.seed = m_rng.next();
     rlcommon::SearchResult sr;
@@ -157,6 +160,15 @@ bool parseRlSpec(const std::string &spec, RlSpec &out, std::string *error)
             if (out.priorTemperature <= 0.0f) {
                 if (error) {
                     *error = "priortemp 必须 > 0 (1 = 不锐化): " + p;
+                }
+                return false;
+            }
+        } else if (p.rfind("temp=", 0) == 0) {
+            /* 选点温度 (与先验温度是两件事): 0 = argmax, >0 = 按访问数采样 */
+            out.actionTemperature = (float)std::atof(p.c_str() + 5);
+            if (out.actionTemperature < 0.0f) {
+                if (error) {
+                    *error = "temp 必须 >= 0 (0 = argmax): " + p;
                 }
                 return false;
             }

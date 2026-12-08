@@ -32,7 +32,7 @@ public:
     /* 共享网络 (不拥有); label 只影响日志 */
     RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
              float c_puct, std::string label, std::ostream &out,
-             float priorTemperature = 1.0f);
+             float priorTemperature = 1.0f, float actionTemperature = 0.0f);
 
     Move chooseMove(const Board &board, const std::vector<Move> &legal,
                     const std::vector<uint64_t> &history) override;
@@ -57,6 +57,7 @@ private:
     std::string m_label;
     std::ostream &m_out;
     float m_priorTemperature = 1.0f;
+    float m_actionTemperature = 0.0f;
     rlcommon::nn::Rng m_rng;
     float m_lastValue = 0.0f;
     int m_lastNodes = 0;
@@ -74,6 +75,11 @@ struct RlSpec
     /* 推理时的先验温度 (MCTS 模式生效): p <- p^(1/T)。1 = 不锐化。
      * 训练时可以用 `--prior-temp` 单独设, 两者独立 (推理端的旋钮只影响这一手怎么选)。 */
     float priorTemperature = 1.0f;
+    /* 推理时的**选点**温度 (MCTS 模式生效): 0 = 访问数 argmax; >0 = 按 visits^(1/T) 采样。
+     * 为什么评估要它: 两个弱模型互下时 temperature=0 会让每局几乎同一盘棋, 结果大量
+     * 落在"三重重复判和", A/B 的分辨率被和棋吃掉 (实测 120 局里 105 局截断/和棋)。
+     * 采样温度是打破这种重复最便宜的办法 (不改网络、不改规则)。 */
+    float actionTemperature = 0.0f;
 };
 bool parseRlSpec(const std::string &spec, RlSpec &out, std::string *error);
 

@@ -242,8 +242,14 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
         std::snprintf(buf, sizeof(buf), "@T%.2f", (double)rs.priorTemperature);
         label += buf;
     }
+    if (rs.mode == RlInferMode::MctsAZ && rs.actionTemperature > 0.0f) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "@t%.2f", (double)rs.actionTemperature);
+        label += buf;
+    }
     return std::unique_ptr<PlayerBase>(new RlPlayer(
-        net, rs.mode, rs.sims, rs.c_puct, label, std::cout, rs.priorTemperature));
+        net, rs.mode, rs.sims, rs.c_puct, label, std::cout, rs.priorTemperature,
+        rs.actionTemperature));
 }
 
 } // namespace

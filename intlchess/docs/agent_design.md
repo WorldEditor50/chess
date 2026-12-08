@@ -342,7 +342,7 @@ for gen in 1..G:
 | `intlchess_cli --white ab:4 --black rl:model.dat:mlp:sims=64:priortemp=0.5` | 推理端先验温度 (`rl:` spec, 只影响选点) |
 | `intlchess_train ... --prior-temp 0.5` | 训练端先验温度 (自对弈时也生效, 见 §3.4) |
 | `intlchess_gui` | 下拉框: 人类 / AB 四档 / 随机 / **无网络 MCTS 32·128** / `models/*.dat` 的 RL 模型 |
-| `intlchess_eval --a <spec> --b <spec> --pairs N` | 配对评估 + 胜率/Elo/95% 区间/LOS (照 `bench_anchor` 的写法) |
+| `intlchess_eval --a <spec> --b <spec> --pairs N [--temp T]` | 配对评估 + 胜率/Elo/95% 区间/LOS; `--temp` 给两侧的 `mcts:`/`rl:` 加**选点采样温度** (0 = argmax, 默认) |
 
 `rl:` 与 `mcts:` 都实现为 `PlayerBase` 子类, 因此**命令行与 GUI 都不用改循环**——这是
 `intl_players.h` 那层薄抽象的价值(对应评审 A3: 决策接口带预算)。
@@ -429,9 +429,30 @@ for gen in 1..G:
 
 **稳健性检查 (换更少截断的口径)**: 同样两臂改用 `--maxplies 200` 各跑 60 局
 (第三个种子): T=1 **0.600** (16 胜 40 和 4 负), T=0.5 **0.658** (21 胜 37 和 2 负)
-—— 方向不变 (差 0.058, 单独不显著)。注意即便 200 手, 仍有 36/60 局被截断:
-这些模型的主要行为是"摆子", 想提高评估分辨率还得先让对局能分出胜负
-(下一步是给 `intlchess_eval` 加 `--temp`, 用采样温度打破三重重复)。
+—— 方向不变 (差 0.058, 单独不显著)。
+
+### 6.3.2 评估分辨率: `intlchess_eval --temp` (选点采样温度)
+
+问题不是"局数不够", 而是**大量对局根本不产生胜负**: `T=1` 臂 vs `random` 的 120 局里
+**105 局在 120 手被截断**(记和), 200 手仍有 36/60。原因是 temperature=0 时两个 agent
+几乎每局走同一盘棋, 于是"谁赢"这件事被和棋吃掉, A/B 的区间宽得没有分辨力。
+
+`intlchess_eval --temp T` 给两侧的 `mcts:`/`rl:` append `:temp=T` (**已有 `temp=` 的不覆盖**;
+`ab:`/`random` 没有采样, 会明确提示"没有应用", 不静默忽略)。同种子 60 局的对照:
+
+| 口径 (T=1 臂 vs random, 60 局, 同种子) | A 胜/和/负 | 截断 | 得分率 |
+|---|---|---|---|
+| `--temp 0` (argmax) | 7 / 53 / 0 | 53 | 0.558 |
+| `--temp 1.0` | **16** / 44 / 0 | **44** | **0.633** |
+
+胜局翻了一倍多、截断少了 9 局 —— 采样温度同时改善了两件事: 分辨率 (胜负变多) 与
+棋力读数 (会探索的 agent 更能抓住 random 的失误)。门禁在 `test_intl_search_common`:
+`rl:` spec 的 `priortemp=`/`temp=` 解析 (含非法值必须报错) + "同一 agent 连下 12 次:
+temp=0 只有 1 种走法, temp=2 出现多种"。
+
+> 注: 这**不是**棋力增强 —— 训练时用采样、评估用 argmax 是标准做法; 这里只是因为
+> 双方都弱到"argmax 会把对局拖成和棋", 才用采样把胜负逼出来。
+
 
 三条结论, 一条比一条重要:
 

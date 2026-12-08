@@ -89,6 +89,9 @@ build\intlchess_eval.exe --a ab:2 --b rl:model_az_mlp.dat:mlp:sims=32 --games 20
 
 :: 无网络 MCTS (同一棵树 + 随机 rollout 叶子; 不需要权重文件)
 build\intlchess_eval.exe --a mcts:64 --b rl:model_az_mlp.dat:mlp:sims=64 --pairs 20
+
+:: 弱模型互下会大量走成"三重重复和棋", 用选点采样温度打破重复 (0 = argmax)
+build\intlchess_eval.exe --a rl:model.dat:mlp:sims=64 --b random --pairs 30 --temp 1.0
 ```
 
 `rl:` 与 `mcts:` 这一路已经接进 `intlchess_cli` 的 `--white/--black` (例如
