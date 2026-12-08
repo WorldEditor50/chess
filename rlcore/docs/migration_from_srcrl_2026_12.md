@@ -102,11 +102,12 @@
 | **P0** | 目录/命名：`rlcommon` → `rlcore`、建 `rlcore/docs`、写契约与规则 | 构建 + 既有 42 项 ctest 全绿 | 本轮完成 |
 | **P1** | 迁 L0：`backends/simd` + `backends/gpu` + `allocator` | 逐位对拍（标量 vs AVX2 vs GPU）；`probe_*` 读数与迁移前同轮一致 | 1–2 轮 |
 | **P1-gpu** ✅ | **GPU 后端已迁**（2026-12 T3）：`gpu/` 9 文件 5.4 k 行 → `rlcore/src/backends/gpu`（`rlcore::gpu`），象棋侧 `rl/gpu/*.hpp` 兼容 shim 保持 `RL::gpu` 调用点零改动；配套 `data_copy/device_buffer` + `Tensor::to(Device)` / `deviceHandle()` | `test_rlcore_device` 5851 断言 0 失败（真机往返逐位相同）；`probe_gpu_softmax` PASS；chinesechess ctest 42 项不变 | ✅ 完成 |
-| **P1-simd** | 迁 `simd/`（avx2func + sse2func + dispatch）与 `alignallocator` | 标量 vs AVX2 逐位对拍；`probe_matmul64_bitexact` 40+ 形状逐位相同 | 待做 |
+| **P1-simd** ✅ | 迁 `simd/`（avx2func + sse2func + dispatch）与 `alignallocator` | **已完成 (2026-12)**：`simd/*.hpp` → `rlcore/src/backends/simd/`，`simd_ops.hpp` → 同目录，`alignallocator.hpp` → `rlcore/src/data/align_allocator.h`；象棋侧 `rl/simd/*.hpp` / `rl/simd_ops.hpp` / `rl/alignallocator.hpp` 均为转发 shim（命名空间保留 `RL::simdops`，随 T2 统一）。验收：`probe_matmul64_bitexact` 40+ 形状逐位相同 + 全量构建 | ✅ 完成 |
 | **P2** | 迁 L1：统一 `Tensor`（含 fp16/Q8 内核与 `MatMul` 三个内核） | 42 项 ctest + `probe_matmul64_bitexact` 逐位相同 | 2–3 轮 |
 | **P3** | L2 组件类化：`iOptimizer` / Loss 类 / 组件接口收敛 | 每类一个有限差分单测；默认路径逐位不变 | 2–3 轮 |
 | **P4** | L3 骨干 + `Net` 组装器；消灭硬编码维度 | 骨干参数数与迁移前逐位相同；`test_ppo_backbone`/`test_transformer` 全绿 | 2–3 轮 |
 | **P5** | L4 算法 + `ActionSpace` 抽象落地；chinesechess 改接线 | 42 项 ctest + 关键读数（每模拟耗时 / 参数量）不劣化 | 3–5 轮 |
+| **T4** ✅ | 旧 `Tensor_` 降级为 shim、`src/rl` 内不再有实现体 | **已完成 (2026-12, 减配版)**：`tensor.hpp`(2 000 行) + `tensor_codec.hpp` 迁入 `rlcore/src/data/{tensor_v1.hpp, tensor_codec.h}`，象棋侧 `rl/tensor.hpp` 只剩 `#include` 转发；86 处 `Tensor_` 类型引用与全部调用点零改动、命名空间仍为 `RL`。**仍未做**：`using Tensor = rlcore::Tensor` 与删掉拷贝型 `block/tr/flatten` —— 那需要先把 MM 内核/codec 移植进新 `rlcore::Tensor`（属 T2），否则会改动 86 处类型与全部语义 | ✅ 完成（减配） |
 
 **做法纪律**：一次一项、逐项编译、默认路径逐位不变、没有读数不算完成（仓库既有约定）。
 

@@ -38,7 +38,7 @@ rlcore/
 │   ├── nn/                      #   softmax/relu/nll_loss/...
 │   └── facilities/              #   operation_frame / organizer / tags / tail_calculator
 ├── backends/                    # ★ 应用户要求收拢进来的优化内核 (MetaNN 只有 CPU, 我们用 device tag)
-│   ├── simd/                    #   avx2func / sse2func / dispatch  (从 src/rl/simd 迁; 待做)
+│   ├── simd/                    #   avx2func / sse2func / simd_ops(dispatch) ✅ P1-simd
 │   └── gpu/                     #   OpenCL 运行期加载: backend/block/mlp/ppo + opencl_dyn ✅ T3
 │                                #   (namespace rlcore::gpu; 象棋侧 rl/gpu/*.hpp 是兼容 shim)
 ├── facilities/                  # 通用工具: traits / type_id / var_type_dict / cont_metafuns

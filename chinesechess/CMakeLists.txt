@@ -76,6 +76,12 @@ find_package(Qt${QT_VERSION_MAJOR} COMPONENTS Widgets Sql REQUIRED)
 # src
 set(SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# [2026-12 T4 / P1-simd] 张量/simd/设备内核的实现已迁到 rlcore; 本工程里保留的
+# `rl/tensor.hpp`、`rl/simd_ops.hpp`、`rl/simd/*.hpp`、`rl/gpu/*.hpp` 都是转发 shim,
+# 它们 include 的是 `rlcore/src/...`。因此把 rlcore 的源码目录加进取头文件路径
+# (对目录下所有目标生效: RL_CORE / CHESS_CORE / 各 test/bench/probe 都会用到张量)。
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../rlcore/src)
+
 # ============================================================ RL core (no Qt)
 # Explicit source lists instead of file(GLOB): deterministic, no re-glob on
 # configure, and headers are not passed to the compiler as translation units.
