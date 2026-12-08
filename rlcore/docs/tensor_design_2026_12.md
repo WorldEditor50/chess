@@ -75,6 +75,20 @@ class Tensor_ {                // 值语义, 拥有 std::vector<float> val
 | 别名/改写保护 | 无 version 计数 | 视图一旦引入，难发现"视图存活时被原地改写" |
 | 元素访问 | `operator()`/`operator[]`，32 位下标 | ✅ 保留（有实测依据） |
 
+**形状容器的现状（决定能否换 `std::array`）**：`SmallShapeVec<N>` 是**真正的小向量** ——
+`N=4`（`RL_SHAPE_INLINE`）时内联、秩 **5–8 时 `grow()` 退化成堆分配**；它还提供
+`push_back/resize/reserve/assign` 与 `operator std::vector<int>` 兼容桥。秩上限另由
+`RL_SHAPE_MAX=8` 把关（`stridesInto` 超秩响亮失败）。实测调用点：
+
+- `shape.push_back` 仅 **1 处**（`tensor.hpp:1940`，作用于 codec 解码时的临时 `std::vector<int>`，
+  然后 `Tensor_(std::vector<int>)` 转换）——**没有任何调用点对 Shape 做增量构造**；
+- `shape.resize/reserve/assign/clear` **全 0 处**；
+- 3+ 参数的 `Tensor(...)`/`reshape(...)` 只有 4 处（两处 3 秩、一处 5 秩 —— `probe_alloc` 的
+  `RL::Tensor t(2,3,4,5,6)`、一处函数签名噪声）。
+
+⇒ 秩在构造后**不再变化**，定长数组足够；`probe_alloc` 的注释也记着"A11 后 rank≤4 是 1 次
+分配（只有数据）"，而 5–8 秩仍会多一次 shape 分配 —— 换 `std::array` 把这段也变成 0 次。
+
 ---
 
 ## 3. 从 simple-tensor 借什么（逐条，附出处）
@@ -82,7 +96,7 @@ class Tensor_ {                // 值语义, 拥有 std::vector<float> val
 | simple-tensor 的做法 | 出处 | 我们怎么做 | 为什么 |
 |---|---|---|---|
 | `Storage` 持有 `shared_ptr<Vdata>`，`dptr_` 带 offset 指向基址内部 | `include/tensor/storage.h` | `rlcore::Storage`：`shared_ptr<Block>` + `int64_t offset`；`Block` 带 `version` | 零拷贝视图的底座；引用计数保证视图比 Tensor 活得久 |
-| `Shape` 包 `IndexArray`，`stride` 用同一个 `IndexArray` | `shape.h` / `utils/array.h` | `Shape`、`Stride` 各一个 `small_vector<int,6>`（复用 `SmallShapeVec`） | 现有 `SmallShapeVec` 已经解决堆分配，直接复用 |
+| `Shape` 包 `IndexArray`，`stride` 用同一个 `IndexArray` | `shape.h` / `utils/array.h` | `Shape`、`Stride` 各一个 `std::array<int,kMaxRank> + uint8_t rank`（POD） | 秩构造后不变，定长数组即可；顺带去掉 inline/heap 双路径（见 D10） |
 | view/transpose/permute/slice/squeeze/unsqueeze 只改元数据，O(1) | `docs/01_Basic_Ideas...md` §2 | 全部按 O(1) 实现；`data()` 不变，只改 `offset/shape/stride` | 生产形状需要零拷贝 |
 | `is_contiguous()` 按"stride 是否等于形状后缀积"判定；`contiguous()` 才拷贝 | 同上 §2.3 | 同样判定；内核入口要求"连续"时**显式**调用 `contiguous()` | 逐位不变：内核只吃连续布局，语义不变 |
 | 广播用 `stride=0`（尺寸为 1 的维 stride 置 0） | 同上 §2.6 | 算子层按此实现逐元素广播；**不**把它做成 Tensor 的默认语义 | 免每条路径判 shape；但梯度侧暂不做动态广播反传 |
@@ -118,8 +132,8 @@ Storage {                                       // 逻辑缓冲 (引用计数)
   int64_t offset;           // 元素偏移 (不是字节)
 };
 
-Shape  { small_vector<int, 6> dims; };          // 复用 SmallShapeVec
-Stride { small_vector<int, 6> steps; bool hasZero; };
+Shape  { std::array<int, kMaxRank> dims; uint8_t rank; };   // kMaxRank=8, POD, 无堆兜底
+Stride { std::array<int, kMaxRank> steps; uint8_t rank; bool hasZero; };
 
 class Tensor {                                  // 值语义的"视图描述"
  public:
@@ -189,6 +203,7 @@ class Tensor {                                  // 值语义的"视图描述"
 | D7 | version/别名保护 | 做（`Block::version`） | 防"视图存活时被原地改写"这类静默 bug |
 | D8 | 32 位下标 | 保留 | 已有实测：改 64 位在二维密集循环慢 34% |
 | D9 | `std::vector<float>` 兼容 | 首版保留 `value()` 兼容 shim，P4 后删除 | 现状大量 `std::vector<float>` 形参（tensor.hpp:593 有过警告注释） |
+| D10 | Shape/Stride 的容器 | **`std::array<int, kMaxRank=8> + uint8_t rank`**，不用 `SmallShapeVec` | 秩构造后不变；实测无增量构造调用点（见 §2）；变 POD ⇒ Tensor 可 memcpy/move 无分支、消灭"运行时 `grow()` 分配"这条兜底路径。代价：需显式 `rank ≤ kMaxRank` 响亮失败（与现行 `RL_SHAPE_MAX` 策略一致），且 `const std::vector<int>&` 形参要改成 `span`/`Shape` |
 
 ---
 
@@ -224,3 +239,8 @@ class Tensor {                                  // 值语义的"视图描述"
 3. **D1（dtype）**：确认 fp16/Q8 只作存储格式，不引入模板类型维度。
 4. **T2 的优先接入点**：先做 MHA q/k/v，还是先做 `block()` 的 MoE/批 GEMM 切片？
 5. **`Tensor_` 命名**：新类叫 `rlcore::Tensor`（旧名经 shim 兼容），还是保留 `Tensor_` 以零改动调用点？
+6. **D10（Shape/Stride 用 `std::array`，已按你的提问改为定长数组）**：确认后需要一并决定
+   `const std::vector<int>&` 形参的处置 —— 现在 `block/embedding/Tensor_(vector<int>)/posOf/indexOf`
+   都靠 `operator std::vector<int>` 兼容桥接收形状；换成 `std::array` 后这些形参要改成
+   `span<const int>`（C++17 无 `std::span`，用一个 16 字节的小视图类型或 `const int*, size_t`）。
+   T1 只做"新类 + 单测"，此改动落在 T2 的接缝里。
