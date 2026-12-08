@@ -119,12 +119,16 @@ public:
     /*
      *  ffnHidden = 0 时取 4·dim (chess 的 TransformerBlock 默认 d_ff = 4·d_model)。
      *  causal 默认 **true**: block 最常见的用法是自回归/序列骨干; 要双向注意力显式传 false。
+     *  attnBias: q/k/v 投影是否带 bias。默认 false (与 layers::MultiHeadAttention 一致,
+     *  也让既有闸门读数不变); 序列 Transformer (`SeqTransformer`) 按设计文档 §4.1 的口径
+     *  传 true —— 那 3×tokDim 个参数正是 91,731 与 91,347 的差。
      */
     TransformerBlock(int dim, int heads, int ffnHidden = 0, ActKind act = ActKind::Gelu,
-                     bool causal = true, float eps = 1e-5f, unsigned seed = 0u)
+                     bool causal = true, float eps = 1e-5f, unsigned seed = 0u,
+                     bool attnBias = false)
         : m_dim(dim), m_heads(heads),
           m_ln1(dim, eps),
-          m_attn(dim, heads, false),
+          m_attn(dim, heads, attnBias),
           m_ffn(dim, ffnHidden > 0 ? ffnHidden : 4 * dim, act, seed ? seed + 1u : 1u),
           m_ln2(dim, eps)
     {
