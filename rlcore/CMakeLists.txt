@@ -156,4 +156,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_maskbits test/test_rlcore_maskbits.cpp)
     target_link_libraries(test_rlcore_maskbits PRIVATE rlcore)
     add_test(NAME rlcore_maskbits COMMAND test_rlcore_maskbits)
+
+    # M1-M4: softmax/激活/MoE, 闸门是逐位对拍 + 标量参考容差对拍 + 有限差分
+    add_executable(test_rlcore_moe test/test_rlcore_moe.cpp)
+    target_link_libraries(test_rlcore_moe PRIVATE rlcore)
+    add_test(NAME rlcore_moe COMMAND test_rlcore_moe)
 endif()

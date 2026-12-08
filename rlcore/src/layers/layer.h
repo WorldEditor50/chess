@@ -58,6 +58,15 @@ inline void requireInput(const Tensor &t, int rank, const char *what)
     }
 }
 
+/* 不限制秩的检查 (逐元素层: 激活 / 门控向量等) */
+inline void requireAnyRank(const Tensor &t, const char *what)
+{
+    if (!t.valid()) { throw std::logic_error(std::string("RL::layers::") + what + ": 空张量"); }
+    if (t.device() != Device::CPU) {
+        throw std::runtime_error(std::string("RL::layers::") + what + ": 设备张量先 to(Device::CPU)");
+    }
+}
+
 /* 把参数梯度表与参数表一一对应地攒起来 (构造期调用一次) */
 inline void bindGrads(const std::vector<Tensor *> &params, std::vector<Tensor> &gradStore,
                       std::vector<Tensor *> &gradRefs)
