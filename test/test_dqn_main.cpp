@@ -6,6 +6,8 @@
 #include <algorithm>
 #include "rl/cpuinfo.hpp"
 #include "dqnagent.h"
+#include "rl/action_space.h"
+#include "rl/context_encode.h"
 
 /* ============================================================
  *  DQN (Deep Q-Network) Agent 测试程序
@@ -204,6 +206,59 @@ static void runFrameUnitTest()
                     "无合法位时叶值应为 -1");
         if (g_frameFails == 0) {
             printf("  [OK] DQN+MCTS 叶值走子方视角: 判据全过\n");
+        }
+    }
+
+    /* ---- P1-1 / P1-2 的公共落点: 8100 双射 + 三个上下文通道 ----
+     * 这两支是"迁移用的标准公式", 先在这里钉住, 各 agent 迁移时直接调用。 */
+    {
+        Chess c;
+        c.reset();
+        std::vector<Step *> legal;
+        c.sample(c.sideToMove, legal);
+        std::vector<int> idx;
+        for (Step *s : legal) {
+            idx.push_back(xqact::indexOf(*s));
+        }
+        Steps::instance().put(legal);
+        std::vector<int> sorted = idx;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t distinct = (size_t)(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+        printf("  [P1-1] 开局 %zu 个合法着法 -> 8100 编号 %zu 个互异 (别名 %zu)\n",
+               idx.size(), distinct, idx.size() - distinct);
+        FRAME_CHECK(distinct == idx.size(), "8100 双射出现别名: %zu vs %zu", distinct,
+                    idx.size());
+        FRAME_CHECK(xqact::kActionDim == 8100, "8100 动作空间常量不对");
+
+        /* 反解: 索引 -> 着法 (棋子 id 从棋盘补), 再正解必须回到同一索引 */
+        bool roundTrip = true;
+        for (int a : idx) {
+            const Step back = xqact::stepOf(c, a);
+            if (!back.valid || xqact::indexOf(back) != a) {
+                roundTrip = false;
+                break;
+            }
+        }
+        FRAME_CHECK(roundTrip, "8100 索引 -> 着法 -> 索引 不能往返");
+        /* 终点不同的两手不许互相反解成对方 */
+        FRAME_CHECK(!xqact::stepOf(c, -1).valid, "越界索引应返回无效着法");
+
+        /* [P1-2] 三个上下文通道: 同一棋盘换先手, 90 维部分不变, 但 3 个通道必须变 */
+        std::vector<float> enc(93, 0.0f);
+        xqctx::writeContextChannels(enc.data(), 90, c, false);
+        const float sideRed = enc[90];
+        Chess c2 = c;
+        c2.sideToMove = Stone::COLOR_BLACK;
+        xqctx::writeContextChannels(enc.data(), 90, c2, false);
+        printf("  [P1-2] 上下文通道: 红先 [%.0f,%.3f,%.0f] / 黑先 [%.0f,%.3f,%.0f]\n", sideRed,
+               0.0f, 0.0f, enc[90], enc[91], enc[92]);
+        FRAME_CHECK(sideRed == 1.0f && enc[90] == 0.0f, "走子方通道没跟上换手");
+        FRAME_CHECK(enc[91] >= 0.0f && enc[91] <= 1.0f, "半回合通道越界");
+        /* 三次重复标记: 传 true 必须变成 1 */
+        xqctx::writeContextChannels(enc.data(), 90, c, true);
+        FRAME_CHECK(enc[92] == 1.0f, "重复通道没写进去");
+        if (g_frameFails == 0) {
+            printf("  [OK] P1-1/P1-2 公共公式 (8100 双射 + 3 上下文通道): 判据全过\n");
         }
     }
 }

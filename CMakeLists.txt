@@ -3487,3 +3487,9 @@ target_link_libraries(XIANGQI_ENV PUBLIC CHESS_CORE rlcommon)
 add_executable(test_xiangqi_env ${CMAKE_CURRENT_SOURCE_DIR}/test/test_xiangqi_env_main.cpp)
 target_link_libraries(test_xiangqi_env PRIVATE XIANGQI_ENV)
 add_test(NAME test_xiangqi_env COMMAND test_xiangqi_env)
+
+# --- [2026-12] DQN+MCTS 的棋力锚定 (配对 + Wilson/Elo; 同二进制可切 legacy 叶值) ---
+add_executable(bench_dqnmcts_vs_ab ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_dqnmcts_vs_ab_main.cpp)
+target_include_directories(bench_dqnmcts_vs_ab PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/intlchess/src)   # 复用 intl_stats.h 的 Wilson/Elo/LOS 口径
+target_link_libraries(bench_dqnmcts_vs_ab PRIVATE CHESS_CORE)

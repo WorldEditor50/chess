@@ -5,6 +5,7 @@
 #include "rl/util.hpp"
 
 #include <cstdio>   /* selfCheckReport 的 snprintf */
+#include <cstdlib>  /* getenv: CHESS_DQNMCTS_LEGACY_LEAF 对照组开关 */
 #include <map>      /* aliasOfPosition 的槽位分组 */
 #include <set>      /* aliasOfPosition 的"互不相同的走法"去重 */
 
@@ -294,7 +295,26 @@ double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
     /* [2026-12] 叶值必须换算成**走子方视角**: 回传按与叶子的距离翻号, 而 Q 是
        "黑正是负"的绝对口径 —— 红方走子的叶子原来会把"黑方最好的那一手"当成自己的
        收益, 整棵子树的符号因此反了 (与 getUCB1 的符号 bug 同族, 但那一处只影响选择,
-       这一处影响**值**)。换算+钳位现在收在 RL::leafValueInMoverFrame 里, 有单测。 */
+       这一处影响**值**)。换算+钳位收在 RL::leafValueInMoverFrame 里, 有单测。
+
+       CHESS_DQNMCTS_LEGACY_LEAF=1 切回**修改前**的口径 (返回绝对口径的 maxQ), 只给
+       bench_dqnmcts_vs_ab 的对照组用: 两条路编在同一个二进制里, "叶值 frame 修得对不对"
+       才能用配对 Elo 判而不受跨二进制负载漂移污染 (规则 3)。 */
+    if (std::getenv("CHESS_DQNMCTS_LEGACY_LEAF") != nullptr) {
+        double maxQ = -1e9;
+        for (int i = 0; i < ACTION_DIM; i++) {
+            if (actionMask[i] > 0.5f && (double)qValues[i] > maxQ) {
+                maxQ = (double)qValues[i];
+            }
+        }
+        if (maxQ > 1.0) {
+            maxQ = 1.0;
+        }
+        if (maxQ < -1.0) {
+            maxQ = -1.0;
+        }
+        return maxQ;
+    }
     return RL::leafValueInMoverFrame(qValues, actionMask, color);
 }
 
