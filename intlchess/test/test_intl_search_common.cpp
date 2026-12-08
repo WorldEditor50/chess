@@ -30,6 +30,7 @@
 #include "intl_board.h"
 #include "intl_chess_env.h"
 #include "intl_notation.h"
+#include "intl_player_agents.h"   /* mcts: spec 工厂 (无网络 MCTS) */
 #include "intl_rl_player.h"
 #include "nn/nn_net.h"
 #include "nn_board.h"
@@ -591,6 +592,78 @@ static void testSearchCost()
     CHECK(commonSec > 0.0);
 }
 
+/* =========================================================================
+ *  无网络 MCTS agent (`mcts:<sims>` spec)
+ * =========================================================================
+ *  这一层是"搜索本身值多少"的对照通道: 与 RlPlayer(MctsAZ) 用同一棵树、同一个
+ *  动作空间, 唯一差别是叶子走 RolloutEvaluator。这里钉三件事:
+ *    1. spec 解析: 合法写法能造出 agent, 非法写法必须**明确报错**(不能静默造出
+ *       一个 sims=64 的 agent —— 那会让"A/B 配置打错了"变成"结果没差别");
+ *    2. 一步杀: 完全不靠网络也必须选中 Qb7# (叶子是终局, 值恒 +1, 只靠树);
+ *    3. 整局合法性: 与 random 对完两局, 非法走法计数必须为 0。
+ * ========================================================================= */
+static void testRolloutMctsAgent()
+{
+    std::printf("[common] 无网络 MCTS agent (mcts: spec)\n");
+
+    /* 1) spec 解析 */
+    std::string err;
+    std::unique_ptr<intl::PlayerBase> a64 = intl::makeAgentFromSpec("mcts:64", &err);
+    CHECK_MSG(a64 != nullptr, "mcts:64 构造失败: %s", err.c_str());
+    if (a64) {
+        CHECK_MSG(a64->name().find("64") != std::string::npos, "name=%s", a64->name().c_str());
+    }
+    err.clear();
+    std::unique_ptr<intl::PlayerBase> aOpt =
+        intl::makeAgentFromSpec("mcts:32:rollout=40:c_puct=1.2:temp=0.5", &err);
+    CHECK_MSG(aOpt != nullptr, "带选项的 mcts spec 构造失败: %s", err.c_str());
+    /* 非法写法必须拒绝 (而不是退回默认值) */
+    err.clear();
+    CHECK(intl::makeAgentFromSpec("mcts:abc", &err) == nullptr);
+    CHECK_MSG(err.find("选项") != std::string::npos, "错误信息里没说清选项: %s", err.c_str());
+    err.clear();
+    CHECK(intl::makeAgentFromSpec("mcts:", &err) == nullptr);
+    err.clear();
+    CHECK(intl::makeAgentFromSpec("mcts:64:", &err) == nullptr);
+    err.clear();
+    CHECK(intl::makeAgentFromSpec("mctsXYZ", &err) == nullptr);
+    CHECK_MSG(err.find("mcts:") != std::string::npos, "总错误信息没列出 mcts: 写法: %s",
+              err.c_str());
+
+    /* 2) 一步杀: 只靠树 + 终局值 */
+    Board mate;
+    CHECK(mate.setFen("k7/2Q5/2K5/8/8/8/8/8 w - - 0 1"));
+    std::vector<Move> mateLegal;
+    mate.generateLegal(mateLegal);
+    std::ostringstream sink;
+    intl::MctsPlayer mplayer(200, 1.5f, 60, 0.0f, 4242, sink);
+    const Move mateMove = mplayer.chooseMove(mate, mateLegal, { mate.hash() });
+    const std::string san = intl::moveToSan(mate, mateMove);
+    CHECK_MSG(intl::sanEquals(san, "Qb7#"), "无网络 MCTS 在一步杀局面选了 %s (期望 Qb7#)",
+              san.c_str());
+    /* leafEvals 只数**非终局**叶子: 终局叶子 (含 Qb7# 之后的将杀) 由 result() 直接裁决,
+     * 不走 Evaluator。所以这里断言的是"不超过模拟数且确实在评估", 不是"等于 200"
+     * (第一版断言写成 ==200, 实测 21 —— 这个局面里 179 次模拟撞在终局叶子上)。 */
+    CHECK_MSG(mplayer.lastLeafEvals() > 0 && mplayer.lastLeafEvals() <= 200,
+              "leafEvals=%d (应在 (0, 200]; 终局叶子不调 Evaluator)",
+              mplayer.lastLeafEvals());
+
+    /* 3) 整局合法性 (两局, 与 random 交替执白) + 单手耗时读数 */
+    std::unique_ptr<intl::PlayerBase> mcts = intl::makeAgentFromSpec("mcts:16:rollout=40", &err);
+    CHECK_MSG(mcts != nullptr, "mcts:16:rollout=40 构造失败: %s", err.c_str());
+    std::unique_ptr<intl::PlayerBase> rnd = intl::makeAgentFromSpec("random", &err);
+    CHECK(rnd != nullptr);
+    if (mcts && rnd) {
+        const std::clock_t t0 = std::clock();
+        const intl::MatchResult mr = intl::playMatch(*mcts, *rnd, 2, 120, false);
+        const double sec = (double)(std::clock() - t0) / (double)CLOCKS_PER_SEC;
+        std::printf("    2 局 (mcts:16:rollout=40 vs random): 非法 %d, 截断 %d, 用时 %.2f s\n",
+                    mr.illegal, mr.truncated, sec);
+        CHECK_MSG(mr.illegal == 0, "无网络 MCTS 走出了 %d 次非法着法", mr.illegal);
+        CHECK_MSG(mr.games == 2, "只完成了 %d 局", mr.games);
+    }
+}
+
 int main()
 {
     testEncoding();
@@ -603,6 +676,7 @@ int main()
     testTemperature();
     testRepetitionIsDraw();
     testRlPlayerUsesSharedSearch();
+    testRolloutMctsAgent();
     testSearchCost();
     std::printf("==== test_intl_search_common: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -28,7 +28,8 @@ static void usage()
 {
     std::printf(
         "intlchess_eval --a <spec> --b <spec> [--games N | --pairs N] [--maxplies N] [--seed N]\n"
-        "spec: ab:<depth> | random | rl:<path>:<mlp|transformer|moe>:sims=N[:pure]\n"
+        "spec: ab:<depth> | random | mcts:<sims>[:c_puct=V][:rollout=N][:temp=T]\n"
+        "      | rl:<path>:<mlp|transformer|moe>:sims=N[:pure]\n"
         "  配对: 默认按 \"A 白 / A 黑\" 轮流 (g%%2); --pairs N 表示跑 N 对 (2N 局),\n"
         "        每对里同一对手各执一色, 这是 bench_anchor 的口径 (消掉先手优势)。\n");
 }

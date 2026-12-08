@@ -106,8 +106,8 @@ bool parseSideSpec(const std::string &spec, bool &isHuman, int &depth)
         isHuman = true;
         return true;
     }
-    /* rl: 这一路交给 intl_player_agents 构造, 这里只承认它是"非人" */
-    if (spec.rfind("rl:", 0) == 0) {
+    /* rl: / mcts: / random 这几路交给 intl_player_agents 构造, 这里只承认它是"非人" */
+    if (spec.rfind("rl:", 0) == 0 || spec.rfind("mcts:", 0) == 0 || spec == "random") {
         isHuman = false;
         return true;
     }
@@ -160,7 +160,7 @@ int main(int argc, char **argv)
             }
             whiteSpec = v;
             if (!parseSideSpec(v, whiteHuman, whiteDepth)) {
-                std::cerr << "--white 需要 human / ai:<深度> / ab:<深度> / rl:<spec>\n";
+                std::cerr << "--white 需要 human / ai:<深度> / ab:<深度> / mcts:<模拟数> / random / rl:<spec>\n";
                 return 2;
             }
         } else if (a == "--black") {
@@ -169,7 +169,7 @@ int main(int argc, char **argv)
             }
             blackSpec = v;
             if (!parseSideSpec(v, blackHuman, blackDepth)) {
-                std::cerr << "--black 需要 human / ai:<深度> / ab:<深度> / rl:<spec>\n";
+                std::cerr << "--black 需要 human / ai:<深度> / ab:<深度> / mcts:<模拟数> / random / rl:<spec>\n";
                 return 2;
             }
         } else if (a == "--time") {
@@ -228,7 +228,7 @@ int main(int argc, char **argv)
         std::cout << "[开局] 非标准开局: " << startFen << "\n";
     }
 
-    /* ---- 构造两侧玩家: human / ai:<n> / ab:<n> / rl:<path>:<骨干>:sims=N ---- */
+    /* ---- 构造两侧玩家: human / ai:<n> / ab:<n> / mcts:<n> / rl:<path>:<骨干>:sims=N ---- */
     std::unique_ptr<PlayerBase> whiteHolder;
     std::unique_ptr<PlayerBase> blackHolder;
     if (whiteHuman) {

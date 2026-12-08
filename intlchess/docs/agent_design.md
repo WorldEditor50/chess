@@ -32,6 +32,37 @@ trainer  ∈ { AlphaZero(自对弈 + MCTS π 目标), PPO(自对弈 + GAE) }
 agent    = backbone + trainer 的产物, 推理时可选 { 纯策略, PUCT=MCTS+网络, 随机 }
 ```
 
+### 0.1 范围: 只做这六项, 其余 agent 不做
+
+上表 8 行里真正的"agent"是 6 个 (AB 是锚点、AZ 训练只是 #3 的产物链路):
+**PPO / MCTS / AlphaZero / MoE / SeqTransformer / MLP**。这六项是**本轮范围**,
+全部已实现并进入 ctest 与命令行:
+
+| agent | 代码落点 | 入口 |
+|---|---|---|
+| PPO | `rlcommon/src/alg/selfplay.cpp`(`PpoTrainer`) | `intlchess_train --trainer ppo` |
+| MCTS(无网络) | `intl_player_agents.cpp`(`MctsPlayer`) + `rlcommon/src/search/mcts` | `mcts:<sims>` (cli / eval / GUI) |
+| AlphaZero | `rlcommon/src/alg/selfplay.cpp`(`AzTrainer`) + `intl_rl_player.cpp` | `intlchess_train --trainer az`、`rl:<path>:<骨干>:sims=N` |
+| MoE | `rlcommon/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡 aux) | `--backbone moe` / `rl:...:moe:...` |
+| SeqTransformer | `rlcommon/src/nn/nn_layers.cpp`(64 token) | `--backbone transformer` / `rl:...:transformer:...` |
+| MLP | 同上(稠密) | `--backbone mlp` / `rl:...:mlp:...` |
+
+**不做**: SAC / DQN / DQN+MCTS / EVAB 等 off-policy 或值学习方法。三条理由, 都是
+本模块的具体约束, 不是"没时间":
+
+1. **重复实现的风险大于收益**。它们在中国象棋主工程 `src/rl/` 里已经存在, 且与本模块
+   共用 `rlcommon` 内核; 在 `intlchess` 再写一份等于第二套实现 —— 仓库对"两套 PUCT"
+   已经付过账 (`rlcommon_shared_layer_plan_2026_12.md` §4.1 的 12 条 bug 台账)。
+2. **收益点在本模块不成立**。off-policy 的价值主张是"样本复用", 前提是能采到**足量、
+   有分布变化**的样本; 而这里的现实是 3000 局自对弈就已经"分辨不出"两个超参配方
+   (§6.3), 再叠 replay buffer / 目标网络 / ε 调度三套超参, 只会把**无法归因的差异**
+   引进棋盘力对比。
+3. **对照物已经够用**。要回答"网络值不值得"这个问题, 无网络 MCTS 是比 DQN
+   干净的对照 (同一棵树、同一动作空间, 见 §3.3); DQN 会同时改变树、叶值与目标,
+   差值是三项混在一起。
+
+要复现 SAC/DQN 的结论, 用主工程那一套 (同一 `rlcommon` 内核), 不要在 `intlchess` 重写。
+
 ---
 
 ## 1. 编码(状态 / 动作)
@@ -180,6 +211,45 @@ root:    Dirichlet(0.3) 噪声: p ← (1-ε)p + ε·noise, ε = 0.25(仅训练�
 > 对应评审: B19(自指问题)在这里是**显式承认**的: 叶子值来自同一张网, 所以
 > AZ 不是无偏的 Bellman 备份, 而是"策略改进算子"。文档与读数里都按这个口径写。
 
+### 3.3 无网络 MCTS 是一个独立 agent (`mcts:` spec)
+
+第一行那格"对照: 无网络"原本只有测试里用 (`test_intl_search_common` 直接调
+`RolloutEvaluator`), **没有任何生产入口** —— 也就是说"网到底加了什么"这个问题
+在命令行上回答不了。2026-12 补齐为 `PlayerBase` 子类 `MctsPlayer`
+(`intlchess/src/intl_player_agents.cpp`), spec:
+
+```
+mcts:<sims>[:c_puct=V][:rollout=N][:temp=T]      # 例: mcts:64 / mcts:128:rollout=80
+```
+
+三条设计决定 (每条都有具体代价在背后):
+
+| 决定 | 为什么 |
+|---|---|
+| **复用 `rlcommon::searchPuct`**, 不自写 UCB1 树 | "两套 PUCT"是本仓库已经踩过的坑; 状态/值视角/先验归一的 4 个老 bug 全部修在这棵树里 |
+| **叶子用 `RolloutEvaluator`**(随机走到底), 不用启发式评估 | 要和 `rl:...:mcts` 保持**唯一差异 = 叶子有没有网络**。掺进手工评估函数, 差值就变成"网络 vs 我写的评估函数" |
+| **spec 解析遇错必须报错**, 不退回默认值 | 打错一个字符 (`mcts:abc`) 若静默变成 `sims=64`, 会把"A/B 配置错误"读成"两种配置没差别" —— 本仓库在训练分辨率上已经吃过这个亏 (600 局仍分辨不出) |
+
+**同轮实测 (同一二进制, `intlchess_eval --pairs`, 配对执白)**:
+
+| 对局 (A vs B) | 局数 | A 得分 | Elo(A-B) | LOS | 结论 |
+|---|---|---|---|---|---|
+| `mcts:64` vs `rl:model_az_mlp.dat:mlp:sims=64` | 40 | 9 胜 31 和 0 负 · **0.613** CI[0.458,0.747] | +80 CI[−29,+188] | 0.928 | 不显著, 但 **0 负** |
+| `mcts:64` vs `ab:2` | 20 | 0 胜 2 和 18 负 · **0.050** CI[0.009,0.236] | −512 CI[−819,−204] | 0.000 | AB(2) 明显更强 |
+
+两条读法 (都是负面的, 必须写下来):
+
+1. **当前练出来的网络, 在同等模拟数下没有表现出比随机 rollout 更强的棋力** ——
+   它对无网络 MCTS 0 胜 9 负 31 和。这是"网络净贡献≈0"的直接证据, 与 §6.3
+   "越训越弱"的结论一致; 但它**不是同算力对比**: 无网络 MCTS 每手约
+   51 ms(64 sims × 60 手 rollout, 0.79 ms/模拟), AZ 64 sims 每手约 17 ms
+   (0.27 ms/模拟), 即无网络那侧**贵约 3 倍**。本机 CPU 上"同等算力"意味着
+   给网络 192 sims, 这一格还没测。
+2. **两者都远低于 AB(2)**: 无网络 MCTS −512 Elo, 之前的 AZ 模型 −645 Elo。
+   于是"更强的搜索"在这台机器上还追不上一个深度 2 的 alpha-beta —— 这是
+   小网 + 少样本 + CPU 的结果, 不是搜索骨架的问题 (骨架的正确性由
+   一步杀/终局根/温度可复现那几条断言钉住)。
+
 ---
 
 ## 4. 训练
@@ -235,13 +305,13 @@ for gen in 1..G:
 
 | 命令 | 作用 |
 |---|---|
-| `intlchess_train --backbone mlp\|transformer\|moe --trainer az\|ppo --games 10 --sims 64 --out model.dat` | 训练 |
-| `intlchess_selfplay --model model.dat --games 4 --sims 128` | 用训练好的 agent 自对弈并打印统计 |
-| `intlchess_cli --white ai:ab:4 --black rl:model.dat:sims=64` | 命令行对弈(新增 `rl:` 前缀) |
-| `intlchess_gui` | 模式下拉里新增 `人机 · RL 模型`/`机机 · AB vs RL`(可选) |
-| `intlchess_eval --a <spec> --b <spec> --games 20` | 配对评估 + 胜率/95% 区间(照 `bench_anchor` 的写法) |
+| `intlchess_train --backbone mlp\|transformer\|moe --trainer az\|ppo --games 10 --sims 64 --out model.dat` | 训练 (六种组合: 三骨干 × 两目标) |
+| `intlchess_cli --white ab:4 --black rl:model.dat:mlp:sims=64` | 命令行对弈 (RL 模型) |
+| `intlchess_cli --white ab:4 --black mcts:128` | 命令行对弈 (无网络 MCTS, 不需要权重文件) |
+| `intlchess_gui` | 下拉框: 人类 / AB 四档 / 随机 / **无网络 MCTS 32·128** / `models/*.dat` 的 RL 模型 |
+| `intlchess_eval --a <spec> --b <spec> --pairs N` | 配对评估 + 胜率/Elo/95% 区间/LOS (照 `bench_anchor` 的写法) |
 
-`rl:` 这一路实现为 `PlayerBase` 子类, 因此**命令行与 GUI 都不用改循环**——这是
+`rl:` 与 `mcts:` 都实现为 `PlayerBase` 子类, 因此**命令行与 GUI 都不用改循环**——这是
 `intl_players.h` 那层薄抽象的价值(对应评审 A3: 决策接口带预算)。
 
 ---
@@ -254,7 +324,7 @@ for gen in 1..G:
 |---|---|---|
 | `test_intl_rules` | 规则内核: 20 条公开 perft + 190 条规则/记谱断言 | 190/190 |
 | `test_intl_nn` | 张量/编码/动作空间; 三种骨干的**数值梯度**对照(40 参数/骨干) | 322/322; maxAbsErr: MLP 1.1e-05 / Transformer 1.2e-02 / MoE 3.6e-02 |
-| `test_intl_search_common` | 共用层搜索 + adapter 联立: 一步杀(规则式/rollout 叶子)/ 终局根(将杀·困毙)/ 温度可复现 / 值口径 / RlPlayer 与共用层同一选点 / 200 手增量哈希逐手对拍 | 677/677 |
+| `test_intl_search_common` | 共用层搜索 + adapter 联立: 一步杀(规则式/rollout 叶子)/ 终局根(将杀·困毙)/ 温度可复现 / 值口径 / RlPlayer 与共用层同一选点 / **`mcts:` agent (spec 解析 + 一步杀 + 整局 0 非法)** / 200 手增量哈希逐手对拍 | 693/693 |
 | `test_intl_train` | 3 骨干 × 2 训练目标(走共用层训练器): 自对弈→训练→落盘→载入往返(前向差 < 1e-5) | 169/169 |
 | `intl_gui_selftest` | GUI 点 e2 → e4, 棋谱出现 `e4` | 通过 |
 
@@ -279,8 +349,12 @@ for gen in 1..G:
 | RL(mlp, 16 sims) vs random | 10 | 0 胜 9 和 1 负 |
 | RL(mlp, 32 sims) vs random | 6 | 0 胜 5 和 1 负(5 局截断) |
 | RL(pure policy) vs random | 10 | 0 胜 10 和(10 局截断) |
+| **`mcts:64` vs RL(mlp-3000局模型, 64 sims)** | 40 | RL **0 胜 9 负 31 和** (得分率 0.613 属于 MCTS 侧) |
+| **`mcts:64` vs AB(depth=2)** | 20 | MCTS 0 胜 2 和 18 负 (Elo −512 CI[−819,−204]) |
 
-**结论: 训练链路是通的、可复现的, 但这些模型还不强。** 原因不是"链错", 而是:
+**结论: 训练链路是通的、可复现的, 但这些模型还不强 —— 而且比"随便搜搜"更不强。**
+第三组数据是最直接的证据: 无网络 MCTS 与 AZ 模型**用同一棵树、同一动作空间**,
+只是叶子不同, 结果模型 0 胜。原因不是"链错", 而是:
 样本量(千级)与网络(70 万参数)对这个游戏都太小; 自对弈的对手永远是"上一代自己"。
 要提升到"能赢 random", 量级上需要 10⁴~10⁵ 局 + 更大的网 + 更多 sims(CPU 上数小时到数天),
 见 §7。**不把"跑通了"说成"训好了"。**
@@ -319,7 +393,8 @@ for gen in 1..G:
 ## 7. 已知限制(先说在前)
 
 1. **CPU、小网、少样本**: 目标不是"训练出强棋手", 而是"训练链路正确、可复现、读数诚实"。
-   棋力对照只做 random 与 depth-2 AB, **不做** Elo 外推。
+   `intlchess_eval` 会打印 Elo 与 95% 区间, 但**结论只按区间读** (区间跨 0 就写"不显著"),
+   不做外推 (例: 现在没有任何一格数据支持"再练 10 倍就会赢 AB(2)")。
 2. **CUDA/SIMD 不在本模块**: 这里的浮点实现是标量 + `std::thread`, 主工程 `src/rl` 里那套
    AVX2/GPU 内核没有复用(依赖太多)。要做高性能训练应该把张量层换过去。
 3. **MoE 的验收只到"专家没塌"**: 不承诺"MoE 比 MLP 强"——样本量不够支撑这个结论。

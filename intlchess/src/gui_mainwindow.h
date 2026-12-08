@@ -61,6 +61,11 @@ public:
     int plyCount() const { return m_game.plyCount(); }
     void startNewGame();
     QString gameFilePath() const { return m_dbPath; }
+    /* 下拉框里"固定选项"的 spec 列表 (下标 == 下拉框下标, 人类 = "human")。
+     * 给冒烟测试用: 标签表和 spec 表是同一张表, 所以这里返回的就是下拉框真正
+     * 会交给 makeAgentFromSpec 的东西 —— 断言它可构造, 就钉住了"选中的项能真的
+     * 走棋" (中间插一项导致错位这类事故, 编译期发现不了)。 */
+    static QStringList fixedAgentSpecs();
 
 private slots:
     void onSquareClicked(int square);

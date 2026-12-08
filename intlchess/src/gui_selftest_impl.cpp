@@ -15,14 +15,18 @@
  * 我 (agent) 读不了图, 所以第 3 条是留给人的; 第 1、2 条是能自动钉住的部分。
  */
 #include <QApplication>
+#include <QComboBox>
 #include <QFontMetrics>
 #include <QImage>
 #include <QString>
 #include <cstdio>
+#include <memory>
+#include <string>
 
 #include "gui_board.h"
 #include "gui_mainwindow.h"
 #include "gui_selftest.h"
+#include "intl_player_agents.h"
 
 namespace intl {
 namespace gui {
@@ -188,7 +192,54 @@ int runGuiSelfTest()
         }
     }
 
-    std::printf("[selftest] OK: 点击/走子/悔棋/跳转/新局 + 字形覆盖 + 像素渲染全部通过\n");
+    /* ---- 验证 3: 下拉框里的每个固定 agent 都能真的构造出来 ----
+     *  标签表与 spec 表是同一张表 (MainWindow::fixedAgentSpecs), 所以这里断言的
+     *  就是"用户选中那一项时真正会拿到的东西"。spec 写错/插项错位在编译期发现不了,
+     *  只能靠这一格。 */
+    {
+        const QStringList specs = MainWindow::fixedAgentSpecs();
+        if (specs.size() < 8) {
+            std::printf("[selftest] FAIL: 下拉框固定项只有 %d 个 (应含人类/AB 四档/随机/MCTS 两档)\n",
+                        (int)specs.size());
+            return 1;
+        }
+        if (specs.at(6) != QString::fromUtf8("mcts:32") ||
+            specs.at(7) != QString::fromUtf8("mcts:128")) {
+            std::printf("[selftest] FAIL: MCTS 两档的 spec 不对: \"%s\" \"%s\"\n",
+                        specs.at(6).toStdString().c_str(), specs.at(7).toStdString().c_str());
+            return 1;
+        }
+        for (int i = 0; i < specs.size(); i++) {
+            const std::string spec = specs.at(i).toStdString();
+            if (spec == "human") {
+                continue;
+            }
+            std::string err;
+            std::unique_ptr<intl::PlayerBase> p = intl::makeAgentFromSpec(spec, &err);
+            if (!p) {
+                std::printf("[selftest] FAIL: 下拉第 %d 项 spec \"%s\" 构造失败: %s\n", i,
+                            spec.c_str(), err.c_str());
+                return 1;
+            }
+        }
+        /* GUI 下拉必须把这些固定项都列出来 (models/ 里的模型再追加在后面) */
+        const QList<QComboBox *> boxes = w.findChildren<QComboBox *>();
+        if (boxes.isEmpty()) {
+            std::printf("[selftest] FAIL: 找不到双方 agent 下拉框\n");
+            return 1;
+        }
+        for (QComboBox *box : boxes) {
+            if (box->count() < specs.size()) {
+                std::printf("[selftest] FAIL: 下拉框只有 %d 项, 固定项应有 %d 项\n", box->count(),
+                            (int)specs.size());
+                return 1;
+            }
+        }
+        std::printf("[selftest] agent 选项: %d 个固定项 + 模型项, %d 个下拉框, 全部可构造\n",
+                    (int)specs.size(), (int)boxes.size());
+    }
+
+    std::printf("[selftest] OK: 点击/走子/悔棋/跳转/新局 + 字形覆盖 + 像素渲染 + agent 选项全部通过\n");
     return 0;
 }
 

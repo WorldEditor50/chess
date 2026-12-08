@@ -1,15 +1,20 @@
 /*
- * intl_player_agents.cpp - spec 工厂 + alpha-beta / random 两个 PlayerBase
+ * intl_player_agents.cpp - spec 工厂 + alpha-beta / random / 无网络 MCTS 三个 PlayerBase
  */
 #include "intl_player_agents.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <cstring>
 
+#include "intl_chess_env.h"
 #include "intl_rl_player.h"
 #include "nn_board.h"
 #include "intl_search.h"
+#include "search/mcts.h"
 
 namespace intl {
 
@@ -68,10 +73,129 @@ Move RandomPlayer::chooseMove(const Board &board, const std::vector<Move> &legal
 }
 
 /* =========================================================================
+ *  MctsPlayer —— 无网络 MCTS (随机 rollout 叶子)
+ * =========================================================================
+ *  实现只有三步: 摆局面(ChessEnv::setPosition) -> 共用层 PUCT -> 动作索引换走法。
+ *  刻意**不**自己写搜索: 仓库里已经有"两套 PUCT"的教训 (2026-12 删掉 nn_mcts),
+ *  所以这里复用 rlcommon::searchPuct, 与 RlPlayer 的 MctsAZ 用同一棵树。
+ * ========================================================================= */
+
+MctsPlayer::MctsPlayer(int sims, float c_puct, int rolloutPlies, float temperature,
+                       uint64_t seed, std::ostream &out)
+    : m_sims(sims > 0 ? sims : 64),
+      m_cPuct(c_puct > 0.0f ? c_puct : 1.5f),
+      m_rolloutPlies(rolloutPlies > 0 ? rolloutPlies : 60),
+      m_temperature(temperature >= 0.0f ? temperature : 0.0f),
+      m_state(seed ? seed : 0x9E3779B97F4A7C15ull),
+      m_out(out)
+{
+}
+
+std::string MctsPlayer::name() const
+{
+    return "MCTS(sims=" + std::to_string(m_sims) + ",rollout=" +
+           std::to_string(m_rolloutPlies) + ")";
+}
+
+Move MctsPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
+                            const std::vector<uint64_t> &history)
+{
+    if (legal.empty()) {
+        return Move();
+    }
+    /* 种子流: 每手前进一次 => 同一进程内两手不会用同一串随机数 (温度采样需要) */
+    m_state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = m_state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= (z >> 31);
+
+    ChessEnv env;
+    env.setPosition(board, history);
+    rlcommon::RolloutEvaluator eval(m_rolloutPlies, z);
+    rlcommon::SearchOptions so;
+    so.iterations = m_sims;
+    so.c_puct = m_cPuct;
+    so.temperature = m_temperature;
+    so.seed = z;
+    rlcommon::SearchResult sr;
+    const int action = rlcommon::searchPuct(env, eval, so, sr);
+    m_lastLeafEvals = sr.leafEvals;
+    if (action < 0) {
+        return legal[0];
+    }
+    const nn::LegalSet ls = nn::LegalSet::fromBoard(board);
+    const Move chosen = ls.moveFor(action);
+    /* 防御: 索引必须落在调用方给的合法集里 (映射错会静默下错棋) */
+    if (!chosen.valid() || std::find(legal.begin(), legal.end(), chosen) == legal.end()) {
+        m_out << "[MCTS] 警告: 搜索返回不在合法集里, 退回第一手\n";
+        return legal[0];
+    }
+    return chosen;
+}
+
+/* =========================================================================
  *  spec 工厂
  * ========================================================================= */
 
 namespace {
+
+/* 按 ':' 切 spec 的 start 之后的部分 (不切 start 之前的协议前缀) */
+void splitSpecTail(const std::string &spec, size_t start, std::vector<std::string> &out)
+{
+    std::string cur;
+    for (size_t i = start; i < spec.size(); i++) {
+        if (spec[i] == ':') {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur += spec[i];
+        }
+    }
+    out.push_back(cur);
+}
+
+/* mcts:<sims>[:c_puct=V][:rollout=N][:temp=T] —— 无网络 MCTS。
+ * 种子用进程内递增计数器: 同一命令的调用顺序固定 => 可复现; 同时两个 MctsPlayer
+ * 不会共用同一条随机流 (温度采样时那会让两个 agent 变成同一个)。 */
+std::unique_ptr<PlayerBase> makeRolloutMctsFromSpec(const std::string &spec,
+                                                    std::string *error)
+{
+    std::vector<std::string> parts;
+    splitSpecTail(spec, 5, parts);   /* 跳过 "mcts:" */
+    int sims = 64;
+    int rollout = 60;
+    float c_puct = 1.5f;
+    float temp = 0.0f;
+    static std::atomic<uint64_t> g_seedCounter{1};
+    for (size_t i = 0; i < parts.size(); i++) {
+        const std::string &p = parts[i];
+        if (p.empty()) {
+            if (error) {
+                *error = "mcts spec 里有多余的冒号: " + spec;
+            }
+            return nullptr;
+        }
+        if (p.rfind("c_puct=", 0) == 0) {
+            c_puct = (float)std::atof(p.c_str() + 7);
+        } else if (p.rfind("rollout=", 0) == 0) {
+            rollout = std::atoi(p.c_str() + 8);
+        } else if (p.rfind("temp=", 0) == 0) {
+            temp = (float)std::atof(p.c_str() + 5);
+        } else if (p[0] >= '0' && p[0] <= '9') {
+            sims = std::atoi(p.c_str());
+        } else {
+            if (error) {
+                *error = "不认识的 mcts spec 选项: " + p +
+                         " (支持 mcts:<sims>[:c_puct=V][:rollout=N][:temp=T])";
+            }
+            return nullptr;
+        }
+    }
+    const uint64_t seed = 0x5EED000000000000ull ^ (uint64_t)g_seedCounter.fetch_add(1);
+    return std::unique_ptr<PlayerBase>(
+        new MctsPlayer(sims, c_puct, rollout, temp, seed, std::cout));
+}
 
 std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
                                                  std::string *error)
@@ -123,11 +247,15 @@ std::unique_ptr<PlayerBase> makeAgentFromSpec(const std::string &spec,
     if (spec == "random") {
         return std::unique_ptr<PlayerBase>(new RandomPlayer(0xABCDEFull));
     }
+    if (spec.rfind("mcts:", 0) == 0) {
+        return makeRolloutMctsFromSpec(spec, error);
+    }
     if (spec.rfind("rl:", 0) == 0) {
         return makeRlPlayerFromSpec(spec, error);
     }
     if (error) {
-        *error = "无法识别的 spec: " + spec + " (支持 ab:N / random / rl:...)";
+        *error = "无法识别的 spec: " + spec +
+                 " (支持 ab:N / random / mcts:<sims> / rl:<path>:<骨干>:sims=N)";
     }
     return nullptr;
 }

@@ -45,6 +45,37 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 `rlcommon/src/alg/selfplay` —— 2026-12 起 `nn_mcts` / `nn_train` 两份实现已删除,
 CLI(`rl:`)、GUI 下拉、`intlchess_eval`、`intlchess_train` 用的是同一棵树与同一个训练器。
 
+### agent 清单 (本轮范围)
+
+优先实现并已验收的六项 —— 全部走同一条 `makeAgentFromSpec` → `PlayerBase` 路径,
+所以命令行、`intlchess_eval`、GUI 下拉、配对赛用的是同一个对象:
+
+| 要求的 agent | 落点 | spec / 命令行 | 验收 |
+|---|---|---|---|
+| **PPO** | `rlcommon/src/alg/selfplay.cpp`(`PpoTrainer`) | `intlchess_train --trainer ppo` | 3 骨干 × PPO 冒烟训练全过 (`clipFrac` 读数见下) |
+| **MCTS**(无网络) | `intl_player_agents.cpp`(`MctsPlayer`) + 共用层 `searchPuct` | `mcts:<sims>[:c_puct=V][:rollout=N][:temp=T]` | `test_intl_search_common` 一步杀 Qb7# + 整局 0 非法 |
+| **AlphaZero** | `rlcommon/src/alg/selfplay.cpp`(`AzTrainer`) + `intl_rl_player.cpp`(`MctsAZ`) | `intlchess_train --trainer az` / `rl:<path>:<骨干>:sims=N` | 同上一行 + 训练→载入→对弈闭环 |
+| **MoE** | `rlcommon/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡辅助损失) | `--backbone moe` / `rl:<path>:moe:spec` | 冒烟训练 + 模型载入对弈 |
+| **SeqTransformer** | `rlcommon/src/nn/nn_layers.cpp`(64 格 token, 多头注意力) | `--backbone transformer` / `rl:<path>:transformer:...` | 同上 |
+| **MLP** | 同上(稠密) | `--backbone mlp` / `rl:<path>:mlp:...` | 同上 |
+
+**范围声明**: `intlchess` 侧**不做** SAC / DQN / EVAB / DQN+MCTS 等 agent。
+理由不是"没时间", 而是那些 agent 的收益点在本模块都不成立:
+* 他们在中国象棋主工程里已经是**离散动作 + 自对弈**的同一族问题, 这里再实现一遍
+  等于第二份实现 (仓库对"两套 PUCT"已经付过账);
+* 本模块的核心诉求是"AlphaZero 那条线 + 三种骨干 + 一个无网络的搜索对照",
+  多出来的 off-policy agent 会引入 replay buffer / 目标网络 / ε 调度三套超参,
+  在 CPU 上根本跑不到能分辨的规模 (现有 3000 局自对弈的结果本身就是"分辨不出"),
+  加了只会把**无法归因的差异**引进棋盘力对比。
+* 要复现 SAC/DQN 的结论, 用主工程 `src/rl/` 的那一套 (同一套 `rlcommon` 内核),
+  不必也不应该在 `intlchess` 里重写。
+
+**无网络 MCTS 为什么单独给一个 agent**: 它和 `rl:...:mcts` 用**同一棵树、同一个
+4096 动作空间**, 唯一差别是叶子 (随机 rollout vs 网络)。于是"两个 agent 的棋力差"
+= 网络的净贡献 —— 比拿 alpha-beta 当锚点干净 (AB 是另一套引擎: 迭代加深/剪枝/
+置换表全不同, 差值里混着两边实现差异)。它也是"树没坏"的活体探针: 不需要权重文件。
+
+
 ```bat
 :: 冒烟训练 (2 局 x 16 sims x 1 epoch, 几秒)
 build\intlchess_train.exe --quick --backbone mlp
@@ -55,10 +86,14 @@ build\intlchess_train.exe --backbone mlp --trainer az --games 40 --sims 128 --ep
 
 :: 用训练好的模型评估: A=AB 深度2, B=RL
 build\intlchess_eval.exe --a ab:2 --b rl:model_az_mlp.dat:mlp:sims=32 --games 20
+
+:: 无网络 MCTS (同一棵树 + 随机 rollout 叶子; 不需要权重文件)
+build\intlchess_eval.exe --a mcts:64 --b rl:model_az_mlp.dat:mlp:sims=64 --pairs 20
 ```
 
-`rl:` 这一路已经接进 `intlchess_cli` 的 `--white/--black` (例如
-`--black rl:model_az_mlp.dat:mlp:sims=64`), 于是人机/机机对弈都能用 RL 模型。
+`rl:` 与 `mcts:` 这一路已经接进 `intlchess_cli` 的 `--white/--black` (例如
+`--black rl:model_az_mlp.dat:mlp:sims=64` / `--black mcts:128`), 于是人机/机机对弈
+都能用 RL 模型或无网络搜索。
 
 ⚠ **诚实读数**: 训练链路完整可复现 (ctest 里 3 骨干 × 2 目标全过), 但本机训出的
 小模型**还不强** —— AB(depth=2) 仍以 4:0 赢它。要更强需要 10⁴~10⁵ 局自对弈 +
@@ -115,7 +150,7 @@ AI 深度、悔棋、提示、走法记录(SAN)。
 |---|---|
 | 左侧 | 木质棋盘(高 DPI): 选中/上一步/将军三色高亮、合法落点提示、**拖拽走子**、翻转、思考覆盖层 |
 | 右侧上 | 局面: 轮到谁 / 是否被将 / 第几回合 / 静态评估 / 子力差 / FEN |
-| 右侧中 | 双方 agent 下拉框(人类 / AB 四个深度 / 随机 / `models/` 里的 RL 模型)、思考时限 |
+| 右侧中 | 双方 agent 下拉框(人类 / AB 四个深度 / 随机 / **无网络 MCTS 32·128 次** / `models/` 里的 RL 模型)、思考时限 |
 | 右侧下 | 走法记录(SAN, **点击跳转**) + 上一手/下一手/首尾导航 + **棋谱库**(保存/载入/删除) |
 | 菜单 | 对局 / 视图(翻转、复制 FEN) / 棋谱库 / 帮助 |
 | 工具栏 | 新局 / 悔棋 / 重做 / 提示 / 翻转 / 复制 FEN / 保存本局 |
@@ -157,7 +192,9 @@ build\intlchess_gui_selftest.exe   :: 点 e2 -> e4 -> 悔棋 -> 跳开局 -> 新
 
 ## 已知限制
 
-* AI 只有经典搜索,**没有**接强化学习;棋力未做 Elo 锚定。
+* AI 有两条路: 经典 alpha-beta (`ab:N`) 与 RL/搜索 (`rl:` 与无网络 `mcts:`)。
+  两者都已用 `intlchess_eval` 做过**同轮配对**锚定; 当前本机训出的小模型**仍明显弱于**
+  AB(depth=2) (3000 局自对弈的模型实测 −645 Elo, CI 上界 −287), 见 `docs/agent_design.md` §7。
 * AI 搜索在后台线程 (QtConcurrent), UI 不再卡; 但"悔棋/新局"期间回来的过期结果靠 generation 计数丢弃。
 * 撤销走"整盘重算哈希";深度 4 足够快,更深时会偏慢(可换增量方案)。
 * 棋子字形依赖系统字体;字体缺了会退化成方框。

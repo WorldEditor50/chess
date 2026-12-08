@@ -49,7 +49,10 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
-#include <QtConcurrent>`n#include <QDateTime>`n#include <QFutureWatcher>`n#include <QInputDialog>`n#include <QTextStream>
+#include <QtConcurrent>
+#include <QDateTime>
+#include <QFutureWatcher>
+#include <QTextStream>
 
 #include "intl_notation.h"
 #include "intl_player_agents.h"
@@ -62,6 +65,33 @@ namespace {
 
 /* 棋谱库文件的一行: 时间 \t 结果 \t 手数 \t 走法(空格分隔) \t 终局 FEN */
 const char *kDbHeader = "# intlchess games v1: time \\t result \\t plies \\t moves \\t fen\n";
+
+/* ---------------------------------------------------------------------------
+ *  GUI 下拉框的"固定 agent 选项": 标签与 spec **合成一张表**。
+ *  为什么: 之前标签列表 (`kinds`) 与 `agentSpecForSide` 的 switch 是两份独立的
+ *  顺序, 中间插一项就静默错位 (下拉写着"MCTS", 实际构造的却是别的东西)。
+ *  合成一张表之后, 下标就是下拉框下标, 错位不可能再发生。
+ * ------------------------------------------------------------------------- */
+struct AgentChoice
+{
+    const char *label;
+    const char *spec;
+};
+
+const AgentChoice kFixedChoices[] = {
+    { "人类", "human" },
+    { "Alpha-Beta · 弱 (depth 2)", "ab:2" },
+    { "Alpha-Beta · 中 (depth 3)", "ab:3" },
+    { "Alpha-Beta · 强 (depth 4)", "ab:4" },
+    { "Alpha-Beta · 很强 (depth 5)", "ab:5" },
+    { "随机 (对照)", "random" },
+    /* 无网络 MCTS: 同一棵 PUCT 树 + 随机 rollout 叶子 (mcts: spec)。
+     * 放进 GUI 是因为它是"树没坏"的活体探针 —— 不需要权重文件也能搜。 */
+    { "MCTS · 无网络 (32 次模拟)", "mcts:32" },
+    { "MCTS · 无网络 (128 次模拟)", "mcts:128" }
+};
+
+const int kFixedChoiceCount = (int)(sizeof(kFixedChoices) / sizeof(kFixedChoices[0]));
 
 QString resultToString(Board::Result r, Board::DrawReason why)
 {
@@ -167,14 +197,11 @@ void MainWindow::buildUi()
     auto *ag = new QFormLayout(agents);
     m_whiteAgent = new QComboBox(agents);
     m_blackAgent = new QComboBox(agents);
-    const QStringList kinds = {
-        QString::fromUtf8("人类"),
-        QString::fromUtf8("Alpha-Beta · 弱 (depth 2)"),
-        QString::fromUtf8("Alpha-Beta · 中 (depth 3)"),
-        QString::fromUtf8("Alpha-Beta · 强 (depth 4)"),
-        QString::fromUtf8("Alpha-Beta · 很强 (depth 5)"),
-        QString::fromUtf8("随机 (对照)")
-    };
+    QStringList kinds;
+    kinds.reserve(kFixedChoiceCount);
+    for (int i = 0; i < kFixedChoiceCount; i++) {
+        kinds.append(QString::fromUtf8(kFixedChoices[i].label));
+    }
     m_whiteAgent->addItems(kinds);
     m_blackAgent->addItems(kinds);
     /* models/*.dat: 训练好的 RL 模型也接进下拉框 (与命令行 rl: spec 同一条路径) */
@@ -424,26 +451,28 @@ QString MainWindow::agentSpecForSide(Color c) const
 {
     const QComboBox *box = (c == WHITE) ? m_whiteAgent : m_blackAgent;
     if (!box) {
-        return QString::fromUtf8("ai:3");
+        return QString::fromUtf8("ab:3");
     }
     const int idx = box->currentIndex();
-    switch (idx) {
-    case 0: return QString::fromUtf8("human");
-    case 1: return QString::fromUtf8("ab:2");
-    case 2: return QString::fromUtf8("ab:3");
-    case 3: return QString::fromUtf8("ab:4");
-    case 4: return QString::fromUtf8("ab:5");
-    case 5: return QString::fromUtf8("random");
-    default: {
-        /* 第 6 项起是 models/ 里的 RL 模型; userData 里存了完整路径。
-         * 骨干默认 mlp (训练 CLI 的默认), 用 64 次模拟。 */
-        const QString path = box->itemData(idx).toString();
-        if (path.isEmpty()) {
-            return QString::fromUtf8("ab:3");
-        }
-        return QString::fromUtf8("rl:") + path + QString::fromUtf8(":mlp:sims=64");
+    if (idx >= 0 && idx < kFixedChoiceCount) {
+        return QString::fromUtf8(kFixedChoices[idx].spec);
     }
+    /* 固定项之后是 models/ 里的 RL 模型; userData 里存了完整路径。
+     * 骨干默认 mlp (训练 CLI 的默认), 用 64 次模拟。 */
+    const QString path = box->itemData(idx).toString();
+    if (path.isEmpty()) {
+        return QString::fromUtf8("ab:3");
     }
+    return QString::fromUtf8("rl:") + path + QString::fromUtf8(":mlp:sims=64");
+}
+
+QStringList MainWindow::fixedAgentSpecs()
+{
+    QStringList out;
+    for (int i = 0; i < kFixedChoiceCount; i++) {
+        out.append(QString::fromUtf8(kFixedChoices[i].spec));
+    }
+    return out;
 }
 
 PlayerBase *MainWindow::agentForSide(Color c) const
