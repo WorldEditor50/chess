@@ -117,4 +117,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_device test/test_rlcore_device.cpp)
     target_link_libraries(test_rlcore_device PRIVATE rlcore)
     add_test(NAME rlcore_device COMMAND test_rlcore_device)
+
+    # 线性代数 (T2 第一块): GEMM/GEMV 与标量参考逐位相同 + 视图当操作数 + 归约
+    add_executable(test_rlcore_linalg test/test_rlcore_linalg.cpp)
+    target_link_libraries(test_rlcore_linalg PRIVATE rlcore)
+    add_test(NAME rlcore_linalg COMMAND test_rlcore_linalg)
 endif()
