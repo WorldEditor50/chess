@@ -110,6 +110,16 @@ struct SearchOptions
     float dirichletAlpha = 0.3f;
     float dirichletEps = 0.25f;
     float temperature = 0.0f;    /* 0 = argmax; >0 = 按访问数^(1/T) 采样 */
+    /* 先验温度: p ← p^(1/T) 再归一 (等价于对策略头做 softmax(z/T))。
+     * 1.0 = 不锐化 (默认); <1 更锐 (更信任策略头), >1 更平 (更依赖搜索)。
+     * 为什么要有这个旋钮: 未训练/小样本的网络, 其策略头在合法动作上几乎是均匀的
+     * (实测开局 max prior 0.064 vs 均匀 0.05), 64 次模拟下几乎没有引导作用; 而
+     * 2026-12 修正 prior 口径**之前**的旧代码 (clamp(logit,0) 再归一) 恰好等价于
+     * "温度 ~0.2 + 把一半走法硬清零" —— 那点意外的锐化在 400 局规模上竟然更有效
+     * (见 docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 13 条)。
+     * 于是把"意外的锐化"变成一个**显式参数**, 这样语义正确性与锐化强度可以分开调,
+     * 不必再靠 bug 提供。 */
+    float priorTemperature = 1.0f;
     uint64_t seed = 0x5EEDC0DEull;
 };
 
@@ -120,6 +130,9 @@ struct SearchResult
     float rootValue = 0.0f;      /* 根平均价值 (注: 会被输掉的兄弟稀释) */
     std::vector<int> visits;     /* 根各动作访问次数 */
     std::vector<int> actions;    /* 与 visits 对齐的动作索引 */
+    std::vector<float> rootPrior;   /* 与 actions 对齐的**归一化后**先验 (已含温度与
+                                     * Dirichlet)。用途: 断言"温度到底改了什么",
+                                     * 以及排查"先验是不是全均匀/全被饿死"。 */
     std::vector<float> rootPolicy;  /* 归一化的根访问分布 (AZ 的 π 目标) */
     int expandedNodes = 0;
     int leafEvals = 0;

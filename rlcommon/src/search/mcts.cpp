@@ -64,6 +64,20 @@ float terminalValueFor(EnvResult r, int side)
  *  Evaluator 实现
  * ========================================================================= */
 
+namespace {
+
+/* [实验通道] 见 NetEvaluator::evaluate 里的说明。只读一次环境变量。 */
+bool legacyPriorEnabled()
+{
+    static const bool on = [] {
+        const char *v = std::getenv("RLCOMMON_PRIOR_LEGACY");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+} // namespace
+
 bool NetEvaluator::evaluate(IGameEnv &current, Evaluation &out)
 {
     m_feat.resize((size_t)current.stateDim());
@@ -97,6 +111,18 @@ bool NetEvaluator::evaluate(IGameEnv &current, Evaluation &out)
     if (!nn::maskedSoftmax(o.policy, m_mask, out.prior)) {
         /* 无合法动作 (终局根): 交给 searchPuct 的"无先验"分支处理 */
         out.prior.assign(A, 0.0f);
+    }
+
+    /* ------------------------------------------------------------------
+     *  [实验通道] RLCOMMON_PRIOR_LEGACY=1 ⇒ 退回"直接交 logits"的旧行为。
+     *  存在的唯一目的: 给 §4.1 第 13 条做**同轮对照** —— 同一台机器、同一份代码、
+     *  只差先验口径, 各训一臂再配对打。没有这条通道, "修复让训练变好了吗"就只能
+     *  拿跨轮/跨预算的两个模型比, 那种比较说明不了任何事 (本仓库的规则 3)。
+     *  与 `CHESS_DQNMCTS_LEGACY_LEAF` 是同一个套路。生产路径不要设这个变量;
+     *  设了之后 `test_rlcommon_alg` 的两条门禁会当场红 (那是刻意的)。
+     * ------------------------------------------------------------------ */
+    if (legacyPriorEnabled()) {
+        out.prior = o.policy.vec();
     }
 
     out.value = o.value;
@@ -236,6 +262,13 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
         }
         const float n = (float)legal.size();
         const bool uniformPrior = priorSum <= 1e-12;
+        /* 先验温度 (opt.priorTemperature): p ← p^(1/T) 再归一。
+         * 只作用在**已归一、非负**的概率上 —— 这样对任何 Evaluator 都成立
+         * (对 softmax(z) 来说等价于 softmax(z/T), 但本函数不认识 z)。 */
+        const float pTemp =
+            (opt.priorTemperature > 0.0f) ? std::max(0.05f, std::min(20.0f, opt.priorTemperature))
+                                          : 1.0f;
+        const bool sharpen = std::fabs(pTemp - 1.0f) > 1e-6f;
         std::vector<std::pair<int, float>> items;
         items.reserve(legal.size());
         for (int a : legal) {
@@ -247,11 +280,33 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
             if (p < 0.0f) {
                 p = 0.0f;
             }
+            items.emplace_back(a, p);
+        }
+        if (sharpen && !uniformPrior) {
+            const float invT = 1.0f / pTemp;
+            double sumT = 0.0;
+            for (auto &it : items) {
+                it.second = (it.second > 0.0f) ? std::pow(it.second, invT) : 0.0f;
+                sumT += (double)it.second;
+            }
+            if (sumT > 1e-12) {
+                for (auto &it : items) {
+                    it.second = (float)((double)it.second / sumT);
+                }
+            } else {
+                /* 全部下溢成 0: 退回均匀, 不让树失去引导 */
+                for (auto &it : items) {
+                    it.second = 1.0f / n;
+                }
+            }
+        }
+        for (auto &it : items) {
+            float p = it.second;
             /* Dirichlet 噪声加在归一后的先验上 (两者和为 1, 混合后仍为 1) */
             if (opt.addDirichlet) {
                 p = p * (1.0f - opt.dirichletEps) + opt.dirichletEps / n;
             }
-            items.emplace_back(a, std::max(p, 1e-6f));
+            it.second = std::max(p, 1e-6f);
         }
         std::stable_sort(items.begin(), items.end(),
                          [](const std::pair<int, float> &x, const std::pair<int, float> &y) {
@@ -359,6 +414,7 @@ int searchPuct(IGameEnv &game, Evaluator &eval, const SearchOptions &opt,
     for (size_t i = 0; i < root.children.size(); i++) {
         out.actions.push_back(root.actions[i]);
         out.visits.push_back(root.children[i]->visits);
+        out.rootPrior.push_back(root.children[i]->prior);
         out.rootPolicy[(size_t)root.actions[i]] =
             totalVisits > 0.0 ? (float)(root.children[i]->visits / totalVisits) : 0.0f;
     }

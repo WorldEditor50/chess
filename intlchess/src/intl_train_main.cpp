@@ -30,6 +30,7 @@ static void usage()
         "  --batch N                       批大小 (默认 64)\n"
         "  --temps N                       前 N 手用温度采样 (默认 6)\n"
         "  --maxplies N                    一局手数上限 (默认 120)\n"
+        "  --prior-temp V                  先验温度: p <- p^(1/V) (默认 1; <1 更信策略头)\n"
         "  --moe-aux V                     MoE 负载均衡损失权重 (默认 0=关; 建议 0.01)\n"
         "  --eval N                        每代对 random 评估局数 (默认 0)\n"
         "  --out PATH                      权重输出 (默认 model_rl.dat)\n"
@@ -73,6 +74,14 @@ int main(int argc, char **argv)
         else if (a == "--batch") { if (!next(v)) return 2; cfg.batchSize = std::atoi(v.c_str()); }
         else if (a == "--temps") { if (!next(v)) return 2; cfg.temperatureMoves = std::atoi(v.c_str()); }
         else if (a == "--maxplies") { if (!next(v)) return 2; cfg.maxPlies = std::atoi(v.c_str()); }
+        else if (a == "--prior-temp") {
+            if (!next(v)) return 2;
+            cfg.priorTemperature = (float)std::atof(v.c_str());
+            if (cfg.priorTemperature <= 0.0f) {
+                std::printf("--prior-temp 必须 > 0 (1 = 不锐化)\n");
+                return 2;
+            }
+        }
         else if (a == "--moe-aux") {
             if (!next(v)) return 2;
             /* MoE 负载均衡辅助损失权重 (Switch Transformer: L = E·Σf·P; 典型 0.01)。
@@ -133,9 +142,9 @@ int main(int argc, char **argv)
     } else {
         std::printf("==== intlchess_train ====\n");
     }
-    std::printf("backbone=%s trainer=%s games=%d sims=%d epochs=%d lr=%g maxPlies=%d\n",
+    std::printf("backbone=%s trainer=%s games=%d sims=%d epochs=%d lr=%g maxPlies=%d priorTemp=%g\n",
                 net->describe().c_str(), rlcommon::trainerName(cfg.trainer).c_str(), cfg.games,
-                cfg.sims, cfg.epochs, cfg.lr, cfg.maxPlies);
+                cfg.sims, cfg.epochs, cfg.lr, cfg.maxPlies, (double)cfg.priorTemperature);
     std::fflush(stdout);
 
     /* 环境工厂: 每局一个新 ChessEnv (共用层只认 IGameEnv) */

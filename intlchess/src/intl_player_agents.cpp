@@ -228,10 +228,22 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
     if (!net) {
         return nullptr;
     }
+    std::string label = "RL" + rs.path;
+    if (rs.mode == RlInferMode::PurePolicy) {
+        label += "(pure)";
+    } else if (rs.mode == RlInferMode::Random) {
+        label += "(random)";
+    } else {
+        label += "(mcts)";
+    }
+    if (rs.mode == RlInferMode::MctsAZ && rs.priorTemperature != 1.0f) {
+        /* 把温度写进 label: 评估表里两臂必须一眼能分开 (否则 A/B 会读串) */
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "@T%.2f", (double)rs.priorTemperature);
+        label += buf;
+    }
     return std::unique_ptr<PlayerBase>(new RlPlayer(
-        net, rs.mode, rs.sims, rs.c_puct,
-        "RL" + rs.path + (rs.mode == RlInferMode::PurePolicy ? "(pure)" : "(mcts)"),
-        std::cout));
+        net, rs.mode, rs.sims, rs.c_puct, label, std::cout, rs.priorTemperature));
 }
 
 } // namespace

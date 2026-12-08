@@ -31,7 +31,8 @@ class RlPlayer : public PlayerBase
 public:
     /* 共享网络 (不拥有); label 只影响日志 */
     RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
-             float c_puct, std::string label, std::ostream &out);
+             float c_puct, std::string label, std::ostream &out,
+             float priorTemperature = 1.0f);
 
     Move chooseMove(const Board &board, const std::vector<Move> &legal,
                     const std::vector<uint64_t> &history) override;
@@ -55,6 +56,7 @@ private:
     float m_c_puct;
     std::string m_label;
     std::ostream &m_out;
+    float m_priorTemperature = 1.0f;
     rlcommon::nn::Rng m_rng;
     float m_lastValue = 0.0f;
     int m_lastNodes = 0;
@@ -69,6 +71,9 @@ struct RlSpec
     RlInferMode mode = RlInferMode::MctsAZ;
     int sims = 64;
     float c_puct = 1.5f;
+    /* 推理时的先验温度 (MCTS 模式生效): p <- p^(1/T)。1 = 不锐化。
+     * 训练时可以用 `--prior-temp` 单独设, 两者独立 (推理端的旋钮只影响这一手怎么选)。 */
+    float priorTemperature = 1.0f;
 };
 bool parseRlSpec(const std::string &spec, RlSpec &out, std::string *error);
 

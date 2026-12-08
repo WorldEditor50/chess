@@ -186,6 +186,7 @@ GameStats TrainerBase::playGame(std::vector<Sample> &out)
         so.iterations = m_cfg.sims;
         so.c_puct = m_cfg.c_puct;
         so.temperature = (ply < m_cfg.temperatureMoves) ? m_cfg.temperature : 0.0f;
+        so.priorTemperature = m_cfg.priorTemperature;
         so.addDirichlet = true;
         so.seed = seedBase + (uint64_t)ply * 7919ull;
 
@@ -415,6 +416,7 @@ void TrainerBase::evalAgainstRandom(int games, int *wins, int *draws, int *losse
                 so.iterations = std::max(8, m_cfg.sims / 4);
                 so.c_puct = m_cfg.c_puct;
                 so.temperature = 0.0f;
+                so.priorTemperature = m_cfg.priorTemperature;
                 so.seed = m_cfg.seed + (uint64_t)g * 31ull + (uint64_t)ply;
                 NetEvaluator eval(m_net);
                 SearchResult sr;

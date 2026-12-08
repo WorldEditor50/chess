@@ -50,6 +50,9 @@ struct TrainConfig
     int temperatureMoves = 6;
     float temperature = 1.0f;
     float c_puct = 1.5f;
+    /* 先验温度 (见 SearchOptions::priorTemperature): 1 = 不锐化。
+     * 自对弈时也生效 —— 它是"策略头有多可信"的直接旋钮。 */
+    float priorTemperature = 1.0f;
     int maxPlies = 120;
     int batchSize = 64;
     int epochs = 2;

@@ -202,6 +202,122 @@ public:
 
 /* ========================================================================= */
 
+/* =========================================================================
+ *  先验温度 (SearchOptions::priorTemperature)
+ * =========================================================================
+ *  判据用**独立重算**: 给定自定义先验 {0.6, 0.3, 0.1}, 温度 T 之后应当等于
+ *  p^(1/T) 归一。T=1 必须**逐位不变** (默认路径零影响), T<1 更锐、T>1 更平。
+ *  为什么要这个旋钮: 未训练/小样本网络的策略头在合法动作上几乎均匀
+ *  (实测开局 max prior 0.064 vs 均匀 0.05), 64 次模拟下几乎没有引导作用;
+ *  2026-12 修 prior 口径之前, 旧代码 (clamp(logit,0) 再归一) 意外等价于
+ *  "温度≈0.2", 那种锐化在 400 局规模上反而更有效 —— 于是把锐化做成显式参数。
+ * ========================================================================= */
+class FixedPriorEvaluator : public rlcommon::Evaluator
+{
+public:
+    bool evaluate(rlcommon::IGameEnv &current, rlcommon::Evaluation &out) override
+    {
+        const std::vector<int> &legal = current.legalActions();
+        out.prior.assign((size_t)current.actionDim(), 0.0f);
+        static const float kP[3] = { 0.6f, 0.3f, 0.1f };
+        for (size_t i = 0; i < legal.size() && i < 3; i++) {
+            out.prior[(size_t)legal[i]] = kP[i];
+        }
+        out.value = 0.0f;   /* 值恒定: visits 的差异只来自先验, 便于断言 */
+        out.fromNetwork = false;
+        return true;
+    }
+    int actionDim() const override { return TakeAwayEnv::kActionDim; }
+};
+
+static std::vector<float> rootPriorAt(float temp, rlcommon::SearchResult &sr)
+{
+    TakeAwayEnv env(9);
+    FixedPriorEvaluator ev;
+    rlcommon::SearchOptions so;
+    so.iterations = 32;
+    so.temperature = 0.0f;
+    so.priorTemperature = temp;
+    so.seed = 20261212;
+    rlcommon::searchPuct(env, ev, so, sr);
+    return sr.rootPrior;
+}
+
+static void testPriorTemperature()
+{
+    std::printf("[search] 先验温度: p^(1/T) 归一 (独立重算) + T=1 零影响\n");
+    rlcommon::SearchResult base, t1;
+    const std::vector<float> pBase = rootPriorAt(1.0f, base);
+    const std::vector<float> pOne = rootPriorAt(1.0f, t1);
+    CHECK(pBase.size() == 3);
+    if (pBase.size() != 3) {
+        return;
+    }
+    /* T=1 与"再跑一次 T=1"必须完全相同 (确定性), 且等于输入的归一先验 */
+    CHECK(pBase == pOne);
+    CHECK_MSG(std::fabs(pBase[0] - 0.6f) < 1e-4f && std::fabs(pBase[1] - 0.3f) < 1e-4f &&
+                  std::fabs(pBase[2] - 0.1f) < 1e-4f,
+              "T=1 先验被改动: [%.4f %.4f %.4f]", (double)pBase[0], (double)pBase[1],
+              (double)pBase[2]);
+
+    /* T=0.5 / T=2: 与 p^(1/T) 归一逐项比 (最坏点打出来) */
+    const float temps[2] = { 0.5f, 2.0f };
+    for (int k = 0; k < 2; k++) {
+        rlcommon::SearchResult sr;
+        const std::vector<float> got = rootPriorAt(temps[k], sr);
+        double ref[3], sumRef = 0.0;
+        const double raw[3] = { 0.6, 0.3, 0.1 };
+        for (int i = 0; i < 3; i++) {
+            ref[i] = std::pow(raw[i], 1.0 / (double)temps[k]);
+            sumRef += ref[i];
+        }
+        double worst = 0.0, worstWant = 0.0, worstGot = 0.0;
+        int worstI = 0;
+        for (int i = 0; i < 3; i++) {
+            ref[i] /= sumRef;
+            const double d = std::fabs((double)got[(size_t)i] - ref[i]);
+            if (d > worst) {
+                worst = d;
+                worstI = i;
+                worstWant = ref[i];
+                worstGot = (double)got[(size_t)i];
+            }
+        }
+        std::printf("    T=%.2f: got=[%.4f %.4f %.4f] 重算=[%.4f %.4f %.4f] 最坏点 i=%d "
+                    "(%.6f vs %.6f)\n",
+                    (double)temps[k], (double)got[0], (double)got[1], (double)got[2], ref[0],
+                    ref[1], ref[2], worstI, worstGot, worstWant);
+        CHECK_MSG(worst < 1e-4, "T=%.2f 的先验与 p^(1/T) 不一致 (最坏点 i=%d: %.6f vs %.6f)",
+                  (double)temps[k], worstI, worstGot, worstWant);
+        /* 方向性: T<1 让最大先验更大, T>1 更平 */
+        if (temps[k] < 1.0f) {
+            CHECK_MSG(got[0] > pBase[0], "T<1 没有变锐: %.4f vs %.4f", (double)got[0],
+                      (double)pBase[0]);
+        } else {
+            CHECK_MSG(got[0] < pBase[0], "T>1 没有变平: %.4f vs %.4f", (double)got[0],
+                      (double)pBase[0]);
+        }
+        /* 归一化必须仍然成立 */
+        double s = (double)got[0] + (double)got[1] + (double)got[2];
+        CHECK_MSG(std::fabs(s - 1.0) < 1e-4, "T=%.2f 之后先验和=%.6f", (double)temps[k], s);
+    }
+
+    /* 极端值被夹住 (0.05..20), 不能让 pow 下溢把树弄成"无先验" */
+    rlcommon::SearchResult srLo, srHi;
+    const std::vector<float> lo = rootPriorAt(0.0001f, srLo);
+    const std::vector<float> hi = rootPriorAt(1e6f, srHi);
+    double sl = (double)lo[0] + (double)lo[1] + (double)lo[2];
+    double sh = (double)hi[0] + (double)hi[1] + (double)hi[2];
+    std::printf("    T→0 (夹到 0.05): [%.4f %.4f %.4f] 和=%.4f;  T→inf (夹到 20): "
+                "[%.4f %.4f %.4f] 和=%.4f\n",
+                (double)lo[0], (double)lo[1], (double)lo[2], sl, (double)hi[0], (double)hi[1],
+                (double)hi[2], sh);
+    CHECK_MSG(std::fabs(sl - 1.0) < 1e-4, "T 极小之后先验和=%.6f", sl);
+    CHECK_MSG(std::fabs(sh - 1.0) < 1e-4, "T 极大之后先验和=%.6f", sh);
+    CHECK_MSG(hi[0] > hi[2], "T 极大时应趋近平均, 但最大仍应 > 最小: %.4f vs %.4f",
+              (double)hi[0], (double)hi[2]);
+}
+
 int main()
 {
     using namespace rlcommon;
@@ -428,6 +544,8 @@ int main()
         CHECK(sr.rootPolicy[(size_t)1] == 0.0f);
         CHECK(sr.rootPolicy[(size_t)2] == 0.0f);
     }
+
+    testPriorTemperature();
 
     std::printf("==== test_rlcommon_search: 通过 %d, 失败 %d ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

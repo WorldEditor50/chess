@@ -20,9 +20,10 @@
 namespace intl {
 
 RlPlayer::RlPlayer(std::shared_ptr<rlcommon::nn::INet> net, RlInferMode mode, int sims,
-                   float c_puct, std::string label, std::ostream &out)
+                   float c_puct, std::string label, std::ostream &out, float priorTemperature)
     : m_net(std::move(net)), m_mode(mode), m_sims(sims), m_c_puct(c_puct),
-      m_label(std::move(label)), m_out(out)
+      m_label(std::move(label)), m_out(out),
+      m_priorTemperature(priorTemperature > 0.0f ? priorTemperature : 1.0f)
 {
 }
 
@@ -59,6 +60,7 @@ Move RlPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
     so.iterations = m_sims;
     so.c_puct = m_c_puct;
     so.temperature = 0.0f;
+    so.priorTemperature = m_priorTemperature;
     so.seed = m_rng.next();
     rlcommon::SearchResult sr;
     const int action = rlcommon::searchPuct(env, eval, so, sr);
@@ -150,6 +152,14 @@ bool parseRlSpec(const std::string &spec, RlSpec &out, std::string *error)
             out.sims = std::atoi(p.c_str() + 5);
         } else if (p.rfind("c_puct=", 0) == 0) {
             out.c_puct = (float)std::atof(p.c_str() + 7);
+        } else if (p.rfind("priortemp=", 0) == 0) {
+            out.priorTemperature = (float)std::atof(p.c_str() + 10);
+            if (out.priorTemperature <= 0.0f) {
+                if (error) {
+                    *error = "priortemp 必须 > 0 (1 = 不锐化): " + p;
+                }
+                return false;
+            }
         } else {
             if (error) {
                 *error = "不认识的 rl spec 选项: " + p;
