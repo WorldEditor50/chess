@@ -8,7 +8,7 @@
  * 为什么要另写一个: 上游 `rl/moe.hpp` 的 `MOE::forward` 是**稠密**的 —— 它循环调用
  * 全部 NumExperts 个专家的前向再做门控加权求和 (`if (gi > 1e-8f)` 只跳过累加, 不跳过
  * 计算)。于是"专家数"直接乘在计算量上, 在 d_model=1260 这种输入上完全不可用
- * (实测: 16 个 TransformerBlock 专家 = 152 ms/前向, 见 docs/agents_design.md §11.4)。
+ * (实测: 16 个 TransformerBlock 专家 = 152 ms/前向, 见 chinesechess/docs/agents_design.md §11.4)。
  *
  * 稀疏 MoE 的关键只有一条: **只计算被门控选中的 top-k 个专家**。于是
  *   * 参数量  ~ E × (每个专家)

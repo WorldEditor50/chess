@@ -482,7 +482,7 @@ int ChessBoard::saveAllInstantiatedAgentsOnExit()
        ================================================================
         [2026-11 O2] 名单不再手抄: 直接遍历 `kWeightAgents`
        ================================================================
-       事故形态 (docs/agent_optimization_plan_2026_11.md O2): 这里原来手抄 17 项,
+       事故形态 (chinesechess/docs/agent_optimization_plan_2026_11.md O2): 这里原来手抄 17 项,
        漏了 `AGENT_SACAZ_MOE_MLP` —— 它在 kWeightAgents / hasAgentInstance /
        下拉框里都有, 唯独这份保存名单没有。表现: 界面上能选、能训练, 退出后
        "什么都没写", 而且日志上只是"N 个 agent 已写盘"少了一个数, 没有任何一行报错。

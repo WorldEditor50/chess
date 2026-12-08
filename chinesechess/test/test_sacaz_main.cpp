@@ -272,7 +272,7 @@ static void testSoftValue()
            SACAZAgent 现在有**两种表示** (编译期开关 SACAZ_ALIGNED_REPR):
              改前 (默认): 17 平面 + 2 个规则上下文槽 (1263) + 128 槽哈希动作
              对齐        : 19 平面 (14 棋子 + 5 上下文) (1710) + 8100 双射动作
-           理由与实测数据见 docs/sac_regression_2026_09.md 与 src/sacazagent.h 顶部。
+           理由与实测数据见 chinesechess/docs/sac_regression_2026_09.md 与 src/sacazagent.h 顶部。
 
            两种表示下都必须成立的不变量:
              1. STATE_DIM 与"平面数 x 90"自洽;
@@ -1395,7 +1395,7 @@ static void testTbExpertAgent()
        critic 训到 |Q| ~ 0.4+, 同一个协议就只有 0.0139 vs 0.0100 (几乎没差别) ——
        那时监督项在 8 步内拗不过软 Q 项。那是一个**独立的、未定论的观察**
        (是 critic 的量级还是 π 的饱和在起作用, 没有隔离出来), 记在
-       docs/issues_review.md 的待办里, 不要把它和"监督项有没有用"混为一谈。
+       chinesechess/docs/issues_review.md 的待办里, 不要把它和"监督项有没有用"混为一谈。
     */
     std::printf("\n  (a) 策略改进: 配对 A/B (只改 hasSearch), 比轨迹统计量而不是终点\n");
     const int target = legalIdx[legalIdx.size() / 2];
@@ -1434,7 +1434,7 @@ static void testTbExpertAgent()
            **对齐表示 + 128 槽哈希动作** —— `chessboard.cpp` 的构造点
            `#if SACAZ_MOE_EXPERT_SEQ` → `a->legacyHashAction = true`。
            而下面 (a)/(b) 那 4 条学习动力学断言是按 **8100 双射** 定标的:
-           `docs/expert_search_optimization_plan_2026_10.md` §10.3 第 1 条记着 —— 同一份
+           `chinesechess/docs/expert_search_optimization_plan_2026_10.md` §10.3 第 1 条记着 —— 同一份
            代码在"对齐 + 128 槽哈希"下这 4 条**不成立** (472 条断言 4 项失败),
            在双射下 472 条断言 0 失败。在那之前 "界面跑的那一档" **只有界面自己在跑**
            (界面只做构建通过), 于是它与每一条测试读数悄悄分叉也没人知道。
@@ -1672,7 +1672,7 @@ static void testTbExpertAgent()
            2026-09: 对照组的语义要写清楚。它原来只改 hasSearch, 于是**软 Q 项与熵项仍在**
            —— 而软 Q 项本身就会把概率推向 Q 高的动作 (那是合法的学习信号, 不是噪声)。
            旧行为下策略几乎不动, 所以"对照组贴住均匀"成立; 修好隐层
-           (`TanhNorm` -> `Layer<Tanh>`, 见 docs/sac_regression_2026_09.md) 之后策略头
+           (`TanhNorm` -> `Layer<Tanh>`, 见 chinesechess/docs/sac_regression_2026_09.md) 之后策略头
            真的能动了, 于是**只关 AZ 项的对照组也会把 π 推起来** (实测 均值 0.314 /
            峰值 0.856), 那条"对照组贴住均匀"的断言不再区分"有没有 AZ 项"。
            这里把对照组再干净一层 (azWeight=0), 但结论仍然是: **本节的 A/B 无法单独
@@ -1728,7 +1728,7 @@ static void testTbExpertAgent()
        (`TanhNorm` -> `Layer<Tanh>`) 之前的行为。
 
        要**真正隔离** AZ 项, 需要把软 Q 项也关掉 (例如固定 actor、只对 AZ 交叉熵做几步),
-       那是一个独立的对照实验, 记进 docs/sac_regression_2026_09.md 的待办。
+       那是一个独立的对照实验, 记进 chinesechess/docs/sac_regression_2026_09.md 的待办。
        本节保留的断言是"本节能支撑"的两条硬事实:
          (1) 训练确实把 π(目标) 推离了均匀 (策略头有效、数据能进去);
          (2) 掩码/归一化口径完好 (非法列恰好 0, 合法集 Σπ=1)。
@@ -1741,7 +1741,7 @@ static void testTbExpertAgent()
        实测: 改前表示 (128 槽) 下对照组均值 0.314 >> 均匀 0.0227;
              对齐表示 (8100 路) 下对照组几乎不动 (均值 <= 均匀)。
        这正是"**动作头宽度**决定软 Q 项能不能把概率推到单个动作上"的直接读数 ——
-       也是 docs/sac_regression_2026_09.md §4 那条结论 (策略头参数 63 倍而瓶颈不变)
+       也是 chinesechess/docs/sac_regression_2026_09.md §4 那条结论 (策略头参数 63 倍而瓶颈不变)
        在**单元级**的复现。两种表示都是"对"的, 所以断言分开写, 并把差异打印出来。
     */
     std::printf("      对照组/均匀 = %.3f (只作**读数**: 这一项随实现/种子漂, 不能当判据)\n",
@@ -1864,7 +1864,7 @@ static void testTbExpertAgent()
        于是"界面口径与测试口径分叉"这件事**每次跑测试都落在 stdout 上**, 不靠谁去重测。
 
        为什么哈希那一列**不做断言** (诚实项):
-       `docs/expert_search_optimization_plan_2026_10.md` §10.3 第 1 条记着, 同一份代码在
+       `chinesechess/docs/expert_search_optimization_plan_2026_10.md` §10.3 第 1 条记着, 同一份代码在
        "对齐 + **序列专家** + 128 槽哈希" 下这 4 条**都不成立** (472 条断言 4 项失败) ——
        而**界面跑的正是这一档** (`SACAZ_MOE_EXPERT_SEQ=1`), 所以不能把它当"没事"。
        但两个口径**都是"对"的配置** (哈希是用户定下的界面口径, 不是回归), 阈值又是按双射
@@ -2201,7 +2201,7 @@ static void compareCurrentVsLegacy(Chess &c, Cur &cur, SACAZLegacyAgent &old,
         /*
            α 口径 (目标熵 / alpha 学习率) 现在是**相同**的: 2026-09 的受控实验把当前实现
            改回了 59e5233 的值 (0.5/5e-3 -> 0.98/1e-3, 对 MCTS 37.5% -> 82.5%,
-           见 docs/sac_learn_reward_2026_09.md §9)。这里钉住"两边一致"这个**事实**,
+           见 chinesechess/docs/sac_learn_reward_2026_09.md §9)。这里钉住"两边一致"这个**事实**,
            免得以后有人只改一边、还以为两支的差别是"新旧口径"。
         */
         CHECK(cur.entropyRatio == old.entropyRatio
@@ -3074,7 +3074,7 @@ static void testLearnFromSearch()
  *      一次 learnBatch 之后变了 —— 没有这一步, "共享"可能只是个不训练的摆设)。
  *    * **不能**: 棋力。本节量的是"同一套算法、同样的搜索预算下谁更快 / 谁更省",
  *      不是"谁下得更好"。棋力结论要么靠同时间预算下的对局, 要么靠同模拟次数下的
- *      对局 —— 那是 bench 那一层的活 (见 docs/dev_sacmoetb_*.md 的复现命令)。
+ *      对局 —— 那是 bench 那一层的活 (见 chinesechess/docs/dev_sacmoetb_*.md 的复现命令)。
  * ============================================================ */
 static void testSharedTrunkAndTbHeads()
 {

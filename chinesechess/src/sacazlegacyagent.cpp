@@ -31,7 +31,7 @@
  *  双 critic: 1260 -> h -> h -> 128 个 Q 值, 输出层同样是 `Layer<Linear>`。
  *    **刻意不用 Sigmoid 头**: 象棋奖励含负值 (输棋 −1, 丢子为负), 而
  *    `Layer<Sigmoid>` 值域是 (0,1), 结构上无法表示负 Q —— 这正是
- *    docs/issues_review.md 里 B18 记的问题 (`dqn.cpp` 至今仍用 Sigmoid 头)。
+ *    chinesechess/docs/issues_review.md 里 B18 记的问题 (`dqn.cpp` 至今仍用 Sigmoid 头)。
  *
  *  目标网: 只前向, withGrad=false。
  * ============================================================ */
@@ -158,7 +158,7 @@ const char *SACAZLegacyAgent::backboneName(Backbone b)
 /*
    按 backbone 造网络。
    输出层始终是 `Layer<Linear>` (不是 Sigmoid): 象棋奖励含负值, Q 必须能取负
-   (docs/issues_review.md B18)。掩码 softmax 在 agent 里自己做, 所以策略头输出
+   (chinesechess/docs/issues_review.md B18)。掩码 softmax 在 agent 里自己做, 所以策略头输出
    **logits**, 不是概率。
    两个结构上的注意点:
      * 稀疏 MoE 层是"同维进出"的 (专家的输入输出必须同维才能做门控加权和),
@@ -439,7 +439,7 @@ SACAZLegacyAgent::SACAZLegacyAgent(Chess &chess_,
       /*
          ---- α 自动调节的口径: 目标熵 0.98 / 学习率 1e-3 (2026-09 实测改回) ----
          上一轮把目标熵降到 0.5、把 alpha 学习率提到 5e-3, 理由是"实测 α 恒为初值 0.200
-         ⇒ 自动调节名存实亡"(见 docs/arena_sac_vs_ppo_report.md §8.1)。**那个理由本身
+         ⇒ 自动调节名存实亡"(见 chinesechess/docs/arena_sac_vs_ppo_report.md §8.1)。**那个理由本身
          没错, 但结论是错的**: 在"边下边学 + 对 MCTS"的受控协议下 (bench_sac_learn, 20 局
          一档, MCTS 200 次模拟, 固定 mcts-srand, 同一 seed):
 
@@ -457,7 +457,7 @@ SACAZLegacyAgent::SACAZLegacyAgent(Chess &chess_,
          **2.04** (那一档当时开着"目标钳位 2", 所以贴着钳位边界) —— 本类**不夹目标**,
          所以这里的 |Q| 是 5.6 那一档, 见下面"本类刻意不含 critic 值域约束"那段。
          这两组数是**两件事**: α 口径决定 critic 有没有信号, 值域约束决定它会不会发散。
-         完整数据与复现命令见 docs/sac_learn_reward_2026_09.md §9。 */
+         完整数据与复现命令见 chinesechess/docs/sac_learn_reward_2026_09.md §9。 */
       entropyRatio(0.98f),
       simulations(64),
       batchSize(32),
@@ -468,7 +468,7 @@ SACAZLegacyAgent::SACAZLegacyAgent(Chess &chess_,
          背景: SACAZAgent 把这一对做成了可调成员, 于是 2026-09 的 F1 那一轮把**基类
          默认值**改成了"硬拷贝 / 每 256 步" —— 而当时"59e5233 行为还原版"是派生类,
          没有显式钉这两个量, 于是它的行为**跟着一起变了**(见
-         docs/sac_critic_diagnosis_2026_09.md §13.5, 用户发现的就是这一条)。
+         chinesechess/docs/sac_critic_diagnosis_2026_09.md §13.5, 用户发现的就是这一条)。
          本类与 SACAZAgent **没有继承关系**(见头文件的说明), 而且把这一对写成常数:
          从外面没有任何办法把这一支调到别的同步率。
          数值上的依据 (为什么 1e-3/64 就是 59e5233 的行为): 一次 20 局的会话 ~2600 次
@@ -711,7 +711,7 @@ void SACAZLegacyAgent::encodeState(RL::Tensor &state)
  *  为什么这次必须换掉 128 槽哈希: 同局面平均挤掉 5.16 个着法 ⇒ 两个不同着法的
  *  策略目标与 Q 被强制共用一列, 那是**结构性上限** (训练多少次都消不掉), 而且
  *  它让 SAC 与 PPO 的动作空间不同构, "算法对照"就没法解释。见
- *  docs/agents_design.md §11 / §20.4 与 docs/arena_sac_vs_ppo_report.md §8.4。
+ *  chinesechess/docs/agents_design.md §11 / §20.4 与 chinesechess/docs/arena_sac_vs_ppo_report.md §8.4。
  * ============================================================ */
 int SACAZLegacyAgent::stepToActionIdx(const Step &s, int color) const
 {
@@ -777,7 +777,7 @@ float SACAZLegacyAgent::computeReward(const Step &s, int color)
        它必然是终局, 终局奖励会覆盖; 若按 value_jiang = 1000 给, Q/价值的尺度会被
        彻底压倒, 软备份与 MSE 都没法看。
 
-       符号约定 (2026-09 修正, 见 docs/agents_design.md §17.2): 即时奖励是**走子方
+       符号约定 (2026-09 修正, 见 chinesechess/docs/agents_design.md §17.2): 即时奖励是**走子方
        视角**的 —— 吃掉对方一个子永远是收益。原来的黑方视角写法会让红方白吃一个黑子
        拿到负奖励, 与终局 (resultValue 给的走子方视角 ±1) 相反。
        (Chess::moveForward 的 totalReward 仍是黑方视角, 那是它的记账约定; 界面上的
@@ -1391,7 +1391,7 @@ float SACAZLegacyAgent::learnBatch(int batchSize_, int epochs)
            SACAZAgent 那一支在这里还有一对"值域约束": 把 y 夹到 ±2, 以及把 |err|>δ 的
            损失从平方改成线性 (Huber)。它们是 2026-09 为了压住实测到的 critic 发散
            (|Q| 0.063 -> 4.15 (40 局) -> 13.4 (150 局), 见
-           docs/arena_sac_vs_ppo_report.md §5.2) 才加的, **59e5233 里没有**。
+           chinesechess/docs/arena_sac_vs_ppo_report.md §5.2) 才加的, **59e5233 里没有**。
            本类两个成员都**不存在** (也没有第二条代码路径), 所以:
              * y 原样进目标 (发散是这一支的已知性质: 训练 20 局后 |Q| 均值 ~5.6,
                这正是"没有东西在抑制 critic"的可观测证据);
@@ -1583,7 +1583,7 @@ float SACAZLegacyAgent::learnBatch(int batchSize_, int epochs)
        SACAZAgent 后来把这一对做成了两个可调成员 (F1 那一轮的实验), 本类刻意**不暴露**:
        从外面没有任何办法把这一支调到"硬拷贝 / 每 256 步" —— 那正是 2026-09 事故的形状
        (当时派生类没显式钉住这一对, 于是基类默认值一改, "行为还原版"跟着变了; 见
-        docs/sac_critic_diagnosis_2026_09.md §13.5)。
+        chinesechess/docs/sac_critic_diagnosis_2026_09.md §13.5)。
     */
     learnSteps++;
     if (learnSteps % TARGET_SYNC_EVERY == 0) {
@@ -1873,7 +1873,7 @@ Step SACAZLegacyAgent::getBestMove(int color)
  *       上限, 训练多少次都消不掉**, 不是收敛慢。落子本身仍然正确 (走法按**节点
  *       访问数**取, 不按动作索引, 见 selectMove 的收尾), 受损的是策略目标的精度。
  *       要根治只能换无碰撞动作空间 (id*90 + x*9 + y = 2880), 见
- *       docs/agents_design.md §11。
+ *       chinesechess/docs/agents_design.md §11。
  *       标准开局那一份是**确定性**的参照点 (与棋盘现状无关, 只要走法生成器不变就
  *       一直一样); 当前局面那一份是实时读数, 所以面板每手刷新时它会变。
  *

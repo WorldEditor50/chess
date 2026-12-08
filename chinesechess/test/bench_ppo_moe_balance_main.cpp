@@ -5,7 +5,7 @@
  * 回答的问题 (只有两个, 都是可证伪的):
  *
  *   Q1 真实 PPO 训练链路上, 只靠 `moeAuxCoef` (Switch 均衡辅助损失) 能不能把专家负载拉平?
- *      预期 (由 docs/moe_gate_experiment_2026_10.md 的 [3b] 给出): **不能**。
+ *      预期 (由 chinesechess/docs/moe_gate_experiment_2026_10.md 的 [3b] 给出): **不能**。
  *      那份实验在同一批真实棋局状态上把 coef 开到 10, MaxVio 仍恒为理论最大值,
  *      有效专家 1.00 —— 根因是辅助损失的梯度**正比于饿死专家自己的门控概率 (≈0)**,
  *      放大系数乘的仍然是 0。本工具要回答的是同一个问题在**生产路径**上(真自对弈、
@@ -90,7 +90,7 @@ struct Cfg {
     /*
        骨干: `false` = MlpExpert (E=8 top-2, 便宜 ~25x, 本工具的默认); `true` = TB 专家
        (**界面现役的 AGENT_PPOMCTS**; E/top-k 取自 `RL::PPO` 的编译期常量 —— 2026-10 起
-       是 8/2, 见 docs/moe_gate_experiment_2026_10.md §13)。
+       是 8/2, 见 chinesechess/docs/moe_gate_experiment_2026_10.md §13)。
        为什么默认用 MLP 专家: 本工具量的是**路由**, 而路由只依赖门控权重与输入分布,
        与专家内部是什么无关 (同 bench_gate_moe 的根据)。运行 TB 专家只是为了让读数
        直接对得上生产配置 —— 代价是分钟级而不是秒级 (207.8 M 参数 / 20 ms 每模拟),
@@ -565,7 +565,7 @@ int main(int argc, char **argv)
        ---- 判据 (事先写下, 事后不改) ----
        本工具**不测棋力** (局数太少, 且开局随机) —— 它只回答"负载拉平了没有"。
        棋力的裁决必须另开会议: 见 README 的"MoE 负载均衡"一节与
-       docs/moe_gate_experiment_2026_10.md §9 记录过的教训 (评测协议本身会坏)。
+       chinesechess/docs/moe_gate_experiment_2026_10.md §9 记录过的教训 (评测协议本身会坏)。
     */
     std::printf("\n判据 (事先写下): 训练侧 MaxVio 越小越均衡, 0 = 完美均衡。\n");
     std::printf("  1. auxStrong 与 aux 的训练侧 MaxVio 几乎一样, 且都**远高于**偏置臂\n");

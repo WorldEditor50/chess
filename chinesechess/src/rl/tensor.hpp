@@ -41,7 +41,7 @@
    结论要按**最保守**的那条读: 错开 16 B 会让**每一次 32 B 访问都跨 cache line**, 而
    Alder Lake 对**跨界写**的惩罚大（~2×）、对**跨界读**基本免疫 ⇒ 对齐的稳定收益在"写密集"
    的路径上（`fill`/清零/拷贝/逐元素写），不在只读归约上。⚠ 第一次那组 `dot/mul` 报
-   1.6~1.8× 是**机器噪声**（那一轮对照通道跨度 315%，见 docs/seq_transformer_design.md §8.4）
+   1.6~1.8× 是**机器噪声**（那一轮对照通道跨度 315%，见 chinesechess/docs/seq_transformer_design.md §8.4）
    —— 同一个二进制复测两次就回到 0.91~1.14。教训与 §8.4 一致: 比值必须同轮成对量、并印出
    对照通道跨度，否则会把噪声当成结论。
 
@@ -56,7 +56,7 @@
    唯一调用者 (`.at(` / `.sub(` 在全仓只出现在 `bmm` 体内, 各 2 处), 于是整类
    `SubTensor`(195 行) 与 `subTensor` 成员一并删掉: 对外零引用, 而且它自带一串静默出错
    路径 (绕过 shape/totalSize 同步、`operator=(const Tensor_&)` 按 `x.size()` 写父张量)。
-   一并删的零引用项 (证据 = 全仓 grep; 逐项清单见 `docs/tensor_optimization_plan.md` Part 2.2):
+   一并删的零引用项 (证据 = 全仓 grep; 逐项清单见 `chinesechess/docs/tensor_optimization_plan.md` Part 2.2):
      `toVector` / `fromVector` / `slice` / `view` / `permute`(+`permuteIndexs`) /
      `shapeEqual`(实现本身还越界读) / `size(const Shape&)` / `zeros`×2 / `ones`×2 /
      `min` / `argmin` / `product2D` / `printValue`×2 / `printValue2D` / `printShape` /
@@ -66,7 +66,7 @@
      `Tensor_(T)`、`operator=(const std::vector<T>&)`)。
    净删 628 行 (2506 → 1878); 随后放回 `empty()` 并写下这段说明 ⇒ **最终 1924 行**
    (`git diff --numstat`: +48 / −630, 净 **−582 行 / −23%**)。
-   逐位不变的验收见 `docs/tensor_optimization_plan.md` Part 6 台账。
+   逐位不变的验收见 `chinesechess/docs/tensor_optimization_plan.md` Part 6 台账。
    ⚠ **方案 D1 清单里唯一被编译器否掉的一条**: `empty()`。它被列为"零引用", 但按验收纪律
      "以编译结果为准"删掉后, 全量构建报 `error C2039: "empty" 不是 RL::Tensor_ 的成员`
      (`src/rl/bc.h:73`、`src/rl/sac.cpp:175` / `:274`) ⇒ **已原样放回**, 并在它的定义处
@@ -77,7 +77,7 @@
      `normalize()` (test_transformer [10] 的"零跨度必须响亮失败"用例)。
    ⚠ 上游同源代码里那个**坏构造** `Tensor_(const std::vector<Tensor_>&)`
      (`sizes.push_back(x[0].sizes)` —— 从来实例化不了, 所以一直过不了编译也没人发现)
-     的删除按 P0.1 那条线记进了 `docs/rl_sync.md` §1.4, 不是"偷偷删上游代码"。
+     的删除按 P0.1 那条线记进了 `chinesechess/docs/rl_sync.md` §1.4, 不是"偷偷删上游代码"。
 */
 
 /*
@@ -377,7 +377,7 @@ public:
         [2026-10] 两条**常驻**(Release 也生效)的结构守卫
        ============================================================
        为什么这两条不能像 MM 的形状断言那样只活在 Debug (那条纪律见 `requireShape2d`
-       与 `docs/issues_review.md` R1.5 —— "Release 一个字节都不变"):
+       与 `chinesechess/docs/issues_review.md` R1.5 —— "Release 一个字节都不变"):
          * `posOf()` 的乘加是**32 位**的 (`int` 步长 × `int` 下标), 它成立的前提是
            "每个下标与步长的乘积都落在 int 范围内"(`tensor.hpp:655-659` 只用注释声明,
            代码里**没有任何拦截**)。一次静默截断在这里等于**错位下标** —— 读到别人的数、

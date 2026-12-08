@@ -21,7 +21,7 @@
  *      默认不载入任何权重, 所以 SAC+AZ 是**随机初始化**的网络。这时比分既不代表
  *      这个骨干的上限也不代表下限, 只代表"从随机权重出发、和固定深度的 alpha-beta
  *      下几盘会怎样"。要谈棋力必须先有训练量, 而那件事 (自对弈几千局量级 +
- *      预训=0 的对照) 到现在还没做 —— 见 docs/issues_review.md 五、P2 第 9 条。
+ *      预训=0 的对照) 到现在还没做 —— 见 chinesechess/docs/issues_review.md 五、P2 第 9 条。
  *      想验"训练之后的它": --load=<prefix> 或 --warmup-games=K。
  *
  * 公平性 (缺一条比较就没有意义, 与 bench_ppo_vs_ab 同一套):

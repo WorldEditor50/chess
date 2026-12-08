@@ -39,7 +39,7 @@ namespace RL {
 /* ============================================================
  *  初始化缩放: 权重默认是 U(-1,1), 对高维输入会直接把激活顶到饱和
  *  (实测: d=1260 时 MLP 主干一次前向就把 Tanh 全推进 ±1, 见
- *   docs/agents_design.md §11.4; 对 ScaledConcat 更是直接毁掉门控)
+ *   chinesechess/docs/agents_design.md §11.4; 对 ScaledConcat 更是直接毁掉门控)
  *  按 fan_in 缩放之后 pre-activation 的量级与维度无关。
  * ============================================================ */
 inline void scaleFcInit(iFcLayer &fc)

@@ -13,7 +13,7 @@
  *   这个头就是那个地方。它们**不是公开 API**: 只有 `src/chessboard_*.cpp` 才该包含本头
  *   (公众面仍然只有 `chessboard.h`)。
  *
- * ⚠ **三条纪律** (踩过才知道疼, 见 docs/code_structure_optimization_plan_2026_11.md §3.2):
+ * ⚠ **三条纪律** (踩过才知道疼, 见 chinesechess/docs/code_structure_optimization_plan_2026_11.md §3.2):
  *   1. **本头只放"跨 TU 必需"的东西**, 不放实现细节:
  *        · 常量 / 小工具函数 → `inline` (每个 TU 自带一份, 无 ODR 问题);
  *        · 模板 → 定义必须在这里 (放 .cpp 里会在别的 TU 链接期炸成 LNK2019);
@@ -154,7 +154,7 @@ static constexpr const char *PPO_SAMPLE_BANK = "";
    ⇒ 默认口径**把 agent 训弱了** (得分率 < 50%、材料净亏、critic 输出标准差塌到 0.004),
       这就是"越训越差"的直接读数; 回报加权把材料差拉正 (CI 不含 0)。
    ⚠ 分辨率: 每臂只有 16 局 ⇒ 只够判大效应。≥100 局 / 3 seeds 的确认仍是必要的
-     ("通过"之前不要把这条当棋力结论; 见 docs/ppo_optimization_2026_09.md 的方法学一节)。
+     ("通过"之前不要把这条当棋力结论; 见 chinesechess/docs/ppo_optimization_2026_09.md 的方法学一节)。
 
    * **`PPO_ONLINE_ADVANTAGE`**: 策略梯度按该步折现回报加权 (REINFORCE)。
      数学上这是"回报第一次进 actor 梯度"; 关掉 = 类默认 (逐位同改动前)。
@@ -241,7 +241,7 @@ inline QString shortElapsed(long long ms){
    `static constexpr` 在头里 = 每个 TU 各一份 + 内部链接 ⇒ 无 ODR 问题,
    而且文本一位没改 (连行尾注释一起), 所以"只搬家"可以 diff 自证。
    ⚠ 这些数字是**预算口径** (每步多少模拟/多深): 改它们等于改所有读数,
-     必须重跑 test_match 与对应 bench (见 docs/ 里各轮的实测表)。
+     必须重跑 test_match 与对应 bench (见 chinesechess/docs/ 里各轮的实测表)。
 */
 static constexpr int AB_DEPTH = AgentBudget::kAbDepth;            /* Alpha-Beta 搜索深度 */
 static constexpr int AB_L1_DEPTH = AgentBudget::kAbL1Depth;
@@ -522,7 +522,7 @@ inline void applyPpoBalance(A &a)
          正材料差的骨干 (两套都是 +0.47, CI 不含 0)。seq 家族与 tok-moe 的 8~16 局对局
          给出的符号不一致（tok-moe 的 A 臂材料差 −0.62±0.22, B 反而没救回来）⇒ 那些骨干
          暂时保持**类默认**（关），等 ≥100 局 × 3 seeds 的读数再翻；`probe_online_ab`
-         的 A/B 臂不受这条限制，随时可以复测。见 docs/ppo_online_advantage_2026_12.md §9。
+         的 A/B 臂不受这条限制，随时可以复测。见 chinesechess/docs/ppo_online_advantage_2026_12.md §9。
     */
     a.ppo.advantagePolicy =
         PPO_ONLINE_ADVANTAGE

@@ -1,7 +1,7 @@
 /*
  * 独立探针 (probe), **故意不注册进 CMakeLists.txt** —— 那里的测试源列表是显式的,
  * 所以本文件不会被自动编译, 也不进 ctest。编译方法 (需要已构建的 RL_CORE.lib) 见
- * docs/tanh_norm_analysis.md §12。用法: 参数 0 / b / 1 / 2 / 3 / 4 分节跑,
+ * chinesechess/docs/tanh_norm_analysis.md §12。用法: 参数 0 / b / 1 / 2 / 3 / 4 分节跑,
  * 不带参数 = 跑 0,1,2,3 (b 与 4 需显式指定)。
  *
  * Why does TanhNorm help DQN converge?

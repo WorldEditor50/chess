@@ -27,7 +27,7 @@
  *                         2026-12) —— 支持 --loop-k=N / --pos / --dropout。
  *                         与 ppo-seq 同算力、半参数 (循环 vs 堆叠), 与 ppo-seqplain
  *                         同参数、双算力 (循环 vs 不循环); 见
- *                         docs/loop_transformer_agent_2026_12.md
+ *                         chinesechess/docs/loop_transformer_agent_2026_12.md
  *   --agent=sac           SAC+AZ (纯 MLP, 界面 AGENT_SACAZ)
  *   --agent=sac-moe-mlp   SAC+AZ-MoE-MLP
  *   --agent=sac-moe       SAC+AZ-MoE (TB 专家; 建网数秒)
@@ -42,7 +42,7 @@
  *  为什么需要它 (历史背景, 全部有实测记录)
  * ----------------------------------------------------------------------------
  *  * 本工程 2026-09 量过: "只蒸馏价值头"让留出 MSE 降 4.2 倍, 但**选点几乎没动**
- *    (docs/training_optimization.md §7.7) —— 因为先验 (actor) 还是随机的, 搜索只能
+ *    (chinesechess/docs/training_optimization.md §7.7) —— 因为先验 (actor) 还是随机的, 搜索只能
  *    靠随机先验铺开, 好价值头无从发挥。
  *  * 于是那一步改做 **actor 的行为克隆**: 1500 局面上 prior top-1 从 0% 到 4.8%
  *    (留出 7.0%), 端到端"与 AB 深度 4 的完整着法一致率" 3.0% -> 16.0% (§7.8);
@@ -80,7 +80,7 @@
  *   <build>/train_bc --agent=ppo-layer <同上>      :: 无 MHA 廉价专家 (11.7 M 参数)
  *   实测 (2026-10, 本机): 三臂的 CE 轨迹同量级 (训练 3.65 -> 2.05, 留出 3.65 -> 2.69),
  *   而**每次更新的代价** 10.2 s / 254.1 s / ~15 s —— 见
- *   docs/tb_expert_training_2026_10.md §4。
+ *   chinesechess/docs/tb_expert_training_2026_10.md §4。
  *
  *   ---- [2026-10] 梯度裁剪口径对照 (PPO 这条线) ----
  *   <build>/train_bc --agent=ppo --grad-clip=legacy|global|none [--grad-clip-norm=1.0]
@@ -119,7 +119,7 @@ struct Cfg {
        [2026-10-17] 只对 `--agent=ppo-convd` (无 MoE 的深卷积主干) 生效的两个旋钮:
          convBlocks      : 残差块数 (默认 = RL::PPO::PPO_CONV_DENSE_BLOCKS = 6, 比 MoE 版的 4 深);
          convCoordPlanes : 是否拼 4 个零参数坐标/区域通道 (默认 1 = 23 通道, 0 = 19 通道)。
-       `--coord-planes=0` 就是 `docs/conv_resnet_moe_analysis.md` §6.1 那条
+       `--coord-planes=0` 就是 `chinesechess/docs/conv_resnet_moe_analysis.md` §6.1 那条
        "坐标/区域平面必须加" 假设的消融臂。
     */
     int convBlocks = 0;
@@ -398,7 +398,7 @@ int main(int argc, char *argv[])
                [2026-10-17 用户口径] **无 MoE 的深卷积主干** (与界面 AGENT_PPOMCTS_CONV
                现在构造的是同一支: `PPOMCTSConvAgent`)。`--expert=` 仍是通道数,
                深度与坐标通道分别由 `--conv-blocks` / `--coord-planes` 给 ——
-               后者就是 `docs/conv_resnet_moe_analysis.md` §6.1 那条
+               后者就是 `chinesechess/docs/conv_resnet_moe_analysis.md` §6.1 那条
                "坐标/区域平面必须加" 假设的消融开关。
             */
             bb = RL::PPO::Backbone::ConvDense;
@@ -425,7 +425,7 @@ int main(int argc, char *argv[])
         } else if (g_cfg.agent == "ppo-tokmoe") {
             /*
                [2026-10 第五轮 用户口径] "按设计实现新的 agent" —— token 级 MoE
-               (`docs/token_moe_design.md`): seq trunk 每个 block 的共享 FFN 换成
+               (`chinesechess/docs/token_moe_design.md`): seq trunk 每个 block 的共享 FFN 换成
                **每 token 各自 top-k 路由**的 E 个小 FFN。`--token-e/--token-k/
                --token-blocks` 是它的三个旋钮 (见下面的参数检查)。
             */
@@ -434,7 +434,7 @@ int main(int argc, char *argv[])
         } else if (g_cfg.agent == "ppo-seqplain") {
             /*
                [2026-10 第五轮 · 下一步实验] **单 trunk + 共享 FFN, 无任何路由** ——
-               `docs/token_moe_agent_2026_10.md` §6.2 第 3 条欠的那个对照臂。
+               `chinesechess/docs/token_moe_agent_2026_10.md` §6.2 第 3 条欠的那个对照臂。
                它与 `ppo-tokmoe` 的差别**只有 FFN**: 算力相同 (K=1 时 FFN 的 MAC 相同)、
                参数不同 (1 份专家 vs E 份)。所以:
                  * `ppo-seqplain` vs `ppo-tokmoe` ⇒ "每格路由 vs 不路由"的单变量对照;
@@ -446,7 +446,7 @@ int main(int argc, char *argv[])
         } else if (g_cfg.agent == "ppo-seqloop") {
             /*
                [2026-12] **循环深度骨干**: 1 个块应用 loopK 次 (权重共享), 见
-               `docs/loop_transformer_agent_2026_12.md` §3.2 的 A2 臂:
+               `chinesechess/docs/loop_transformer_agent_2026_12.md` §3.2 的 A2 臂:
                  * 与 `ppo-seq`      (2 块堆叠) ⇒ 同算力、半参数: "循环 vs 堆叠";
                  * 与 `ppo-seqplain` (1 块一遍) ⇒ 同参数、双算力: "循环 vs 不循环"。
                `--loop-k=N` 控制深度 (默认 2; 1 = 与 SeqPlain 同义; 4 = 双倍算力)。

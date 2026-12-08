@@ -102,7 +102,7 @@ public:
            PPOMCTS_BACKBONE), 权重前缀 weights/ppomcts_seq_agent.dat;
            [2026-10 第二轮] **位置编码 = 可学 2D** (PPOMCTS_POS_MODE = "2d"),
            模拟预算 1600 (与 AGENT_PPOMCTS_MLP 对齐)。实测与依据见
-           docs/seq_transformer_encoding_eval_2026_10.md。
+           chinesechess/docs/seq_transformer_encoding_eval_2026_10.md。
         */
         AGENT_PPOMCTS,
         AGENT_DQNMCTS,           /* DQN + MCTS (DQNMCTSAgent) */
@@ -254,7 +254,7 @@ public:
              * 表示: 规范视角 14 子力平面 + 3 个规则上下文标量 ⇒ STATE_DIM = 1263
                (旧类是 90 维, 而且没有走子方通道);
              * 搜索: PUCT + 先验, 且 Q 的符号按 **negamax** 取负 (旧类的 getUCB1 漏了
-               这个负号 —— "评估越准错得越狠", 见 docs/session_2026_09_sac.md);
+               这个负号 —— "评估越准错得越狠", 见 chinesechess/docs/session_2026_09_sac.md);
              * 学习: Double DQN / clampTarget + Huber / 多 epoch 回放 / 梯度累积;
              * 终局: 搜索叶子与训练目标同走一个 `terminalReward` 出口 (旧类的
                evaluateLeaf 用 `isGameOver()`, 将杀/困毙/重复/限着一概不算终局);
@@ -287,13 +287,13 @@ public:
              * 骨干把状态**当成图像**看: 19 通道 x 10 行 x 9 列 + 4 个坐标/区域通道,
                3x3 卷积 + **6 个残差块** (MoE 版是 4) + 1x1 头 (见 src/rl/conv_resnet.hpp);
              * **没有门控/专家集合/负载均衡/辅助损失** —— 一份主干就是全部容量;
-               依据见 `docs/conv_resnet_moe_analysis.md` §0.b/§0.c 的实测;
+               依据见 `chinesechess/docs/conv_resnet_moe_analysis.md` §0.b/§0.c 的实测;
              * 坐标/区域通道是**运行时开关** (`PPOMCTSConvAgent::CONV_COORD_PLANES` /
                构造参数 `coordPlanes`), 供消融 (23 vs 19 通道);
              * **权重前缀更换** (`weights/ppomcts_conv_dense_agent.dat`): 新结构少 3 份专家
                与门控, 参数总量与写序都变了 —— 与 MoE 版共用前缀等于给"载错权重"留门;
              * MoE 版**没有删**: `Backbone::ConvExperts` 仍在, bench/train 工具与
-               `docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
+               `chinesechess/docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
            ⚠ 这一支**没有位置编码旋钮** (`setExpertPosMode` 对 conv 骨干返回 false,
              只有 seq 骨干有 1d/2d/rope), 所以它的构造点**刻意不调** applyPpomctsPosMode。
            **必须追加在枚举末尾**: 这些值会经 GUI 下拉框的 userData 传出去
@@ -348,7 +348,7 @@ public:
            ================================================================
            [2026-10 第五轮 用户口径] **PPO+MCTS 的第七种骨干 / token 级 MoE**:
            序列 Transformer 的每个 block 里, 共享 FFN 换成"每格各自 top-k 路由"的
-           E 个小 FFN (`docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
+           E 个小 FFN (`chinesechess/docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
            ================================================================
            用户: "按设计实现新的 agent"。与 AGENT_PPOMCTS_SEQMLP 的差别**只有路由粒度**:
              * seq-mlp : 整局面 1710 维向量在 MoE 里选**一次** top-k 专家;
@@ -370,7 +370,7 @@ public:
            ================================================================
            它进界面的理由**不是"更可能赢"**, 而是**它是其余序列骨干的唯一干净对照**:
            用户看下拉框时, 需要能把"路由"与"不路由"在同一套搜索/训练/评估下对打 ——
-           这正是 `docs/token_moe_agent_2026_10.md` §6.5 做的事(读数: 与 tok-moe 的留出
+           这正是 `chinesechess/docs/token_moe_agent_2026_10.md` §6.5 做的事(读数: 与 tok-moe 的留出
            CE 只差 0.031 nats、200 局头对头 52.8%、材料差 CI 跨 0 ⇒ 路由没换来棋力,
            却要多付 4 倍 FFN 参数)。
            代价: 每模拟与 seq 同档 (~2.1 ms, 实测 415 ms/步 @200 sims), 所以模拟预算
@@ -457,7 +457,7 @@ public:
                位置权重 1 → 同上 **100.0%** / **53.9%**; 再加 α=2 → **83.3%**
            ⇒ 位置/空间/机动性/将安全是 Φ **唯一逐手变化**的来源, "稠密化"只能靠它;
              材质与终局天生都是稀疏的。完整读数与口径表见
-             `docs/kill_reward_densification_2026_11.md`。
+             `chinesechess/docs/kill_reward_densification_2026_11.md`。
 
            ⚠ **奖励口径不影响推理**: 它不进网络、不进前向。同权重下贪婪支与 mlp 支
              `selectMove` **逐手相同** (probe_kill_reward [F] 实测 4/4) ⇒ "载入权重直接打
@@ -501,7 +501,7 @@ public:
            主窗口三处/测试三张表)。**一次做五支 = 160 处**, 出错概率远高于收益。
            所以先把"口径"做成**按类型查表的注册表**(加一行即可), 再用这一支做完整样板;
            其余四支 (PPOMCTS / SEQMLP / SEQPLAIN / TOKMOE_SHARED) 的精确接线清单见
-           docs/sparse_reward_optimization_plan_2026_11.md §11, 照本支复制即可。
+           chinesechess/docs/sparse_reward_optimization_plan_2026_11.md §11, 照本支复制即可。
 
            ⚠ 它是 token-MoE 骨干 ⇒ 每模拟比 MLP 那一支贵 ~1.15x, 所以模拟预算沿用
              `PPO_TOKMOE_SIMS`(1400) 而不是 mlp 的 1600 —— 与基座 `AGENT_PPOMCTS_TOKMOE`
@@ -518,7 +518,7 @@ public:
            (权重共享), 即 A2 臂: 1 块 × 2 次 = 与 2 块堆叠**同算力、半参数**。
            ================================================================
            用户口径: "按照方案实现 agent" + "接入 chess 程序"
-           (方案与读数: docs/loop_transformer_agent_2026_12.md)。
+           (方案与读数: chinesechess/docs/loop_transformer_agent_2026_12.md)。
            为什么值得一个界面槽位 (尽管 P2 gate 是 No-Go, 用户口径明确要求接入):
              * 它是唯一能回答"循环 vs 堆叠"的**界面口径**对照: 与 `AGENT_PPOMCTS` 同一套
                搜索/训练/评估, 只差骨干里的循环 (P1/P2 的读数见文档 §9.3/§9.4);
@@ -587,7 +587,7 @@ public:
      *                 "A 方是待评估者、B 方是参照物", 所以只让 A 那一侧学。
      *                 这是"评估对局": 比分变化因此可以归因到 A 自己的变化上。
      *   MATCH_NO_LEARN 双方都不学, **两条学习路径都关掉** ⇒ "只对弈不学习"的纯对照。
-     *                 这是唯一能让"这一场比分"直接可比的口径 (docs/agents_design.md
+     *                 这是唯一能让"这一场比分"直接可比的口径 (chinesechess/docs/agents_design.md
      *                 §10.3 第 7 条: 棋力结论只能来自"预训练 = 0"的对照)。
      *
      * ⚠ MATCH_EVAL / MATCH_NO_LEARN 都必须**同时**关掉两条学习路径, 否则"不学"是假的:
@@ -705,7 +705,7 @@ public:
            ================================================================
            用户报的现象是"杀将棋有一定的效果, 但吃其他棋子又变得无动于衷"。这句话在界面上
            原来**没有任何读数**能回答: 奖励曲线不是合适的仪器 —— 实测 (见
-           docs/capture_readings_2026_09.md) 单次吃一个車, 学习口径下只占纵轴 1.3 px
+           chinesechess/docs/capture_readings_2026_09.md) 单次吃一个車, 学习口径下只占纵轴 1.3 px
            (118 px 高的图), 换成引擎口径也只是 3.9 px, **而终局会从 26 px 缩到 8 px**:
            换口径是拆东墙补西墙, 不是修好。所以这件事只能靠**数字**回答, 就放在这里。
 
@@ -1220,7 +1220,7 @@ signals:
      *    ±(1+败方材质/3.5))。没有学习口径的纯搜索 agent (Alpha-Beta / MCTS / EVAB)
      *   仍旧是引擎口径 (材质 x1 + 终局 ±1), 曲线名与逐局明细里都会标出来。
      *   **两个口径差 10 倍** —— 同一张图上混着两种口径的线时不可直接比大小
-     *   (见 RewardAccounting 与 docs/sac_learn_reward_2026_09.md §1.1)。
+     *   (见 RewardAccounting 与 chinesechess/docs/sac_learn_reward_2026_09.md §1.1)。
      *
      * 为什么要有 matchRewardProgress: 一局可能有几百手、跑十几分钟 (实测 276 手
      * 621 秒), 而 gameRewardSample 一局只发一次 —— 用户看到的是"对弈时奖励曲线
@@ -1789,7 +1789,7 @@ private:
            勾选框开着时由 rollout 那条路径学 (learnSelfPlay), 这里再追加就是每手
            两次更新, 会把既有的 rollout 读数带偏 (test_match [2.7c] 实验1 的口径);
          * **探索步数 > 0**: steps==0 是与改动前逐字相同的"不做在线学习"对照
-           (docs/agents_design.md §10.3; test_match [2.7c] 实验2a 用 0 步断言
+           (chinesechess/docs/agents_design.md §10.3; test_match [2.7c] 实验2a 用 0 步断言
            "PPO 一次更新都不做"), 所以它也必须挡住决策样本。
          * 模式/角色/问对手仍走 searchLearningEnabled() (与 SAC 同一条判据)。
 
@@ -1903,7 +1903,7 @@ private:
      * 为什么必须能暂停: 后台训练每轮把 clone 的权重**同步回主 agent** —— 而对弈用的
      * 就是这个主 agent。于是"评估对局 / 只对弈不学习"这两个声称冻结的模式下, 权重
      * 仍会在局与局之间被后台线程换掉 (报告写"双方都不学", 读起来却像权重也是固定的)。
-     * 冻结必须包含**权重不变**, 否则 docs/agents_design.md §10.3 第 7 条那个
+     * 冻结必须包含**权重不变**, 否则 chinesechess/docs/agents_design.md §10.3 第 7 条那个
      * "预训练 = 0 的对照" 口径根本不成立。
      *
      * 实现选择 (为什么不是 stop/start 线程): 对弈本身跑在后台线程上, 从那里 stop 会
@@ -2119,7 +2119,7 @@ public:
      * 同样是 atomic 的理由与 `m_bcTeacherDepth` 相同 (GUI 线程写, 对弈/人机线程读)。
      *
      * ⚠ 默认 **关**: 实测 (4000 局面 / 深度 3 / 8 epoch / **4 个种子**成对比较, 见
-     *   docs/behavior_cloning_2026_10.md §9) 两个指标**方向相反** —— 可比口径
+     *   chinesechess/docs/behavior_cloning_2026_10.md §9) 两个指标**方向相反** —— 可比口径
      *   **留出 KL (CE − H(t)) 4/4 个种子都更低** (均值 2.379 → 1.866), 而硬口径
      *   **留出 top-1 略低** (38.59% → 36.78%, 3/4 个种子; 单种子符号不一致 ⇒ 只能算"没变好"),
      *   `train−留出` 差 4/4 都更小 (0.427 → 0.280), 策略熵不塌, 代价约 +12~14% 打标签时间。
@@ -2200,13 +2200,13 @@ public:
            （`mateScoreMode = 0` 三因子等权 / `matRewardBoost = mateRewardBoost = 0.5`）
            —— 按局面评估 e 在"吃子 / 杀将"之间分配一个**固定预算**（两个倍数之和恒 2.5）。
            见 `src/sacazagent.h` 的 `rewardShape = 3` 一节与
-           `docs/sacmoetb_pos_reward_2026_09.md`。
+           `chinesechess/docs/sacmoetb_pos_reward_2026_09.md`。
 
        三条必须先说清的边界（否则这个开关会被读成"变强的旋钮"）:
 
          1. **它不是棋力旋钮，本轮实测也没有量出棋力差别**
-            （`docs/sacmoetb_pos_reward_2026_09.md` §9 四条臂全部落在噪声里；
-            `docs/sacmoetb_independent_classes_2026_09.md` §8 是界面读数复核）。
+            （`chinesechess/docs/sacmoetb_pos_reward_2026_09.md` §9 四条臂全部落在噪声里；
+            `chinesechess/docs/sacmoetb_independent_classes_2026_09.md` §8 是界面读数复核）。
          2. **"杀将"那一半目前是死的**：实测自对弈训练里 `done` 样本 = 0
             （一局走到手数上限被截断，截断那一步 `done` 仍为 false），而终局倍率只作用在
             `terminalReward()` 上 ⇒ 打开这个开关**实际只改到"吃子那一半"**。
@@ -2351,7 +2351,7 @@ public:
      *   1. 端到端断言需要一个**可比对**的参照。学习口径与引擎口径之间有一条精确关系:
      *        学习即时 = 0.1 x 引擎即时 − 0.001 x 该方手数      (与棋局无关, 逐手可验)
      *      只留一种口径的话, 这条换算规则就只能"看着代码相信", 而本工程的教训是
-     *      "看着等价"不算数 (见 docs/session_2026_09_sac.md §4)。
+     *      "看着等价"不算数 (见 chinesechess/docs/session_2026_09_sac.md §4)。
      *   2. 换口径会**破坏界面历史读数的可比性** (旧截图/旧 CSV 是引擎口径)。把两本账
      *      都留在结构里, 事后至少要能解释差多少。
      *
@@ -2434,7 +2434,7 @@ public:
      *  "两者在日志/奖励曲线/比分表上不能同名 (同名 = 读数没法归因)"。
      *  把名字暴露成一个静态入口之后, `test_gui_seq_wiring` 就能把那条不变量
      *  钉成断言 (名字唯一 + 不落回兜底名)。真正把 33 个 switch 变成查表是 O13
-     *  的后续步, 见 docs/agent_optimization_plan_2026_11.md。
+     *  的后续步, 见 chinesechess/docs/agent_optimization_plan_2026_11.md。
      * ================================================================ */
     static QString agentDisplayNameOf(AgentType type);
 
@@ -2513,7 +2513,7 @@ public:
      *  ================================================================
      *  为什么要有"两套口径"而不是把旧值直接改掉: 2026-11-22 那批消融读数是**用旧档
      *  跑出来的**, 而它当时被我误读成"单项"读数 (真因是 bench 把 `--cot-ppo-a=2/3`
-     *  折叠成 1, 见 docs/agent_optimization_plan_2026_11.md §12)。修正后重跑的读数
+     *  折叠成 1, 见 chinesechess/docs/agent_optimization_plan_2026_11.md §12)。修正后重跑的读数
      *  把两件事分开了 (同一 SFT 权重、同一开局集、MCTS-800 锚点、预算对齐):
      *      全关 @1600          27/8/65    59.5%
      *      只复核 (C2) @1280   34/4/62    65.0%   ← 胜局最多、输局最少

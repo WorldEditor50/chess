@@ -1,7 +1,7 @@
 ﻿/*
  * probe_sum_kernels_main.cpp — 定位"按列对批次求和"这两类核的索引问题
  *
- * 起因（docs/gpu_acceleration_recommendations_2026_11.md §3.2 ㉔）：MoE 链上偶发的偏差总是落在
+ * 起因（chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3.2 ㉔）：MoE 链上偶发的偏差总是落在
  * **一段列前缀**（长度 ≈ 子批样本数），而两个出问题的量都是"按列对批次求和"：
  *   * `g_wg`  ← GpuMatrix::gemm_batch_t_acc(dlogit, xin)   （Σ_s dY[s][m]·X[s][k]）
  *   * `γ1/β1` ← layernorm_backward 里的 rl_ln_wgrad          （Σ_r dNorm[r][c]·xhat[r][c]）

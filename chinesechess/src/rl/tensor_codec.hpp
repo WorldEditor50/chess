@@ -196,7 +196,7 @@ inline bool isMetaMarkerLine(const char *s, std::size_t n)
         { "#TOKMOE:", 8 },
         /*
            [2026-12] 循环深度标记 `#LOOP:<k>` (SeqTransformerExpert::write 只在 k>1 时写;
-           见 `docs/loop_transformer_agent_2026_12.md`)。循环**不改变参数量**, 所以
+           见 `chinesechess/docs/loop_transformer_agent_2026_12.md`)。循环**不改变参数量**, 所以
            元素总数守卫看不见它 —— 这个标记 + `read` 里的响亮失败是唯一的防线。
            同样只允许数字与冒号 ⇒ 截断/乱码行仍被预校验挡下。
         */

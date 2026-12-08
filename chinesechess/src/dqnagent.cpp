@@ -140,7 +140,7 @@ float DQNAgent::computeReward(const Step &s, int color)
     if (victim == nullptr) return stepReward(false, false, 0.0);
 
     /*
-       符号约定 (2026-09 修正, 见 docs/agents_design.md §17.2): 即时奖励是**走子方
+       符号约定 (2026-09 修正, 见 chinesechess/docs/agents_design.md §17.2): 即时奖励是**走子方
        视角**的 —— 吃掉对方一个子永远是收益。原来的黑方视角写法会让红方白吃一个
        黑车拿到负奖励, 与终局 (走子方视角 ±1) 相反。
        回归钉在 test_match 的 [2.6] 节。
@@ -446,7 +446,7 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
                是**对黑方的价值**; 而 computeReward 现在给的是**走子方视角** (吃子者为
                正)。原来这里直接存走子方视角的值, 于是红方吃子是 + 而终局红方胜是 -,
                同一条轨迹里两种口径混用。终局常量本来就是黑方视角, 所以这里补上红方
-               的符号翻转。判定与全部同类位置见 docs/agents_design.md §17。
+               的符号翻转。判定与全部同类位置见 chinesechess/docs/agents_design.md §17。
             */
             reward = moverRewardToBlackFrame(reward, currentColor);
 
@@ -611,7 +611,7 @@ void DQNAgent::warmupFromCurrent(int episodes, int maxMoves)
             oneHotAction[selectedAction] = 1.0f;
             float reward = computeReward(*chosenStep, currentColor);
             /* 视角换算 (2026-09, 同 trainSelfPlay): 走子方视角 -> 黑方视角,
-               否则红方那一步的即时奖励符号是反的。见 docs/agents_design.md §17。 */
+               否则红方那一步的即时奖励符号是反的。见 chinesechess/docs/agents_design.md §17。 */
             reward = moverRewardToBlackFrame(reward, currentColor);
 
             double dummy = 0.0;
@@ -724,7 +724,7 @@ bool DQNAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolicy
     };
     /* 每收集一条转移, 就把它放进回放池 (perceive) */
     /* 视角换算 (2026-09): rolloutFromCurrent 给的 r 是**走子方视角**的, 而本 agent
-       的编码是"黑为正" —— 用 chosen.id 认出走子方再翻符号。见 docs/agents_design.md §17。 */
+       的编码是"黑为正" —— 用 chosen.id 认出走子方再翻符号。见 chinesechess/docs/agents_design.md §17。 */
     auto onTrans = [this](const Step &chosen, int actionIdx,
                           const RL::Tensor &s, const RL::Tensor &ns,
                           float r, bool done) {
@@ -842,7 +842,7 @@ void aliasOfPosition(const DQNAgent &ag, const std::vector<Step *> &legal,
  *   (1) 表示层 —— 规则上下文通道 0 个。
  *       90 维状态是"10×9 每格一个子力值" (本文件 encodeState), 里面**没有**走子方、
  *       没有重复进度、没有无吃子进度、没有被将标记。实测 (probe_dqnmcts_aliasing [2],
- *       见 docs/issues_review.md 零之二点二十二): 同一个局面 vs 重复 1 次/3 次、
+ *       见 chinesechess/docs/issues_review.md 零之二点二十二): 同一个局面 vs 重复 1 次/3 次、
  *       无吃子 0 手 vs 120 手、轮到红 vs 轮到黑, encodeState 的输出**逐字节相同**。
  *       那次实测用的编码与本文件是**同一份** (90 维、±子力/7.0、同一个哈希), 所以
  *       结论逐字适用。

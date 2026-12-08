@@ -17,7 +17,7 @@
  *
  * 另一条让它值得跑的理由 (来自本工程自己的记录):
  *   SFT 出来的权重 **critic 从来没被训练过** (`BC 只写 lastActorLoss`, 见
- *   docs/agent_optimization_plan_2026_11.md §9.2 的"口径自检"一行)。而 MCTS 的叶子
+ *   chinesechess/docs/agent_optimization_plan_2026_11.md §9.2 的"口径自检"一行)。而 MCTS 的叶子
  *   估值读的就是 critic ⇒ 从 `_sft_mlp` 出发、只做"critic + actor 的短程再训练",
  *   恰好是"稠密奖励有没有让 value 学得更准"最有判别力的实验条件。
  *
@@ -580,7 +580,7 @@ int main(int argc, char **argv)
     /*
        [2026-11] **按臂分列的 胜/和/负** —— 这是"防黑客"那条最要紧的读数。
        只看聚合得分率会漏掉一个致命形状: **和棋被换成了输局**。
-       工程实测过它 (docs/agent_optimization_plan_2026_11.md §9.3 的 C3 候选带宽:
+       工程实测过它 (chinesechess/docs/agent_optimization_plan_2026_11.md §9.3 的 C3 候选带宽:
        "14 个和棋换成 14 个输局"); 而"和棋惩罚"在机制上正好有这个风险 ——
        它把和棋压低, agent 可能改用"赌博式"走法去搏胜, 结果输得更多。
        所以下面把两臂各自的 胜/和/负 分开印, 并直接给出"和棋变化 vs 负局变化"的对照。

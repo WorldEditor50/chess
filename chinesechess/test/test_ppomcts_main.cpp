@@ -1101,7 +1101,7 @@ static bool testReplayPath()
          (ii) **低 lr 对照臂**: 同样的样本、同样的轮数、lr=0.0005 ⇒ 必须**落在目标附近**。
               没有这一臂, "V 学不对"与"lr 太大"在读数是同一件事。
        ⚠ 这条也是生产路径的**同一个机制**: critic 的逐坐标步长恒为 lr, 所以"V 被噪声
-         拖走"与"V 学得慢"其实是同一个根因 —— 见 docs/agent_optimization_plan_2026_11.md O25。
+         拖走"与"V 学得慢"其实是同一个根因 —— 见 chinesechess/docs/agent_optimization_plan_2026_11.md O25。
        ================================================================
     */
     const bool valuedMoved = std::fabs(vAfter - vBefore) > 0.05f;
@@ -2034,7 +2034,7 @@ static bool testTreeReuse()
 /* ================================================================
  *  测试12b: [2026-11 C1] 最佳变化线 (PV)
  * ================================================================
- *  被测契约 (docs/agent_optimization_plan_2026_11.md C1):
+ *  被测契约 (chinesechess/docs/agent_optimization_plan_2026_11.md C1):
  *    [a] 搜完之后 `bestLine` 非空, 且**第 0 项就是真正走出的那一手**;
  *    [b] 线里每一手在它所在的那个局面上都是**合法走法** (逐手回放验证);
  *    [c] 访问数沿这条线**单调不增** (孩子的 N 不可能超过父亲 —— 这是结构不变量,
@@ -2476,7 +2476,7 @@ static bool testMaskedTrainHead()
        ---- [d] 信任域 (2026-09): ratio + clip 真的在起作用 ----
        改版前 `rl/ppo.h` 自己写着"**无 clip、无 KL 惩罚**": 策略项就是
        `cross-entropy(actor, MCTS 访问分布)` —— 那是行为克隆, 不是 PPO。实测
-       (docs/arena_sac_vs_ppo_report.md §5.4) 它训练 150/400 局后对同一个 MCTS 基线的
+       (chinesechess/docs/arena_sac_vs_ppo_report.md §5.4) 它训练 150/400 局后对同一个 MCTS 基线的
        得分率是 56.7% / 50.0%, 区间全部跨 50%, 棋力没有任何可测变化。
 
        ratio 的分母必须是**入库时存下的** p_old (ReplaySample::oldProb): 训练时重算出来
@@ -2945,7 +2945,7 @@ static bool testLearnFromSearch()
 /* ================================================================
  *  测试 17: **冻结 critic** (`RL::PPO::freezeCritic`, 2026-10 第五轮)
  * ================================================================
- *  用户口径的背景: docs/token_moe_agent_2026_10.md §6.0.1 的混搭消融显示, 一次 800 模拟
+ *  用户口径的背景: chinesechess/docs/token_moe_agent_2026_10.md §6.0.1 的混搭消融显示, 一次 800 模拟
  *  的自我对弈微调之后 actor 与 critic **双双变差** —— 叶子估值用的就是 critic, 所以
  *  "只想调策略"必须能把两半拆开。这个开关的证据必须落在**权重**上, 而不是损失曲线:
  *    [a] 冻结时: 同样的批学习跑 N 步, `V(s)` **逐位不变** (critic 权重一个都没动);
@@ -3108,7 +3108,7 @@ static bool testCotOnTokenMoe()
  *           关 -> 每次模拟要为"先验"与"叶子价值"各走一次骨干;
  *           开 -> 叶子价值与叶子的策略**共用同一次**前向 ⇒ 前向次数约一半。
  *        判据是 `SharedTrunkNet::trunkForwards` 这个计数器, 不是墙钟时间
- *        (计时在同机同二进制上会漂 5~6 倍, 见 docs/seq_transformer_design.md §8.4)。
+ *        (计时在同机同二进制上会漂 5~6 倍, 见 chinesechess/docs/seq_transformer_design.md §8.4)。
  *    (c) 决策合法 + PV 非空 + 决策说明带"共享 trunk"那一节读数;
  *    (d) 关闭融合开关后**与关闭时逐位相同** —— 这是这一项的 A/B 安全阀
  *        (同一个实例做前后对比: 两次独立构造的 agent 权重是随机的, 比不出东西)。

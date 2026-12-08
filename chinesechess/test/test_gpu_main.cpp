@@ -1,12 +1,12 @@
 ﻿/*
  * test_gpu_main.cpp - OpenCL GPU 张量后端（src/rl/gpu/backend.hpp）的等价性与速率
  *
- * 为什么需要它（见 docs/gpu_acceleration_recommendations_2026_11.md §3 P2 的验收口径）:
+ * 为什么需要它（见 chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3 P2 的验收口径）:
  *   GPU 内核改的是"实现"，不是"数学"；而本仓库的纪律是 **先量后判** + **成对 A/B**。
  *   这个测试同时做三件事:
  *     1. 等价性: GPU 的 gemv/gemm_batch 与 double 精度参考在**真实张量形状**上逐元素一致
- *        （相对误差 ≤ 1e-3 量级 —— 与 docs/tensor_optimization_plan.md 的容差口径一致，
- *         GPU 浮点加法顺序不同，**不可能**逐位相同，见 docs/..._recommendations §5）；
+ *        （相对误差 ≤ 1e-3 量级 —— 与 chinesechess/docs/tensor_optimization_plan.md 的容差口径一致，
+ *         GPU 浮点加法顺序不同，**不可能**逐位相同，见 chinesechess/docs/..._recommendations §5）；
  *     2. 语义: 与 simdops 相同的**累加**（两次调用 = 两倍），不是覆盖；
  *     3. 速率: 同机同轮量 CPU(simdops) vs GPU 的 GFLOP/s —— 这是"训练批路径值不值
  *        得上 GPU"的判据（探针结论: 64x1710x1710 约 140x，见 §2）。
@@ -244,7 +244,7 @@ int main()
        形状来源见文件作用域 kTbShapes 的注释（2026-11 按 ppo.cpp 的真实构造核对：
        actor = MoE<TB,4,1> -> Tanh(1710->64) -> Softmax(64->8100)）。这张表把
        "训练路径 GPU 化能到多少"从"一个 1710² 的 GEMM"变成"整套层的加和"，供
-       docs/gpu_acceleration_recommendations_2026_11.md §3.2 的估算（attention 的
+       chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3.2 的估算（attention 的
        dk² 小项与激活/元素级不计 —— 它们在两边的差一个量级以上）。 */
     std::printf("\n  [3] TB 专家层形状集（batch=64，GPU 前向估计）\n");
     {

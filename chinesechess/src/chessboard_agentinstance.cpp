@@ -109,7 +109,7 @@ AgentBase *ChessBoard::agentInstance(AgentType type) const
  *     save/load 结构指纹不匹配 (当场失败) 或**静默换骨干** (SAC 三支), 两种都不该
  *     靠"记得同步改两处"来避免。
  *  4. **[2026-11 O1] 构造参数必须与常驻实例**逐字一致**, 尤其是 `shared` 口径**。
- *     事故形态 (docs/agent_optimization_plan_2026_11.md O1): 常驻那 10 个构造点
+ *     事故形态 (chinesechess/docs/agent_optimization_plan_2026_11.md O1): 常驻那 10 个构造点
  *     全是 `shared=false` (Separate 口径), 而这里原来写的是 `true` (Shared 口径) ——
  *     两种口径写出的文件集**互斥** (`_actor/_q1/_q2` vs `_trunk/_actorhead/_q1head`,
  *     见 sacazmoetbagent.cpp 的 saveModel/loadModel), 于是

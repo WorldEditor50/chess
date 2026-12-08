@@ -5,7 +5,7 @@
  * 解决什么问题: 在它之前, "棋力有没有涨"只能靠 4~6 局随机开局的 bench —— 那个
  * 噪声带是 ±5% 得分率, 分辨不了 80 Elo (80 Elo ≈ 61.5% 得分率), 于是任何
  * "回滚权重 / 给对手降权 / 换奖励" 的决策都**不可证伪**
- * (docs/issues_review.md:1908 与 docs/training_optimization.md:916 把"快照 Elo 阶梯"
+ * (chinesechess/docs/issues_review.md:1908 与 chinesechess/docs/training_optimization.md:916 把"快照 Elo 阶梯"
  *  列为未做, 理由正是"每次 bench_* 都是新进程、没有常驻对手池")。
  *
  * 本程序给出**可复现、可配对、带区间**的那把尺子, 三件事:

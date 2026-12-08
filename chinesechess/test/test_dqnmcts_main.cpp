@@ -153,7 +153,7 @@ static void runSelfPlayTest(Chess &chess)
 /*
  * [6] 界面"模型自检"面板的数据源必须自洽
  *
- * 这四条对应的正是 decision 的依据 (见 docs/rl_plan_optimized.md 与
+ * 这四条对应的正是 decision 的依据 (见 chinesechess/docs/rl_plan_optimized.md 与
  * test/probe_dqnmcts_aliasing_main.cpp 的实测):
  *   1. 自检报告必须非空且带上关键读数字段 —— 否则界面面板会显示成"没有自检项",
  *      而排查的人会以为"这个 agent 没问题"。

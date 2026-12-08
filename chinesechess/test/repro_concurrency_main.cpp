@@ -5,7 +5,7 @@
  * Windows 事件日志里的异常码是 **0xC0000374 (STATUS_HEAP_CORRUPTION, ntdll)** ——
  * 堆损坏, 也就是"有人写越界 / 用了已释放的内存", 而不是某个函数返回了错误。
  *
- * 缩小范围的过程 (见 docs/issues_review.md 零之二点二十五):
+ * 缩小范围的过程 (见 chinesechess/docs/issues_review.md 零之二点二十五):
  *   1. 真界面里逐项排除: "对战AI(后台训练的目标) == 对弈的某一方" **必须成立**才会崩;
  *      训练目标与参赛者不同、或根本不训练时都不崩。**用 EVAB 也一样崩** ——
  *      所以这跟新加的 PPO+MCTS-MLP 无关, 是一个更早就存在的问题。
@@ -19,7 +19,7 @@
  *
  * 用法:
  *   repro_concurrency.exe [轮数] [每局手数] [A 方 agent 序号] [B 方 agent 序号]
- *   :: ASan 版本能得到准确的越界/释放栈 (见 docs/issues_review.md 的复现命令)
+ *   :: ASan 版本能得到准确的越界/释放栈 (见 chinesechess/docs/issues_review.md 的复现命令)
  *
  * agent 序号 = ChessBoard::AgentType 的值 (0 Alpha-Beta, 1 MCTS, 2 PG, 3 DQN,
  * 4 PPO+MCTS, 5 PPO+MCTS-MLP, 6 DQN+MCTS, 7 EVAB, 8 SAC+AZ, 9 SAC+AZ-MoE, 10 DQN+AB,

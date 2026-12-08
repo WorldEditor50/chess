@@ -11,8 +11,8 @@ Alpha-Beta 到 SAC + MCTS + AlphaZero）、一个**纯 C++ 的强化学习内核
 不可分性 / 终局奖励通道 / 回放池新信息量）** 等）。
 
 > 这个工程的写法偏"工程审计"风格：每个非显然的决定都写成注释，每个结论都有实测数字，
-> 发现的问题（包括自己引入的）都记在 `docs/issues_review.md` 里，包括还没修好的。
-> 想快速了解"为什么是这样"，直接看 `docs/` 比看代码快。
+> 发现的问题（包括自己引入的）都记在 `chinesechess/docs/issues_review.md` 里，包括还没修好的。
+> 想快速了解"为什么是这样"，直接看 `chinesechess/docs/` 比看代码快。
 
 ---
 
@@ -135,7 +135,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
   ±(1+败方材质/3.5)），曲线名与逐局明细里都标出是哪个口径。**没有学习口径的纯搜索
   agent（Alpha-Beta / MCTS / EVAB）仍是引擎口径（材质 ×1 + 终局 ±1）并标注
   `[引擎口径]`** —— 两个口径差 **10 倍**，同一张图上混着两种口径的线时不可直接比大小
-  （见 `docs/sac_learn_reward_2026_09.md` §1.1 与 `chessboard.h` 的 `RewardAccounting`）。
+  （见 `chinesechess/docs/sac_learn_reward_2026_09.md` §1.1 与 `chessboard.h` 的 `RewardAccounting`）。
 * **对弈期间一个权重文件都不写**（2026-10 用户口径："对弈期间不更新保存模型权重"）。
   范围 = **人机对弈 + 界面"开始对弈"的整场**（两种都算）；程度 = **学习照常**（每手在线更新 +
   后台训练），落盘一律推到**退出时**（`saveAllInstantiatedAgentsOnExit()`，不弹窗；几百 MB 的
@@ -149,7 +149,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
   "点了保存，退出后全没了"）；**退出保存前强制关掉改道**（用户可能在一局棋下到一半时关窗）。
   代价：一轮训练里该 agent 的临时权重会在内存里多留一份**序列化文本**（稀疏 MoE 那几支
   约 440 MB；**PPO+MCTS 的 TB 骨干最大，两份合计约 1.06 GB**），一轮结束就放掉（峰值 +1 份，
-  不累积）。见 `docs/issues_review.md` 零之二点三十二，`test_match [2.22]` 钉住"临时权重目录
+  不累积）。见 `chinesechess/docs/issues_review.md` 零之二点三十二，`test_match [2.22]` 钉住"临时权重目录
   前后完全相同"与"同一段时间后台训练照常跑完"两条（缺后者，前者会被"训练根本没跑"满足）。
   （旧的"对弈结束后静默保存权重"已不存在：唯一的落盘点是退出，见 `mainwindow.cpp` 里那段说明。）
 * **后台持续训练**（2026-09 补齐）：当前选中的 agent 在后台线程里持续"自对弈 → 在线更新 →
@@ -158,7 +158,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
   PPO 的两种骨干、SAC 的三支各自都有独立权重；Alpha-Beta 与 MCTS 没有可训练权重。
   **[2026-10]** PG / DQN / SAC-59e5233 两支也从界面与启动预加载里移除了，见上面那张表）。
   训练**只在"训练对局"模式下**在对弈期间照常进行（每轮把权重同步进主 agent ⇒ 一局之内
-  模型会变，这条是明确选择的行为，见 `docs/issues_review.md` 零之二点二十三 §2b；**[2026-10]
+  模型会变，这条是明确选择的行为，见 `chinesechess/docs/issues_review.md` 零之二点二十三 §2b；**[2026-10]
   起这条往返的落盘被改道到内存，所以"一局之内模型会变"照旧、"盘上多出文件"不再发生**）；
   **评估/只对弈模式下它整体停摆**（P0-b：那两种模式声称"冻结"，而冻结必须包含权重不变 ——
   否则报告里那句"双方都不学"会被读成"权重也不变"，见 `test_match [2.7k]`）。
@@ -202,7 +202,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
   真界面验证见 `tools/verify_bc_ui.ps1`（含"场上没有学生时是灰的"负对照、
   "对手刻意选成非 AB"的正面证据、以及"程序真的被关掉"的复查）；**人机那条路**由
   `probe_hvai_flow` 的 `[E]` 节钉住（真实点击 → AI 应手 → 报告里有样本与更新）。
-  见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) §6.5。
+  见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) §6.5。
 
 * **稀疏 MoE 负载控件**（2026-10，`src/moeloadview.{h,cpp}` 的 `MoeLoadView`，就在自检面板
   上方）：每个专家分到多少流量的柱状图 + `1/E` 参考虚线 + `MaxVio`/有效专家读数，**双击可
@@ -217,7 +217,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
   **[2026-10 第二轮]** 控件上方另有一个**无锁**实时读数（"此刻哪个专家在工作"的呼吸高亮，
   默认关）：AI 的整段决策都持着 `m_agentMutex`，所以任何**加锁**的读数在思考中会一直阻塞 ——
   而那恰好是唯一想看它的时刻。做法是 MoE 层在每次前向末尾把路由发布进一个 seqlock 探针，
-  GUI 线程按 ~15 Hz 无锁读它（见 `docs/moe_gate_experiment_2026_10.md` §11）。
+  GUI 线程按 ~15 Hz 无锁读它（见 `chinesechess/docs/moe_gate_experiment_2026_10.md` §11）。
 
 ### 工程
 
@@ -264,14 +264,14 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
 | **Alpha-Beta Pruning** | 经典 α-β + 静态搜索 | 深度 4，约 90 ms |
 | **Alpha-Beta L1 / L2 / L3** | **同一套搜索的三档弱等级**（只有深度不同：1 / 2 / 3）。**纯搜索、无权重**：既不训练也不上报训练损失。用途是当**陪练与标尺**——棋力可调、且完全不随训练漂移；与深度 4 那一档一起构成一条棋力阶梯 | 每步 0 / 3 / 34 ms |
 | **MCTS** | UCB1 蒙特卡洛树搜索 | 800 次模拟 |
-| **混合对手池 (MCTS+AB1-4)** `[2026-10 第四轮]` | **对局侧的"B 方混合 agent"**（用户口径："增加 B 方混合 agent"）：它不是一支网 —— 选中它的那一方**每一局**抽一个真 agent（**MCTS 50% + AB-L1/L2/L3/L4 各 12.5%**，均匀分布采样，**抽中谁就下完这一局**）来下这一局。抽签与**训练侧陪练池是同一个函数**（`RL::MixedPool`，唯一定义在 `src/rl/mixed_opponents.hpp`）⇒ 训练与对局的对手分布不会漂开、同 seed 可复现。**比分按抽中的对手分组**报（报告末尾 `混合对手池: 出场 N 局 (逐对手): MCTS(800): … / AB-L2: …`）—— 总分是"对一堆不同强度对手的混合比分"，不看分组就归因不了（报告里也这么写着）。两边都选池子时**各自独立抽一次**；池子**每场对弈重算**（不是 static 缓存）。⚠ 它**没有权重/实例**：不训练、不上报损失、`saveCurrentAgentModel` 返回 false，自检面板报的是"本场构成 + 抽签口径 + 深度→界面档位映射"。见 `docs/mixed_opponent_training_2026_10.md` §9 | 取决于抽签：MCTS ≈ 1.0 s/手；AB-L1 几乎瞬时、AB-L4 = 深度 4（≈ 90 ms/手） |
-| **PPO+MCTS** | AlphaZero 风格：搜索访问分布监督 actor；骨干 = 稀疏 MoE + **序列 Transformer 专家**（`SeqExperts`，每专家 91,731 参数；**[2026-10 第二轮] 位置编码 = 可学 2D**，见 `docs/seq_transformer_encoding_eval_2026_10.md`）。之前的两档骨干：TB 专家（E=4 top-1，104.3 M 参数）与更早的 MLP 专家。同时默认开着**无辅助损失偏置均衡**（负载均衡见 §12） | **1600 次模拟**（[2026-10 第二轮] 按用户口径**与 MLP 专家对齐**），约 **5.96 s**（seq 骨干实测 3.71 ms/模拟）；TB 骨干同一预算是 17.6 s |
+| **混合对手池 (MCTS+AB1-4)** `[2026-10 第四轮]` | **对局侧的"B 方混合 agent"**（用户口径："增加 B 方混合 agent"）：它不是一支网 —— 选中它的那一方**每一局**抽一个真 agent（**MCTS 50% + AB-L1/L2/L3/L4 各 12.5%**，均匀分布采样，**抽中谁就下完这一局**）来下这一局。抽签与**训练侧陪练池是同一个函数**（`RL::MixedPool`，唯一定义在 `src/rl/mixed_opponents.hpp`）⇒ 训练与对局的对手分布不会漂开、同 seed 可复现。**比分按抽中的对手分组**报（报告末尾 `混合对手池: 出场 N 局 (逐对手): MCTS(800): … / AB-L2: …`）—— 总分是"对一堆不同强度对手的混合比分"，不看分组就归因不了（报告里也这么写着）。两边都选池子时**各自独立抽一次**；池子**每场对弈重算**（不是 static 缓存）。⚠ 它**没有权重/实例**：不训练、不上报损失、`saveCurrentAgentModel` 返回 false，自检面板报的是"本场构成 + 抽签口径 + 深度→界面档位映射"。见 `chinesechess/docs/mixed_opponent_training_2026_10.md` §9 | 取决于抽签：MCTS ≈ 1.0 s/手；AB-L1 几乎瞬时、AB-L4 = 深度 4（≈ 90 ms/手） |
+| **PPO+MCTS** | AlphaZero 风格：搜索访问分布监督 actor；骨干 = 稀疏 MoE + **序列 Transformer 专家**（`SeqExperts`，每专家 91,731 参数；**[2026-10 第二轮] 位置编码 = 可学 2D**，见 `chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`）。之前的两档骨干：TB 专家（E=4 top-1，104.3 M 参数）与更早的 MLP 专家。同时默认开着**无辅助损失偏置均衡**（负载均衡见 §12） | **1600 次模拟**（[2026-10 第二轮] 按用户口径**与 MLP 专家对齐**），约 **5.96 s**（seq 骨干实测 3.71 ms/模拟）；TB 骨干同一预算是 17.6 s |
 | **PPO+MCTS (稀疏MoE+MLP专家)** | **同一套实现**，骨干换成 `MlpExpert`（E=8 top-2）：便宜 ~17×/模拟、容量小，于是同样 1600 次模拟只要 0.23~0.39 s（**预算已与上面那一支对齐**，于是"哪个骨干更强"在界面口径下可以回答） | 1600 次模拟，约 0.23~0.39 s |
-| **PPO+MCTS (卷积残差)** `[2026-10 第三轮]` | **同一套实现**，骨干换成 **conv2d + ResNet 专家**（`ConvExperts`，E=4 top-1）：把状态当 **19 通道 × 10 行 × 9 列**的棋盘图像（另加 4 个坐标/区域通道），`3×3 卷积 + 4 个残差块 + 1×1 输出投影`。每专家 **44,275** 参数（seq 是 91,731）、actor **819,948**；实测 **0.123 ns/MAC**、**2.51 ms/模拟**（比 seq 便宜 1.48×）⇒ 同样预算能多搜约 48%。**对 MCTS 实测 61.0%（Wilson [51.2, 70.0]，100 局 / 50 个配对开局，本工程目前最高的一支）**，与界面现役 seq+2d 的头对头 60.0%（分出胜负的 22 局 17:5）—— 见 `docs/conv_resnet_agent_2026_10.md` | 1600 次模拟，约 **4.0 s** |
-| **PPO+MCTS (seq提特征+摘要适配+MLP专家)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer 提特征 → 全局摘要适配（`SeqSummaryAdapter`：逐平面均值/最大值 38 维 → 逐平面偏置，FiLM 式广播回每个格子）→ 稀疏 MoE(MLP 专家，E=8 top-2)**。要点：① seq trunk 只做特征提取（token 宽度 `seqTokDim`，默认 64）；② router 与 MLP 专家都吃到"token 特征 + 少量全局摘要"；③ 适配层只有 **741 参数/网**（19×38+19），算力 O(1710)；④ MLP 专家宽度与 trunk token 宽度**解耦**（`--seq-tok` / `--expert`）；⑤ 权重前缀独立 `weights/ppomcts_seqmlp_agent.dat_actor/_critic`。每模拟与 seq 同档（约 3.7-4.0 ms，**估算**），预算同为 1600；**棋力读数尚未测**（先做工具层 A/B，见 `docs/seqmlp_agent_2026_10.md`） | 1600 次模拟，约 **6 s**（估算） |
-| **PPO+MCTS (seq+token级MoE)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer，但每个 block 里共享的 FFN（`D→dff→D`）换成"每个 token 各自 top-k 路由"的 E 个小 FFN**（`rl/token_moe.hpp`，见 `docs/token_moe_design.md`）。要点：① 路由粒度是**每格**（90 个 token/局面各自选），而不是每局面选一次；② 用 `g+bias` 选 top-k、`g` 加权输出（`bias` = 无辅助损失均衡，不参与反向）；③ 默认 **E=4 / K=1 / 只换最后一层 block**（算力 ≈ 共享 FFN，参数 ×E），`--token-e/--token-k/--token-blocks=last|all` 可调；④ loss-free 偏置默认开、Switch 辅助损失默认关（`--token-aux`）；⑤ 权重文件带 `#TOKMOE:E:K:D:dff:mask` 自描述标记 + 参数量双守卫 ⇒ 与 seq / seqmlp 互不通用；前缀 `weights/ppomcts_tokmoe_agent.dat_actor/_critic`。`test_token_moe` **98 项检查 0 失败**（top-k 不变量 / 全参数 FD / 均衡两条路 / withGrad=false / 往返与三种结构错配拒绝 / PPO 骨干级梯度可达 / **[9] 批量 GEMM == axpy**（前向 6e-8、反向 5e-8）/ **[10] 路由诊断读数**）。**实测**：BC6k-2d 留出 CE **2.7005** / top-1 **34.39%**（对照 `seq` 骨干同口径 2.4686 / 34.89% ⇒ **略差**）；**对 MCTS-800 基线 62.5%**（20 局配对，[40.9, 80.0]）；**"与 MCTS 对弈"的五档微调 + 深 teacher BC 全部没有超过基线**：旧内核四档 40.0/42.5%（策略被拉平，熵 1.96→3.10），修好内核后 800 模拟的 rl5 门禁**首次通过**（留出 CE 2.6945 / top-1 34.56% / 熵 2.05）但棋力 **25.0%（decisive 退化）**，混搭消融显示 actor 与 critic **双双变差**（40.0% / 47.5%）⇒ **BC 保真度 ≠ 棋力**；depth-4 teacher 的 BC 52.5%（teacher 更强但更难模仿）。结论：在此规模下 BC6k（AB depth 3）仍最优，生产权重保持它；全部读数、根因与命令见 `docs/token_moe_agent_2026_10.md` §6.0；每模拟代价 **2.39 ms vs seq 2.07 ms（1.15×）** —— 一次模拟要跑两遍网络（actor trunk + critic 整网），而 FFN 从"逐 token axpy"换成**按专家 gather + 批量 GEMM** 之后每前向由 1.50× 降到 **0.95×**（权重只读一遍 + 批量乘加吃满 AVX2；改之前每前向 +1.61 → +0.97 → 现在打平），`test_token_moe --bench` 可复现；界面预算按墙钟对齐给到 **1400** 模拟（细节见同文档 §5.3）；**[2026-11] 完整思维链档位默认只对这一支开启** —— PV 抽取 + 定招后复核（`verifyPass`）+ 候选带宽 4 + 决策说明第 ⑤ 节读数（`ChessBoard::setCotEnabled(false)` 即回到逐位不变的基线，运行期即生效；其余四支 PPO 骨干**不受影响**）。**代价**：一次决策 = 175 warm-up + 1400 主搜索 + 350 复核 ≈ **1925 次模拟（+37.5%）**，按 2.39 ms/模拟算术折算是 ≈6 s → 8.3 s（**未单独卡表**）⇒ 要拿它与别的骨干**等预算**比棋力，必须关掉这一档、或把 `PPO_TOKMOE_SIMS` 降到约 1020。细节见 [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) §4 的 C7 | 1400 次模拟，约 **6 s**（**开思维链档位后**一次决策 ≈ 1925 次 / 约 8.3 s，见上一列） |
+| **PPO+MCTS (卷积残差)** `[2026-10 第三轮]` | **同一套实现**，骨干换成 **conv2d + ResNet 专家**（`ConvExperts`，E=4 top-1）：把状态当 **19 通道 × 10 行 × 9 列**的棋盘图像（另加 4 个坐标/区域通道），`3×3 卷积 + 4 个残差块 + 1×1 输出投影`。每专家 **44,275** 参数（seq 是 91,731）、actor **819,948**；实测 **0.123 ns/MAC**、**2.51 ms/模拟**（比 seq 便宜 1.48×）⇒ 同样预算能多搜约 48%。**对 MCTS 实测 61.0%（Wilson [51.2, 70.0]，100 局 / 50 个配对开局，本工程目前最高的一支）**，与界面现役 seq+2d 的头对头 60.0%（分出胜负的 22 局 17:5）—— 见 `chinesechess/docs/conv_resnet_agent_2026_10.md` | 1600 次模拟，约 **4.0 s** |
+| **PPO+MCTS (seq提特征+摘要适配+MLP专家)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer 提特征 → 全局摘要适配（`SeqSummaryAdapter`：逐平面均值/最大值 38 维 → 逐平面偏置，FiLM 式广播回每个格子）→ 稀疏 MoE(MLP 专家，E=8 top-2)**。要点：① seq trunk 只做特征提取（token 宽度 `seqTokDim`，默认 64）；② router 与 MLP 专家都吃到"token 特征 + 少量全局摘要"；③ 适配层只有 **741 参数/网**（19×38+19），算力 O(1710)；④ MLP 专家宽度与 trunk token 宽度**解耦**（`--seq-tok` / `--expert`）；⑤ 权重前缀独立 `weights/ppomcts_seqmlp_agent.dat_actor/_critic`。每模拟与 seq 同档（约 3.7-4.0 ms，**估算**），预算同为 1600；**棋力读数尚未测**（先做工具层 A/B，见 `chinesechess/docs/seqmlp_agent_2026_10.md`） | 1600 次模拟，约 **6 s**（估算） |
+| **PPO+MCTS (seq+token级MoE)** `[2026-10 第五轮]` | **同一套实现**，骨干 = **序列 Transformer，但每个 block 里共享的 FFN（`D→dff→D`）换成"每个 token 各自 top-k 路由"的 E 个小 FFN**（`rl/token_moe.hpp`，见 `chinesechess/docs/token_moe_design.md`）。要点：① 路由粒度是**每格**（90 个 token/局面各自选），而不是每局面选一次；② 用 `g+bias` 选 top-k、`g` 加权输出（`bias` = 无辅助损失均衡，不参与反向）；③ 默认 **E=4 / K=1 / 只换最后一层 block**（算力 ≈ 共享 FFN，参数 ×E），`--token-e/--token-k/--token-blocks=last|all` 可调；④ loss-free 偏置默认开、Switch 辅助损失默认关（`--token-aux`）；⑤ 权重文件带 `#TOKMOE:E:K:D:dff:mask` 自描述标记 + 参数量双守卫 ⇒ 与 seq / seqmlp 互不通用；前缀 `weights/ppomcts_tokmoe_agent.dat_actor/_critic`。`test_token_moe` **98 项检查 0 失败**（top-k 不变量 / 全参数 FD / 均衡两条路 / withGrad=false / 往返与三种结构错配拒绝 / PPO 骨干级梯度可达 / **[9] 批量 GEMM == axpy**（前向 6e-8、反向 5e-8）/ **[10] 路由诊断读数**）。**实测**：BC6k-2d 留出 CE **2.7005** / top-1 **34.39%**（对照 `seq` 骨干同口径 2.4686 / 34.89% ⇒ **略差**）；**对 MCTS-800 基线 62.5%**（20 局配对，[40.9, 80.0]）；**"与 MCTS 对弈"的五档微调 + 深 teacher BC 全部没有超过基线**：旧内核四档 40.0/42.5%（策略被拉平，熵 1.96→3.10），修好内核后 800 模拟的 rl5 门禁**首次通过**（留出 CE 2.6945 / top-1 34.56% / 熵 2.05）但棋力 **25.0%（decisive 退化）**，混搭消融显示 actor 与 critic **双双变差**（40.0% / 47.5%）⇒ **BC 保真度 ≠ 棋力**；depth-4 teacher 的 BC 52.5%（teacher 更强但更难模仿）。结论：在此规模下 BC6k（AB depth 3）仍最优，生产权重保持它；全部读数、根因与命令见 `chinesechess/docs/token_moe_agent_2026_10.md` §6.0；每模拟代价 **2.39 ms vs seq 2.07 ms（1.15×）** —— 一次模拟要跑两遍网络（actor trunk + critic 整网），而 FFN 从"逐 token axpy"换成**按专家 gather + 批量 GEMM** 之后每前向由 1.50× 降到 **0.95×**（权重只读一遍 + 批量乘加吃满 AVX2；改之前每前向 +1.61 → +0.97 → 现在打平），`test_token_moe --bench` 可复现；界面预算按墙钟对齐给到 **1400** 模拟（细节见同文档 §5.3）；**[2026-11] 完整思维链档位默认只对这一支开启** —— PV 抽取 + 定招后复核（`verifyPass`）+ 候选带宽 4 + 决策说明第 ⑤ 节读数（`ChessBoard::setCotEnabled(false)` 即回到逐位不变的基线，运行期即生效；其余四支 PPO 骨干**不受影响**）。**代价**：一次决策 = 175 warm-up + 1400 主搜索 + 350 复核 ≈ **1925 次模拟（+37.5%）**，按 2.39 ms/模拟算术折算是 ≈6 s → 8.3 s（**未单独卡表**）⇒ 要拿它与别的骨干**等预算**比棋力，必须关掉这一档、或把 `PPO_TOKMOE_SIMS` 降到约 1020。细节见 [`chinesechess/docs/agent_optimization_plan_2026_11.md`](chinesechess/docs/agent_optimization_plan_2026_11.md) §4 的 C7 | 1400 次模拟，约 **6 s**（**开思维链档位后**一次决策 ≈ 1925 次 / 约 8.3 s，见上一列） |
 | **PPO+MCTS (token级MoE/共享trunk)** `[2026-11 O17]` | **同一套实现 + 同一个 token-MoE 骨干，唯一差别是 actor 与 critic 共用一份 trunk**（新类 `RL::SharedTrunkNet`，`src/rl/shared_trunk.hpp`）：① 骨干**前向一次**同时喂策略头与价值头（搜索叶子估值 `evalLeaf`、训练 `backwardDual`）；② 两份损失（策略的裁剪项 + 价值的 MSE）在骨干上**相加后只反向一次**；③ 优化器对骨干**只更新一次**（分离口径下是两条独立的网各学各的，共享口径下更新两次 = 学习率乘 2）；④ 权重仍是两个文件，但 `_critic` 里**只有价值头**（不再复制一份骨干）。**实测**（`test_shared_trunk`，40 断言 0 失败）：参数量（头小到可忽略时）**0.5054x**、头占主导时"分离−共享 == 恰好一份骨干"精确对账；`evalLeaf` 一次调用 = **1** 次骨干前向（不是 2）；**共享 Tanh 的梯度 == 两条链各自反向的梯度相加**（`1.9e-06`）、两个头的梯度**逐位相同**；权重往返逐位一致、跨口径双向拒绝。**每模拟骨干前向 2 → 1** 由计数器读出（`test_ppomcts` 测试 19）。默认**只对这一支**开完整思维链档位（C1/C2/C3/C6，与 tok-moe 同一口径）。**棋力未测**（这一支与 tok-moe 是不同的模型，"逐位相同"不是判据） | 2000 次模拟（每模拟只跑一次骨干 ⇒ 同墙钟能搜更多；要**等预算**对照就显式传 1400），约 **6~7 s（推算，未卡表）** |
-| **PPO+MCTS (seq主干/无路由)** `[2026-10 第五轮 · 对照臂]` | **同一套实现**，骨干 = **单 trunk 序列 Transformer + 共享 FFN**（`Backbone::SeqPlain`，`src/rl/ppo.h`）—— **没有棋盘级、也没有每格路由**。它进界面不是为了"更强"，而是**"路由 vs 不路由"的唯一干净对照**：与上一行 `tok-moe` 的差别只有 FFN（算力相同、参数 1 份 vs E 份），与 `seq` 的差别只有"没有棋盘级 MoE"（参数 ×1 vs 整网 ×4）。actor **727,735** 参数；权重前缀独立 `weights/ppomcts_seqplain_agent.dat_actor/_critic`（与 seq 1,009,772 / tok-moe 802,491 都不同 ⇒ 交叉载入会被结构指纹拒）。界面预算 `PPO_SIMS = 1600`（每模拟 ≈ 2.1 ms，与 seq 同档）。**读数**（`docs/token_moe_agent_2026_10.md` §6.5）：BC6k-2d 留出 CE **2.6826** vs tok-moe 2.6512 ⇒ **路由只值 0.031 nats、却要 4 倍 FFN 参数**；E8/K2（2.7092）与 all-blocks（2.7204）都**更差**；200 局配对头对头 **52.8%**（26-15-159，Wilson [45.8, 59.6]，inconclusive）+ **材料差 95% CI [−0.14, +0.08] ⇒ 材料上分不出差别**；每步耗时是 tok-moe 的 **1.01×**（算力确实相同）。`test_ppo_backbone` [3b] 钉住它的参数量/权重守卫/位置编码口径 | 1600 次模拟，约 **6 s** |
+| **PPO+MCTS (seq主干/无路由)** `[2026-10 第五轮 · 对照臂]` | **同一套实现**，骨干 = **单 trunk 序列 Transformer + 共享 FFN**（`Backbone::SeqPlain`，`src/rl/ppo.h`）—— **没有棋盘级、也没有每格路由**。它进界面不是为了"更强"，而是**"路由 vs 不路由"的唯一干净对照**：与上一行 `tok-moe` 的差别只有 FFN（算力相同、参数 1 份 vs E 份），与 `seq` 的差别只有"没有棋盘级 MoE"（参数 ×1 vs 整网 ×4）。actor **727,735** 参数；权重前缀独立 `weights/ppomcts_seqplain_agent.dat_actor/_critic`（与 seq 1,009,772 / tok-moe 802,491 都不同 ⇒ 交叉载入会被结构指纹拒）。界面预算 `PPO_SIMS = 1600`（每模拟 ≈ 2.1 ms，与 seq 同档）。**读数**（`chinesechess/docs/token_moe_agent_2026_10.md` §6.5）：BC6k-2d 留出 CE **2.6826** vs tok-moe 2.6512 ⇒ **路由只值 0.031 nats、却要 4 倍 FFN 参数**；E8/K2（2.7092）与 all-blocks（2.7204）都**更差**；200 局配对头对头 **52.8%**（26-15-159，Wilson [45.8, 59.6]，inconclusive）+ **材料差 95% CI [−0.14, +0.08] ⇒ 材料上分不出差别**；每步耗时是 tok-moe 的 **1.01×**（算力确实相同）。`test_ppo_backbone` [3b] 钉住它的参数量/权重守卫/位置编码口径 | 1600 次模拟，约 **6 s** |
 | **DQN+MCTS** | 用 Q 值做叶子估值 + 树搜索 | 200 次迭代 |
 | **DQN+MCTS (稀疏MoE+TB专家)** | 同一算法的另一个骨干（独立类 `DQNMCTSMOETbAgent`）：稀疏 MoE + TB 专家、规范视角 1263 维、PUCT + negamax 符号、Double DQN + clampTarget/Huber。权重独立（`weights/dqnmcts_moe_agent_*`） | 40 次模拟，约 175 ms |
 | **EVAB** | **学会评估的 Alpha-Beta**：置换表/迭代加深/排序 + 学习到的价值网按 `blend` 混合 | 深度 6 + 800 ms 上限 |
@@ -310,7 +310,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
 > `_trunk/_actorhead/_q1head/_q2head`，与前面几支的 3 文件格式**语义都不同**，
 > 所以必须独立前缀，旧权重也载不进这一支），并由 `test_match` [2.11]（文件名清单不同）与
 > `test_sacaz` [14]（口径、以及"那一批开关连成员都没有"的探针）钉住。口径差异的完整表在
-> `src/sacazlegacyagent.h`，排查记录在 `docs/sac_regression_2026_09.md`。
+> `src/sacazlegacyagent.h`，排查记录在 `chinesechess/docs/sac_regression_2026_09.md`。
 
 所有可在线训练的 agent 都遵循同一条决策流程（仿 snakeAI）：**先探索环境 + 预训练一次，
 再基于当前局面决策**（`AgentBase::exploreAndTrain()` + `src/agentrollout.hpp`）。探索全程
@@ -335,7 +335,7 @@ cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-
 * **SIMD 加速**（`simd_ops.hpp` 分派：标量 / SSE2 / AVX2，内核取自 N-spirits）：
   `Tensor::MM::ikkj` 13.274 → **0.053 ms**（250×）、GEMV 1.059 → **0.099 ns/MAC**（10.7×）、
   归约 8.2×。**反向的 GEMV 没有 SIMD**（0.991 ns/MAC，比前向慢 9.7×）—— 这是训练步的
-  真正瓶颈，见 `docs/issues_review.md` C8
+  真正瓶颈，见 `chinesechess/docs/issues_review.md` C8
 * **稀疏路由 MoE**（`sparse_moe.hpp`，本工程自己实现）：上游 `moe.hpp` 的 `forward` 是
   **稠密**的（16 个专家全算），在 d=1260 上不可用；稀疏版只算门控选中的 top-k 个。
   同样 28.7 M 参数下实测 **42.0 → 10.4 ms/模拟（4.1×）**，并配负载均衡辅助损失防坍缩
@@ -384,11 +384,11 @@ ctest -L slow                 :: 5 个重型套件 (分钟级, [2026-11 O23] 起
 | `test_sac` | SAC 的学习机制（多 epoch 的梯度成比例、优化器只调一次、`resetMoeBatchStats` 真的划出批边界，带正对照） |
 | `test_dqnab` | DQN+AB（AB 当 planning head）的口径：标签来源、TD 目标、一步杀命中率 |
 | `test_dqnmcts_moe` | DQN+MCTS（稀疏 MoE + TB 专家）独立类的结构/口径（与 `AGENT_DQNMCTS` 不共享权重前缀） |
-| **`test_bc`** | **行为克隆的口径与承诺**（**167 断言**，实测 2.2 s）：解析梯度两条独立路径一致 + 中心差分 / **非法列梯度恰好为 0** / 单局面过拟合 P(老师)→1 / **BC 不碰 critic**（权重文件字节摘要：PPO critic、SAC q1/q2、共享口径的 Q 头各自钉住）/ 权重往返逐位相同 / **目标落空的负对照**（老师着法不在合法集 → 丢弃 + 计数，而不是产出一条没有信息却会改权重的样本）/ 两个口径的**归一化差别**（合法列 Σ=1 vs 全量 Z≈0.006）/ SAC-MoE-MLP 冒烟 / **[9] 软目标（多深度一致）**：`Σp == 1`、每项都是合法着法、同着法合并、深度 1 退化成 one-hot（`H(t)=0`）、未归一权重被强制归一、**一个候选不合法 ⇒ 整条样本作废**、单老师重载 == 单候选多老师重载、`CE == H(t) + KL(t‖π)` 的手算对照。见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) |
+| **`test_bc`** | **行为克隆的口径与承诺**（**167 断言**，实测 2.2 s）：解析梯度两条独立路径一致 + 中心差分 / **非法列梯度恰好为 0** / 单局面过拟合 P(老师)→1 / **BC 不碰 critic**（权重文件字节摘要：PPO critic、SAC q1/q2、共享口径的 Q 头各自钉住）/ 权重往返逐位相同 / **目标落空的负对照**（老师着法不在合法集 → 丢弃 + 计数，而不是产出一条没有信息却会改权重的样本）/ 两个口径的**归一化差别**（合法列 Σ=1 vs 全量 Z≈0.006）/ SAC-MoE-MLP 冒烟 / **[9] 软目标（多深度一致）**：`Σp == 1`、每项都是合法着法、同着法合并、深度 1 退化成 one-hot（`H(t)=0`）、未归一权重被强制归一、**一个候选不合法 ⇒ 整条样本作废**、单老师重载 == 单候选多老师重载、`CE == H(t) + KL(t‖π)` 的手算对照。见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) |
 | **`test_ppo_backbone`** | PPO 骨干的结构与读数（**79 断言**，秒级）：骨干枚举的解析/短名（含 **[3b] `seq-plain` 对照臂**：参数量 == 1 个序列专家 + 两个头、与 seq/tok-moe 两两不同 ⇒ 权重互不通用、1d→2d 的参数量差 == (90−19)×64）、TB 专家的**头数口径**（请求 == 实用，改动前"请求 16 / 实用 15"任何读数都不变）、参数构成三分法、`clipGrad` 的真实语义、**[6] 序列专家位置编码的 Net 级权重往返**（1d/2d/rope + 坏标记仍被拒 + 模式不匹配响亮失败） |
-| **`test_transformer`** | **真正的 Transformer 专家**（**89 断言**）：21 组有限差分、关位置嵌入 ⇒ 置换等变、常量 token ⇒ 输出逐位相同、旧 `MultiHeadAttention` 的反向（double 参考 + 中心差分，仓库此前**零覆盖**）、`SeqLayerNorm` 抽类后的单独验证、位置编码三模式（含 `[6f]` 往返**值**比对）、dropout、未接线死代码的守卫。见 [`docs/seq_transformer_design.md`](docs/seq_transformer_design.md) |
-| **`test_mixed_opponents`** `[2026-10 第四轮]` | **混合对手池**（训练侧陪练 + **对局侧 B 方混合 agent**，**44 断言**，秒级）：MCTS 50% + AB-L1..L4 各 12.5% 的池子构成与权重和为 1；**200 局的采样直方图**落在二项分布 5σ 内（"均匀分布采样"的直接证据）；每局换先手；**对手的手不进学习方的样本**（`maxMoves=1` 时 20 局里"对手 10 手 / 学习方 10 手"对账）；默认关 = 纯自对弈；参数越界被纠正而不是静默换分布；**[7] 对局侧与训练侧共用的采样件**（200000 次直方图 + 空池回退 + **深度→界面档位表**：`AGENT_AB_L1 + (深度-1)` 曾把"AB-L4"映射到枚举 16 = SAC+AZ-MoE）。见 [`docs/mixed_opponent_training_2026_10.md`](docs/mixed_opponent_training_2026_10.md) || **`test_conv_resnet`** `[2026-10 第三轮]` | **conv2d + ResNet 专家**（**32 断言**，秒级）：19×10×9 图像口径/参数量（44,275 每专家）/前向 MAC、**7 组解析梯度 == 中心差分**（conv1 / 残差块 / 最后一个块 / head / 输入梯度 —— ResNet 两条反向路与 Tanh 导数写错都**不报错**）、im2col/col2im 自洽（patch 顺序、padding、散加语义）、坐标通道开关会改变参数量 ⇒ 权重不通用、专家级 + **Net 级**往返逐位一致、跨骨干载入被拒。见 [`docs/conv_resnet_agent_2026_10.md`](docs/conv_resnet_agent_2026_10.md) |
-| **`test_match [2.7c] 实验3`** | ⚠ **当前是红的，且是既有问题**（`git worktree` 出来的干净 HEAD 复现同样失败）：它要求"只换对手 ⇒ 第一次训练损失相同"，而**回放池不在快照/还原范围内**（`RL::PPO::load` 不碰 `replay`）⇒ 第二场抽到的 batch 天然不同；训练对局模式下后台训练线程还会在对弈期间同步权重。时间线与两条候选机制见 [`docs/issues_review.md`](docs/issues_review.md) 的"零之二点三十三"。另外整场 `test_match` 在 2700 s 预算下**超时**（既有记录，属预算过期）。**[2026-10 第三轮 复核]**：把改动全部 `git stash`、重建 HEAD 后仍是**同样 3 条**失败（改动无关）；另有 `[2.22] 对弈期间不落盘模型权重` 一条**对时序敏感**（窗口内出现"开始于对弈之前的保存"就会红，实测抓到的是 `_temp_train.dat` 的 `.tmp → 改名` 横跨 8 秒窗口）—— 已给这条断言加了"红时印出两个快照"的诊断，定位过程见 [`docs/seq_transformer_encoding_eval_2026_10.md`](docs/seq_transformer_encoding_eval_2026_10.md) §7.1 |
+| **`test_transformer`** | **真正的 Transformer 专家**（**89 断言**）：21 组有限差分、关位置嵌入 ⇒ 置换等变、常量 token ⇒ 输出逐位相同、旧 `MultiHeadAttention` 的反向（double 参考 + 中心差分，仓库此前**零覆盖**）、`SeqLayerNorm` 抽类后的单独验证、位置编码三模式（含 `[6f]` 往返**值**比对）、dropout、未接线死代码的守卫。见 [`chinesechess/docs/seq_transformer_design.md`](chinesechess/docs/seq_transformer_design.md) |
+| **`test_mixed_opponents`** `[2026-10 第四轮]` | **混合对手池**（训练侧陪练 + **对局侧 B 方混合 agent**，**44 断言**，秒级）：MCTS 50% + AB-L1..L4 各 12.5% 的池子构成与权重和为 1；**200 局的采样直方图**落在二项分布 5σ 内（"均匀分布采样"的直接证据）；每局换先手；**对手的手不进学习方的样本**（`maxMoves=1` 时 20 局里"对手 10 手 / 学习方 10 手"对账）；默认关 = 纯自对弈；参数越界被纠正而不是静默换分布；**[7] 对局侧与训练侧共用的采样件**（200000 次直方图 + 空池回退 + **深度→界面档位表**：`AGENT_AB_L1 + (深度-1)` 曾把"AB-L4"映射到枚举 16 = SAC+AZ-MoE）。见 [`chinesechess/docs/mixed_opponent_training_2026_10.md`](chinesechess/docs/mixed_opponent_training_2026_10.md) || **`test_conv_resnet`** `[2026-10 第三轮]` | **conv2d + ResNet 专家**（**32 断言**，秒级）：19×10×9 图像口径/参数量（44,275 每专家）/前向 MAC、**7 组解析梯度 == 中心差分**（conv1 / 残差块 / 最后一个块 / head / 输入梯度 —— ResNet 两条反向路与 Tanh 导数写错都**不报错**）、im2col/col2im 自洽（patch 顺序、padding、散加语义）、坐标通道开关会改变参数量 ⇒ 权重不通用、专家级 + **Net 级**往返逐位一致、跨骨干载入被拒。见 [`chinesechess/docs/conv_resnet_agent_2026_10.md`](chinesechess/docs/conv_resnet_agent_2026_10.md) |
+| **`test_match [2.7c] 实验3`** | ⚠ **当前是红的，且是既有问题**（`git worktree` 出来的干净 HEAD 复现同样失败）：它要求"只换对手 ⇒ 第一次训练损失相同"，而**回放池不在快照/还原范围内**（`RL::PPO::load` 不碰 `replay`）⇒ 第二场抽到的 batch 天然不同；训练对局模式下后台训练线程还会在对弈期间同步权重。时间线与两条候选机制见 [`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md) 的"零之二点三十三"。另外整场 `test_match` 在 2700 s 预算下**超时**（既有记录，属预算过期）。**[2026-10 第三轮 复核]**：把改动全部 `git stash`、重建 HEAD 后仍是**同样 3 条**失败（改动无关）；另有 `[2.22] 对弈期间不落盘模型权重` 一条**对时序敏感**（窗口内出现"开始于对弈之前的保存"就会红，实测抓到的是 `_temp_train.dat` 的 `.tmp → 改名` 横跨 8 秒窗口）—— 已给这条断言加了"红时印出两个快照"的诊断，定位过程见 [`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`](chinesechess/docs/seq_transformer_encoding_eval_2026_10.md) §7.1 |
 | **`probe_hvai_flow`** | **人机对弈状态机**（走**真实点击路径** `mousePressEvent`）：一局**由 AI 的落子结束**之后按"开局"，红方再走第一步，黑方必须应手；换对战 agent 之后同理；外加沙漏那一行显示的 agent 名。**进 ctest**（约 5–12 s） |
 | **`repro_concurrency`** | **"对弈 × 后台训练"并发的最小复现**（对弈跑在独立线程 + 每手刷自检 + 后台训练 + 结束后保存；**故意不进 ctest**）。用法 `repro_concurrency.exe [轮数] [每局手数] [agent枚举值]` |
 
@@ -408,7 +408,7 @@ chinesechess\build\...\bench_moe.exe --games=4 --plies=30 --budget=60 --pretrain
 不是通过/失败，且带多种子）。三段：`[1]` 四条门控路径的解析梯度对有限差分；`[2]` 两个
 **可证伪**的合成任务（线性可分 vs XOR 型区域）；`[3]` 真实棋局状态（1710 维真实编码）上的
 路由偏斜与**均衡可达性**。完整结论见
-[`docs/moe_gate_experiment_2026_10.md`](docs/moe_gate_experiment_2026_10.md)：
+[`chinesechess/docs/moe_gate_experiment_2026_10.md`](chinesechess/docs/moe_gate_experiment_2026_10.md)：
 
 ```bat
 chinesechess\build\...\bench_gate_moe.exe --quick                                  :: 冒烟 (~14 s)
@@ -432,7 +432,7 @@ chinesechess\build\...\bench_ppo_moe_balance.exe --backbone=tb --only=aux,lossfr
 （训练侧 MaxVio 0.364/0.516，是线性对照 0.183/0.186 的 2~3 倍），而**配上无辅助损失
 偏置均衡后回到 0.059/0.072（改善 5~7 倍）**；偏置臂在两个种子上都优于现状默认
 （0.041/0.046 vs 0.050/0.073）。**本工具不测棋力**，只回答"负载平不平"。
-见 [`docs/moe_gate_experiment_2026_10.md`](docs/moe_gate_experiment_2026_10.md) §12。
+见 [`chinesechess/docs/moe_gate_experiment_2026_10.md`](chinesechess/docs/moe_gate_experiment_2026_10.md) §12。
 
 **`bench_ppo_backbone_tb`** 量的是**骨干本身的代价**（**不进 ctest**，分钟级）——
 `src/rl/ppo.h` 的 `PPO_MOE_EXPERTS` / `PPO_MOE_TOPK` 是**编译期常量**，改它们的价格只能
@@ -503,11 +503,11 @@ chinesechess\build\...\bench_ppo_vs_ab.exe --load=weights/ppomcts_seq_agent.dat 
 >   1d 57.5% / **2d 57.0%** / rope 53.0% 对 MCTS，头对头 6 场全 inconclusive；
 >   而 2d 的**行为克隆留出 CE 两种数据量下都最好**（2.5188 / 2.4750）、过拟合最轻
 >   （train/留出差 0.388 vs 1d 0.497）、位置参数 1,216（1d 5,760）。实测与理论见
->   `docs/seq_transformer_encoding_eval_2026_10.md`。
+>   `chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`。
 > * ⚠ 位置编码是权重自描述的一部分（`POS2D` 标记 + 参数量），换模式后**必须重训**：
 >   `train_bc --agent=ppo-seq --pos=2d …` 或 `train_ppo --backbone=seq --pos=2d …`。
 >   实测盘上当时没有 seq 存量权重，所以这次切换没有作废任何模型。
-> 落地与实测见 `docs/agents_design.md` 的"两种骨干"一节。
+> 落地与实测见 `chinesechess/docs/agents_design.md` 的"两种骨干"一节。
 
 实测（2026-09，未训练的随机权重，20 局等时间）：**PPO+MCTS 0 胜 / Alpha-Beta 20 胜，
 全部被将死，平均 36 手**；双方耗时 139 vs 143 ms/步。加 20 局自对弈热身仍是 0 胜
@@ -522,8 +522,8 @@ chinesechess\build\...\bench_ppo_mt.exe --games=6  --sweep=1,2,3,4,6,8 --batch=2
 ```
 
 实测数字与**它暴露出的并行上限问题**（搜索受访存带宽限制，不是 learner 拖后腿）记在
-[`docs/issues_review.md`](docs/issues_review.md) 的"零之二点十三"，
-设计与成因分析见 [`docs/agents_design.md`](docs/agents_design.md) §17.6。
+[`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md) 的"零之二点十三"，
+设计与成因分析见 [`chinesechess/docs/agents_design.md`](chinesechess/docs/agents_design.md) §17.6。
 
 **2026-09 更新（R1，策略头只算合法列）**：那条带宽上限被推后了一截 —— 推理侧改成
 `PPO::actionMasked`（`forwardTrunk` + 只算合法着法那几行的 logit + 在合法集上 softmax），
@@ -531,14 +531,14 @@ chinesechess\build\...\bench_ppo_mt.exe --games=6  --sweep=1,2,3,4,6,8 --batch=2
 ms/模拟 1.4–2.7×、最优配置吞吐 0.87 局/s ≈ 2.0× 串行基线（原来还不到 1×）。语义等价性在
 `test_ppomcts` 的"测试11"里逐元素验到 3.7e-09；副作用是先验归一化口径变化带来约 2% 的
 选点变化（`bench_policy_agreement --ab=1` 量出来的 97.5–98% 一致率）。全部数字、纠正过的
-带宽拆账与 A/B 命令行见 [`docs/training_optimization.md`](docs/training_optimization.md) §9.4。
+带宽拆账与 A/B 命令行见 [`chinesechess/docs/training_optimization.md`](chinesechess/docs/training_optimization.md) §9.4。
 
 **同一轮的 R1.5（内核收尾，四项）**：训练步最慢的反向 GEMV（`ei = wᵀ·e`）补上了对称内核
 （**1.060 → 0.070–0.098 ns/MAC ≈13×**，`learnFromReplay(64,2)` **490 → 304 ms**）；
 SIMD 的 `ikjk`/`kijk` 从"覆盖"改成与标量一致的"累加"（**正确性**：多列输入曾会静默丢梯度）；
 `MM::*` 入口加了 `NDEBUG` 下的形状契约断言（用 `/UNDEBUG` 重编测试跑通，并当场抓到 `lstm.cpp`
 一处越约调用）；DQN 的 Q 头从 `Sigmoid` 改成 `Linear`（奖励含负项，旧头结构上装不下负 Q）。
-细节与可复核命令见 [`docs/issues_review.md`](docs/issues_review.md) 的"零之二点十五"。
+细节与可复核命令见 [`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md) 的"零之二点十五"。
 
 **再同一轮之后（B-5，置换表 + 子树复用）**：PPO+MCTS 不再每 ply `nodes.clear()` —— 子局面按
 Zobrist 键登记进置换表，下一步落子走到同一局面就直接**换根复用**那棵子树（子树/先验/访问
@@ -546,7 +546,7 @@ Zobrist 键登记进置换表，下一步落子走到同一局面就直接**换�
 可逐字复现旧行为（A/B 用）。**实测是"机制成立、决策中性"**：命中率 ~90%、每手白拿 ~10% 有效
 模拟，但 80/400 模拟下复用开/关的选点 **100% 相同**（1200 模拟下 97.5%），对 AB 的一致率三档
 预算完全相同 —— 因为 `getPUCT` 给未访问孩子 +∞，搜索先把 40 多个孩子全铺一遍，深挖余量只有
-`sims − 分支数`。数字、方法与"为什么中性"见 [`docs/issues_review.md`](docs/issues_review.md)
+`sims − 分支数`。数字、方法与"为什么中性"见 [`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md)
 的"零之二点十六"（`test_ppomcts` 测试12 + `bench_policy_agreement --reuse-ab=1`）。
 
 **R2（训练侧也只算合法列）**：R1 只改了推理；R2 换的是**学习问题** —— 训练时的 softmax
@@ -561,8 +561,8 @@ R2 权重上"全量 softmax"已无意义（Z≈0.005，非法槽位从未被训�
 价值头"是可断言的），同时给 **SAC 三支补上了此前完全没有的 BC 路径**。
 `bench_ppo_distill` 保持原样（§7.7~§7.11 引用它的全量口径历史读数），那条口径作为
 `train_bc --masked=0` 的**对照臂**保留。见
-[`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) 与
-[`docs/issues_review.md`](docs/issues_review.md) 的"零之二点十七"。
+[`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) 与
+[`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md) 的"零之二点十七"。
 
 ### 行为克隆训练器 `train_bc`（2026-10）
 
@@ -597,7 +597,7 @@ R2 权重上"全量 softmax"已无意义（Z≈0.005，非法槽位从未被训�
   而 BC 自己的 `updates=8` 在两种情况下都成立）。代价两条：**读数会混**（损失曲线是在线训练的
   口径，别与 BC 的 CE 比大小），**每手更慢 ⇒ 同样时间里 BC 更新更少**。
   量它用 `tools\verify_bc_ui.ps1 -KeepPreTrain`（默认路径刻意把预训练关掉，只为了让检查跑得快）。
-  详见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) §6.5.1。
+  详见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) §6.5.1。
 * **命令行**：`train_bc`（参数全开，含 `--save`、`--masked=0` 对照臂）。
   两条路用的是**同一套口径**（`BCSample` + 合法集上的掩码交叉熵 `dL/dz = π − t`）。
 * **原理**（"为什么这些式子写出来就是行为克隆"）：目标 = 老师的 one-hot 选点，BC = 在这个目标上做
@@ -606,7 +606,7 @@ R2 权重上"全量 softmax"已无意义（Z≈0.005，非法槽位从未被训�
   只训策略头是**原理要求**（数据里没有回报，拿去训 critic/Q 就是灌噪声）。
   三个读数也由它推出来：**A（一致率）= 目标的硬侧**、**P(老师) = 软侧**、**CE = 目标函数本身**，
   而 `A − P = q(1−m₁) − (1−q)m₀` ⇒ **A 在 P 上方 = 分布尖（果断）、P 在 A 上方 = 摊平**。
-  见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) **§2.5**。
+  见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) **§2.5**。
 * **软目标（多深度一致）—— "不直接用 onehot、先算个概率分布会不会更好？"**（2026-10 用户提问）：
   老师下拉框**右边**多了一个复选框 `软目标 (多深度一致)`，**默认不勾**。勾上之后老师不再只给
   "最深那一层的一手"，而是 **深度 1..D 各投一票**（票数/D 当概率）—— 于是损失仍是合法集上的
@@ -624,7 +624,7 @@ R2 权重上"全量 softmax"已无意义（Z≈0.005，非法槽位从未被训�
   （换默认等于**悄悄换掉所有人读数的口径**：软目标的 CE 与 one-hot 的 CE 不是同一把尺）。
   命令行对应 `train_bc --soft=1 [--soft-depths=N]`；口径的 105 条断言在 `test_bc [9]` 段
   （含 `CE == H(t) + KL` 的手算对照、"深度 1 必须退化成 one-hot"、"一个候选不合法 ⇒ **整条**样本作废"）。
-  详见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) **§9**。
+  详见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) **§9**。
 
 **效果怎么看（可视化）**：右侧"训练损失"那一格现在是一个 **三个 tab** 的控件（`训练损失 (loss)` / `行为克隆 (BC)` / `价值评估 (value)`）—— BC 那个 tab 画 **一致率（策略头 top-1 == 老师那一手）**
 与 **P(老师着法)** 两条线（同为百分比，一根纵轴不混量纲；CE 与它们不同量纲 ⇒ 放图下的读数行），
@@ -643,7 +643,7 @@ R2 权重上"全量 softmax"已无意义（Z≈0.005，非法槽位从未被训�
 所以这是"曲线真的在长"唯一的机器可读通道（脚本据此断言人机那条路真的画出了点）。
 ⚠ 一致率是 BC 的**训练目标本身**：它是**代理指标，不是棋力**（实测过"一致率涨 9 倍而胜率不动"，
 棋力只有 `bench_anchor` 能回答）—— 这句话写在那张图的标题里。
-见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) §6.6 / §6.6.1。
+见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) §6.6 / §6.6.1。
 
 **`价值评估 (value)` tab（2026-10，用户口径："增加一个 tab 显示价值评估曲线"）**：画的是 critic 的
 **两条无量纲质量曲线**，**不是**损失 —— 损失（critic 的 MSE）的目标是**自举**的，"损失在降"可与
@@ -653,11 +653,11 @@ R2 权重上"全量 softmax"已无意义（Z≈0.005，非法槽位从未被训�
 **0 = 没有信息，1 = 完美，< 0 = 反着**（0 线天然在图里）。实测两次：
 `PPO+MCTS-MLP vs MCTS`：ρ = **+0.346…+0.508**、`EV_eng +0.117`、pairs 249；
 `PPO+MCTS-MLP vs Alpha-Beta L3`：ρ = **+0.609…+0.631**、`EV_eng +0.164`、pairs 62。
-⚠ 三条实测踩出来的规矩（都写进 `docs/training_optimization.md` §11）：**z 必须用引擎口径逐手
+⚠ 三条实测踩出来的规矩（都写进 `chinesechess/docs/training_optimization.md` §11）：**z 必须用引擎口径逐手
 累加**（用"学习/引擎两本账"的 `reward*` 会在一局内混口径 ⇒ 与 AB/MCTS 对弈时读数被拉到负数）；
 **跨口径要用 ρ 而不是 EV**（EV 尺度敏感，实测被尺度差拉到 −24.3）；**只覆盖 PPO 两支**（SAC 的
 批评家是 Q(s,a)、口径不同 ⇒ 不采，界面上说明），只在对局那条路采样，**EV/ρ 好 ≠ 棋力好**。
-见 [`docs/training_optimization.md`](docs/training_optimization.md) §11。
+见 [`chinesechess/docs/training_optimization.md`](chinesechess/docs/training_optimization.md) §11。
 
 ```bat
 :: 界面: 启动 chess.exe -> A/B 面板把"行为克隆训练"选成某一档 Alpha-Beta (老师, 与对手无关)
@@ -676,7 +676,7 @@ cmake --build <build> --target train_bc
   软目标的 CE 下界是 `H(t)`（`CE = H(t) + KL`），所以它的 CE 与 one-hot 的**不可比绝对值**，
   报告里的 `targetH=` 必须一起看。成对 A/B（4 个种子）：可比口径的**留出 KL 4/4 都更低**、
   硬口径的 top-1 略低（3/4，符号不一致）、`train−留出` 差 4/4 更小，代价 +12~14% ⇒ 默认关。
-  见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) §9。
+  见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) §9。
 
 * `--agent=` **ppo**（TB 专家，界面现役，建网/内存最贵）/ **ppo-mlp**（便宜 ~25x）/
   **sac** / **sac-moe-mlp** / **sac-moe**（TB）；`--shared=1` 切 SAC 的共享骨干口径。
@@ -693,7 +693,7 @@ cmake --build <build> --target train_bc
   R2 之后要存 BC 权重就该用合法列口径。
 * **边界**：这是**模仿**，上限就是老师；`top-1/CE/P(老师)` **都不是棋力证据**
   （§7.10 实测过"一致率涨 9 倍而胜率不动"）；棋力只有 `bench_anchor` 能回答。
-  详见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md)。
+  详见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md)。
 
 ### 诊断仪表盘 `bench_diag`（2026-09）
 
@@ -726,12 +726,12 @@ chinesechess\build\...\bench_diag.exe --games=6 --plies=80 --sims=80 --tactics=2
 283 个样本里 281 个落在同一个校准桶** ⇒ V 是常数偏置 ⇒ **Q(吃子)−Q(退让) = −0.098** ⇒
 白吃子命中率 10%。而噪声实测**救不了**（开/关差 −0.0037）。
 **结论：下一轮的杠杆在 value，不在搜索参数。** 全部数字与三条"会让诊断说谎"的坑见
-[`docs/issues_review.md`](docs/issues_review.md) 的"零之二点二十"。
+[`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md) 的"零之二点二十"。
 
 ### 无界面训练器 `train_ppo` 与锚点评测 `bench_anchor`（P0，2026-09）
 
 这两个工具补的是同一件事的两半：**"这一轮自对弈到底在下什么样的棋"** 与 **"棋力到底涨没涨"**。
-方案与优先级见 [`docs/rl_plan_optimized.md`](docs/rl_plan_optimized.md)（Part 6 是实施记录）。
+方案与优先级见 [`chinesechess/docs/rl_plan_optimized.md`](chinesechess/docs/rl_plan_optimized.md)（Part 6 是实施记录）。
 
 ```bat
 :: 常驻训练（一个进程连跑 K 局, 每局零磁盘往返 —— GUI 路径是每局 3 趟 x ~555 MB 权重往返）
@@ -750,9 +750,9 @@ chinesechess\build\...\bench_anchor.exe --a=weights/run_10k --ab-depth=4 --budge
 |---|---|
 | `train_ppo` | 和棋**分原因**（三次重复 / 60 回合自然限着 / **台架截断**）/ 手数 / 吃子 / 开局多样性 / 吞吐（局/小时）/ value MSE / MoE 专家负载；逐局 + 汇总写进 TB 长表 CSV |
 | `bench_anchor` | 固定开局集（确定性生成 + FNV 指纹，**指纹不同即不可比**）→ 每个开局换先手下两局 → 得分率、**Elo 差与其 95% 区间**、和棋构成、双方 ms/步；`--budget=MS` 把 PPO 的模拟次数按 AB 实测耗时标定成等时间 |
-| `train_bc` | **行为克隆**（老师 = AB 深度 D 的选点，学生 = 策略头）：标注成本 ms/局面 + 三个"不合格"分桶（老师无有效着法 / 局面无合法着法 / **老师着法不在合法集**）+ 训练/留出两套读数（prior top-1 / P(老师) / CE / 策略熵）+ **过拟合证据**（train−留出 CE 差）+ 口径自检（`bcSparseSteps` vs `bcSamples`、目标落空条数、critic 未被碰）；PPO / SAC 四支 agent 共用一套口径，见 [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) |
+| `train_bc` | **行为克隆**（老师 = AB 深度 D 的选点，学生 = 策略头）：标注成本 ms/局面 + 三个"不合格"分桶（老师无有效着法 / 局面无合法着法 / **老师着法不在合法集**）+ 训练/留出两套读数（prior top-1 / P(老师) / CE / 策略熵）+ **过拟合证据**（train−留出 CE 差）+ 口径自检（`bcSparseSteps` vs `bcSamples`、目标落空条数、critic 未被碰）；PPO / SAC 四支 agent 共用一套口径，见 [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) |
 | `train_bc` 的两个**变体**目标（2026-10） | `train_bc_sacaz_seq`（`--agent=sac-moe --shared=1`：SAC 支的**序列专家**那一档，宏见 CMakeLists）与 `train_bc_dqn`（`--agent=dqnab \| dqnmcts-moe`：两个 **Q 类 agent**，本轮新加的 BC 胶水 `src/bcdqnagent.hpp`）。**两支都必须自己编 agent 源文件并带宏**（专家类型与 `STATE_DIM` 是编译期量），不能链 `CHESS_CORE` |
-| `tools/sweep_expert_width.ps1` | **宽度扫描驱动**：给 `-Hidden/-Expert` 两个列表就按网格并发跑出几十个臂，每个臂留完整日志、汇总成 CSV；`-Tag/-Seed/-Positions` 保证同批读数同协议。用它扫出了"`hiddenDim` 的最优值 ≈ 24、`tokDim` 保持 64"，见 [`docs/expert_width_search_2026_10.md`](docs/expert_width_search_2026_10.md) |
+| `tools/sweep_expert_width.ps1` | **宽度扫描驱动**：给 `-Hidden/-Expert` 两个列表就按网格并发跑出几十个臂，每个臂留完整日志、汇总成 CSV；`-Tag/-Seed/-Positions` 保证同批读数同协议。用它扫出了"`hiddenDim` 的最优值 ≈ 24、`tokDim` 保持 64"，见 [`chinesechess/docs/expert_width_search_2026_10.md`](chinesechess/docs/expert_width_search_2026_10.md) |
 
 ### 外部引擎锚点 `bench_uci_anchor`（2026-11 O19）—— **绝对**强度
 
@@ -784,7 +784,7 @@ chinesechess\build\...\bench_uci_anchor.exe --engine=C:\path\to\pikafish.exe ^
 * 坐标口径：`file = 'a' + y`、`rank = '0' + (9 - x)`，着法写成 `from+to`。
   **本机没有引擎二进制 ⇒ 对局模式未实测**；第一次接引擎请先 `--probe`，
   它会直接告诉你这套映射对不对。细节与验收见
-  [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) 的 O19。
+  [`chinesechess/docs/agent_optimization_plan_2026_11.md`](chinesechess/docs/agent_optimization_plan_2026_11.md) 的 O19。
 
 **它们第一次运行就报出了最重要的一件事**：60 ply 手数上限下，训练里的"和棋"几乎全是
 **台架截断**（`截断 1.000`），而规则里的 60 回合自然限着需要 120 半回合 —— 在 GUI 的训练
@@ -816,12 +816,12 @@ chinesechess\build\...\probe_dqnmcts_aliasing.exe --positions=48 --plies=24
 > 实测的 99% 去重率说明**容量装的确实是新信息**（否掉了"只是多存重复"这个猜测），但结论
 > 仍然是**不会更快**，因为需求侧用不满：一局写 60 条、却抽走 15x32 = **480 条**，而 4096 条
 > 要 **68 局**才淘汰一轮 —— 前 68 局里容量对训练轨迹的影响严格为零。真正的杠杆是
-> `docs/agents_design.md` §10.4 那条**没做**的建议：「DQN 系"每步一次更新"破坏回放缓冲的
+> `chinesechess/docs/agents_design.md` §10.4 那条**没做**的建议：「DQN 系"每步一次更新"破坏回放缓冲的
 > i.i.d. 假设，建议改成**只写回放、攒批更新**」。
 
 **这几条合起来是"前置闸门"**：过不了就不该拿这个 agent 的训练曲线（包括"50 胜"与损失 22）
-去推断棋力。判据本身也在文档里：`docs/training_optimization.md` §10 与
-`docs/agents_design.md` §20.4。棋力仍然只有 `bench_anchor` 能回答 —— 实测同一时期的
+去推断棋力。判据本身也在文档里：`chinesechess/docs/training_optimization.md` §10 与
+`chinesechess/docs/agents_design.md` §20.4。棋力仍然只有 `bench_anchor` 能回答 —— 实测同一时期的
 PPO 权重对 AB 深度 4 是 **0 胜 1 和 23 负**（Elo 差 −669），与"自对弈 50 胜"并不矛盾：
 自对弈里的"胜"只是同一个网络赢了自己。
 
@@ -829,19 +829,19 @@ PPO 权重对 AB 深度 4 是 **0 胜 1 和 23 负**（Elo 差 −669），与"�
 
 | 脚本 | 验证什么 |
 |------|----------|
-| `tools/verify_match_ui.ps1` | 真界面选 agent → 开局 → 断言比分/逐局明细/曲线有数据/**静默保存权重**/**双击放大窗与源控件逐字一致**；`-TwoMatches` 再打一场，断言奖励读数**仍然只有两条线**（每场换线不留空线）。**[2026-10]** 默认参数这条路是"开局 3 s 就按停止"的冒烟：它只该验"起得来 / 读数在动 / 按钮能回来"，**逐局明细行要 `-Full` 才检查**（逐局行只在局末落一条，0 局的场次本来就一条都没有 —— 旧版把它当失败，于是默认路径恒 `RESULT: FAIL` 且日志里找不到任何一条 FAIL 行）。默认 `-StartupTimeoutSec` 也从 30 提到 **120**（实测冷启动 ≈ 40 s，30 s 必然假失败）。两条的来龙去脉见 `docs/issues_review.md` 零之二点三十四 |
+| `tools/verify_match_ui.ps1` | 真界面选 agent → 开局 → 断言比分/逐局明细/曲线有数据/**静默保存权重**/**双击放大窗与源控件逐字一致**；`-TwoMatches` 再打一场，断言奖励读数**仍然只有两条线**（每场换线不留空线）。**[2026-10]** 默认参数这条路是"开局 3 s 就按停止"的冒烟：它只该验"起得来 / 读数在动 / 按钮能回来"，**逐局明细行要 `-Full` 才检查**（逐局行只在局末落一条，0 局的场次本来就一条都没有 —— 旧版把它当失败，于是默认路径恒 `RESULT: FAIL` 且日志里找不到任何一条 FAIL 行）。默认 `-StartupTimeoutSec` 也从 30 提到 **120**（实测冷启动 ≈ 40 s，30 s 必然假失败）。两条的来龙去脉见 `chinesechess/docs/issues_review.md` 零之二点三十四 |
 | `tools/verify_thinking_ui.ps1` | 采样像素：思考中状态条出现、空闲/结束后干净。**[2026-10 两处]**：① 沙漏控件从 200 px 缩到 136 px（用户口径）之后这条检查照常 PASS（`thinking_ctrl_animating = 3/29`、`max_diff = 2382`）；② 它原来用 **下拉框下标** 选 agent（`Select-AgentItem 0 1` + 注释"index 1 = MCTS"），而 2026-10 把 PG/DQN 移出下拉框之后 **index 1 变成了 Alpha-Beta L1**（整步搜索 ~1 ms）⇒ 状态条来不及被采样，脚本报 `thinking_strip_frames = 0 / 90` —— 一条与控件毫无关系的假 FAIL。现在改成**按名字选**（`Select-AgentItemByName 0 "MCTS"`），列表再被编辑也不会静默选错 |
 | `tools/verify_busy_ui.ps1` | 启动载入权重时弹沙漏、载完收起（**不残留**） |
 | `tools/verify_eager_load.ps1` | **启动时加载所有模型**的两个后果：启动沙漏出现并收起；首次使用稀疏 MoE 变体**不再**弹沙漏（回到懒加载就会 FAIL），且对局确实在推进 |
 | `tools/verify_agent_combo.ps1` | **每个 agent 都能在界面上被选中**：把 `src/mainwindow.cpp` 的 `kAgents` 解析出来当期望值，展开三个下拉框，逐条断言它们**可见**（只"在模型里"不算 —— Qt 的 `maxVisibleItems` 默认 10，第 11 项曾被折叠在滚动区里，见 `issues_review.md` C23） |
-| **`bench_sac_learn`** | **"SAC 边下边学"的受控复现**：每手 `exploreAndTrain()` + `selectMove()`（与界面 `preTrainThenDecide` 逐条同协议），对 MCTS 打 N 局，报**胜负和 / 和棋成因（手数上限·60 回合·重复）/ 分胜负的终局类型（吃将·将死·困毙）/ 两种口径的奖励累计 / 损失曲线点数与均值最大值 / 训练后 critic 的 \|Q\| 尺度与策略熵**。带 `--legacy`（59e5233 口径）、`--reward-shape=0\|1\|2`、`--no-search-learn`、`--entropy-ratio/--alpha-lr/--clamp/--huber/--no-sparse-leaf` 等消融旋钮。详见 `docs/sac_learn_reward_2026_09.md` |
+| **`bench_sac_learn`** | **"SAC 边下边学"的受控复现**：每手 `exploreAndTrain()` + `selectMove()`（与界面 `preTrainThenDecide` 逐条同协议），对 MCTS 打 N 局，报**胜负和 / 和棋成因（手数上限·60 回合·重复）/ 分胜负的终局类型（吃将·将死·困毙）/ 两种口径的奖励累计 / 损失曲线点数与均值最大值 / 训练后 critic 的 \|Q\| 尺度与策略熵**。带 `--legacy`（59e5233 口径）、`--reward-shape=0\|1\|2`、`--no-search-learn`、`--entropy-ratio/--alpha-lr/--clamp/--huber/--no-sparse-leaf` 等消融旋钮。详见 `chinesechess/docs/sac_learn_reward_2026_09.md` |
 | `tools/verify_app_icon.ps1` | ICO 结构 / 字形真的渲染 / 运行时加载 / exe 图标是"我们的" |
 | `tools/verify_chess_saves_weights.ps1` | 真界面跑完一场【Agent 对弈】，断言权重**真的写到标准路径**（对弈起来 → 对弈结束 → `weights/` 下出现非空的标准命名文件） |
-| `tools/verify_human_vs_ai.ps1` | 真界面**人机对弈**：脚本自己执红走到终局 → 点"开局" → 再走一步，看黑方还会不会应手（依赖 UIA 能定位到棋盘控件；状态机那条判据现在由 `probe_hvai_flow` 覆盖，见 `docs/agents_design.md` §22） |
-| `tools/verify_moe_load_view.ps1` | 真界面里的**稀疏 MoE 负载控件**：控件在无障碍树里、位置/尺寸可用、`accessibleName` 带机器可读摘要（`state=…/maxvio=…`）；`-SelectMoe` 还选中一个带稀疏 MoE 的 agent 并断言它不再报"不适用"；**`-PpoMoe`** 改为选中 **PPO+MCTS** 那一支，并额外断言摘要里带 `train=` 字段（训练侧/推理侧拆分就绪 —— 那是"均衡机制有没有生效"的唯一依据；`RL::PPO::finalizeMoeBatch()` 一旦漏接，控件照常画柱子而 `train=` 永远停在 `noforward`）；**`-Live`** 驱动一场对局，分四段钉住"**呼吸高亮**"开关（中间那一列的勾选框，**默认关**）：默认 `Off` → 关着时摘要 `hl=off` 且**完全没有 live 字段**（关 = 连探针都不读）→ 勾上后出现 `live=on live_serial=… live_top=…` 且**前向序号持续前进** → 取消勾选后 live 字段消失。那条读数走的是**无锁**探针（整段决策都持着 `m_agentMutex`，加锁的读数在思考中会一直阻塞），把它改回锁内这条检查就会红。见 `docs/moe_gate_experiment_2026_10.md` §11/§12 |
-| `tools/verify_ppo_moe_selfcheck.ps1` | 真界面里的 **PPO 自检面板**（2026-10）：选中 PPO+MCTS → 点"全部模型自检" → 从面板文本（UIA 的 `ValuePattern`）断言五件事：这段文本**属于 PPO**（不是 SAC 或别的 agent —— 面板内容跟着"棋盘最后建出来的那个 agent"走，只改下拉框是不够的，本脚本第一版就因此读到了 SAC 的文本）、**均衡口径那一行**报出 `Loss-Free`（偏置是非参数缓冲：不进权重/不进参数量/不进指纹，"这一支到底开没开"在别处一个读数都看不出来）、报 **MaxVio**、**训练侧/推理侧分开**、且**不再回退到 max/min**。见 `docs/moe_gate_experiment_2026_10.md` §12 |
-| **`tools/verify_bc_ui.ps1`** | 真界面里的**对局中行为克隆**（2026-10，口径改后重写）：选 A = PPO+MCTS(MLP 专家)、**B = MCTS（刻意选一个非 AB 的对手）** → 断言**没有**"单独跑 BC"的按钮了、**旧勾选框也没了**（换成老师下拉框）→ 断言下拉框列出 `关 (off)` 与四档 Alpha-Beta → 负对照："场上没有学生"（MCTS vs Alpha-Beta L1）时下拉框**是灰的** → 换回这一对断言下拉框亮起（**对手不是 AB 也亮** —— 这就是新口径的核心证据）→ 断言**软目标复选框存在且默认不勾** → 在下拉框里选 `depth=2`（**勾上"软目标 (多深度一致)"** —— 老师用 depth=2 是刻意的：depth=1 只有一票，软目标会退化成 one-hot，`targetH>0` 这条断言就必然是假失败）→ 关掉每手预训练 → 开始对弈 → 断言对弈期间下拉框**锁定** → 从面板读到**第一条实时行**（`samples= / updates= / CE= / teacher-depth=2 soft=1`，实测 `samples=1 updates=1 批=1 CE=2.3068`）→ **等到 ≥8 次 actor 更新**（保真度读数的下界）→ 主动按"停止"结束这一场 → 读**本场汇总**与报告正文（`match-summary: … soft=1` + **`软目标 (soft targets …): 软样本=8/8 targetH=0.1733`** —— `targetH>0` 就是"目标真的变成了分布"的证据）→ **切到 tab 页**断言 BC 保真度曲线与它的读数行都在（`bcChart` / `bcValueLabel`，读数行里带 CE）→ **双击曲线**断言放大窗口弹出、读数与源标签逐字一致、关得掉 → 断言下拉框解锁 → **杀掉进程并复查 `Get-Process chess` 为空**。整场约 1.5~3 分钟。脚本是 ASCII-only（无 BOM 的 .ps1 会被按 ANSI 解码，代码里的中文会直接把脚本解析坏）—— 产品侧的汇总行、实时行、两个 tab 的文字因此刻意带 ASCII 记号（`match-summary` / `teacher-depth=` / `(loss)` / `(BC)`）。**人机那条路**由两半钉住：它驱动不了决策那条状态机（`probe_hvai_flow` 的 `[E]` 节负责：真实点击 → AI 应手 → 报告里 `samples=1 updates=1 targetMissed=0 [teacher-depth=1]`，再把下拉框拨回"关"断言样本不再增长），而**曲线本身**由本脚本最后的 **human game 段**负责（⚠ 该段可用 **`-SkipHuman`** 整段关掉，见下）：选"对战AI" = PPO+MCTS-MLP、老师 = `depth=2`、按"开局" → **真的点棋盘**下这一局（盲走红兵，会被 AI 将军/将死 ⇒ 终局弹窗自动关掉并开新局，默认只跑 75 s）→ 断言面板出现 `[BC] 曲线已建线 (chart-armed): … [teacher-depth=2] [mode=human]`（**这条就是"曲线显示"本身的证据**）→ 断言这一局有 `samples=` 行 → **若面板走到 `samples=8`，则断言曲线真的画出了点**（`bcChart` 的无障碍名末尾 `· n=<点数>`，实测 `n=1`；没到 8 手时打印"跳过 + 原因"，因为人机曲线**每局清零**、第一个点要 ≥8 手）。六条踩坑记在 `docs/behavior_cloning_2026_10.md` §6.5（最关键的三条：**必须等启动加载完成再断言**、**隐藏 tab 页里的控件在 UIA 树里不存在，得先切 tab**、**读对局中的读数要读实时行（报告正文只在面板刷新时机重写）**）。**[2026-10] `-SkipHuman`**：人机段会**真的在屏幕上下一局棋**（盲走红兵，用户会看着自己被将军/将死），用户口径"不进行人机对弈测试" ⇒ 该段可整段跳过；跳过时**不产生任何断言**（不是"当成通过"），日志里留一行 `info  跳过 human game 段 (-SkipHuman)` |
-| **`tools/verify_value_curve.ps1`** | 真界面里的**价值评估曲线**（2026-10，用户口径"增加一个 tab 显示价值评估曲线"）：选 A/B = **PPO+MCTS 两支**（只有它们有标量 V 头）→ **把 2 局真打到底**（`verify_bc_ui.ps1` 会中途 abort，而 EV 只在**局结束时**算）→ 切到 `价值评估 (value)` tab → 读三样：曲线的点数（无障碍名末尾 `· n=<点数>`）、读数行（两种 z 口径的 EV + 校准误差 + 两个 `Var(z)` + `pairs` + **为什么没有点**）、面板里的 `[value] …` 行。断言刻意落在"**状态必须自描述**"上：曲线空着是**合法结果**（见 `docs/training_optimization.md` §11.2 的三种原因），真正的 bug 是**空白且不说原因** |
+| `tools/verify_human_vs_ai.ps1` | 真界面**人机对弈**：脚本自己执红走到终局 → 点"开局" → 再走一步，看黑方还会不会应手（依赖 UIA 能定位到棋盘控件；状态机那条判据现在由 `probe_hvai_flow` 覆盖，见 `chinesechess/docs/agents_design.md` §22） |
+| `tools/verify_moe_load_view.ps1` | 真界面里的**稀疏 MoE 负载控件**：控件在无障碍树里、位置/尺寸可用、`accessibleName` 带机器可读摘要（`state=…/maxvio=…`）；`-SelectMoe` 还选中一个带稀疏 MoE 的 agent 并断言它不再报"不适用"；**`-PpoMoe`** 改为选中 **PPO+MCTS** 那一支，并额外断言摘要里带 `train=` 字段（训练侧/推理侧拆分就绪 —— 那是"均衡机制有没有生效"的唯一依据；`RL::PPO::finalizeMoeBatch()` 一旦漏接，控件照常画柱子而 `train=` 永远停在 `noforward`）；**`-Live`** 驱动一场对局，分四段钉住"**呼吸高亮**"开关（中间那一列的勾选框，**默认关**）：默认 `Off` → 关着时摘要 `hl=off` 且**完全没有 live 字段**（关 = 连探针都不读）→ 勾上后出现 `live=on live_serial=… live_top=…` 且**前向序号持续前进** → 取消勾选后 live 字段消失。那条读数走的是**无锁**探针（整段决策都持着 `m_agentMutex`，加锁的读数在思考中会一直阻塞），把它改回锁内这条检查就会红。见 `chinesechess/docs/moe_gate_experiment_2026_10.md` §11/§12 |
+| `tools/verify_ppo_moe_selfcheck.ps1` | 真界面里的 **PPO 自检面板**（2026-10）：选中 PPO+MCTS → 点"全部模型自检" → 从面板文本（UIA 的 `ValuePattern`）断言五件事：这段文本**属于 PPO**（不是 SAC 或别的 agent —— 面板内容跟着"棋盘最后建出来的那个 agent"走，只改下拉框是不够的，本脚本第一版就因此读到了 SAC 的文本）、**均衡口径那一行**报出 `Loss-Free`（偏置是非参数缓冲：不进权重/不进参数量/不进指纹，"这一支到底开没开"在别处一个读数都看不出来）、报 **MaxVio**、**训练侧/推理侧分开**、且**不再回退到 max/min**。见 `chinesechess/docs/moe_gate_experiment_2026_10.md` §12 |
+| **`tools/verify_bc_ui.ps1`** | 真界面里的**对局中行为克隆**（2026-10，口径改后重写）：选 A = PPO+MCTS(MLP 专家)、**B = MCTS（刻意选一个非 AB 的对手）** → 断言**没有**"单独跑 BC"的按钮了、**旧勾选框也没了**（换成老师下拉框）→ 断言下拉框列出 `关 (off)` 与四档 Alpha-Beta → 负对照："场上没有学生"（MCTS vs Alpha-Beta L1）时下拉框**是灰的** → 换回这一对断言下拉框亮起（**对手不是 AB 也亮** —— 这就是新口径的核心证据）→ 断言**软目标复选框存在且默认不勾** → 在下拉框里选 `depth=2`（**勾上"软目标 (多深度一致)"** —— 老师用 depth=2 是刻意的：depth=1 只有一票，软目标会退化成 one-hot，`targetH>0` 这条断言就必然是假失败）→ 关掉每手预训练 → 开始对弈 → 断言对弈期间下拉框**锁定** → 从面板读到**第一条实时行**（`samples= / updates= / CE= / teacher-depth=2 soft=1`，实测 `samples=1 updates=1 批=1 CE=2.3068`）→ **等到 ≥8 次 actor 更新**（保真度读数的下界）→ 主动按"停止"结束这一场 → 读**本场汇总**与报告正文（`match-summary: … soft=1` + **`软目标 (soft targets …): 软样本=8/8 targetH=0.1733`** —— `targetH>0` 就是"目标真的变成了分布"的证据）→ **切到 tab 页**断言 BC 保真度曲线与它的读数行都在（`bcChart` / `bcValueLabel`，读数行里带 CE）→ **双击曲线**断言放大窗口弹出、读数与源标签逐字一致、关得掉 → 断言下拉框解锁 → **杀掉进程并复查 `Get-Process chess` 为空**。整场约 1.5~3 分钟。脚本是 ASCII-only（无 BOM 的 .ps1 会被按 ANSI 解码，代码里的中文会直接把脚本解析坏）—— 产品侧的汇总行、实时行、两个 tab 的文字因此刻意带 ASCII 记号（`match-summary` / `teacher-depth=` / `(loss)` / `(BC)`）。**人机那条路**由两半钉住：它驱动不了决策那条状态机（`probe_hvai_flow` 的 `[E]` 节负责：真实点击 → AI 应手 → 报告里 `samples=1 updates=1 targetMissed=0 [teacher-depth=1]`，再把下拉框拨回"关"断言样本不再增长），而**曲线本身**由本脚本最后的 **human game 段**负责（⚠ 该段可用 **`-SkipHuman`** 整段关掉，见下）：选"对战AI" = PPO+MCTS-MLP、老师 = `depth=2`、按"开局" → **真的点棋盘**下这一局（盲走红兵，会被 AI 将军/将死 ⇒ 终局弹窗自动关掉并开新局，默认只跑 75 s）→ 断言面板出现 `[BC] 曲线已建线 (chart-armed): … [teacher-depth=2] [mode=human]`（**这条就是"曲线显示"本身的证据**）→ 断言这一局有 `samples=` 行 → **若面板走到 `samples=8`，则断言曲线真的画出了点**（`bcChart` 的无障碍名末尾 `· n=<点数>`，实测 `n=1`；没到 8 手时打印"跳过 + 原因"，因为人机曲线**每局清零**、第一个点要 ≥8 手）。六条踩坑记在 `chinesechess/docs/behavior_cloning_2026_10.md` §6.5（最关键的三条：**必须等启动加载完成再断言**、**隐藏 tab 页里的控件在 UIA 树里不存在，得先切 tab**、**读对局中的读数要读实时行（报告正文只在面板刷新时机重写）**）。**[2026-10] `-SkipHuman`**：人机段会**真的在屏幕上下一局棋**（盲走红兵，用户会看着自己被将军/将死），用户口径"不进行人机对弈测试" ⇒ 该段可整段跳过；跳过时**不产生任何断言**（不是"当成通过"），日志里留一行 `info  跳过 human game 段 (-SkipHuman)` |
+| **`tools/verify_value_curve.ps1`** | 真界面里的**价值评估曲线**（2026-10，用户口径"增加一个 tab 显示价值评估曲线"）：选 A/B = **PPO+MCTS 两支**（只有它们有标量 V 头）→ **把 2 局真打到底**（`verify_bc_ui.ps1` 会中途 abort，而 EV 只在**局结束时**算）→ 切到 `价值评估 (value)` tab → 读三样：曲线的点数（无障碍名末尾 `· n=<点数>`）、读数行（两种 z 口径的 EV + 校准误差 + 两个 `Var(z)` + `pairs` + **为什么没有点**）、面板里的 `[value] …` 行。断言刻意落在"**状态必须自描述**"上：曲线空着是**合法结果**（见 `chinesechess/docs/training_optimization.md` §11.2 的三种原因），真正的 bug 是**空白且不说原因** |
 | `tools/make_app_icon.ps1` | 生成程序图标（改了能重跑，二进制资源可审） || `tools/measure_startup.ps1` | **启动时间到底是多少、花在哪**：启动到"界面可用"（`selfPlayBtn` 可用 = `startupComplete`）的墙钟秒数 + 应用自己打的每条 `[weights] <名字>: N ms` + 启动自检里**实际加载了哪些模型**。README 里"40.8 s → 29.5~30.0 s"这个数字就是它量的（移除 PG/DQN/SAC 还原版两支那一轮）。注意 redirected stderr 是块缓冲的，脚本在杀进程前会等 3 s 把日志尾巴冲出来 |
 
 > 脚本有两个"血泪规则"写在注释里：**无 BOM 的 .ps1 会被 Windows PowerShell 按 ANSI 解码**，
@@ -856,40 +856,45 @@ PPO 权重对 AB 深度 4 是 **0 胜 1 和 23 负**（Elo 差 −669），与"�
 
 ```
 chess/
-├── CMakeLists.txt          # 构建 (Qt6 Widgets+Sql; src/rl 编成 RL_CORE 静态库)
-├── build_main.bat          # vcvars64 + cmake 配置/构建
-├── src/
-│   ├── main.cpp            # 入口 (设置程序图标)
-│   ├── mainwindow.*        # 主窗口: Android 风格右侧面板 (曲线/明细/对弈设置)
-│   ├── chessboard.*        # 棋盘控件 + AI 线程 + Agent 对弈 (arena)
-│   ├── chess.* stone.* pos.*   # 棋规 / 棋子 / 坐标
-│   ├── thinkingindicator.* # "AI 正在思考" 指示器 (沙漏/粒子/呼吸灯)
-│   ├── busydialog.*        # 载入/保存权重时的"请稍候"弹窗 (复用上面的沙漏)
-│   ├── metricsview.*       # 自绘折线图 + 双击放大窗口
-│   ├── *_agent.* / abagent.* / mcts.* / evagent.*   # 9 个 agent
-│   ├── bcagent.hpp                                 # 行为克隆的 agent 胶水层 (PPO + SAC 三支共用一套口径)
-│   ├── sacazlegacyagent.h                          # 第 10 个 agent: 59e5233 还原版 (派生于 sacazagent)
-│   ├── app.rc app.ico app.png res.qrc              # 程序图标与资源
-│   └── rl/                 # RL 内核 -> RL_CORE (纯 C++, 不含 Qt)
-│       ├── tensor.hpp net.hpp layer.h ...          # 张量/网络/层
-│       ├── simd_ops.hpp simd/ cpuinfo.hpp          # SIMD 分派与内核
-│       ├── moe.hpp sparse_moe.hpp                  # 稠密 / 稀疏 MoE
-│       ├── bc.h bc.cpp                             # 行为克隆的口径层 (BCSample / 掩码 CE 与它的解析梯度)
-│       ├── diag.h                                  # 诊断指标核心 (熵/CE/KL/EV/校准 + 和棋原因分桶 + CSV)
-│       └── dqn.cpp dpg.cpp ppo.cpp sac.cpp ...     # RL 算法
-├── test/                   # 32 个注册 ctest 套件 (27 默认 + 5 个 -L slow) + 手动基准
-│                           #   (bench_moe / bench_ppo_vs_ab / bench_ppo_mt /
-│                           #    bench_policy_agreement / bench_ppo_sims / bench_diag /
-│                           #    train_ppo / train_bc / bench_anchor / probe_dqnmcts_aliasing
-│                           #    / **bench_uci_anchor**)
-│                           #   `bench_uci_anchor` 用**外部 UCI 引擎**当绝对强度锚点
-│                           #   (`--self-test` 秒级且不需要引擎, 已进默认 ctest;
-│                           #    对局模式要引擎二进制 —— 本机没有 ⇒ 未实测, 见 docs 的 O19)
-├── tools/                  # 界面验证脚本 + 图标生成
-└── docs/                   # 设计/审查/同步/理论分析 (见下)
+├── CMakeLists.txt          # 聚合入口: enable_testing + add_subdirectory(chinesechess)
+├── build_main.bat          # vcvars64 + cmake 配置/构建 (产物落到 chinesechess/build/)
+├── chinesechess/           # 中国象棋主工程 (Qt6 Widgets+Sql; src/rl 编成 RL_CORE 静态库)
+│   ├── CMakeLists.txt      # 全部目标定义 (chess / 32 个 ctest 目标 / bench / probe)
+│   ├── src/
+│   │   ├── main.cpp            # 入口 (设置程序图标)
+│   │   ├── mainwindow.*        # 主窗口: Android 风格右侧面板 (曲线/明细/对弈设置)
+│   │   ├── chessboard.*        # 棋盘控件 + AI 线程 + Agent 对弈 (arena)
+│   │   ├── chess.* stone.* pos.*   # 棋规 / 棋子 / 坐标
+│   │   ├── thinkingindicator.* # "AI 正在思考" 指示器 (沙漏/粒子/呼吸灯)
+│   │   ├── busydialog.*        # 载入/保存权重时的"请稍候"弹窗 (复用上面的沙漏)
+│   │   ├── metricsview.*       # 自绘折线图 + 双击放大窗口
+│   │   ├── *_agent.* / abagent.* / mcts.* / evagent.*   # 9 个 agent
+│   │   ├── bcagent.hpp                                 # 行为克隆的 agent 胶水层 (PPO + SAC 三支共用一套口径)
+│   │   ├── sacazlegacyagent.h                          # 第 10 个 agent: 59e5233 还原版 (派生于 sacazagent)
+│   │   ├── app.rc app.ico app.png res.qrc              # 程序图标与资源
+│   │   └── rl/                 # RL 内核 -> RL_CORE (纯 C++, 不含 Qt)
+│   │       ├── tensor.hpp net.hpp layer.h ...          # 张量/网络/层
+│   │       ├── simd_ops.hpp simd/ cpuinfo.hpp          # SIMD 分派与内核
+│   │       ├── moe.hpp sparse_moe.hpp                  # 稠密 / 稀疏 MoE
+│   │       ├── bc.h bc.cpp                             # 行为克隆的口径层 (BCSample / 掩码 CE 与它的解析梯度)
+│   │       ├── diag.h                                  # 诊断指标核心 (熵/CE/KL/EV/校准 + 和棋原因分桶 + CSV)
+│   │       └── dqn.cpp dpg.cpp ppo.cpp sac.cpp ...     # RL 算法
+│   ├── test/                   # 32 个注册 ctest 套件 (27 默认 + 5 个 -L slow) + 手动基准
+│   │                           #   (bench_moe / bench_ppo_vs_ab / bench_ppo_mt /
+│   │                           #    bench_policy_agreement / bench_ppo_sims / bench_diag /
+│   │                           #    train_ppo / train_bc / bench_anchor / probe_dqnmcts_aliasing
+│   │                           #    / **bench_uci_anchor**)
+│   │                           #   `bench_uci_anchor` 用**外部 UCI 引擎**当绝对强度锚点
+│   │                           #   (`--self-test` 秒级且不需要引擎, 已进默认 ctest;
+│   │                           #    对局模式要引擎二进制 —— 本机没有 ⇒ 未实测, 见 chinesechess/docs 的 O19)
+│   ├── tools/                  # 界面验证脚本 + 图标生成
+│   ├── weights/                # 运行期权重 (被 .gitignore 忽略; 每个文件约 15 MB)
+│   └── docs/                   # 设计/审查/同步/理论分析 (见下)
+├── intlchess/              # 国际象棋 (独立工程, 不依赖 Qt; 自己一份 CMakeLists)
+└── rlcommon/               # 两个工程共用的深度强化学习 / 搜索层
 ```
 
-代码量：`src/` 约 **2.9 万行**，`test/` 约 **0.5 万行**。
+代码量：`chinesechess/src/` 约 **2.9 万行**，`chinesechess/test/` 约 **0.5 万行**。
 
 ---
 
@@ -897,42 +902,42 @@ chess/
 
 | 文档 | 内容 |
 |------|------|
-| [`docs/encoding_safety_for_agents_2026_11.md`](docs/encoding_safety_for_agents_2026_11.md) | **文本编码铁律（写文档/改注释前先读）**：2026-11 一次编码往返事故把一份 22.8 k 字文档的 850 个字符位置写成乱码（UTF-8 被按 CP936 解码、非法字节对换成 `?`，每处吃掉 2 字节 ⇒ 连行尾/空格/数字一起消失）。本文给出 R1–R8 硬性禁止清单（中文只经 `write`/`edit` 落盘、禁止 `Set-Content`/`Out-File`/`>`/"读出来写回去"、禁止隐式 `-Encoding`、不要"修复"没确认损坏的文件、BOM 约定）、写完必须跑的自检、以及"已经踩了怎么按字节反向重建"的完整流程。配套工具 `tools/check_text_encoding.ps1` |
-| [`docs/agents_design.md`](docs/agents_design.md) | 各 agent 的设计与实测；§12 参数量理论分析；§13–16 界面可视化/EVAB 修复/沙漏等待/静默保存与图标；**§17 PPO 系列训练效率改造（P1–P7）与实测**（梯度累积/回放池/访问分布目标/镜像增广/多线程分身及其访存瓶颈）；**§20 完备 MDP 的公共化与推广**；**§21 DQN+MCTS 的表示闸门与自检面板**（探针四个读数 + 为什么损失与自对弈胜率都答不了"值不值得继续训"）；**§22 人机对弈的状态机**（应手线程的生命周期 / 终局两条路的区别 / 沙漏那一行 agent 名的语义 / 怎么把这条 UI 路径变成可自动化的断言） |
-| [`docs/issues_review.md`](docs/issues_review.md) | **问题清单与修复进度**（A/B/C 编号）、优化方法汇总（含实测数字）、当前待办。**零之二点十九**：PPO+MCTS 正确性审计（PUCT 的 Q 符号反了 / `loadModel` 静默成功 / 枚举混比 / 模拟数退化 / 搜索看不见将杀）；**零之二点二十**：诊断指标矩阵与当前瓶颈定位（EV<0 ⇒ 该修 value 而不是搜索参数） |
-| [`docs/training_optimization.md`](docs/training_optimization.md) | **训练流程优化总结（Phase 0–5）**：奖励量纲摆正、自举、势能塑形（PBRS）、棋盘局面价值评估（将安全/空间/机动性）、搜索展开按先验选；每阶段的实测数字、两档评估的工程决策、明确列出的未做项。**§9.5** 是 2026-09 的诊断矩阵与负面结果；**§7.7–7.11** 是行为克隆那一整条线的来龙去脉（价值头蒸馏没用 → BC 是杠杆 → 数据 scaling → 代理指标涨 9 倍而胜率不动）；**§11** 是 2026-10 的界面**价值评估曲线**（EV/校准接进 GUI：两种 z 口径、"为什么没有点"、"整局累计回报当 z 会把 EV 拉到 −24"那个坑） |
-| [`docs/behavior_cloning_2026_10.md`](docs/behavior_cloning_2026_10.md) | **行为克隆（PPO + SAC）**：四层结构（口径层 `rl/bc.*` / 内核层 `rl/ppo.*` / 胶水层 `bcagent.hpp` / 工具 `train_bc`）、**§2.5 原理**（最大似然 = 逐状态最小化到老师的前向 KL；`∂L/∂z = π − t` 与"目标落空不是零梯度"；只训策略头是原理要求；两种训练分布；**A/P/CE 三个读数与 `A − P = q(1−m₁) − (1−q)m₀`**，即"一致率在 P 上方 = 分布尖"）、口径（老师 = AB 选点、合法列掩码 CE、只动策略头）、稀疏内核被在线与 BC 共用的那次重构及回归证据、**实测读数表**（PPO 留出 top-1 2.26%→35.71%、SAC 1.38%→41.73%；全量口径对照臂 21.68% 且慢一倍）、三个"静默失败"与各自的读数、边界与已知缺口 |
-| [`docs/tb_expert_training_2026_10.md`](docs/tb_expert_training_2026_10.md) | **TB 专家骨干"更难训练"的实测归因 + 四处改动**（用户口径："用 TB 专家的 PPO agent 比 MLP 专家的更难训练"）。**结论与直觉相反**：受控 BC A/B 里两骨干的 CE 轨迹**几乎相同**（训练 3.649→2.046 vs 3.662→2.068、留出 top-1 31.5% vs 30.0%），差的是**代价**——同一个脚本的训练段 TB **159.8 s** / MLP **4.5 s**（35.5×，56 次更新、空载顺序跑）。实测根因：一个 TB 专家 **90.4% 的参数是注意力**（11.70 M / 12.94 M），而这条支路在初始化时**只占块输出方差的 1.45e-06**（`softmax(z)` 是**全局**归一 ⇒ 单头输出 ∝ `|v|/d_k`；实测 `|x|=11.53, |attn_out|=0.017, |ffn_out|=8.16`）⇒ 实际在跑的是"恒等残差 + 一个 360 宽 GELU FFN"。顺带修掉一处**静默降级**（`PPO_MOE_TB_HEADS` 写 16、`HonorHeads` 默认 false ⇒ 实际只跑 15 头；改成 15 + 显式 true，参数不变、存量权重可载）。**改动**：① 头数口径；② BC 路径接上 `finalizeMoeBatch()`（此前 BC 期间**完全没有** MoE 均衡回路，仓库自己列过这个缺口）；③ 三档梯度裁剪口径 + **新增梯度范数读数**（实测证明 `clipGrad` 其实是"逐张量单位范数归一"，而 RMSProp 的逐坐标归一会把整张量的等比缩放**全部抵消** ⇒ 换裁剪口径**不是**训练问题的解药）；④ 新骨干 `LayerExperts`（无 MHA 的廉价专家，复用已有 `ExpertFactory<Layer<Fn>>`）：**同一次更新便宜 2.8×，克隆保真度每一项都更好**（留出 CE 2.546 vs 2.685、top-1 32.5%、KL 1.989）。另加：`bench_agent_arena --backbone-ppo-a/-b`（**等模拟**的"只换骨干"对弈）、`test_ppo_backbone`（35 条断言，秒级进 ctest）、自检面板新增"请求/实用头数 + 注意力参数占比 + 裁剪口径 + 梯度范数"读数。**§9 是 `TransformerBlock`/`MultiHeadAttention` 的实现审计**：用 double 参考前向 + 中心差分**首次**验证了注意力反向（8 个非平凡项最差相对误 8.3e-7、输入梯度 1.4e-6 —— 仓库的 `test_grad` 只覆盖 FFN/LN/门控，注意力四栏从来没被查过），并给出七条结构判定（没有 token 轴 / 全局 softmax 的 1/d_k 衰减 / 参数比重倒挂 9.5:1 / q·kᵀ 秩 1 却按全矩阵算 / `Attention<N>` 与 `PositionalEncoder` 是死代码 / batch=1 不可重入 / `backward` 不清 `ei` 的调用方契约）。**§10 是实现真正的 Transformer**：新增 `src/rl/seq_transformer.hpp` 的 `SeqTransformerExpert<SeqLen,Heads,Blocks>`（按格 token 化 T=90 / 可学位置嵌入 / `Q Kᵀ/√d_k` 按 key 轴**逐行** softmax / Pre-LN 残差堆叠 / 逐格输出投影回 1710），接成 PPO 第四种骨干 `Backbone::SeqExperts`（`--agent=ppo-seq`）。**每专家 91,731 参数**（旧 TB 是 12,936,510；actor 1.01 M vs 52.4 M = **小 51.9×**），验证：21 组有限差分最差 2.28e-3、关位置嵌入时对 token 置换等变（2.9e-6）、常量 token 输出逐位相同（全局 softmax 会破坏这条）、开位置嵌入置换不再等变（正对照）、权重往返逐位一致 —— `test_transformer` **33 条断言**进 ctest（含 `SeqLayerNorm` 抽类后的单独验证：归一不变量 / 累加语义 / 写序）。**四臂同协议 BC 读数**（1000 局面 / AB 深度 4 / 软目标 / 104 次更新）：MLP 留出 CE 2.6917 / TB 2.6600（347.0 s）/ 廉价专家 2.5460（47.0 s）/ **序列 Transformer 2.6510（145.1 s，重测值；最初那轮 `2.6545/140.9 s/31.0%` 的 seq 臂跑的是"位置嵌入梯度还没修"的**旧二进制** —— 把那个错法重新注入当前树后读数逐位复现了旧值，§10.7 末尾有全过程）** ⇒ 把结构改对**不牺牲保真度**，而且 actor 小 51.9×、训练快 2.39× |
-| [`docs/seq_transformer_design.md`](docs/seq_transformer_design.md) | **`SeqTransformerExpert` 设计文档**（真正的 Transformer 专家：按格 token 化 T=90 / 逐行 softmax / Pre-LN 残差 / 可学位置嵌入；每专家 91,731 参数 = TB 的 1/141）—— 结构账、逐项对照、验证读数、未做项 |
-| [`docs/seq_transformer_encoding_eval_2026_10.md`](docs/seq_transformer_encoding_eval_2026_10.md) | **序列编码 A/B（1d / 2d / rope）+ 两个权重载入缺陷的修复**：`Net::load` 不认 `POS2D`/`POSROPE` 标记行、`SeqPosEnc::read` 在 ROPE 下多读一行（off-by-one）；三种编码在**同一协议**下对 MCTS 的棋力（100 局 / 50 配对开局：57.5 / 57.0 / 53.0%，**分不出来**）、界面选 `2d` 的依据、**"40 局那个 decisive 是开局样本假信号"** 的完整定位、三种编码的理论分析（323 种盘内位移被光栅下标折成 179 个 Δt 等） |
-| [`docs/expert_width_search_2026_10.md`](docs/expert_width_search_2026_10.md) | **序列专家的两个宽度（`hiddenDim` / `tokDim`）的最优值**（用户口径："寻找各个 agent transformer 专家的 hiddenDim 的最优数值"）：四个 agent（PPO / SACAZ_MOE / DQNMCTS_MOE / DQNAB）各扫 `hidden ∈ {8..128} × tokDim ∈ {32..256}`，判据是**同 teacher / 同数据 / 同 seed 的 BC 留出 CE**（两 seed × 1000 局面 / 200 条留出）⇒ **`hiddenDim` 的最优值 ≈ 20~24（现役 64 在过拟合那一侧，留出 CE 差 0.09~0.19 nats）、`tokDim` 保持 64（128 只值 0.003 nats 却慢 2.55×）**；100 局配对棋力验证（`h=32` vs `h=64`：53.5% +24 Elo inconclusive；`tokDim=128` vs 64：**恰好 50.0%**）；新增 `tools/sweep_expert_width.ps1`、两个变体训练器、`src/bcdqnagent.hpp`（两个 Q 类 agent 的 BC 胶水，含"V 头梯度恒为 0"的指纹守卫）；**§6 修掉一个真事故**：界面那四个 `*_MOE_EXPERT_SEQ` 宏只加在 `chess` 自己的源文件上，而建 agent 的 `chessboard.cpp` / 四个 agent 的 `.cpp` 都在 `CHESS_CORE` 里 ⇒ 下拉框写着"序列专家"、实际跑的是 **TB 专家**（现改为游戏层编两份 + `test_gui_seq_wiring` 10 条断言钉住） |
-| [`docs/conv_resnet_agent_2026_10.md`](docs/conv_resnet_agent_2026_10.md) | **新 agent：conv2d + ResNet + 稀疏 MoE 的 PPO+MCTS**（用户口径"19x9x10 特征输入"）：`ConvResNetExpert`（19 通道 × 10 行 × 9 列 + 4 个坐标/区域通道、3×3 卷积 + 4 个残差块 + 1×1 输出投影、每专家 44,275 参数、**im2col + `MM::ikkj` 实测 0.123 ns/MAC**）、32 条断言（含 7 组有限差分）、**对 MCTS 61.0%（Wilson [51.2, 70.0]，工程里最高）**、与界面现役 seq+2d 头对头 60.0%（17:5）、界面接线（`AGENT_PPOMCTS_CONV`）、以及**没做的那几项消融**与确切命令 |
-| [`docs/seqmlp_agent_2026_10.md`](docs/seqmlp_agent_2026_10.md) | **新 agent：序列Transformer提特征 + 全局摘要适配 -> 稀疏MoE(MLP专家)**（用户口径："整理以上方法实现新的 agent，实现全新的 Transformer 适配方案，MLP 专家也同样适配优化"）：新层 `SeqSummaryAdapter`（逐平面均值/最大值 38 维 → 逐平面偏置，FiLM 式广播回每个格子；**741 参数/网**，O(1710) 算力）、新骨干 `Backbone::SeqThenMlpExperts`、界面 agent `AGENT_PPOMCTS_SEQMLP`（权重 `weights/ppomcts_seqmlp_agent.dat_actor/_critic`）、`seqTokDim` 与 `expertHidden` 两个宽度旋钮解耦、`setExpertPosMode/Dropout` 遍历整条链（trunk 在 MoE 外面也能设 2d）、`test_seqmlp` **54 项断言 0 失败**（适配层解析梯度 == 中心差分 / copyTo / 四个参数量指纹 / Net 级往返 + 跨骨干拒绝 / 梯度真的到 trunk 与适配层），以及**诚实的边界**（棋力未测、摘要相对 MLP 门控增量小、代价 ≈ seq 一档、A/B 命令） |
-| [`docs/token_moe_design.md`](docs/token_moe_design.md) | **Token 级 MoE 设计**（"每个 token/格子各自选专家"，而不是每个局面选一次）：把每个 block 的共享 FFN（`D→dff→D`）换成 **按 token top-k 路由的 E 个小 FFN**；路由输入 = token 隐表示（可选少量全局摘要，默认关）；**k=1 时算力与现状持平、参数 ×E**；门控 `g+bias` 选 top-k、`g` 加权输出；按专家分组做批量 GEMM（不逐 token 调 `Layer`）；均衡用 aux + 无辅助损失偏置；给出前向/反向公式、实现落点（`src/rl/token_moe.hpp` + `SeqTransformerExpert` 的 opt-in 成员、marker 与权重守卫）、参数量/MAC 账、**10 条验证清单**（默认关闭逐位不变 / FD / top-k 不变量 / 置换等变 / dropout / 往返 / 跨结构拒绝 / 统计与偏置 / withGrad=false / 合成路由任务）、A/B 方案（last-block E=4 top-1 先做）与被否决的备选 |
-| [`docs/token_moe_agent_2026_10.md`](docs/token_moe_agent_2026_10.md) | **新 agent：序列Transformer + token 级 MoE**（用户口径："按设计实现新的 agent"）：把每个 block 共享的 FFN 换成**每格各自 top-k 路由**的 E 个小 FFN —— `TokenMoEFFN`（运行时 E/K、逐 token softmax + top-k、专家 FFN、含 softmax 雅可比的反向、loss-free 偏置、Switch 辅助损失、按 block 的 opt-in）、`Backbone::SeqTokenMoe`（短名 `tok-moe`）、界面 agent `AGENT_PPOMCTS_TOKMOE`（权重 `weights/ppomcts_tokmoe_agent.dat_actor/_critic`）、默认 **E=4 / K=1 / 只换最后一层**、`--token-e/-k/-blocks/-aux` 四个旋钮、权重里的 `#TOKMOE:E:K:D:dff:mask` 自描述标记 + `tensor_codec` 白名单、**§5.3 内核第三轮（按专家 gather + 批量 GEMM）**：每前向 1.50× → **0.95×**、每模拟 1.9× → **1.15×**（界面预算 800 → 1400），`test_token_moe` **98 项检查 0 失败**（含 [9] "批量 GEMM == axpy"：前向 6e-8 / 反向 5e-8 / GEMM 路径上重做中心差分 2e-6）、**§6.3 路由诊断**（专家 × 格子 热图 + 路由纯度；BC6k 上实测纯度 **0.452** vs 随机基线 0.25 ⇒ 弱到中等分工，且是**按棋盘位置**出现的，不是棋理分工）、**§6.4 三件棋力实验（200 局配对头对头，双方同预算）**：BC 数据翻倍留出 CE 2.65 → **2.48**（过拟合差减半）但 **50.5%**、材料差 CI [−0.15,+0.04]；**冻结 critic**（`--freeze-critic`）**48.8%**、不冻结的 rl5 **50.5%** ⇒ **三支臂与 BC6k 全部 inconclusive**（§6.0 那次 "rl5 = 25% decisive 退化" 是 20 局 + 对 MCTS 的读数，200 局头对头不重复；同一支臂 100 局→200 局自己就摆动 4~5 点）；**蒸馏 MCTS-800 访问分布**（`--teacher-sims`）标签 top-1 仅 **5.00%**、H(t)=3.63 ⇒ 那个分布近乎均匀、等于在教均匀分布；**§6.5 同 FLOPs 无路由对照臂 `seq-plain`**（**已接界面**：界面 agent `AGENT_PPOMCTS_SEQPLAIN`、下拉框"PPO+MCTS (seq主干/无路由)"、权重 `weights/ppomcts_seqplain_agent.dat_*`、预算 `PPO_SIMS = 1600`）：CE 2.6826（tok-moe 2.6512 ⇒ 路由只值 **0.031 nats**、却要 4 倍 FFN 参数；E8/K2 与 all-blocks 都**更差**），200 局头对头 **52.8%**、材料差 CI [−0.14,+0.08] ⇒ 棋力上分不出差别；**§6.6 评估装置**：`bench_agent_arena --temp=F` + **终局材料差 95% CI**（200 局的分辨力从胜负率 ±7 点提到材料差 **±0.1 子力值**）、**实现期三个坑**（`unique_ptr` 不能 `assign` / dropout 反向不能就地乘 `dCUR` / `#TOKMOE` 不加白名单会"存得下、载不回"）+ **本轮抓到的两个新坑**（`train_ppo` 从来没有 `--lr` 开关 ⇒ 文档里的 rl3/rl4/rl5 其实都跑在默认 1e-3 上；"冻结"只设 `lr=0` 不够，`decay` 也会动权重） |
-| [`docs/mixed_opponent_training_2026_10.md`](docs/mixed_opponent_training_2026_10.md) | **混合对手池：训练侧陪练 + 对局侧 B 方混合 agent**（用户口径："实现 mcts, abagent-1,2,3,4 混合对局 …" 与 "增加 B 方混合 agent"）：每局抽一个对手的两条边界（**对手的手不进学习方样本** / 每局换先手）、44 条断言与 200 局直方图、为什么池子的构造单独一个 TU、"新增 .cpp 要加到每个直接列源文件的目标"这个 CMake 坑（本轮又踩一次）、代价（MCTS 800 次迭代 ≈ 1.0 s/手 ⇒ 每轮多 ~30 s）、界面勾选框"混合对手池"与每轮一行 qInfo 读数（实测界面路径 17 s → 50 s）、**§9 对局侧的 `AGENT_MIXED_POOL`**（每局抽一个真 agent 下完整局 / 两边都选池子时各自独立抽样 / 胜负按对手分组记进报告 / 池子每场重算而不是 `static` 缓存）与 **§9.3 那处真实事故**（`AGENT_AB_L1 + (深度-1)` 把"AB-L4"映射成 `AGENT_SACAZ_MOE_MLP`，靠奖励口径变成"学习口径"才暴露；现在由 `RL::MixedPool::matchAbLevelOfDepth()` 显式列出并进断言） || [`docs/conv_resnet_moe_analysis.md`](docs/conv_resnet_moe_analysis.md) | **conv + ResNet + MoE 作为主干的理论分析**（2026-10；§0 已按实测回填）：为什么"conv 是修一个建模错误"、ResNet 为什么是 conv 的必要条件、`LayerNorm`/`BatchNorm` 为什么都不能用、MoE 在 conv 之后是否还值得（**该判断本轮仍未证实/证伪**） |家）：全景数据流与形状表（T=90 每格一个 token / featDim=19 / tokDim=64 / Heads=4 / dk=16 / Blocks=2 / 注意力矩阵 90×90）· 单层内部与公式（**按 key 轴逐行** softmax，输出量级与 T/dk 无关 —— 与旧实现 `1/d_k` 衰减的对照）· 反向的逐步推导与代码函数逐一对应（含按行 softmax 的雅可比）· 参数清单逐项对账（**91,731**/专家；注意力 33,280 / FFN+嵌入 57,939 / LN 512）与初始化口径 · 乘加分解表（**9.67 M**，FFN 占 45.8%）与缓存表（≈1.1 MB/专家）· **12 条设计决策与各自的被否决备选**（D1 为什么新写类而不是改旧的 / D2 为什么按格切 token / D3 为什么逐格投影输出 / D8 为什么要重跑前向才能复用 `Layer<>` 的反向 / D10 为什么主体用裸 `float` 数组 / D11 为什么不整除就 abort …）· 与旧 `TransformerBlock` 的逐项对照 · 验证清单（**33 条断言**：21 组有限差分、输入梯度取 `\|ei\|` 最大坐标、置换等变、常量 token、往返、参考审计、**`SeqLayerNorm` 单独验证**）· **§8.1/§8.2**：两个 LayerNorm 抽成 `SeqLayerNorm` 类（10 处接线 → 一行循环）之后的**逐字符等价证据**（FNV-1a 权重指纹 `9a5483d39a42a333` 与 21 组 FD 读数全同）＋ 抽类时抓到的**一处真实数值差别**（旧 `lnFwd` 的 `(float)((x−m)/s)` 是 double 除法，改成 float 就会动数值）· 代码地图与**必须守住的不变量表** · **§8.4 计时口径**（同机同二进制也会漂 5~6 倍 ⇒ 只比"同一进程同一轮"的成对比值 + 对照通道；含 `start /affinity … /wait` 的假读数坑）· **§9.2 代价分解**（反向 = 前向的 7.4~8.1 倍；其中 84% 是 14 次 `fcBwd`、而 `fcBwd` 的 ~85% 是 `MM::ikjk` 的标量分支 —— 实测比手写慢 **12~25×**，两种写法逐位等价）· 已知限制与提速路线（按实测收益重排：先修 `ikjk`，整批 FC 只值 1.00~1.13×）· **§9.4~§9.6 补的三项未做结构项**：**位置编码三种模式**（`SeqPosEnc`：可学 1D=默认逐位不变 / **可学 2D 行列** / **RoPE**（无参数、相对位置），权重文件**自描述**、模式不匹配就 abort）· **dropout**（注意力概率 + 两条残差支路，默认 0 = 不消耗随机数；反向用**同一张** mask，`dV` 必须用乘过 mask 的 P —— 漏掉时冻 mask 的有限差分给出 wq 偏大 15.6%/embed 偏大 24.6%）· **未接线死代码守卫**（`requireWired`：默认禁止 `Attention<N>`/`PositionalEncoder`/`Dropout<Fn>`，并删掉 `net.hpp` 一条与 `else` 一字不差的空分支）⇒ 断言数 33 → **72**|
-| [`docs/rl_sync.md`](docs/rl_sync.md) | 与上游 snakeAI `rl/` 的同步、chess 侧的差异、SIMD 之后梯度是否仍正确 |
-| [`docs/xiangqi_capacity.md`](docs/xiangqi_capacity.md) | "多少参数量才能覆盖象棋求解空间"（~10⁴⁰ 参数 → 物理上不可能） |
-| [`docs/agent_review_2026_11.md`](docs/agent_review_2026_11.md) | **2026-11 的 agent 层代码审查**（agent / RL 内核 / 界面装配三条线）：七条"当场的错"（冻结对手 `shared` 口径、判和局双提交、截断 Φ 双减、top-k 越界、`posOf` 下标、决策锁里读权重…）+ 三个天花板（对象模型 / 评测方法学 / 只做一半的优化）+ 每条都带 `文件:行` |
-| [`docs/agent_optimization_plan_2026_11.md`](docs/agent_optimization_plan_2026_11.md) | **上文的可执行计划与执行台账**（30 项：O1–O26 工程项 + C1–C7 思维链项；C7 = 把整套思维链接进 PPO+token-MoE）：每项六个字段（现象 / 证据 / 改法 / **默认口径** / 验收 / 状态）；含逐项编译与套件读数、**O25 的 critic 步长定位**、O19 外部锚点的用法、O17/O18 为何仍挂着 |
-| [`docs/code_structure_optimization_plan_2026_11.md`](docs/code_structure_optimization_plan_2026_11.md) | **工程代码结构优化建议（2026-11）**：全仓唯一超 1 万行的文件 `src/chessboard.cpp`（**10639 行**，最近 50 次提交被改 **47 次**、churn 第 1）怎么办。**结论是"先治增长、再搬文件"**：阶段 0 纯文件内部改造（PPO 家族收敛成**一张 spec 表 + 一个工厂**、4 个靠人肉同步的注册 `switch` 改表驱动并**去掉 `default:`** 让漏改变成编译错误、`backgroundTrainLoop` **1216 行**拆 6 段 + 20 个 `bgTrainRound_*`），阶段 1–4 再按功能搬成 **13 个 TU + 1 个内部头**（`chessboard.h` **API 面一位不动**）。含结构地图（9 个功能域 + 6 个 >300 行函数）、跨 TU 符号三类清单（**模板必须进头**否则 `LNK2019`）、CMake 只有 2 处要改、**四道校验**（行数守恒 / **注释逐字守恒** / `dumpbin` 符号集 / `test_match` 314 断言 + 权重哈希）、9 条风险与 5 条止损条件。**另附 PPO 家族的判定**：10 个 agent 类型应为 **2 个类 + 1 张表**，**不要一 agent 一子类**——本仓库在 `SACAZLegacyAgent` 上已经用一次漂移事故（F1 目标网同步率）+ 一条 `static_assert` 把继承封死过 |
-| [`docs/rl_plan_optimized.md`](docs/rl_plan_optimized.md) | **三轮讨论收敛出的可执行方案**（过强对手/信心崩塌、和棋率、更新器与回放容量）：逐条"原建议 → 优化后"、数字按本机吞吐重算、明确不做清单、验收标准；**Part 6 是 P0 实施记录**（改了什么 / 怎么跑 / 实测数字 / 下一步） |
-| [`docs/tensor_optimization_plan.md`](docs/tensor_optimization_plan.md) | **`Tensor` 优化方案（2026-10，待执行）**：把四轮讨论（对齐后要不要换 `std::vector` / 自建内存池能否提速 / 重新设计该加什么删什么 / 参考 Caffe-PyTorch 有没有更好的办法）合并成 P0–P6 可执行阶段，每条带落点 `文件:行`、依据、代价、风险与**验收标准**，Part 6 是执行台账（没实测数字不算完成）。要点：**内存池上限仅 0.04%**、【实测】构造一次 `Tensor` 恰好 **3 次堆分配**（(19,1) 947~1036 ns）、move 没标 `noexcept` ⇒ `std::vector<Tensor>` 增长 **3.08×**（增长部分 16×）、`embedding` 拷 4 个 float 要 **457~489 ns**（memcpy 的 270~440×）；而**最大的机会不在 `Tensor` 类里** —— seq 骨干 forward 有 **76% 不在 GEMM 上**（注意力 39% + 逐 token 搬运 37%），正好是 Caffe 的 `im2col→GEMM` 与 PyTorch 的 `strides` 视图从架构上就不产生的部分 |
-| [`docs/agent_evab_design.md`](docs/agent_evab_design.md) | EVAB 专篇 |
-| [`docs/sac_regression_2026_09.md`](docs/sac_regression_2026_09.md) | **SAC 与 59e5233 的回归排查**：根因（隐层激活被换成 `TanhNorm<Sigmoid>`，-26 点）、等价性证明（逐手相同 + 黄金基准）、§7 方法学（评测器不可复现等） |
-| [`docs/sac_learn_reward_2026_09.md`](docs/sac_learn_reward_2026_09.md) | **"SAC 边下边学"的实测复核**：用户两份 CSV 的两个口径陷阱、奖励塑形实验（含"最终棋子数"为什么在即时奖励上不可实现）、**§9 训练为什么有害 + α 口径定位（37.5%→82.5%）** |
-| [`docs/session_2026_09_sac.md`](docs/session_2026_09_sac.md) | **本轮会话交接件**：P1~P13 问题清单（现象/根因/证据/状态）、①~⑩ 优化清单（依据与效果）、**四项待验证清单（含命令与验收标准）**、方法学教训 |
-| [`docs/dev_sacmoetb_2026_09.md`](docs/dev_sacmoetb_2026_09.md) | **分支 `dev-sacmoetb`：TB 专家骨干的结构/收敛/棋力优化** —— ① TB 专家"请求 15 个头却只跑 3 个"的静默降级（`STATE_DIM = 1263 = 3 x 421`）与修法；② "五张网各背一套骨干" → 共享骨干 + 三头；实测每样本训练 3.59x、每模拟搜索 4.99x、参数量 2.50x，**π/Q/V 逐位不变**；权重前缀/默认值的兼容性表。**§2.5 单独回答三个"为什么"**（独立骨干为什么难训练 / 共享骨干为什么有效 / 共享的 8 条代价与副作用），每条都标了【实测】/【本工程已记录的实测】/【推理】/【未测】；§6 列**本轮明确没有得出的棋力结论** |
-| [`docs/dev_sacmoetb_architecture.md`](docs/dev_sacmoetb_architecture.md) | **上面那一轮的架构图**：8 张 ASCII 图 —— 改动前（5 张独立网）与改动后（共享骨干 + 三头）的整网结构、`SparseMoE` 与 `TransformerBlock` 专家内部、头数被静默降级的机制、一次 MCTS 叶子估值的前向次数、一个训练样本的梯度流、两个口径的权重文件布局、一次决策的调用总览 |
-| [`docs/dev_sacmoetb_strength_2026_09.md`](docs/dev_sacmoetb_strength_2026_09.md) | **上面那一轮的棋力验证（对 MCTS 与 ABAgent level=1 对弈）**：新工具 `bench_sacmoetb_train`（固定开局集 + 成对换先 + 95% 区间 + 材料差诊断，且**逐行可复现**）；**十二条训练臂（各 60 局自对弈）没有一条量出棋力改善**；**等时间配对实测：对 MCTS 的得分率从 38.1% 提升到 47.5%（配对差 +9.4 个百分点，t=2.35，p≈0.021，80 局配对；胜局 0 → 10），对 AB L1 只有 +1.9%（t=0.54，不显著）** —— 也就是说第一轮那 6.45 倍提速（175 ms 预算下 8 次 → 55 次模拟）是一条**实测显著**的棋力提升；并把"训练推不动"从"数据不够"变成可读机制 —— **熵偏置 α·H ≈ 1.9 是游戏值域的两倍**，把 44% 的 TD 目标顶到钳位边界、把 0.029 量级的子力信号淹掉，而拿掉它 critic 又会塌成 0（两件事耦合）。另含：**§7 逐条实测了"critic 用 tanh / 奖励用 tanh 塑形 / α 用 Gumbel 调"三个提议**（都不能解决问题 —— ① 让 Q 间距掉 68%、② `tanh(0.029)` 就是恒等、③ 让被夹比例从 6.4% 涨到 23.7%），并由此得到 §7.3 那条反直觉结论：**`αH` 现在不是要拆掉的东西，而是唯一让 critic 不塌成 0 的脚手架**，真正的出口是"让 `E[minQ]` 在低数据量下非零"（更多数据 / 把子力或引擎评分蒸馏进 critic）；以及 §5.0 的一个工具缺陷修正：`MCTS` 构造函数会 `srand(time())` 覆盖 `--mcts-srand`，修之前所有 MCTS 读数都不是配对的 |
-| [`docs/sacmoetb_independent_classes_2026_09.md`](docs/sacmoetb_independent_classes_2026_09.md) | **把 SAC+AZ+MCTS 的稀疏 MoE 两支拆成"独立类"（用户口径）**：`SACAZMoETbAgent`（TB 专家）/ `SACAZMoEMlpAgent`（MLP 专家）与 `SACAZAgent`（纯 MLP）/ `SACAZLegacyAgent`（59e5233 还原版）**互不继承**，改一个文件碰不到另一个；全链路接线（CMake 14 个目标 / chessboard 注册 / **界面下拉新增 `AGENT_SACAZ_MOE_MLP`** / 5 个 bench 工具抽成模板 / 测试），工具侧接线收敛到 `test/sacaz_variants.h` 一处（变体枚举 + `withSacazAgent()` + `MoeInfo`/`TbHeadInfo` trait + `AnySac`）。**验证**：① 四个骨干的指纹与拆分前**逐行相同**（`bench_sacaz_vs_ab --depth=1`，含专家路由直方图）；② 训练侧**逐字节证据** —— TB 支拆分后存下的权重哈希与拆分前**完全相同**；③ `test_sacaz` **385 项断言 0 失败**（`[15b]` 奖励断言对三个类各跑一遍）；④ 全量构建 339/339；⑤ `ctest` 13/14（唯一失败是 `test_match` 的**预算过期** Timeout，改动前日志同一条，实测 314 断言 0 失败/1608 s，已把 TIMEOUT 900→2700 并写明依据）。**接线时抓到两个真 bug**：① `moeDense` 构造之后赋值 = 静默空操作（`dense-tb` 实际跑的是稀疏，topK=1/3305 次前向 vs 拆分前 topK=4/13804 次）；② 逐字副本让三个类**共用同一个 `sharedWeightPrefix()`** ⇒ 拆分后两个骨干会互相覆盖权重（已按类分开，且 TB 保留历史值以不动界面存量模型）。另含 §6 回答"**mlp 专家用独立骨干会不会更好**"：共享骨干参数少 2.48x、每步快 5.0x、训练快 2.7x，棋力上独立骨干无任何优势证据（16 局 34.4% vs 37.5%，分辨不了） |
-| [`docs/moe_gate_experiment_2026_10.md`](docs/moe_gate_experiment_2026_10.md) | **MoE 门控优化方案与受控实验**（`bench_gate_moe`，新工具）：把三个门控变体做进 `RL::SparseMoE`（**线性/MLP × softmax/标准 logistic × 无辅助损失偏置均衡**，默认路径**逐位不变**），并分三段验证。**[1]** 四条路径的解析梯度对有限差分**全部通过**（相对误差 1e-4~3e-3；MLP 模式下 `wg/bg` 两侧**恰好为 0** = 线性门控确被旁路）——过程中该工具**自己抓出一个真 bug**：`MM::ikkj` 是累加语义，MLP 分支的 `hGatePre` 漏了清零，导致门控输出跨前向次发散。**[2]** 两个**事先写下预测**的合成任务（线性可分 vs XOR 型区域 × 8 种子）：**MLP 门控确实买到"路由纯度"**（0.625→0.866；0.407→0.718）**但代价是负载更不均衡**（MaxVio 0.30→1.43~1.79、有效专家 3.9→2.0~2.5）——"更好的路由"与"更均衡的负载"在这份代码上**相互拉扯**；一条预测**被推翻**（线性可分任务上 MLP 并非无收益）。**[3a]** 同一门控、同一输入模长、**只换分布**：真实棋局状态 MaxVio 均值 **2.438** [1.10, 2.99]、有效专家 **1.60**，同尺度高斯 **0.134**、**4.00**（15 次里 15 次都是 4）⇒ **不均衡是状态分布几何的性质（真实状态随机对平均余弦 0.9032，几乎共线），不是门控结构的性质**，且用 14 秒、不用 TB 专家、不跑 MCTS 就复现了生产 agent 的偏斜读数。**[3b]** 把均衡当**唯一目标**优化门控：softmax + 辅助损失**即使 coef=10 也拉不动**（MaxVio 恒为理论最大 3.000、有效专家 1.00，而"门控迁移量"0.46~1.02 说明**梯度确实在动**），根因是**梯度正比于饿死专家自己的门控概率（≈0）**，放大系数乘的仍是 0；而**无辅助损失偏置**（不改梯度、只改 argmax 比较项）做到 **MaxVio 0.29~0.32、有效专家 4.00**。**更正一条先前推理**：softmax 耦合减项的"自动救援"只在**未饱和**区间成立，一旦饱和 `dz_c ∝ g_c → 0` 恰好失效。**回归**：`test_sparse_moe` 82/0、`test_sacaz` 452/0，同命令两次**逐行相同**（显式 `Random::setSeed`）。**明确没有得出的**：棋力结论（未跑 60 局训练臂与锚点 Elo）、[3b] 的 lossfree 档门控按构造冻结（隔离而非完整训练）、[3] 用的是随机走子而非 MCTS 分布。**§8 第二轮：把建议 1 落到两个 MoE agent 上** —— `SACAZMoETbAgent` 与 `SACAZMoEMlpAgent` 都加了 `lossFreeBias` / `lossFreeBiasRate`（默认关）与训练侧/推理侧分离计数；载具分别是 `bench_sacmoetb_train --lossfree-bias=1`（TB）与 `bench_sacaz_vs_ab --backbone=moe-mlp --lossfree-bias=1`（MLP，它是唯一支持四个骨干变体的工具，走新增的 `MoeBias<T>` trait）。**端到端实测**：TB 支训练侧 MaxVio **0.963 → 0.009**（最小份额 0.129 → 0.247）；MLP 支（8 专家、20 局热身、aux 保持构造默认 0.1）**0.318 → 0.006**（最小份额 0.102 → 0.124），推理侧也一起改善（0.250 → 0.225）；**偏置与 aux 可叠加**，不必先关掉辅助损失。**过程中修掉一个测量缺陷**：第一版按 `forward(x, inference)` 的标志位拆训练/推理，跑出来"推理侧"恒为 **0** —— 因为几个 SAC 骨干的搜索路径调的是 `trunk.forward(state)`（`inference` 用默认 false），改成**批边界**口径（`accumulateTrainBatch()` 在 `learnBatch` 训练循环之后累计）才正确。**默认值故意没翻**（本工程"默认逐位不变"的惯例，翻转是一行，见报告 §8.5）。回归：`test_sparse_moe` 82/0、`test_sacaz` 452/0。**§8.5 `chess` 程序已开启**：类的默认值仍是 `false`（bench 工具与历史读数保持可比），但**界面这一层已按建议 1 开启** —— `chessboard.cpp` 里与 `applyRewardMethod` 同形的 `applyLossFreeBias()`（常量 `SACAZ_MOE_LOSSFREE=true` / `RATE=0.01f`）被调在**四个点**上（两个构造工厂 + 两个后台训练 clone；漏掉 clone 会让训练用的那一支与决策实例不是同一个东西，而权重往返看不出来 —— 偏置不进权重/不进 `paramCount`/不进指纹）。`SACAZMoETbAgent::selfCheckReport()`（界面"模型自检"面板）新增路由均衡口径与训练侧/推理侧分离负载，让开关可审计。`SACAZLegacyAgent`（59e5233 还原版）**故意不加**（那个类的意义就是复现旧行为）。`chess.exe` 已重建并启动冒烟通过 |
-| [`docs/llm_asm_borrow_plan_2026_12.md`](docs/llm_asm_borrow_plan_2026_12.md) | **借鉴 `llm.asm`（纯 x86-64 NASM 的 LLM 推理/训练工程）的优化方法评估（2026-12）**：结论是**只有 2.5 条可借鉴，且最强的一条不是"纯汇编内核"而是"权重存储位宽"**。**【实测】**（同机配对，探针 `test/probe_llm_asm_cpu_main.cpp` / `test/probe_llm_asm_gpu_main.cpp`，两者都带 fp64 参考对拍）：GEMV 换 Q8_0(int8×int8) 在 2.4 MB 权重上 **2.83×**、16 MB 上 **7.13×** —— 而 fp32 在那个形状上已经跑到 **32.4 GB/s / 9.25 GB/s**，说明瓶颈是字节不是算力，正是 `agents_design.md:2568-2577` 那堵墙的另一种形态（L3 常驻区加累加器只值 1.11×，DRAM 区 0.97×）。`matMul64` → **6×16 / 12 累加器**实测 **1.31–2.06×，且与现装内核 `max|err|` 每一位相同**（每个输出元素仍按 k 升序累加 ⇒ 不动 golden 值；**已实施 ＝ R1.6 + R1.7，见该文 Part 11 / Part 12**：`matMul64` / `kikj` / `ikjk` 三个内核共 40+ 形状**字节级**相同、`ctest` 40/40、`probe_seq_cost` 端到端 fwd+bwd **1.59×**（其中 `fcBwd` **1.68×**）；顺带修掉一个基建事故 —— `CMakeLists.txt` 的头文件依赖 glob 漏了 `src/rl/simd/` 与 `src/rl/gpu/`，改 SIMD 内核时 `ninja` 会报 "no work to do"（该构建树里 612 个 obj 全是 `#deps 0`））；`dot()` 换 4 累加器 1.38–2.24×（会动舍入）；**`useBlocked` 的 `≥128³` 门槛让分块内核在本仓库实际形状上从不生效**（`90×64×192 = 1.10M`、`90×48×48 = 0.39M` MAC）。**GPU 侧结论与直觉相反**：`__local` 分块 **0.89–0.99×**、fp16 权重 GEMM **0.54×**（反证 `rl_gemm_batch` 已到 894–1021 GFLOP/s 且**不是带宽受限**，而是发射/寄存器受限 ⇒ `gpu_acceleration_recommendations_2026_11.md:72` 的"3–7× 空间"对它不成立），唯一白捡的是 **GEMV 按 K4 分派**（K=1710 用"一行一 workgroup + `__local` 归约" **1.96–3.08×**，而 K=64 的策略头反而**慢 3.2×**）。**明确不做**：零 libc 线程池（已 4–6 worker + 带宽墙 ⇒ 负收益，`agents_design.md:2553-2560`）、2 MiB 大页、手写 PTX/SASS、INT8 训练路径、用 x86 汇编优化宿主侧 enqueue（10.4 µs 是驱动+PCIe 固定成本）。**FP16 旁挂副本的 parity 已过（R1.9，`probe_fp16_parity`）**：真实权重（`weights/ppomcts_agent.dat`，530 MB / 104M 参数）做 fp16 往返后 `max|Δp|`=**5.4e-5**、`max|Δv|`=**8.3e-5**、**40/40 局面策略 argmax 与 MCTS 选点都不变**、零溢出；对照通道（不舍入）`Δp=0` 证明装置本身无差异；**200 局 fp32-vs-fp16 对打：得分率 50.2% ± 1.8%**（3 胜 2 负 195 和）⇒ 差异上界约 ±12 Elo。**已实现并实测（R1.10–R1.13，env `CHESS_FP16=1` / `CHESS_Q8=1`）**：`iFcLayer` + 注意力 `wq/wk/wv/wo` 全部 fp16 常驻、前向走 `gemvHalf`（`vcvtph2ps`）⇒ fp16 常驻：critic 前向 **4.94→3.36 ms（1.47×）**、端到端 **5.42→3.91 ms**；**INT8 Q8_0 常驻（R1.13）**：critic 前向 **5.06→2.30 ms（2.20×）**、端到端每模拟 **5.03–5.24→2.40–2.43 ms（≈2.1×）**，40 局面 argmax **40/40**、`max|Δp|=8.2e-5`、**200 局 A/B 对打得分率 50.2% ± 1.8%**（±12 Elo 内无差异，同时 B 快 2.13×）；两个开关**默认关 ⇒ 逐位不变**，也可按 agent 指定（`useQ8Resident` + 再 `loadModel`）。**训练一律 fp32**：实测 6 步更新后探针 V 的 \|ΔV\| 少 **37%**、训练侧 MoE 路由 MaxVio **+52%**（量化前向 + fp32 反向 = 前后向不一致）。所有结论与待办已收敛到该文 **Part 17 唯一台账**。**profile 已落地（R1.8，`probe_sim_cost`）**：本机 **35 ms/模拟**的去向查清了 —— **84.5% 是一次前向（4.54 ms），而这 4.54 ms 是纯带宽**（TB 专家 49.4 MB ÷ 4.54 ms = **11.3 GB/s**，算力只用了峰值 0.2%）；`encodeStateFor` 只占 **0.1%**（3.2 µs）、走法生成 0.8%、树操作 14.5% ⇒ **位宽（FP16/Q8_0）成为唯一的大杠杆**，`dot()` 加累加器降级为可选；顺带修掉 `bench_ppo_sims` 的"总和 ÷ 局数"读数 bug（它把 6.884 ms/模拟 报成了 20.583 —— 历史文档里引它的 ms/步 要 ÷每方步数 重读） |
-| [`docs/loop_transformer_agent_2026_12.md`](docs/loop_transformer_agent_2026_12.md) | **用循环 Transformer（Loop Transformer）实现 agent 的可行性分析（2026-12）**：结论分三档 —— ① **内核/接线可行且便宜**（在 `SeqTransformerExpert` 上把"块堆叠"换成"块循环 ×K（权重共享）"，复用现成 BPTT/优化器/存盘，估算 ~1 天内核 + 1 天接线与测试）；② **棋力低预期**（本工程唯一测出过棋力的杠杆是模拟次数 40/64/120 → 42.2%/50.0%/62.5%，循环 K 次把每模拟代价乘 ~K，与 MCTS 抢同一份预算；token-MoE 与共享 trunk 等结构增量在 200 局配对上全部 inconclusive）；③ **"Ouro 式 LLM agent"不在本栈**（收益来自 7.7T tokens 级预训练）。给出四个单变量 A/B 臂（A0 1 块 / A1 2 块堆叠 / A2 1 块循环 ×2 / A3 2 块循环 ×2）、权重自描述 `LOOP:k` 标记（**A3 与 A1 的 paramCount 相同** ⇒ 不加标记会静默加载新语义，与 `POS2D`/`#TOKMOE` 同一坑）、P0–P3 探针路线与 Go/No-Go 闸门（等模拟 vs 等墙钟双口径、decisive ≥ 40 / 胜率 ≥ 55%）、以及"明确不做"清单（不动 C7 默认档、不替代 MCTS、不提前接界面）。**【外部】**证据：Ouro（R=4 / 7.7T tokens / T=4 最优、T>4 外推下降 / 退出门与 1/4 KV 缓存）、Huginn 循环深度（3.5B / 800B tokens、测试时扩到 ~50B 等效算力）、Universal Transformer ACT、Looped Transformers as Programmable Computers。**§8 追加 2026-12 问答记录**：预计推理时间（A2 与现役同墙钟 ≈6 s、A3 ≈12 s 或降 sims 保持 ~6 s）、"对象棋值不值得"按目标分档（棋力不值得优先做、探针值得做 1 周）、循环在象棋里的四个落点（叶子 critic / 扩张先验 / 根策略 / 训练前向）与优势排序（等算力深度旋钮 + 隐式迭代加深假设）。**【2026-12 已实现】**：`test_loop_transformer` **34 断言 0 失败**（loopK=1 与堆叠**逐位相同** / 共享参数 K 次迭代的梯度**累加**经中心差分（A2 最差 3.4e-3、A3 7.9e-3）/ `#LOOP:k` 标记两个方向错配均 abort（退出码 3）/ 每迭代增量 ‖X1−X0‖²=8.3e2、‖X2−X1‖²=1.2e3 且 FIN==X2 逐位）；`Backbone::SeqLoop`（1 块 × `--loop-k`，SeqLoop 上 <1 响亮 abort）+ `train_bc --agent=ppo-seqloop` / `train_ppo --backbone=seq-loop` / `bench_agent_arena --backbone-ppo-a/b=seq-loop --loop-k-ppo-a/b` 已接；**P1 冒烟**（300 局面软标签 BC，三臂同协议、训练段均 2.9 s）：A0 seqplain / A2 seqloopK2 / A1 seq 的留出 CE = 3.0107 / **2.9378** / 3.0225（A2 vs A1 −0.085 nats、top-1 同 21.67% ⇒ **inconclusive**）；下一步只看 P2 等预算 arena 200 局闸门（§6），不过就按 §4.4 止损，不接界面。**P2 等模拟 gate 已跑（2026-12，200 局配对、同 sims=200、两侧各自 BC300 载入）**：A2 seq-loop K=2 vs A1 seq = **67 胜 / 64 胜 / 69 和**，得分率 **50.7%**（Wilson [43.9%, 57.6%]），decisive 131，材料差 95% CI **[−0.13, +0.05]**，每步耗时 1.00x、总 56.2 min ⇒ **No-Go（50.7% < 55%，CI 跨零）**：按计划**停**（不接界面 / 不动 C7 默认档），结论记 **inconclusive**（与 P1 的 −0.085 nats 同向；未跑口径 ② 与 A3，理由见文档 §9.4）。**【2026-12 接入界面】**：用户口径要求"接入 chess 程序" ⇒ 新 agent **`AGENT_PPOMCTS_SEQLOOP`**（下拉框 "PPO+MCTS (seq主干/循环深度)"）已接：`Backbone::SeqLoop`（1 块 × loopK=2 权重共享）、权重 `weights/ppomcts_seqloop_agent.dat_actor/_critic`（`#LOOP:2` 标记，与 seq/seqplain 互不通用）、预算 `PPO_SIMS`、2d 位置编码、**不拿** C7 思维链档位；接线落点 11 个文件（枚举 / `kPpoVariants[]` / 实例 / 存读 / 预加载 / 后台训练 / 决策 / BC / 自检 / 主窗口 / test 的登记表）。验证：`test_gui_seq_wiring` **89 断言 0 失败**、`train_bc --pos=2d` 存盘 → `bench_agent_arena --pos-ppo-a=2d --load-a=...` **载入成功**（`POS2D` 与 `#LOOP:2` 并存）、GUI 启动 10 s 存活；**棋力结论仍是 §9.4 的 inconclusive**（接界面只代表可对弈/可训练/可读数的通道已通）。 |
+| [`chinesechess/docs/encoding_safety_for_agents_2026_11.md`](chinesechess/docs/encoding_safety_for_agents_2026_11.md) | **文本编码铁律（写文档/改注释前先读）**：2026-11 一次编码往返事故把一份 22.8 k 字文档的 850 个字符位置写成乱码（UTF-8 被按 CP936 解码、非法字节对换成 `?`，每处吃掉 2 字节 ⇒ 连行尾/空格/数字一起消失）。本文给出 R1–R8 硬性禁止清单（中文只经 `write`/`edit` 落盘、禁止 `Set-Content`/`Out-File`/`>`/"读出来写回去"、禁止隐式 `-Encoding`、不要"修复"没确认损坏的文件、BOM 约定）、写完必须跑的自检、以及"已经踩了怎么按字节反向重建"的完整流程。配套工具 `tools/check_text_encoding.ps1` |
+| [`chinesechess/docs/agents_design.md`](chinesechess/docs/agents_design.md) | 各 agent 的设计与实测；§12 参数量理论分析；§13–16 界面可视化/EVAB 修复/沙漏等待/静默保存与图标；**§17 PPO 系列训练效率改造（P1–P7）与实测**（梯度累积/回放池/访问分布目标/镜像增广/多线程分身及其访存瓶颈）；**§20 完备 MDP 的公共化与推广**；**§21 DQN+MCTS 的表示闸门与自检面板**（探针四个读数 + 为什么损失与自对弈胜率都答不了"值不值得继续训"）；**§22 人机对弈的状态机**（应手线程的生命周期 / 终局两条路的区别 / 沙漏那一行 agent 名的语义 / 怎么把这条 UI 路径变成可自动化的断言） |
+| [`chinesechess/docs/issues_review.md`](chinesechess/docs/issues_review.md) | **问题清单与修复进度**（A/B/C 编号）、优化方法汇总（含实测数字）、当前待办。**零之二点十九**：PPO+MCTS 正确性审计（PUCT 的 Q 符号反了 / `loadModel` 静默成功 / 枚举混比 / 模拟数退化 / 搜索看不见将杀）；**零之二点二十**：诊断指标矩阵与当前瓶颈定位（EV<0 ⇒ 该修 value 而不是搜索参数） |
+| [`chinesechess/docs/training_optimization.md`](chinesechess/docs/training_optimization.md) | **训练流程优化总结（Phase 0–5）**：奖励量纲摆正、自举、势能塑形（PBRS）、棋盘局面价值评估（将安全/空间/机动性）、搜索展开按先验选；每阶段的实测数字、两档评估的工程决策、明确列出的未做项。**§9.5** 是 2026-09 的诊断矩阵与负面结果；**§7.7–7.11** 是行为克隆那一整条线的来龙去脉（价值头蒸馏没用 → BC 是杠杆 → 数据 scaling → 代理指标涨 9 倍而胜率不动）；**§11** 是 2026-10 的界面**价值评估曲线**（EV/校准接进 GUI：两种 z 口径、"为什么没有点"、"整局累计回报当 z 会把 EV 拉到 −24"那个坑） |
+| [`chinesechess/docs/behavior_cloning_2026_10.md`](chinesechess/docs/behavior_cloning_2026_10.md) | **行为克隆（PPO + SAC）**：四层结构（口径层 `rl/bc.*` / 内核层 `rl/ppo.*` / 胶水层 `bcagent.hpp` / 工具 `train_bc`）、**§2.5 原理**（最大似然 = 逐状态最小化到老师的前向 KL；`∂L/∂z = π − t` 与"目标落空不是零梯度"；只训策略头是原理要求；两种训练分布；**A/P/CE 三个读数与 `A − P = q(1−m₁) − (1−q)m₀`**，即"一致率在 P 上方 = 分布尖"）、口径（老师 = AB 选点、合法列掩码 CE、只动策略头）、稀疏内核被在线与 BC 共用的那次重构及回归证据、**实测读数表**（PPO 留出 top-1 2.26%→35.71%、SAC 1.38%→41.73%；全量口径对照臂 21.68% 且慢一倍）、三个"静默失败"与各自的读数、边界与已知缺口 |
+| [`chinesechess/docs/tb_expert_training_2026_10.md`](chinesechess/docs/tb_expert_training_2026_10.md) | **TB 专家骨干"更难训练"的实测归因 + 四处改动**（用户口径："用 TB 专家的 PPO agent 比 MLP 专家的更难训练"）。**结论与直觉相反**：受控 BC A/B 里两骨干的 CE 轨迹**几乎相同**（训练 3.649→2.046 vs 3.662→2.068、留出 top-1 31.5% vs 30.0%），差的是**代价**——同一个脚本的训练段 TB **159.8 s** / MLP **4.5 s**（35.5×，56 次更新、空载顺序跑）。实测根因：一个 TB 专家 **90.4% 的参数是注意力**（11.70 M / 12.94 M），而这条支路在初始化时**只占块输出方差的 1.45e-06**（`softmax(z)` 是**全局**归一 ⇒ 单头输出 ∝ `|v|/d_k`；实测 `|x|=11.53, |attn_out|=0.017, |ffn_out|=8.16`）⇒ 实际在跑的是"恒等残差 + 一个 360 宽 GELU FFN"。顺带修掉一处**静默降级**（`PPO_MOE_TB_HEADS` 写 16、`HonorHeads` 默认 false ⇒ 实际只跑 15 头；改成 15 + 显式 true，参数不变、存量权重可载）。**改动**：① 头数口径；② BC 路径接上 `finalizeMoeBatch()`（此前 BC 期间**完全没有** MoE 均衡回路，仓库自己列过这个缺口）；③ 三档梯度裁剪口径 + **新增梯度范数读数**（实测证明 `clipGrad` 其实是"逐张量单位范数归一"，而 RMSProp 的逐坐标归一会把整张量的等比缩放**全部抵消** ⇒ 换裁剪口径**不是**训练问题的解药）；④ 新骨干 `LayerExperts`（无 MHA 的廉价专家，复用已有 `ExpertFactory<Layer<Fn>>`）：**同一次更新便宜 2.8×，克隆保真度每一项都更好**（留出 CE 2.546 vs 2.685、top-1 32.5%、KL 1.989）。另加：`bench_agent_arena --backbone-ppo-a/-b`（**等模拟**的"只换骨干"对弈）、`test_ppo_backbone`（35 条断言，秒级进 ctest）、自检面板新增"请求/实用头数 + 注意力参数占比 + 裁剪口径 + 梯度范数"读数。**§9 是 `TransformerBlock`/`MultiHeadAttention` 的实现审计**：用 double 参考前向 + 中心差分**首次**验证了注意力反向（8 个非平凡项最差相对误 8.3e-7、输入梯度 1.4e-6 —— 仓库的 `test_grad` 只覆盖 FFN/LN/门控，注意力四栏从来没被查过），并给出七条结构判定（没有 token 轴 / 全局 softmax 的 1/d_k 衰减 / 参数比重倒挂 9.5:1 / q·kᵀ 秩 1 却按全矩阵算 / `Attention<N>` 与 `PositionalEncoder` 是死代码 / batch=1 不可重入 / `backward` 不清 `ei` 的调用方契约）。**§10 是实现真正的 Transformer**：新增 `src/rl/seq_transformer.hpp` 的 `SeqTransformerExpert<SeqLen,Heads,Blocks>`（按格 token 化 T=90 / 可学位置嵌入 / `Q Kᵀ/√d_k` 按 key 轴**逐行** softmax / Pre-LN 残差堆叠 / 逐格输出投影回 1710），接成 PPO 第四种骨干 `Backbone::SeqExperts`（`--agent=ppo-seq`）。**每专家 91,731 参数**（旧 TB 是 12,936,510；actor 1.01 M vs 52.4 M = **小 51.9×**），验证：21 组有限差分最差 2.28e-3、关位置嵌入时对 token 置换等变（2.9e-6）、常量 token 输出逐位相同（全局 softmax 会破坏这条）、开位置嵌入置换不再等变（正对照）、权重往返逐位一致 —— `test_transformer` **33 条断言**进 ctest（含 `SeqLayerNorm` 抽类后的单独验证：归一不变量 / 累加语义 / 写序）。**四臂同协议 BC 读数**（1000 局面 / AB 深度 4 / 软目标 / 104 次更新）：MLP 留出 CE 2.6917 / TB 2.6600（347.0 s）/ 廉价专家 2.5460（47.0 s）/ **序列 Transformer 2.6510（145.1 s，重测值；最初那轮 `2.6545/140.9 s/31.0%` 的 seq 臂跑的是"位置嵌入梯度还没修"的**旧二进制** —— 把那个错法重新注入当前树后读数逐位复现了旧值，§10.7 末尾有全过程）** ⇒ 把结构改对**不牺牲保真度**，而且 actor 小 51.9×、训练快 2.39× |
+| [`chinesechess/docs/seq_transformer_design.md`](chinesechess/docs/seq_transformer_design.md) | **`SeqTransformerExpert` 设计文档**（真正的 Transformer 专家：按格 token 化 T=90 / 逐行 softmax / Pre-LN 残差 / 可学位置嵌入；每专家 91,731 参数 = TB 的 1/141）—— 结构账、逐项对照、验证读数、未做项 |
+| [`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`](chinesechess/docs/seq_transformer_encoding_eval_2026_10.md) | **序列编码 A/B（1d / 2d / rope）+ 两个权重载入缺陷的修复**：`Net::load` 不认 `POS2D`/`POSROPE` 标记行、`SeqPosEnc::read` 在 ROPE 下多读一行（off-by-one）；三种编码在**同一协议**下对 MCTS 的棋力（100 局 / 50 配对开局：57.5 / 57.0 / 53.0%，**分不出来**）、界面选 `2d` 的依据、**"40 局那个 decisive 是开局样本假信号"** 的完整定位、三种编码的理论分析（323 种盘内位移被光栅下标折成 179 个 Δt 等） |
+| [`chinesechess/docs/expert_width_search_2026_10.md`](chinesechess/docs/expert_width_search_2026_10.md) | **序列专家的两个宽度（`hiddenDim` / `tokDim`）的最优值**（用户口径："寻找各个 agent transformer 专家的 hiddenDim 的最优数值"）：四个 agent（PPO / SACAZ_MOE / DQNMCTS_MOE / DQNAB）各扫 `hidden ∈ {8..128} × tokDim ∈ {32..256}`，判据是**同 teacher / 同数据 / 同 seed 的 BC 留出 CE**（两 seed × 1000 局面 / 200 条留出）⇒ **`hiddenDim` 的最优值 ≈ 20~24（现役 64 在过拟合那一侧，留出 CE 差 0.09~0.19 nats）、`tokDim` 保持 64（128 只值 0.003 nats 却慢 2.55×）**；100 局配对棋力验证（`h=32` vs `h=64`：53.5% +24 Elo inconclusive；`tokDim=128` vs 64：**恰好 50.0%**）；新增 `tools/sweep_expert_width.ps1`、两个变体训练器、`src/bcdqnagent.hpp`（两个 Q 类 agent 的 BC 胶水，含"V 头梯度恒为 0"的指纹守卫）；**§6 修掉一个真事故**：界面那四个 `*_MOE_EXPERT_SEQ` 宏只加在 `chess` 自己的源文件上，而建 agent 的 `chessboard.cpp` / 四个 agent 的 `.cpp` 都在 `CHESS_CORE` 里 ⇒ 下拉框写着"序列专家"、实际跑的是 **TB 专家**（现改为游戏层编两份 + `test_gui_seq_wiring` 10 条断言钉住） |
+| [`chinesechess/docs/conv_resnet_agent_2026_10.md`](chinesechess/docs/conv_resnet_agent_2026_10.md) | **新 agent：conv2d + ResNet + 稀疏 MoE 的 PPO+MCTS**（用户口径"19x9x10 特征输入"）：`ConvResNetExpert`（19 通道 × 10 行 × 9 列 + 4 个坐标/区域通道、3×3 卷积 + 4 个残差块 + 1×1 输出投影、每专家 44,275 参数、**im2col + `MM::ikkj` 实测 0.123 ns/MAC**）、32 条断言（含 7 组有限差分）、**对 MCTS 61.0%（Wilson [51.2, 70.0]，工程里最高）**、与界面现役 seq+2d 头对头 60.0%（17:5）、界面接线（`AGENT_PPOMCTS_CONV`）、以及**没做的那几项消融**与确切命令 |
+| [`chinesechess/docs/seqmlp_agent_2026_10.md`](chinesechess/docs/seqmlp_agent_2026_10.md) | **新 agent：序列Transformer提特征 + 全局摘要适配 -> 稀疏MoE(MLP专家)**（用户口径："整理以上方法实现新的 agent，实现全新的 Transformer 适配方案，MLP 专家也同样适配优化"）：新层 `SeqSummaryAdapter`（逐平面均值/最大值 38 维 → 逐平面偏置，FiLM 式广播回每个格子；**741 参数/网**，O(1710) 算力）、新骨干 `Backbone::SeqThenMlpExperts`、界面 agent `AGENT_PPOMCTS_SEQMLP`（权重 `weights/ppomcts_seqmlp_agent.dat_actor/_critic`）、`seqTokDim` 与 `expertHidden` 两个宽度旋钮解耦、`setExpertPosMode/Dropout` 遍历整条链（trunk 在 MoE 外面也能设 2d）、`test_seqmlp` **54 项断言 0 失败**（适配层解析梯度 == 中心差分 / copyTo / 四个参数量指纹 / Net 级往返 + 跨骨干拒绝 / 梯度真的到 trunk 与适配层），以及**诚实的边界**（棋力未测、摘要相对 MLP 门控增量小、代价 ≈ seq 一档、A/B 命令） |
+| [`chinesechess/docs/token_moe_design.md`](chinesechess/docs/token_moe_design.md) | **Token 级 MoE 设计**（"每个 token/格子各自选专家"，而不是每个局面选一次）：把每个 block 的共享 FFN（`D→dff→D`）换成 **按 token top-k 路由的 E 个小 FFN**；路由输入 = token 隐表示（可选少量全局摘要，默认关）；**k=1 时算力与现状持平、参数 ×E**；门控 `g+bias` 选 top-k、`g` 加权输出；按专家分组做批量 GEMM（不逐 token 调 `Layer`）；均衡用 aux + 无辅助损失偏置；给出前向/反向公式、实现落点（`src/rl/token_moe.hpp` + `SeqTransformerExpert` 的 opt-in 成员、marker 与权重守卫）、参数量/MAC 账、**10 条验证清单**（默认关闭逐位不变 / FD / top-k 不变量 / 置换等变 / dropout / 往返 / 跨结构拒绝 / 统计与偏置 / withGrad=false / 合成路由任务）、A/B 方案（last-block E=4 top-1 先做）与被否决的备选 |
+| [`chinesechess/docs/token_moe_agent_2026_10.md`](chinesechess/docs/token_moe_agent_2026_10.md) | **新 agent：序列Transformer + token 级 MoE**（用户口径："按设计实现新的 agent"）：把每个 block 共享的 FFN 换成**每格各自 top-k 路由**的 E 个小 FFN —— `TokenMoEFFN`（运行时 E/K、逐 token softmax + top-k、专家 FFN、含 softmax 雅可比的反向、loss-free 偏置、Switch 辅助损失、按 block 的 opt-in）、`Backbone::SeqTokenMoe`（短名 `tok-moe`）、界面 agent `AGENT_PPOMCTS_TOKMOE`（权重 `weights/ppomcts_tokmoe_agent.dat_actor/_critic`）、默认 **E=4 / K=1 / 只换最后一层**、`--token-e/-k/-blocks/-aux` 四个旋钮、权重里的 `#TOKMOE:E:K:D:dff:mask` 自描述标记 + `tensor_codec` 白名单、**§5.3 内核第三轮（按专家 gather + 批量 GEMM）**：每前向 1.50× → **0.95×**、每模拟 1.9× → **1.15×**（界面预算 800 → 1400），`test_token_moe` **98 项检查 0 失败**（含 [9] "批量 GEMM == axpy"：前向 6e-8 / 反向 5e-8 / GEMM 路径上重做中心差分 2e-6）、**§6.3 路由诊断**（专家 × 格子 热图 + 路由纯度；BC6k 上实测纯度 **0.452** vs 随机基线 0.25 ⇒ 弱到中等分工，且是**按棋盘位置**出现的，不是棋理分工）、**§6.4 三件棋力实验（200 局配对头对头，双方同预算）**：BC 数据翻倍留出 CE 2.65 → **2.48**（过拟合差减半）但 **50.5%**、材料差 CI [−0.15,+0.04]；**冻结 critic**（`--freeze-critic`）**48.8%**、不冻结的 rl5 **50.5%** ⇒ **三支臂与 BC6k 全部 inconclusive**（§6.0 那次 "rl5 = 25% decisive 退化" 是 20 局 + 对 MCTS 的读数，200 局头对头不重复；同一支臂 100 局→200 局自己就摆动 4~5 点）；**蒸馏 MCTS-800 访问分布**（`--teacher-sims`）标签 top-1 仅 **5.00%**、H(t)=3.63 ⇒ 那个分布近乎均匀、等于在教均匀分布；**§6.5 同 FLOPs 无路由对照臂 `seq-plain`**（**已接界面**：界面 agent `AGENT_PPOMCTS_SEQPLAIN`、下拉框"PPO+MCTS (seq主干/无路由)"、权重 `weights/ppomcts_seqplain_agent.dat_*`、预算 `PPO_SIMS = 1600`）：CE 2.6826（tok-moe 2.6512 ⇒ 路由只值 **0.031 nats**、却要 4 倍 FFN 参数；E8/K2 与 all-blocks 都**更差**），200 局头对头 **52.8%**、材料差 CI [−0.14,+0.08] ⇒ 棋力上分不出差别；**§6.6 评估装置**：`bench_agent_arena --temp=F` + **终局材料差 95% CI**（200 局的分辨力从胜负率 ±7 点提到材料差 **±0.1 子力值**）、**实现期三个坑**（`unique_ptr` 不能 `assign` / dropout 反向不能就地乘 `dCUR` / `#TOKMOE` 不加白名单会"存得下、载不回"）+ **本轮抓到的两个新坑**（`train_ppo` 从来没有 `--lr` 开关 ⇒ 文档里的 rl3/rl4/rl5 其实都跑在默认 1e-3 上；"冻结"只设 `lr=0` 不够，`decay` 也会动权重） |
+| [`chinesechess/docs/mixed_opponent_training_2026_10.md`](chinesechess/docs/mixed_opponent_training_2026_10.md) | **混合对手池：训练侧陪练 + 对局侧 B 方混合 agent**（用户口径："实现 mcts, abagent-1,2,3,4 混合对局 …" 与 "增加 B 方混合 agent"）：每局抽一个对手的两条边界（**对手的手不进学习方样本** / 每局换先手）、44 条断言与 200 局直方图、为什么池子的构造单独一个 TU、"新增 .cpp 要加到每个直接列源文件的目标"这个 CMake 坑（本轮又踩一次）、代价（MCTS 800 次迭代 ≈ 1.0 s/手 ⇒ 每轮多 ~30 s）、界面勾选框"混合对手池"与每轮一行 qInfo 读数（实测界面路径 17 s → 50 s）、**§9 对局侧的 `AGENT_MIXED_POOL`**（每局抽一个真 agent 下完整局 / 两边都选池子时各自独立抽样 / 胜负按对手分组记进报告 / 池子每场重算而不是 `static` 缓存）与 **§9.3 那处真实事故**（`AGENT_AB_L1 + (深度-1)` 把"AB-L4"映射成 `AGENT_SACAZ_MOE_MLP`，靠奖励口径变成"学习口径"才暴露；现在由 `RL::MixedPool::matchAbLevelOfDepth()` 显式列出并进断言） || [`chinesechess/docs/conv_resnet_moe_analysis.md`](chinesechess/docs/conv_resnet_moe_analysis.md) | **conv + ResNet + MoE 作为主干的理论分析**（2026-10；§0 已按实测回填）：为什么"conv 是修一个建模错误"、ResNet 为什么是 conv 的必要条件、`LayerNorm`/`BatchNorm` 为什么都不能用、MoE 在 conv 之后是否还值得（**该判断本轮仍未证实/证伪**） |家）：全景数据流与形状表（T=90 每格一个 token / featDim=19 / tokDim=64 / Heads=4 / dk=16 / Blocks=2 / 注意力矩阵 90×90）· 单层内部与公式（**按 key 轴逐行** softmax，输出量级与 T/dk 无关 —— 与旧实现 `1/d_k` 衰减的对照）· 反向的逐步推导与代码函数逐一对应（含按行 softmax 的雅可比）· 参数清单逐项对账（**91,731**/专家；注意力 33,280 / FFN+嵌入 57,939 / LN 512）与初始化口径 · 乘加分解表（**9.67 M**，FFN 占 45.8%）与缓存表（≈1.1 MB/专家）· **12 条设计决策与各自的被否决备选**（D1 为什么新写类而不是改旧的 / D2 为什么按格切 token / D3 为什么逐格投影输出 / D8 为什么要重跑前向才能复用 `Layer<>` 的反向 / D10 为什么主体用裸 `float` 数组 / D11 为什么不整除就 abort …）· 与旧 `TransformerBlock` 的逐项对照 · 验证清单（**33 条断言**：21 组有限差分、输入梯度取 `\|ei\|` 最大坐标、置换等变、常量 token、往返、参考审计、**`SeqLayerNorm` 单独验证**）· **§8.1/§8.2**：两个 LayerNorm 抽成 `SeqLayerNorm` 类（10 处接线 → 一行循环）之后的**逐字符等价证据**（FNV-1a 权重指纹 `9a5483d39a42a333` 与 21 组 FD 读数全同）＋ 抽类时抓到的**一处真实数值差别**（旧 `lnFwd` 的 `(float)((x−m)/s)` 是 double 除法，改成 float 就会动数值）· 代码地图与**必须守住的不变量表** · **§8.4 计时口径**（同机同二进制也会漂 5~6 倍 ⇒ 只比"同一进程同一轮"的成对比值 + 对照通道；含 `start /affinity … /wait` 的假读数坑）· **§9.2 代价分解**（反向 = 前向的 7.4~8.1 倍；其中 84% 是 14 次 `fcBwd`、而 `fcBwd` 的 ~85% 是 `MM::ikjk` 的标量分支 —— 实测比手写慢 **12~25×**，两种写法逐位等价）· 已知限制与提速路线（按实测收益重排：先修 `ikjk`，整批 FC 只值 1.00~1.13×）· **§9.4~§9.6 补的三项未做结构项**：**位置编码三种模式**（`SeqPosEnc`：可学 1D=默认逐位不变 / **可学 2D 行列** / **RoPE**（无参数、相对位置），权重文件**自描述**、模式不匹配就 abort）· **dropout**（注意力概率 + 两条残差支路，默认 0 = 不消耗随机数；反向用**同一张** mask，`dV` 必须用乘过 mask 的 P —— 漏掉时冻 mask 的有限差分给出 wq 偏大 15.6%/embed 偏大 24.6%）· **未接线死代码守卫**（`requireWired`：默认禁止 `Attention<N>`/`PositionalEncoder`/`Dropout<Fn>`，并删掉 `net.hpp` 一条与 `else` 一字不差的空分支）⇒ 断言数 33 → **72**|
+| [`chinesechess/docs/rl_sync.md`](chinesechess/docs/rl_sync.md) | 与上游 snakeAI `rl/` 的同步、chess 侧的差异、SIMD 之后梯度是否仍正确 |
+| [`chinesechess/docs/xiangqi_capacity.md`](chinesechess/docs/xiangqi_capacity.md) | "多少参数量才能覆盖象棋求解空间"（~10⁴⁰ 参数 → 物理上不可能） |
+| [`chinesechess/docs/agent_review_2026_11.md`](chinesechess/docs/agent_review_2026_11.md) | **2026-11 的 agent 层代码审查**（agent / RL 内核 / 界面装配三条线）：七条"当场的错"（冻结对手 `shared` 口径、判和局双提交、截断 Φ 双减、top-k 越界、`posOf` 下标、决策锁里读权重…）+ 三个天花板（对象模型 / 评测方法学 / 只做一半的优化）+ 每条都带 `文件:行` |
+| [`chinesechess/docs/agent_optimization_plan_2026_11.md`](chinesechess/docs/agent_optimization_plan_2026_11.md) | **上文的可执行计划与执行台账**（30 项：O1–O26 工程项 + C1–C7 思维链项；C7 = 把整套思维链接进 PPO+token-MoE）：每项六个字段（现象 / 证据 / 改法 / **默认口径** / 验收 / 状态）；含逐项编译与套件读数、**O25 的 critic 步长定位**、O19 外部锚点的用法、O17/O18 为何仍挂着 |
+| [`chinesechess/docs/code_structure_optimization_plan_2026_11.md`](chinesechess/docs/code_structure_optimization_plan_2026_11.md) | **工程代码结构优化建议（2026-11）**：全仓唯一超 1 万行的文件 `src/chessboard.cpp`（**10639 行**，最近 50 次提交被改 **47 次**、churn 第 1）怎么办。**结论是"先治增长、再搬文件"**：阶段 0 纯文件内部改造（PPO 家族收敛成**一张 spec 表 + 一个工厂**、4 个靠人肉同步的注册 `switch` 改表驱动并**去掉 `default:`** 让漏改变成编译错误、`backgroundTrainLoop` **1216 行**拆 6 段 + 20 个 `bgTrainRound_*`），阶段 1–4 再按功能搬成 **13 个 TU + 1 个内部头**（`chessboard.h` **API 面一位不动**）。含结构地图（9 个功能域 + 6 个 >300 行函数）、跨 TU 符号三类清单（**模板必须进头**否则 `LNK2019`）、CMake 只有 2 处要改、**四道校验**（行数守恒 / **注释逐字守恒** / `dumpbin` 符号集 / `test_match` 314 断言 + 权重哈希）、9 条风险与 5 条止损条件。**另附 PPO 家族的判定**：10 个 agent 类型应为 **2 个类 + 1 张表**，**不要一 agent 一子类**——本仓库在 `SACAZLegacyAgent` 上已经用一次漂移事故（F1 目标网同步率）+ 一条 `static_assert` 把继承封死过 |
+| [`chinesechess/docs/rl_plan_optimized.md`](chinesechess/docs/rl_plan_optimized.md) | **三轮讨论收敛出的可执行方案**（过强对手/信心崩塌、和棋率、更新器与回放容量）：逐条"原建议 → 优化后"、数字按本机吞吐重算、明确不做清单、验收标准；**Part 6 是 P0 实施记录**（改了什么 / 怎么跑 / 实测数字 / 下一步） |
+| [`chinesechess/docs/tensor_optimization_plan.md`](chinesechess/docs/tensor_optimization_plan.md) | **`Tensor` 优化方案（2026-10，待执行）**：把四轮讨论（对齐后要不要换 `std::vector` / 自建内存池能否提速 / 重新设计该加什么删什么 / 参考 Caffe-PyTorch 有没有更好的办法）合并成 P0–P6 可执行阶段，每条带落点 `文件:行`、依据、代价、风险与**验收标准**，Part 6 是执行台账（没实测数字不算完成）。要点：**内存池上限仅 0.04%**、【实测】构造一次 `Tensor` 恰好 **3 次堆分配**（(19,1) 947~1036 ns）、move 没标 `noexcept` ⇒ `std::vector<Tensor>` 增长 **3.08×**（增长部分 16×）、`embedding` 拷 4 个 float 要 **457~489 ns**（memcpy 的 270~440×）；而**最大的机会不在 `Tensor` 类里** —— seq 骨干 forward 有 **76% 不在 GEMM 上**（注意力 39% + 逐 token 搬运 37%），正好是 Caffe 的 `im2col→GEMM` 与 PyTorch 的 `strides` 视图从架构上就不产生的部分 |
+| [`chinesechess/docs/agent_evab_design.md`](chinesechess/docs/agent_evab_design.md) | EVAB 专篇 |
+| [`chinesechess/docs/sac_regression_2026_09.md`](chinesechess/docs/sac_regression_2026_09.md) | **SAC 与 59e5233 的回归排查**：根因（隐层激活被换成 `TanhNorm<Sigmoid>`，-26 点）、等价性证明（逐手相同 + 黄金基准）、§7 方法学（评测器不可复现等） |
+| [`chinesechess/docs/sac_learn_reward_2026_09.md`](chinesechess/docs/sac_learn_reward_2026_09.md) | **"SAC 边下边学"的实测复核**：用户两份 CSV 的两个口径陷阱、奖励塑形实验（含"最终棋子数"为什么在即时奖励上不可实现）、**§9 训练为什么有害 + α 口径定位（37.5%→82.5%）** |
+| [`chinesechess/docs/session_2026_09_sac.md`](chinesechess/docs/session_2026_09_sac.md) | **本轮会话交接件**：P1~P13 问题清单（现象/根因/证据/状态）、①~⑩ 优化清单（依据与效果）、**四项待验证清单（含命令与验收标准）**、方法学教训 |
+| [`chinesechess/docs/dev_sacmoetb_2026_09.md`](chinesechess/docs/dev_sacmoetb_2026_09.md) | **分支 `dev-sacmoetb`：TB 专家骨干的结构/收敛/棋力优化** —— ① TB 专家"请求 15 个头却只跑 3 个"的静默降级（`STATE_DIM = 1263 = 3 x 421`）与修法；② "五张网各背一套骨干" → 共享骨干 + 三头；实测每样本训练 3.59x、每模拟搜索 4.99x、参数量 2.50x，**π/Q/V 逐位不变**；权重前缀/默认值的兼容性表。**§2.5 单独回答三个"为什么"**（独立骨干为什么难训练 / 共享骨干为什么有效 / 共享的 8 条代价与副作用），每条都标了【实测】/【本工程已记录的实测】/【推理】/【未测】；§6 列**本轮明确没有得出的棋力结论** |
+| [`chinesechess/docs/dev_sacmoetb_architecture.md`](chinesechess/docs/dev_sacmoetb_architecture.md) | **上面那一轮的架构图**：8 张 ASCII 图 —— 改动前（5 张独立网）与改动后（共享骨干 + 三头）的整网结构、`SparseMoE` 与 `TransformerBlock` 专家内部、头数被静默降级的机制、一次 MCTS 叶子估值的前向次数、一个训练样本的梯度流、两个口径的权重文件布局、一次决策的调用总览 |
+| [`chinesechess/docs/dev_sacmoetb_strength_2026_09.md`](chinesechess/docs/dev_sacmoetb_strength_2026_09.md) | **上面那一轮的棋力验证（对 MCTS 与 ABAgent level=1 对弈）**：新工具 `bench_sacmoetb_train`（固定开局集 + 成对换先 + 95% 区间 + 材料差诊断，且**逐行可复现**）；**十二条训练臂（各 60 局自对弈）没有一条量出棋力改善**；**等时间配对实测：对 MCTS 的得分率从 38.1% 提升到 47.5%（配对差 +9.4 个百分点，t=2.35，p≈0.021，80 局配对；胜局 0 → 10），对 AB L1 只有 +1.9%（t=0.54，不显著）** —— 也就是说第一轮那 6.45 倍提速（175 ms 预算下 8 次 → 55 次模拟）是一条**实测显著**的棋力提升；并把"训练推不动"从"数据不够"变成可读机制 —— **熵偏置 α·H ≈ 1.9 是游戏值域的两倍**，把 44% 的 TD 目标顶到钳位边界、把 0.029 量级的子力信号淹掉，而拿掉它 critic 又会塌成 0（两件事耦合）。另含：**§7 逐条实测了"critic 用 tanh / 奖励用 tanh 塑形 / α 用 Gumbel 调"三个提议**（都不能解决问题 —— ① 让 Q 间距掉 68%、② `tanh(0.029)` 就是恒等、③ 让被夹比例从 6.4% 涨到 23.7%），并由此得到 §7.3 那条反直觉结论：**`αH` 现在不是要拆掉的东西，而是唯一让 critic 不塌成 0 的脚手架**，真正的出口是"让 `E[minQ]` 在低数据量下非零"（更多数据 / 把子力或引擎评分蒸馏进 critic）；以及 §5.0 的一个工具缺陷修正：`MCTS` 构造函数会 `srand(time())` 覆盖 `--mcts-srand`，修之前所有 MCTS 读数都不是配对的 |
+| [`chinesechess/docs/sacmoetb_independent_classes_2026_09.md`](chinesechess/docs/sacmoetb_independent_classes_2026_09.md) | **把 SAC+AZ+MCTS 的稀疏 MoE 两支拆成"独立类"（用户口径）**：`SACAZMoETbAgent`（TB 专家）/ `SACAZMoEMlpAgent`（MLP 专家）与 `SACAZAgent`（纯 MLP）/ `SACAZLegacyAgent`（59e5233 还原版）**互不继承**，改一个文件碰不到另一个；全链路接线（CMake 14 个目标 / chessboard 注册 / **界面下拉新增 `AGENT_SACAZ_MOE_MLP`** / 5 个 bench 工具抽成模板 / 测试），工具侧接线收敛到 `test/sacaz_variants.h` 一处（变体枚举 + `withSacazAgent()` + `MoeInfo`/`TbHeadInfo` trait + `AnySac`）。**验证**：① 四个骨干的指纹与拆分前**逐行相同**（`bench_sacaz_vs_ab --depth=1`，含专家路由直方图）；② 训练侧**逐字节证据** —— TB 支拆分后存下的权重哈希与拆分前**完全相同**；③ `test_sacaz` **385 项断言 0 失败**（`[15b]` 奖励断言对三个类各跑一遍）；④ 全量构建 339/339；⑤ `ctest` 13/14（唯一失败是 `test_match` 的**预算过期** Timeout，改动前日志同一条，实测 314 断言 0 失败/1608 s，已把 TIMEOUT 900→2700 并写明依据）。**接线时抓到两个真 bug**：① `moeDense` 构造之后赋值 = 静默空操作（`dense-tb` 实际跑的是稀疏，topK=1/3305 次前向 vs 拆分前 topK=4/13804 次）；② 逐字副本让三个类**共用同一个 `sharedWeightPrefix()`** ⇒ 拆分后两个骨干会互相覆盖权重（已按类分开，且 TB 保留历史值以不动界面存量模型）。另含 §6 回答"**mlp 专家用独立骨干会不会更好**"：共享骨干参数少 2.48x、每步快 5.0x、训练快 2.7x，棋力上独立骨干无任何优势证据（16 局 34.4% vs 37.5%，分辨不了） |
+| [`chinesechess/docs/moe_gate_experiment_2026_10.md`](chinesechess/docs/moe_gate_experiment_2026_10.md) | **MoE 门控优化方案与受控实验**（`bench_gate_moe`，新工具）：把三个门控变体做进 `RL::SparseMoE`（**线性/MLP × softmax/标准 logistic × 无辅助损失偏置均衡**，默认路径**逐位不变**），并分三段验证。**[1]** 四条路径的解析梯度对有限差分**全部通过**（相对误差 1e-4~3e-3；MLP 模式下 `wg/bg` 两侧**恰好为 0** = 线性门控确被旁路）——过程中该工具**自己抓出一个真 bug**：`MM::ikkj` 是累加语义，MLP 分支的 `hGatePre` 漏了清零，导致门控输出跨前向次发散。**[2]** 两个**事先写下预测**的合成任务（线性可分 vs XOR 型区域 × 8 种子）：**MLP 门控确实买到"路由纯度"**（0.625→0.866；0.407→0.718）**但代价是负载更不均衡**（MaxVio 0.30→1.43~1.79、有效专家 3.9→2.0~2.5）——"更好的路由"与"更均衡的负载"在这份代码上**相互拉扯**；一条预测**被推翻**（线性可分任务上 MLP 并非无收益）。**[3a]** 同一门控、同一输入模长、**只换分布**：真实棋局状态 MaxVio 均值 **2.438** [1.10, 2.99]、有效专家 **1.60**，同尺度高斯 **0.134**、**4.00**（15 次里 15 次都是 4）⇒ **不均衡是状态分布几何的性质（真实状态随机对平均余弦 0.9032，几乎共线），不是门控结构的性质**，且用 14 秒、不用 TB 专家、不跑 MCTS 就复现了生产 agent 的偏斜读数。**[3b]** 把均衡当**唯一目标**优化门控：softmax + 辅助损失**即使 coef=10 也拉不动**（MaxVio 恒为理论最大 3.000、有效专家 1.00，而"门控迁移量"0.46~1.02 说明**梯度确实在动**），根因是**梯度正比于饿死专家自己的门控概率（≈0）**，放大系数乘的仍是 0；而**无辅助损失偏置**（不改梯度、只改 argmax 比较项）做到 **MaxVio 0.29~0.32、有效专家 4.00**。**更正一条先前推理**：softmax 耦合减项的"自动救援"只在**未饱和**区间成立，一旦饱和 `dz_c ∝ g_c → 0` 恰好失效。**回归**：`test_sparse_moe` 82/0、`test_sacaz` 452/0，同命令两次**逐行相同**（显式 `Random::setSeed`）。**明确没有得出的**：棋力结论（未跑 60 局训练臂与锚点 Elo）、[3b] 的 lossfree 档门控按构造冻结（隔离而非完整训练）、[3] 用的是随机走子而非 MCTS 分布。**§8 第二轮：把建议 1 落到两个 MoE agent 上** —— `SACAZMoETbAgent` 与 `SACAZMoEMlpAgent` 都加了 `lossFreeBias` / `lossFreeBiasRate`（默认关）与训练侧/推理侧分离计数；载具分别是 `bench_sacmoetb_train --lossfree-bias=1`（TB）与 `bench_sacaz_vs_ab --backbone=moe-mlp --lossfree-bias=1`（MLP，它是唯一支持四个骨干变体的工具，走新增的 `MoeBias<T>` trait）。**端到端实测**：TB 支训练侧 MaxVio **0.963 → 0.009**（最小份额 0.129 → 0.247）；MLP 支（8 专家、20 局热身、aux 保持构造默认 0.1）**0.318 → 0.006**（最小份额 0.102 → 0.124），推理侧也一起改善（0.250 → 0.225）；**偏置与 aux 可叠加**，不必先关掉辅助损失。**过程中修掉一个测量缺陷**：第一版按 `forward(x, inference)` 的标志位拆训练/推理，跑出来"推理侧"恒为 **0** —— 因为几个 SAC 骨干的搜索路径调的是 `trunk.forward(state)`（`inference` 用默认 false），改成**批边界**口径（`accumulateTrainBatch()` 在 `learnBatch` 训练循环之后累计）才正确。**默认值故意没翻**（本工程"默认逐位不变"的惯例，翻转是一行，见报告 §8.5）。回归：`test_sparse_moe` 82/0、`test_sacaz` 452/0。**§8.5 `chess` 程序已开启**：类的默认值仍是 `false`（bench 工具与历史读数保持可比），但**界面这一层已按建议 1 开启** —— `chessboard.cpp` 里与 `applyRewardMethod` 同形的 `applyLossFreeBias()`（常量 `SACAZ_MOE_LOSSFREE=true` / `RATE=0.01f`）被调在**四个点**上（两个构造工厂 + 两个后台训练 clone；漏掉 clone 会让训练用的那一支与决策实例不是同一个东西，而权重往返看不出来 —— 偏置不进权重/不进 `paramCount`/不进指纹）。`SACAZMoETbAgent::selfCheckReport()`（界面"模型自检"面板）新增路由均衡口径与训练侧/推理侧分离负载，让开关可审计。`SACAZLegacyAgent`（59e5233 还原版）**故意不加**（那个类的意义就是复现旧行为）。`chess.exe` 已重建并启动冒烟通过 |
+| [`chinesechess/docs/llm_asm_borrow_plan_2026_12.md`](chinesechess/docs/llm_asm_borrow_plan_2026_12.md) | **借鉴 `llm.asm`（纯 x86-64 NASM 的 LLM 推理/训练工程）的优化方法评估（2026-12）**：结论是**只有 2.5 条可借鉴，且最强的一条不是"纯汇编内核"而是"权重存储位宽"**。**【实测】**（同机配对，探针 `test/probe_llm_asm_cpu_main.cpp` / `test/probe_llm_asm_gpu_main.cpp`，两者都带 fp64 参考对拍）：GEMV 换 Q8_0(int8×int8) 在 2.4 MB 权重上 **2.83×**、16 MB 上 **7.13×** —— 而 fp32 在那个形状上已经跑到 **32.4 GB/s / 9.25 GB/s**，说明瓶颈是字节不是算力，正是 `agents_design.md:2568-2577` 那堵墙的另一种形态（L3 常驻区加累加器只值 1.11×，DRAM 区 0.97×）。`matMul64` → **6×16 / 12 累加器**实测 **1.31–2.06×，且与现装内核 `max|err|` 每一位相同**（每个输出元素仍按 k 升序累加 ⇒ 不动 golden 值；**已实施 ＝ R1.6 + R1.7，见该文 Part 11 / Part 12**：`matMul64` / `kikj` / `ikjk` 三个内核共 40+ 形状**字节级**相同、`ctest` 40/40、`probe_seq_cost` 端到端 fwd+bwd **1.59×**（其中 `fcBwd` **1.68×**）；顺带修掉一个基建事故 —— `CMakeLists.txt` 的头文件依赖 glob 漏了 `src/rl/simd/` 与 `src/rl/gpu/`，改 SIMD 内核时 `ninja` 会报 "no work to do"（该构建树里 612 个 obj 全是 `#deps 0`））；`dot()` 换 4 累加器 1.38–2.24×（会动舍入）；**`useBlocked` 的 `≥128³` 门槛让分块内核在本仓库实际形状上从不生效**（`90×64×192 = 1.10M`、`90×48×48 = 0.39M` MAC）。**GPU 侧结论与直觉相反**：`__local` 分块 **0.89–0.99×**、fp16 权重 GEMM **0.54×**（反证 `rl_gemm_batch` 已到 894–1021 GFLOP/s 且**不是带宽受限**，而是发射/寄存器受限 ⇒ `gpu_acceleration_recommendations_2026_11.md:72` 的"3–7× 空间"对它不成立），唯一白捡的是 **GEMV 按 K4 分派**（K=1710 用"一行一 workgroup + `__local` 归约" **1.96–3.08×**，而 K=64 的策略头反而**慢 3.2×**）。**明确不做**：零 libc 线程池（已 4–6 worker + 带宽墙 ⇒ 负收益，`agents_design.md:2553-2560`）、2 MiB 大页、手写 PTX/SASS、INT8 训练路径、用 x86 汇编优化宿主侧 enqueue（10.4 µs 是驱动+PCIe 固定成本）。**FP16 旁挂副本的 parity 已过（R1.9，`probe_fp16_parity`）**：真实权重（`weights/ppomcts_agent.dat`，530 MB / 104M 参数）做 fp16 往返后 `max|Δp|`=**5.4e-5**、`max|Δv|`=**8.3e-5**、**40/40 局面策略 argmax 与 MCTS 选点都不变**、零溢出；对照通道（不舍入）`Δp=0` 证明装置本身无差异；**200 局 fp32-vs-fp16 对打：得分率 50.2% ± 1.8%**（3 胜 2 负 195 和）⇒ 差异上界约 ±12 Elo。**已实现并实测（R1.10–R1.13，env `CHESS_FP16=1` / `CHESS_Q8=1`）**：`iFcLayer` + 注意力 `wq/wk/wv/wo` 全部 fp16 常驻、前向走 `gemvHalf`（`vcvtph2ps`）⇒ fp16 常驻：critic 前向 **4.94→3.36 ms（1.47×）**、端到端 **5.42→3.91 ms**；**INT8 Q8_0 常驻（R1.13）**：critic 前向 **5.06→2.30 ms（2.20×）**、端到端每模拟 **5.03–5.24→2.40–2.43 ms（≈2.1×）**，40 局面 argmax **40/40**、`max|Δp|=8.2e-5`、**200 局 A/B 对打得分率 50.2% ± 1.8%**（±12 Elo 内无差异，同时 B 快 2.13×）；两个开关**默认关 ⇒ 逐位不变**，也可按 agent 指定（`useQ8Resident` + 再 `loadModel`）。**训练一律 fp32**：实测 6 步更新后探针 V 的 \|ΔV\| 少 **37%**、训练侧 MoE 路由 MaxVio **+52%**（量化前向 + fp32 反向 = 前后向不一致）。所有结论与待办已收敛到该文 **Part 17 唯一台账**。**profile 已落地（R1.8，`probe_sim_cost`）**：本机 **35 ms/模拟**的去向查清了 —— **84.5% 是一次前向（4.54 ms），而这 4.54 ms 是纯带宽**（TB 专家 49.4 MB ÷ 4.54 ms = **11.3 GB/s**，算力只用了峰值 0.2%）；`encodeStateFor` 只占 **0.1%**（3.2 µs）、走法生成 0.8%、树操作 14.5% ⇒ **位宽（FP16/Q8_0）成为唯一的大杠杆**，`dot()` 加累加器降级为可选；顺带修掉 `bench_ppo_sims` 的"总和 ÷ 局数"读数 bug（它把 6.884 ms/模拟 报成了 20.583 —— 历史文档里引它的 ms/步 要 ÷每方步数 重读） |
+| [`chinesechess/docs/loop_transformer_agent_2026_12.md`](chinesechess/docs/loop_transformer_agent_2026_12.md) | **用循环 Transformer（Loop Transformer）实现 agent 的可行性分析（2026-12）**：结论分三档 —— ① **内核/接线可行且便宜**（在 `SeqTransformerExpert` 上把"块堆叠"换成"块循环 ×K（权重共享）"，复用现成 BPTT/优化器/存盘，估算 ~1 天内核 + 1 天接线与测试）；② **棋力低预期**（本工程唯一测出过棋力的杠杆是模拟次数 40/64/120 → 42.2%/50.0%/62.5%，循环 K 次把每模拟代价乘 ~K，与 MCTS 抢同一份预算；token-MoE 与共享 trunk 等结构增量在 200 局配对上全部 inconclusive）；③ **"Ouro 式 LLM agent"不在本栈**（收益来自 7.7T tokens 级预训练）。给出四个单变量 A/B 臂（A0 1 块 / A1 2 块堆叠 / A2 1 块循环 ×2 / A3 2 块循环 ×2）、权重自描述 `LOOP:k` 标记（**A3 与 A1 的 paramCount 相同** ⇒ 不加标记会静默加载新语义，与 `POS2D`/`#TOKMOE` 同一坑）、P0–P3 探针路线与 Go/No-Go 闸门（等模拟 vs 等墙钟双口径、decisive ≥ 40 / 胜率 ≥ 55%）、以及"明确不做"清单（不动 C7 默认档、不替代 MCTS、不提前接界面）。**【外部】**证据：Ouro（R=4 / 7.7T tokens / T=4 最优、T>4 外推下降 / 退出门与 1/4 KV 缓存）、Huginn 循环深度（3.5B / 800B tokens、测试时扩到 ~50B 等效算力）、Universal Transformer ACT、Looped Transformers as Programmable Computers。**§8 追加 2026-12 问答记录**：预计推理时间（A2 与现役同墙钟 ≈6 s、A3 ≈12 s 或降 sims 保持 ~6 s）、"对象棋值不值得"按目标分档（棋力不值得优先做、探针值得做 1 周）、循环在象棋里的四个落点（叶子 critic / 扩张先验 / 根策略 / 训练前向）与优势排序（等算力深度旋钮 + 隐式迭代加深假设）。**【2026-12 已实现】**：`test_loop_transformer` **34 断言 0 失败**（loopK=1 与堆叠**逐位相同** / 共享参数 K 次迭代的梯度**累加**经中心差分（A2 最差 3.4e-3、A3 7.9e-3）/ `#LOOP:k` 标记两个方向错配均 abort（退出码 3）/ 每迭代增量 ‖X1−X0‖²=8.3e2、‖X2−X1‖²=1.2e3 且 FIN==X2 逐位）；`Backbone::SeqLoop`（1 块 × `--loop-k`，SeqLoop 上 <1 响亮 abort）+ `train_bc --agent=ppo-seqloop` / `train_ppo --backbone=seq-loop` / `bench_agent_arena --backbone-ppo-a/b=seq-loop --loop-k-ppo-a/b` 已接；**P1 冒烟**（300 局面软标签 BC，三臂同协议、训练段均 2.9 s）：A0 seqplain / A2 seqloopK2 / A1 seq 的留出 CE = 3.0107 / **2.9378** / 3.0225（A2 vs A1 −0.085 nats、top-1 同 21.67% ⇒ **inconclusive**）；下一步只看 P2 等预算 arena 200 局闸门（§6），不过就按 §4.4 止损，不接界面。**P2 等模拟 gate 已跑（2026-12，200 局配对、同 sims=200、两侧各自 BC300 载入）**：A2 seq-loop K=2 vs A1 seq = **67 胜 / 64 胜 / 69 和**，得分率 **50.7%**（Wilson [43.9%, 57.6%]），decisive 131，材料差 95% CI **[−0.13, +0.05]**，每步耗时 1.00x、总 56.2 min ⇒ **No-Go（50.7% < 55%，CI 跨零）**：按计划**停**（不接界面 / 不动 C7 默认档），结论记 **inconclusive**（与 P1 的 −0.085 nats 同向；未跑口径 ② 与 A3，理由见文档 §9.4）。**【2026-12 接入界面】**：用户口径要求"接入 chess 程序" ⇒ 新 agent **`AGENT_PPOMCTS_SEQLOOP`**（下拉框 "PPO+MCTS (seq主干/循环深度)"）已接：`Backbone::SeqLoop`（1 块 × loopK=2 权重共享）、权重 `weights/ppomcts_seqloop_agent.dat_actor/_critic`（`#LOOP:2` 标记，与 seq/seqplain 互不通用）、预算 `PPO_SIMS`、2d 位置编码、**不拿** C7 思维链档位；接线落点 11 个文件（枚举 / `kPpoVariants[]` / 实例 / 存读 / 预加载 / 后台训练 / 决策 / BC / 自检 / 主窗口 / test 的登记表）。验证：`test_gui_seq_wiring` **89 断言 0 失败**、`train_bc --pos=2d` 存盘 → `bench_agent_arena --pos-ppo-a=2d --load-a=...` **载入成功**（`POS2D` 与 `#LOOP:2` 并存）、GUI 启动 10 s 存活；**棋力结论仍是 §9.4 的 inconclusive**（接界面只代表可对弈/可训练/可读数的通道已通）。 |
 
 **§12（同一份文档）＝ 同一套均衡落到 PPO 骨干上**（用户口径："目前 ppo agent 的 MOE 负载不均衡，先修复这个问题"）。此前 PPO 这条**只有辅助损失** —— `RL::PPO` 里没有任何偏置回路，`PPOMCTSAgent` 也没有门控结构开关，于是 §3b 那条"只靠辅助损失拉不动负载"的结论在它身上**完全没被处理**。新增：`RL::PPO::moeLossFreeBias` / `moeLossFreeBiasRate`、`finalizeMoeBatch()`（批边界 = "记训练侧计数 + 走一次偏置回路"，且**必须在 `addAuxGradient` 之前** —— 后者末尾会清批统计）、`applyMoeBiasUpdate()`、`moeUsageSplit()`、`moeBiasSnapshot()`、`enableMlpGate()`，三条学习路径（`learnFromReplay` / `learnSelfPlay` / `trainStep`）都接了 `finalizeMoeBatch()`；`PPOMCTSAgent` 上同名的转发（`setLossFreeBias` / `enableMlpGate`（含幂等守卫）/ `moeUsageSplit` / `moeBiasSnapshot` / `resetMoeBatchStats`）；界面侧 `chessboard.cpp` 的三个常量（`PPO_MOE_LOSSFREE` **默认开** / `PPO_MOE_LOSSFREE_RATE=0.01` / `PPO_MOE_MLP_GATE_HIDDEN` **默认关**）+ `applyPpoBalance()` 唯一一处写法，接在 **14 个** PPO 构造点上（两个预加载、工厂两个 case、决策路径兜底 ×4、按需建网 ×2、后台兜底 ×2、训练 clone ×2 —— 漏掉 clone 会让"训练用的那一支"与决策实例不是同一个东西，而权重往返**看不出来**）。新工具 `bench_ppo_moe_balance`（七个臂 = 线性/MLP 门控 × 两条均衡路都关 / `aux=0.1` / `aux=10` / `aux`+偏置）跑**真自对弈 + 真 `learnFromReplay`**，读数按**批边界**拆训练侧/推理侧。**实测（两种子 20240901/777，各 20 局 × 30 手 × 24 模拟采数据 + 200 次批学习；MaxVio 0 = 完美均衡，E=8 时理论最大 7）**：`none` 0.183/0.186、`aux`（**现状默认**）0.050/0.073、`auxStrong` 0.020/0.029、**`lossfree` 0.041/0.046（最小份额 12.1%/12.1%）**、`mlp` 0.265/0.331、**`mlpFree` 0.059/0.072**、`mlpNone` 0.364/0.516。⇒ ① **MLP 门控单独用反而更偏**（是线性对照的 2~3 倍，与 §3[2] 的预测同向），**配上偏置均衡后回到 0.06~0.07（改善 5~7 倍）**；② 偏置臂在两个种子上都优于现状默认。**明确没有得出的**：棋力结论（**本工具不测棋力**，只回答"负载平不平"）；也**不能**说"辅助损失没用" —— 本工具里 `aux=10` 同样把训练侧拉到 0.02~0.03（口径与 §3b 的"冻结数据、只优化门控"合成设定不同），偏置胜在"用 1/1000 的系数、且**不往主目标注入任何梯度**"。还复现了 SAC 支那条提醒：**"偏置均衡"不等于"到处都均衡"**（推理侧由门控初始化与状态分布主导 —— 种子 777 的 MLP 支采集期推理侧 MaxVio 直接是理论最大的 **3.000**，训练批的均衡拉不动它）。**同轮又一次栽在"读数会说谎"上**（这是该文档第三次）：第一版把训练侧按 `moeUsageSplit` 的逐批增量算，跑出"`none` 臂训练侧 158 万次前向、推理侧 0"与"另一臂训练侧 0、推理侧 22160 次"**两种都错**的读数 —— 根因是 `usageBatch` = "自上次复位以来**所有**前向"，采集期的推理前向被算进了第一个训练批；修法两条缺一不可：在"采集/学习"边界显式划一刀（`PPOMCTSAgent::resetMoeBatchStats()`，**不影响任何数值**）+ 逐批改用 `moeUsage` 增量。回归钉：`test_ppomcts` **§[14]** 四条断言（`setLossFreeBias` 必须落到 `ppo` 的真源、`enableMlpGate` 幂等（第二次调用后骨干逐位不变）、开偏置后 `biasGate` 必须被推动而关时无快照、同种子两次关偏置跑出的最大份额与前向数完全相同）。**顺带回答用户那条口径**（"参考 SAC agent 使用三层 MLP 作为 MoE 的 gate 网络"）：已落地（三层 `d_model -> hidden(tanh) -> E`，与 SAC 两支同一个接口）但**默认仍关** —— 它不是均衡手段（方向相反）、会让存量权重作废（形状变了 ⇒ `Net::load` 拒载）、棋力无结论；正确用法是**与偏置均衡配对**。要开就改一处：`PPO_MOE_MLP_GATE_HIDDEN = 0` → `64`，然后必须重训这两支 PPO 权重 | **§13 ＝ PPO 的 TB 专家与 top-k：4/1 → 8/2**（用户口径："增加 ppo agent 的 TB 专家与 top-k 数量"，与 §9 对 SAC 的要求同型）。改的是 `src/rl/ppo.h` 顶部两个**编译期常量**（`PPO_MOE_EXPERTS` 4→8、`PPO_MOE_TOPK` 1→2），所以存量 `weights/ppomcts_agent*` 全部作废（`Net::load` 的参数量守卫**明确拒绝**）。 **实测代价**（新工具 `bench_ppo_backbone_tb` + `tools/measure_peak_working_set.ps1`，§13.2）：参数量 **76 M → 207.8 M**（actor 104,141,772 / critic 103,615,337）、**20.1 ms/模拟**（界面 400 模拟 = **7.99 s/步**）、批学习（批 32）2.9 → **5.8 s**、峰值工作集 **3,301 MB**、权重 530 MB → **1,057 MB**、界面冷启动 **29.5~30.0 s → 40.0 s**（PPO 那一组 9.0 → 17.6 s）。 **负载：E 越大越偏，所以 §12 的偏置均衡是配套前提** —— 同一副新骨干上的 A/B（8 局 × 12 手 × 12 模拟，每局 8 次批学习）训练侧 MaxVio **0.900 → 0.120**（最小份额 8.7% → 11.2%），推理侧反而略差（0.674 → 0.852），又一次复现"训练侧均衡不能外推到推理侧"。 **§13.5 那个取舍必须说清楚**：top-k 那一半是拿**模拟次数**换容量，而模拟次数是本工程唯一测出过棋力的杠杆（40/64/120 → 42.2%/50.0%/62.5%）；`PPO_SIMS` **故意没跟着改** —— 400 模拟 = 8.0 s/步，降到 **160 ≈ 3.2 s/步**（深挖余量只剩 4× 分支数），想"又快又深"就换 `PPO+MCTS (MLP专家)` 那一支（0.22 ms/模拟，1600 模拟 ≈ 0.35 s/步）。 **明确没有得出的**：棋力（本工具不测棋力；§9 在 SAC 支上量过同型问题，32 局只分出 4 局胜负、两组 95% 区间全跨 50%）。 **§13.6 两个"不报错只是结果不对"的坑**：① `#include <windows.h>` 的 `wingdi.h` 有 `#define PLANES 14`，而 `ppomcts_agent.h` 有一个成员 `PLANES`（19 个平面）—— 一撞之后**报错点在 agent 头文件里**（`error C2059`），病灶却在测量工具的 include 上，所以内存改由外部采样器量；② `learnFromReplay` 的步数**必须封顶**（每步要为 64 条样本各跑一遍 actor+critic 的前向+反向，207.8 M 参数上是 GB 级权重流量），第一版工具"能学多少学多少"跑了 **16 分钟还没结束**，并补上 `setvbuf(_IONBF)`（块缓冲会让被 kill 的进程一个字节输出都不留）。 |
 
-| [`docs/sacmoetb_pos_reward_2026_09.md`](docs/sacmoetb_pos_reward_2026_09.md) | **按局面动态分配"吃子 / 杀将"两个奖励权重（`rewardShape = 3`）**：用户口径"前期加强吃子奖励、后期重杀将奖励，两者都不应忽视"，以及**第二轮的修正**——"分阶段太过思维定势，因为局势是反复变化的，参考棋子的**数量与价值**评估局面来动态调整比例"。做法：把单调的"阶段钟"换成**局面评估 e**（`f_值` 剩余价值 + `f_数` 剩余**个数** + `f_势` **相对**子力差，默认三因子等权），两个倍数 `m_mat = 1 + matBoost·(1−e)` / `m_mate = 1 + mateBoost·e` 在默认 0.5/0.5 下**之和恒为 2.5** —— 即"固定奖励预算按局面动态分配"；两条都**永不归零**。含：为什么"个数"是独立一维（同样 1.0 价值，两个车 vs 十个兵对杀棋难度不同）、为什么优势用**相对差**（局势反复时 e 会**回摆**）、量纲不变量（`matBoost < 1.857`，默认 0.5 → 0.525 < 1.0）、以及**已知代价**：终局加权与 γ=0.99 折现方向相反，"磨到残局再杀"在 `Δ < 100·ln(1+boost)` 手内折现价值更高（b=0.5 → 40 手）。工具：`bench_sacmoetb_train --reward-shape=3 --pos-mat-boost=.. --pos-mate-boost=.. --pos-score-mode=..`；回归：`test_sacaz` **[15b]** 的 39 条断言；默认路径与 9706e82 **逐行相同**（只多一行配置打印）。**实测四条臂（各 60 局自对弈 + 16 局/锚点）**：吃子那一半有作用（对 AB 材料差 −2.51 → −2.26、对 MCTS +0.19 → +0.51，得分率一正一负都在噪声里、**没有棋力结论**），**杀将那一半完全没作用**；根因是一条新发现 —— **训练里"终局通道"极稀疏（当时实测为 0，§10.4 已更正为"协议特定、0 ~ 0.14%"）**：`TrainDiag` 新增的 `doneSamples/decisiveSamples` 实测 12 局自对弈（11296 样本）**done 样本 = 0**（`trainSelfPlay` 走到 120 手截断、截断步 `done` 仍为 false），于是 `mateBoost` 从 0 开到 10 存下来的权重**逐字节相同**（同一口径下 `matBoost` 0 vs 0.5 权重立刻不同，是阳性对照；换到 MoE-MLP / 60 局热身那个协议上 done 有 53/37504 = 0.14%，同一对照下权重**不同**：`221FB956…` vs `D419EF76…`）。⇒ **"后期重杀将"在自对弈里的作用面极窄（信号在万分之一的样本上），不是加权不够**；出路四条：让自对弈打到真终局（残局课程/换陪练）、把杀将信号搬到**即时**通道（将军/威胁的每步塑形）、把评分蒸馏进 critic、或**走人机对弈那条终局通道**（**§11**：人把 AI 将死时也会交付终局样本，`TrainDiag::externalTerminals` 是它的读数）。 |
+| [`chinesechess/docs/sacmoetb_pos_reward_2026_09.md`](chinesechess/docs/sacmoetb_pos_reward_2026_09.md) | **按局面动态分配"吃子 / 杀将"两个奖励权重（`rewardShape = 3`）**：用户口径"前期加强吃子奖励、后期重杀将奖励，两者都不应忽视"，以及**第二轮的修正**——"分阶段太过思维定势，因为局势是反复变化的，参考棋子的**数量与价值**评估局面来动态调整比例"。做法：把单调的"阶段钟"换成**局面评估 e**（`f_值` 剩余价值 + `f_数` 剩余**个数** + `f_势` **相对**子力差，默认三因子等权），两个倍数 `m_mat = 1 + matBoost·(1−e)` / `m_mate = 1 + mateBoost·e` 在默认 0.5/0.5 下**之和恒为 2.5** —— 即"固定奖励预算按局面动态分配"；两条都**永不归零**。含：为什么"个数"是独立一维（同样 1.0 价值，两个车 vs 十个兵对杀棋难度不同）、为什么优势用**相对差**（局势反复时 e 会**回摆**）、量纲不变量（`matBoost < 1.857`，默认 0.5 → 0.525 < 1.0）、以及**已知代价**：终局加权与 γ=0.99 折现方向相反，"磨到残局再杀"在 `Δ < 100·ln(1+boost)` 手内折现价值更高（b=0.5 → 40 手）。工具：`bench_sacmoetb_train --reward-shape=3 --pos-mat-boost=.. --pos-mate-boost=.. --pos-score-mode=..`；回归：`test_sacaz` **[15b]** 的 39 条断言；默认路径与 9706e82 **逐行相同**（只多一行配置打印）。**实测四条臂（各 60 局自对弈 + 16 局/锚点）**：吃子那一半有作用（对 AB 材料差 −2.51 → −2.26、对 MCTS +0.19 → +0.51，得分率一正一负都在噪声里、**没有棋力结论**），**杀将那一半完全没作用**；根因是一条新发现 —— **训练里"终局通道"极稀疏（当时实测为 0，§10.4 已更正为"协议特定、0 ~ 0.14%"）**：`TrainDiag` 新增的 `doneSamples/decisiveSamples` 实测 12 局自对弈（11296 样本）**done 样本 = 0**（`trainSelfPlay` 走到 120 手截断、截断步 `done` 仍为 false），于是 `mateBoost` 从 0 开到 10 存下来的权重**逐字节相同**（同一口径下 `matBoost` 0 vs 0.5 权重立刻不同，是阳性对照；换到 MoE-MLP / 60 局热身那个协议上 done 有 53/37504 = 0.14%，同一对照下权重**不同**：`221FB956…` vs `D419EF76…`）。⇒ **"后期重杀将"在自对弈里的作用面极窄（信号在万分之一的样本上），不是加权不够**；出路四条：让自对弈打到真终局（残局课程/换陪练）、把杀将信号搬到**即时**通道（将军/威胁的每步塑形）、把评分蒸馏进 critic、或**走人机对弈那条终局通道**（**§11**：人把 AI 将死时也会交付终局样本，`TrainDiag::externalTerminals` 是它的读数）。 |
 
 ---
 
@@ -943,7 +948,7 @@ chess/
 
 | 仓库 | 用在哪 | 判定 |
 |------|--------|------|
-| [FluidX3D](https://github.com/ProjectPhysX/FluidX3D)（C++17 + OpenCL 的 LBM 求解器） | `src/rl/gpu/opencl_dyn.hpp` 的调用序列（枚举平台 → Context/Queue → 缓冲 → kernel）与 `src/rl/gpu/backend.*` 的"权重一次性上传、常驻设备"思路；逐项可行性评估见 `docs/gpu_opencl_port_feasibility_2026_11.md` | **只移植方法、不移植内核**（它的流-碰撞 stencil 与这里的 GEMV/GEMM 不是同一类问题）；许可证是 **non-commercial**（见其 LICENSE.md：禁止商用/军用），商用需重写封装 |
+| [FluidX3D](https://github.com/ProjectPhysX/FluidX3D)（C++17 + OpenCL 的 LBM 求解器） | `src/rl/gpu/opencl_dyn.hpp` 的调用序列（枚举平台 → Context/Queue → 缓冲 → kernel）与 `src/rl/gpu/backend.*` 的"权重一次性上传、常驻设备"思路；逐项可行性评估见 `chinesechess/docs/gpu_opencl_port_feasibility_2026_11.md` | **只移植方法、不移植内核**（它的流-碰撞 stencil 与这里的 GEMV/GEMM 不是同一类问题）；许可证是 **non-commercial**（见其 LICENSE.md：禁止商用/军用），商用需重写封装 |
 | [N-spirits](https://github.com/WorldEditor50/N-spirits) | `src/rl/simd/` 的 SSE2/AVX2 张量内核与 `simd_ops.hpp` 的分派结构**原本就来自它**（`basic/simd/tensorsi.hpp` + `expt.hpp`）；其 `simcl/` 的 OpenCL 封装**评估后不采用**（每算子同步往返、`localWorkSize = {1}`、unary 路径用未初始化缓冲 —— 实测 `Exp` 直接访问冲突） | CPU SIMD 侧参考；GPU 侧只作反面教材 |
 | 本机探针（自写） | `.r1build/gpu_probe/gpu_probe.cpp`（临时目录，gitignored）：启动开销 / 上传带宽 / GEMV、GEMM 的成对读数 | 决定 GPU 方案取舍的实测基线 |
 
@@ -959,9 +964,9 @@ chess/
   （一次性）；GEMV 1710×1710 GPU **61.9 µs** vs CPU 684 µs（**~11×**）；批量 GEMM
   64×1710×1710 GPU **807 µs** vs CPU 39.9 ms（**~50×**）；小批量 16×90×64 GPU 60 µs vs
   CPU 6.8 µs —— **GPU 慢 8.8×**（启动开销主导）。等价性：与 double 参考的最大相对误差
-  ≤ 2e-5（容差 2e-3）。⚠ 读数会随负载漂（仓库纪律 `docs/seq_transformer_design.md` §8.4），
+  ≤ 2e-5（容差 2e-3）。⚠ 读数会随负载漂（仓库纪律 `chinesechess/docs/seq_transformer_design.md` §8.4），
   只作量级参考。
-* **训练批路径的验证**（生产路径未改动；读数见 `docs/gpu_acceleration_recommendations_2026_11.md` §3.2）：
+* **训练批路径的验证**（生产路径未改动；读数见 `chinesechess/docs/gpu_acceleration_recommendations_2026_11.md` §3.2）：
   `bench_ppo_backbone_tb --backbone=tb` 实测 `learnFromReplay(64, 1)` = **2784.6 ms/次**；
   `probe_tb_fwd_bwd` 在真实 `RL::PPO(TbExperts)` 上量到单样本前向/反向 = **4.995 / 13.638 ms**
   （actor；bwd/fwd = **2.73**）⇒ 前向+反向占更新的 **84%**，其余 16%（优化器/清零）是
@@ -975,7 +980,7 @@ chess/
   （half 的固有精度，是否可接受要 A/B 训练漂移验收）；529.7 MB 权重文件热读 1.3 GB/s（half 存储 ⇒
   加载约减半）。⇒ **有条件落地**（与 P1/P2 乘性叠加，先有 GPU 路径再谈它）。
 * **验证矩阵**：24 个优化验证项（V1–V24）的汇总、读数与判定见
-  `docs/gpu_acceleration_recommendations_2026_11.md` §8。
+  `chinesechess/docs/gpu_acceleration_recommendations_2026_11.md` §8。
 * **P1 最小切片（FC 层全设备训练步）**（`probe_gpu_train_step`）：1710²、batch=64、2 步含 RMSProp，
   Y **2.1e-5** / dX **4.2e-4** / 两步后 W **7.6e-8**（容差 2e-3）**等价性通过**；CPU 198.1 ms vs
   GPU **29.5 ms（含回读）= 6.7×**。链路 = `gemm_batch`(前向) → `gemm_batch_t`(梯度**留设备**) →
@@ -1070,7 +1075,7 @@ chess/
   新建缓冲未初始化（已补零填充）、读回时机/竞争（同快照重跑**逐位相同**）。
   诊断手段留在代码里：`CHESS_GPU_DEBUG=1` 时 `gemm_batch_t_acc` 会把调用点参数与输入输出钉进
   `gpu::dbg::gemmTLog()`，探针据此判定"设备看到的输入"是否等于事后回读到的输入
-  （详见 `docs/gpu_acceleration_recommendations_2026_11.md` §3.2 ㉘）。
+  （详见 `chinesechess/docs/gpu_acceleration_recommendations_2026_11.md` §3.2 ㉘）。
   ⚠ 这一块第一版**报过 5.0e+01**，是两个原因：① **探针**把"更新前的参考"与"更新后的设备权重"混着比
   （跨后端对照必须显式管理**权重快照时刻**）；② **设备侧真 bug**：LN 的 γ/β 梯度原先只由 `update()`
   发布，`backward()` 之后读会得到 0 —— 现在 `State::fetchVectorGrads()` 放在 backward 末尾。
@@ -1152,8 +1157,8 @@ chess/
   训练常驻模式（B=64）**7.18×**（1505.7 → 209.7 ms/步；前向+反向 187.9 + RMSProp 21.7），
   优化器保真度 3.67e-08、末尾 CE 相对差 3.5e-05；详见 §3.2 ㉝。  所以下一步按"①把裁剪用的 ‖g‖² 融进产生梯度的 GEMM 核（省掉一遍 76 MB 读 + 240 次发射）
   ②让子批行数在设备侧消费（去掉每个前向一次的全流水线刷）③把 w/g/v 收进 arena，让 RMSProp
-  合成 3 次发射"的顺序做；详见 `docs/gpu_acceleration_recommendations_2026_11.md` §3.2 ㉛/㉜。
-* **结论与路线图**：`docs/gpu_acceleration_recommendations_2026_11.md`（P0–P3 优先级、执行
+  合成 3 次发射"的顺序做；详见 `chinesechess/docs/gpu_acceleration_recommendations_2026_11.md` §3.2 ㉛/㉜。
+* **结论与路线图**：`chinesechess/docs/gpu_acceleration_recommendations_2026_11.md`（P0–P3 优先级、执行
   顺序与验收口径；本轮落地的是 P2 的基础件 + P1 的逐块层链接线验证 —— FC/链/激活/softmax/
   TanhNorm/多头注意力/MoE 路由/TB 专家（LN+GeLU）/层链调度器/MoE+TB 复合层/PPO actor·critic 头/RMSProp 都已在设备侧对照过，
   并且**整批训练路径（`HeadTrainer`）在 A/B 下已等价**、**设备常驻优化器**（逐张量裁剪 + 权重衰减）
@@ -1165,7 +1170,7 @@ chess/
 
 ## 已知限制
 
-诚实列一下（细节与实测数据都在 `docs/`）：
+诚实列一下（细节与实测数据都在 `chinesechess/docs/`）：
 
 1. **RL agent 棋力弱**。所有权重都是随机初始化开始训练的；界面上未训练的 SAC+AZ 会被
    Alpha-Beta 在十几手内将死。这个工程的价值在**链路完整、可训练、可测量**，不在棋力。
@@ -1179,8 +1184,8 @@ chess/
    只有 120 次的 95% 区间不跨 50%。也就是说第一轮那 5.0x 的速度收益是这条路径上
    **目前唯一有实测支撑的强度改动**（它让同一 175 ms 预算下的模拟数从 ~8 变成 ~40）。
    完整实测、"为什么训练推不动"的机制（熵偏置 α·H ≈ 1.9 是游戏值域的两倍）
-   与"没有得出什么"见 `docs/dev_sacmoetb_2026_09.md` 与
-   `docs/dev_sacmoetb_strength_2026_09.md`。
+   与"没有得出什么"见 `chinesechess/docs/dev_sacmoetb_2026_09.md` 与
+   `chinesechess/docs/dev_sacmoetb_strength_2026_09.md`。
 3. **`bench_moe` 的对局样本太小**（每配置几局），单局偶然性足以翻转结论 —— 文档里标明了
    哪些结论能下、哪些不能下。
 4. **[2026-10 重测，替换原来"反向 GEMV 没有 SIMD"那条] `MM::ikjk` 的标量分支才是训练步的热点**：
@@ -1192,7 +1197,7 @@ chess/
    而两种写法**逐位等价**（`[H]` 里最大差 = 0.000e+00，只是把读提前、不动累加顺序）。
    序列专家一次 backward 里 84% 是 `fcBwd`、`fcBwd` 里 ~85% 是它 ⇒ 单项改动值 3 倍量级，
    且影响**所有骨干**（PPO 四条 / SAC-AZ / DQN 的全部 FC 反向）。见
-   `docs/seq_transformer_design.md` §9.2 与 `docs/tb_expert_training_2026_10.md` §10.8。
+   `chinesechess/docs/seq_transformer_design.md` §9.2 与 `chinesechess/docs/tb_expert_training_2026_10.md` §10.8。
    **[2026-10 已修并 A/B]**：`MM::ikjk` 标量分支加 `RL_RESTRICT` + `kdim == 1` 特判 + 单位步长内层
    （纯写法，逐位等价）；两棵源码树两个二进制的 BC A/B（32 次更新、四臂顺序跑）实测
    **`ppo-seq` 训练段 277.5 → 127.0 s（2.19×）**、**`ppo-mlp` 17.2 → 6.7 s（2.57×）**，
@@ -1202,19 +1207,19 @@ chess/
    实测 0.29~0.48 ns/MAC —— **不再是瓶颈**；`kikj` 在 `fcBwd` 里只占 2~3%。）
 5. **偶发的无效走法**：arena 里约每 200 次决策出现 1 次 agent 返回 `valid == false`
    （arena 会用第一个合法走法兜底并计数，不影响胜负归属），**根因未定位**，见
-   `docs/agents_design.md` §14.9。
+   `chinesechess/docs/agents_design.md` §14.9。
 6. **MM::ikjk/kijk 的 SIMD 内核是"赋值"而标量是"累加"**：当前所有调用点 kdim=1
    走不到那条路径，但一旦改成多样本批量就是静默丢梯度的坑，见 issues_review C7。
 7. 训练量不足以谈棋力：本机实测 `learnBatch(32)` 在 28.7 M 参数的骨干上要约 0.9 s，
    "每个参数喂一个样本"这种极度乐观的预算下也要 10⁹ 秒量级，见
-   `docs/xiangqi_capacity.md`。**[2026-09 dev-sacmoetb]** 同一台机器上实测
+   `chinesechess/docs/xiangqi_capacity.md`。**[2026-09 dev-sacmoetb]** 同一台机器上实测
    `learnBatch(4)` 从 835.0 ms 降到 232.7 ms（3.59x）、`selectMove` 从 20.05 降到
    4.02 ms/模拟（4.99x）—— 量级没变，但那一节里的墙钟估计要按 3.6 倍重算。
 8. **TB 专家的反向没有被这一轮优化到**：`ScaledDotProduct::backward` 里有一项
    `~6 x d_model²`（qkv 的权重梯度 + 对输入的梯度）与头数无关，所以"头数口径"这条修复
    在前向上拿到 3.07x、在反向+前向上只有 2.15x。这是下一轮最大的单点收益，见
-   `docs/dev_sacmoetb_2026_09.md` §7。
-9. **critic 的"每步位移"与信号大小无关**（2026-11 定位，`docs/agent_optimization_plan_2026_11.md` O25）：
+   `chinesechess/docs/dev_sacmoetb_2026_09.md` §7。
+9. **critic 的"每步位移"与信号大小无关**（2026-11 定位，`chinesechess/docs/agent_optimization_plan_2026_11.md` O25）：
    `Optimize::RMSProp` 是 `w -= lr·dw/(sqrt(v)+1e-9)`，逐坐标归一之后**每个参数的步长恒等于 `lr`**。
    实测（`test_ppomcts` 的回放池一节，256 条样本价值目标全是 0.75）：`lr=0.005` 时 V 从
    −0.105 一路冲到 **+2.23** 再振荡回 −0.70（**方向对、幅度失控**）；同一份样本把 `lr`
@@ -1231,5 +1236,5 @@ chess/
 ## 说明
 
 * `src/rl/` 的内核与上游 snakeAI 工程的 `rl/` 同源（同步过程与差异记在
-  `docs/rl_sync.md`）；本工程在其上做了 SIMD 分派、稀疏 MoE、权重格式 v2 与若干正确性修复。
+  `chinesechess/docs/rl_sync.md`）；本工程在其上做了 SIMD 分派、稀疏 MoE、权重格式 v2 与若干正确性修复。
 * 权重文件默认放在运行目录的 `weights/` 下（`chess.exe` 的工作目录）。

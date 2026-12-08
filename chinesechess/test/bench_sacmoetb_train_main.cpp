@@ -5,14 +5,14 @@
  * 解决什么问题
  * ------------
  * `dev-sacmoetb` 那一轮把 TB 专家的每样本训练代价降到 1/3.59、每模拟搜索代价降到
- * 1/5.0，但**一次对局 A/B 都没跑**（`docs/dev_sacmoetb_2026_09.md` §6.1 明确列成未测）。
+ * 1/5.0，但**一次对局 A/B 都没跑**（`chinesechess/docs/dev_sacmoetb_2026_09.md` §6.1 明确列成未测）。
  * "更快"不等于"更强"：本轮要回答的是**棋力**，而棋力只能由对局给出。
  *
  * 所以这个工具只做一件事，但把它的每一个前提都写死：
  *
  *   1. **锚点是 MCTS 与 ABAgent level=1**（`--opponent=ab|mcts|both`）。两者都是
  *      **纯搜索、无权重、不学习**，所以它们是一把不随训练漂移的尺子 ——
- *      这与 `docs/dev_sacmoetb_2026_09.md` 里"陪练与标尺"的口径一致。
+ *      这与 `chinesechess/docs/dev_sacmoetb_2026_09.md` 里"陪练与标尺"的口径一致。
  *      AB 深度 1 = 界面下拉框里的 `AGENT_AB_L1`（`chessboard.cpp` 的
  *      `AB_L1_DEPTH = 1`；这里刻意**不**手抄那个常量，而是在启动时打印它并断言
  *      与本工具的 `--ab-depth` 默认值一致 —— 单一来源在 chessboard.cpp，本工具只是引用）。
@@ -37,7 +37,7 @@
  * **这个进程里这个实例上**，一行都不改 `SACAZMoETbAgent` 的默认值、也不碰
  * `MlpExpert` / `SparseMoE<MlpExpert,...>` / `MOE_MLP_*` 的任何代码路径。
  * 回归证据：`mlp` 与 `moe-mlp` 两个骨干的走法序列与改动前逐行相同（见
- * `docs/dev_sacmoetb_2026_09.md` §6.0.1 的复现命令）。
+ * `chinesechess/docs/dev_sacmoetb_2026_09.md` §6.0.1 的复现命令）。
  *
  * 用法
  * ----
@@ -135,7 +135,7 @@ struct Cfg {
     float aux = 0.1f;
     /*
        ---- [2026-10 门控实验] 无辅助损失的偏置均衡 ----
-       报告 `docs/moe_gate_experiment_2026_10.md` 的"建议 1": 在真实棋局状态分布上,
+       报告 `chinesechess/docs/moe_gate_experiment_2026_10.md` 的"建议 1": 在真实棋局状态分布上,
        靠辅助损失的 softmax 门控**即使 coef=10 也拉不动负载**(MaxVio 恒为理论最大,
        有效专家 1.00), 因为它的梯度正比于饿死专家自己的门控概率(≈0); 而本开关
        **完全走 argmax、不产生梯度**, 在同一实验里做到 MaxVio 0.29~0.32、有效专家 4.00。
@@ -163,7 +163,7 @@ struct Cfg {
        所以这一版**没有阶段钟**: 权重由一个局面评估 e ∈ [0,1] 决定 (同时读棋子的
        **数量** / **价值** / 双方**子力差**), 局势反复时 e 会退回, 权重跟着回摆。
        设计、量纲不变量与已知代价见 src/sacazagent.h 的 `rewardShape = 3` 一节,
-       实测见 docs/sacmoetb_pos_reward_2026_09.md。
+       实测见 chinesechess/docs/sacmoetb_pos_reward_2026_09.md。
          mateScoreMode   0 = 数量+价值+子力差 (默认) / 1 = 只用价值 / 2 = 只用数量 / 3 = 数量+价值
          matRewardBoost  均势满盘 (e=0) 时材质系数 x (1+boost)
          mateRewardBoost 残局/大势已定 (e=1) 时终局值 x (1+boost)
@@ -195,7 +195,7 @@ struct Cfg {
     float rewardScale = 1.0f;
     /*
        ---- [2026-09 实验轮] 用户提议的三个旋钮 + 两个"修好版" (全部默认关) ----
-       详见 src/sacazagent.h 里各成员的注释与 docs/dev_sacmoetb_strength_2026_09.md。
+       详见 src/sacazagent.h 里各成员的注释与 chinesechess/docs/dev_sacmoetb_strength_2026_09.md。
     */
     bool criticTanh = false;         /* 提议①: Q = tanh(z) */
     float rewardTanhGain = 0.0f;     /* 提议②: 即时奖励 -> tanh(gain * r) */

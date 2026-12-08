@@ -26,7 +26,7 @@
  *  1. 这里监督的是 **"Q 隐含的合法列先验"**, **不是** agent 的真实决策策略:
  *     DQNAB 的真实决策走根搜索值 softmax(v_a/T), DQNMCTS 走 PUCT + priors。
  *     "top-1 涨了" = "根节点 Q 的排序更像老师了", **不是**棋力证据
- *     (本工程实测过"一致率涨 9 倍而胜率一动没动", docs/training_optimization.md §7.10)。
+ *     (本工程实测过"一致率涨 9 倍而胜率一动没动", chinesechess/docs/training_optimization.md §7.10)。
  *  2. **CE 的绝对值与 PPO/SAC 的 BC 不可比** (那两边的 logits 是策略头, 这边是值头,
  *     量纲差几个数量级)。只有 "同 teacher / 同数据 / 同 seed 下换宽度" 的相对比较成立。
  *  3. **两支的分母不同**: DQNAB 是 8100 列**双射**; DQNMCTS 是 128 个**哈希槽**(有别名)。

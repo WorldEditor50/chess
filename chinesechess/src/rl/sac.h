@@ -29,7 +29,7 @@ namespace RL {
  * `SparseMoE<TransformerBlock<16>, 4, 1>`。
  *
  *   旧的 MOE<16,16> = 16 个 TransformerBlock<16> 专家, **全部算一遍**再做门控加权和
- *   —— 在 d_model=1260 上一次前向 152 ms (docs/agents_design.md §11.4), 而且稠密
+ *   —— 在 d_model=1260 上一次前向 152 ms (chinesechess/docs/agents_design.md §11.4), 而且稠密
  *   门控没有"路由"这回事, 于是 PPO 那套负载均衡辅助损失根本无从接线。
  *
  *   换掉之后拿到两件事:
@@ -49,7 +49,7 @@ using SACExpert = TransformerBlock<16>;
  *  Discrete SAC —— 把 RL::PPO 的**训练侧优化方法**搬过来 (2026-09)
  * ============================================================
  *
- * 搬过来的五项 (每一条都在下面有对应的成员/函数, 编号与 docs/issues_review.md 一致):
+ * 搬过来的五项 (每一条都在下面有对应的成员/函数, 编号与 chinesechess/docs/issues_review.md 一致):
  *
  *  [P3] **梯度累积 + 一次优化器更新**
  *       拆成 `accumulateGrad()` (只前向+反向, 攒梯度与损失) 与 `applyGradients()`

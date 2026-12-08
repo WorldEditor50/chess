@@ -4,7 +4,7 @@
  *
  * 为什么单独一个工具 (而不是复用 bench_dense_reward / bench_agent_arena):
  *
- * 1. **上一轮实测的零分布** (docs/sparse_reward_optimization_plan_2026_11.md §9.6):
+ * 1. **上一轮实测的零分布** (chinesechess/docs/sparse_reward_optimization_plan_2026_11.md §9.6):
  *    两臂同口径、只换训练 seed, 在 400 局预算下配对得分率摆到 **30.8% ~ 68.6%**
  *    (反向对照证明不是工具偏差)。机制是**自对弈的 co-adaptation divergence**:
  *    两臂各自对着自己演化, 起点微小差异被复合放大。
@@ -17,7 +17,7 @@
  *
  * 3. `bench_agent_arena` 的 `--sims` 是 **A/B 共用**的 (等预算), 而本工程的
  *    "MCTS-800 锚点"是 **PPO@1600 vs MCTS@800** 的固定口径 (见
- *    docs/agent_optimization_plan_2026_11.md §9.3 的 59.5% 读数)。
+ *    chinesechess/docs/agent_optimization_plan_2026_11.md §9.3 的 59.5% 读数)。
  *    这里把两边的预算**分开给** (`--ppo-sims` / `--mcts-sims`), 与那个历史口径对齐。
  *
  * 它做什么:
@@ -41,7 +41,7 @@
  *   * 要"敢下结论"的历史口径是 **n≥100 分胜负局** (agent_optimization_plan §8),
  *     即 n=200 局 ≈ **2.7 小时**。本工具的默认规模只能当**方向**。
  *   * 到上限按**子力裁定** —— 工程实测过"80 手上限 + MCTS-800 ⇒ 16 局全和, 判别力 0"
- *     (docs/dqnmcts_moe_mcts800_2026_09.md §5)。
+ *     (chinesechess/docs/dqnmcts_moe_mcts800_2026_09.md §5)。
  */
 #include <algorithm>
 #include <chrono>

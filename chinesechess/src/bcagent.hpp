@@ -311,7 +311,7 @@ inline bool softTargetFromAB(Chess &board, int color, int maxDepth, int depths,
  *
  * 语义边界 (必须与读数一起报): `top1Pct` 是**策略头单独**的命中率, 也就是 BC 的
  * **训练目标本身** —— 它上升只说明"克隆成功了", 不是棋力证据。历史上本工程量过
- * "一致率涨 9 倍而胜率一动没动" (docs/training_optimization.md §7.10)。
+ * "一致率涨 9 倍而胜率一动没动" (chinesechess/docs/training_optimization.md §7.10)。
  */
 struct Metrics {
     int    n = 0;             /* 参与统计的样本数 */
@@ -502,7 +502,7 @@ inline UpdateStat update(PPOMCTSAgent &ag, const std::vector<RL::BCSample> &batc
              ② `applyMoeBiasUpdate()`: 无辅助损失偏置均衡的控制回路
                 (`biasGate[i] += rate·sign(mean_load − load_i)`)。
          * BC 走的是另一条 (`bcApplyGradients`), 上面两步**一步都没做** ⇒
-           (a) BC 期间的门控**完全没有均衡回路** —— docs/behavior_cloning_2026_10.md §7
+           (a) BC 期间的门控**完全没有均衡回路** —— chinesechess/docs/behavior_cloning_2026_10.md §7
                自己把这条列成"已知缺口: BC 期间 MoE 路由可能偏斜, 本轮没量";
            (b) BC 的 actor 前向被算在"推理侧", 所以 BC 期间读 `moeUsageSplit()` 会得到
                一个归因错位的训练侧负载。

@@ -303,7 +303,7 @@ public:
                的分支 —— 但它的函数体与下面的 `else` **一字不差**, 是"看起来有特殊处理、
                实际什么都没做"的死分支 (看代码的人会以为这几层走了别的路, 而 LAYER_ATTENTION
                那条线本身是死代码, 见 ilayer.h 的 `requireWired` 与
-               docs/tb_expert_training_2026_10.md §9.3)。删掉它不改变任何行为。
+               chinesechess/docs/tb_expert_training_2026_10.md §9.3)。删掉它不改变任何行为。
             */
             else {
                 layer->backward(preLayer->o, preLayer->e);

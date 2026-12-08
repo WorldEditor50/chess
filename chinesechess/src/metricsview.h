@@ -114,7 +114,7 @@ public:
        曲线"的写法 (`clearData()` + `addSeries()` x2) 会每场往后**再挂两条** ——
        跑第 3 场时图上有 6 条, 其中 4 条是空的, 读数标签里就出现
        "SAC+AZ-MoE: 暂无 | Alpha-Beta: 暂无 | SAC+AZ-MoE: 最新 ... | ..." 这种
-       (用户界面实录, 见 docs/agents_design.md 13.8)。要"换一批曲线"就得用这个。
+       (用户界面实录, 见 chinesechess/docs/agents_design.md 13.8)。要"换一批曲线"就得用这个。
     */
     void removeAllSeries();
 

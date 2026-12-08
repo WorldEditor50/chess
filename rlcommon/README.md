@@ -2,7 +2,7 @@
 
 中国象棋 (`src/rl/`) 与国际象棋 (`intlchess/`) 的 RL 算法共用这一层。
 
-> 方案与迁移进度: `docs/rlcommon_shared_layer_plan_2026_12.md`
+> 方案与迁移进度: `chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md`
 
 ## 铁律
 

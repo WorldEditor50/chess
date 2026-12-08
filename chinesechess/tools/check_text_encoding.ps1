@@ -6,7 +6,7 @@
 #  (UTF-8 bytes decoded as CP936/GBK, invalid pairs replaced by '?', then saved
 #  back as UTF-8).  Every such '?' eats TWO bytes, so newlines, spaces, digits
 #  and punctuation disappear together with the characters.
-#  Rules and the repair procedure: docs/encoding_safety_for_agents_2026_11.md
+#  Rules and the repair procedure: chinesechess/docs/encoding_safety_for_agents_2026_11.md
 #
 #  HARD problems (exit 1) -- the file content is damaged or unreadable:
 #    [NOT-UTF8]   file is not valid UTF-8 (GBK-encoded or byte-damaged)
@@ -135,7 +135,7 @@ if (-not $Quiet) {
         Write-Host ("HARD PROBLEMS: {0}" -f $hard.Count) -ForegroundColor Yellow
         $hard | ForEach-Object { Write-Host ("  " + $_) }
         Write-Host ""
-        Write-Host "Repair rules: docs/encoding_safety_for_agents_2026_11.md" -ForegroundColor Yellow
+        Write-Host "Repair rules: chinesechess/docs/encoding_safety_for_agents_2026_11.md" -ForegroundColor Yellow
     }
     if ($PSBoundParameters.ContainsKey('Verbose') -and $info.Count -gt 0) {
         Write-Host ""

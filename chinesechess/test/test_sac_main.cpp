@@ -50,7 +50,7 @@ static int g_failed = 0;
    所以 critic 不同, 头部梯度就不同。这一条是踩过的坑: 第一版只 `actor.copyTo` 就在
    比较"1 遍 vs 2 遍的梯度比值", 结果量出 2.59 而不是 2.00, 看起来像梯度累加坏了,
    其实是两个实例的 critic 不一样 (方法论: "两个 agent 连着构造 = 从同一条随机流里
-   取两份不同权重", 见 docs/issues_review.md 18.2 第 10 条)。
+   取两份不同权重", 见 chinesechess/docs/issues_review.md 18.2 第 10 条)。
 */
 static void copyAllNets(RL::SAC &src, RL::SAC &dst)
 {

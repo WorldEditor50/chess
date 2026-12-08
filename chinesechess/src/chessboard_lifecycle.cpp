@@ -595,8 +595,8 @@ ChessBoard::~ChessBoard()
  * ================================================================
  *  这五个函数连同 MainWindow 侧的回放 UI 一起删除。删的理由是这条链路
  *  **结构性不可达**, 不是"没用": 写入端从未接线 (`GameDatabase::startGame /
- *  recordMove / endGame` 全仓零调用, 见 docs/analysis.md 第 357 行与
- *  docs/issues_review.md 第 1000 / 2739 行), 所以"选历史对局 -> 逐步回放"
+ *  recordMove / endGame` 全仓零调用, 见 chinesechess/docs/analysis.md 第 357 行与
+ *  chinesechess/docs/issues_review.md 第 1000 / 2739 行), 所以"选历史对局 -> 逐步回放"
  *  永远走不到。`GameDatabase` 与 chess_games.db 保留 (构造函数里那句 open 不动)。
  *
  *  顺带记一条被删掉的修正, 免得将来重写时再踩: 原来的三处回放代码都写成

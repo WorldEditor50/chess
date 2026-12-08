@@ -798,7 +798,7 @@ public:
  *
  *  而 Chess::moveForward 的 totalReward、computeReward、rolloutFromCurrent 产出的
  *  都是走子方视角 (吃子者为正)。于是老一代 agent 在红方走子时要把符号翻过来。
- *  审查结果与每一处的判定见 docs/agents_design.md 的 §17。
+ *  审查结果与每一处的判定见 chinesechess/docs/agents_design.md 的 §17。
  */
 inline float moverRewardToBlackFrame(float moverReward, int moverColor)
 {
@@ -871,7 +871,7 @@ constexpr int   REWARD_MAX_PLIES     = 120;     /* 一局最长手数 (60 回合
  *  将一律不参与材质与计数: 它的价值就是"被吃"= 终局本身 (见 stepReward 的说明)。
  *
  *  实现与理由在 `SACAZAgent` 的 `rewardShape = 3` 一节 (src/sacazagent.h) 与
- *  `docs/sacmoetb_pos_reward_2026_09.md`。
+ *  `chinesechess/docs/sacmoetb_pos_reward_2026_09.md`。
  */
 constexpr double REWARD_FULL_MATERIAL      = 7.0;   /* 双方非将子力价值合计 */
 constexpr double REWARD_FULL_PIECE_COUNT   = 30.0;  /* 双方非将棋子个数 */

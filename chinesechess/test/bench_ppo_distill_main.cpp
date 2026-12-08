@@ -9,7 +9,7 @@
  *   **不同口径** (合法集上的概率质量 Z 实测只有 0.51~0.59)。
  *   本条**刻意保留原样**: §7.7~§7.11 引用的是本工具的历史读数, 改了它们就不可复现。
  *   生产路径用 `train_bc` (`--masked=1`, 默认; 与在线训练同一个学习问题), 并**支持
- *   SAC 的一支** —— 见 docs/behavior_cloning_2026_10.md 与 src/bcagent.hpp。
+ *   SAC 的一支** —— 见 chinesechess/docs/behavior_cloning_2026_10.md 与 src/bcagent.hpp。
  *   想在这里做口径对照, 等价开关是 `train_bc --masked=0`。
  *
  * 为什么是"AB 的搜索分"而不是手工局面评估:

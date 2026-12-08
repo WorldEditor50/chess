@@ -376,7 +376,7 @@ static void testPPO()
                  * 随机初始化的网络上 Z ≈ 合法着法数/8100 ≈ 0.005 (就是这次测到的量级);
                  * R2 (合法列口径) 训过的权重上, 质量几乎全在合法列上 ⇒ Z 接近 1;
                  * 历史记录里 `bench_ppo_distill` 那批旧口径权重上实测 0.51~0.59
-                   (见 docs/issues_review.md 的 R1 一节)。
+                   (见 chinesechess/docs/issues_review.md 的 R1 一节)。
                三者都不是"对/错", 而是同一个问题的三个状态 —— 写在这里免得后人拿一个
                数字去断言另一个状态。
             */
@@ -653,7 +653,7 @@ static void testSAC()
  *
  * 这一节盯的是**软目标的接口契约**, 不是"它是不是更好" —— 后者只有 A/B 实验能回答
  * (4000 局面 / 深度 3 / 8 epoch / 4 个种子: 可比口径的**留出 KL 4/4 都更低**, 而硬口径的
- * 留出 top-1 略低 3/4, `train−留出` 差 4/4 都更小; 见 docs/behavior_cloning_2026_10.md §9)。
+ * 留出 top-1 略低 3/4, `train−留出` 差 4/4 都更小; 见 chinesechess/docs/behavior_cloning_2026_10.md §9)。
  * 契约有四条:
  *
  *   (a) `softTargetFromAB` 的输出**真的是一个概率分布**: 每项 > 0、Σ = 1、

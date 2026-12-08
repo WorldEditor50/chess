@@ -20,7 +20,7 @@
  *   cmake --build <build> --target probe_gemv_bits
  *   <build>/probe_gemv_bits.exe
  *
- * 结论写回 docs/llm_asm_borrow_plan_2026_12.md Part 18。
+ * 结论写回 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 18。
  */
 #include <cstdio>
 #include <cstdlib>

@@ -8,8 +8,8 @@
  *
  *   这两件事**都不能靠肉眼从对局结果读出来**: 对局比分把"奖励口径"和"权重训到什么程度"
  *   混在一起 (工程里已记过: 随机初始化的新 agent 打 MCTS-800 就是 33%~56%, 见
- *   docs/dqnmcts_moe_mcts800_2026_09.md §2; 而训过 200 步的 mlp 自对弈权重是 41.2%,
- *   SFT 版才是 59.5%, 见 docs/agent_optimization_plan_2026_11.md §9.1/§9.3)。
+ *   chinesechess/docs/dqnmcts_moe_mcts800_2026_09.md §2; 而训过 200 步的 mlp 自对弈权重是 41.2%,
+ *   SFT 版才是 59.5%, 见 chinesechess/docs/agent_optimization_plan_2026_11.md §9.1/§9.3)。
  *   也就是说 **"比不过 MCTS-800" 这件事本身不构成奖励设计好坏的证据** —— 它首先取决于
  *   有没有训练。要先能回答"奖励信号到底稠不稠、大不大", 才谈得上调。
  *

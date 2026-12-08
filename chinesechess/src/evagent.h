@@ -14,7 +14,7 @@
 /*
  * EVABAgent - 学会评估的 Alpha-Beta (Evaluation-network + Alpha-Beta)
  *
- * 设计见 docs/agent_evab_design.md。一句话: 用**搜索**保证棋理正确 (合法性/将杀/
+ * 设计见 chinesechess/docs/agent_evab_design.md。一句话: 用**搜索**保证棋理正确 (合法性/将杀/
  * 困毙/和棋/时间控制), 用**学习到的评估网络**提供"看得准"的叶子值, 两者用 blend
  * 混合, 于是 blend=0 时它就是"ABAgent + 置换表 + 迭代加深 + 更好的走法排序",
  * blend 随训练爬到 1 时网络接管评估。
@@ -202,7 +202,7 @@ public:
      * 没有的深度信息。原实现是 0.5/0.5, 现在默认 0.25/0.75 (test_evab labels 一节
      * 量了"网络离深标签更近了多少")。
      * ⚠ 把它调低会让下面那道 |net−hand| 门控更容易拒绝更新 —— 判据本身也在挡路,
-     *   见 docs/agent_evab_design.md §10.8。
+     *   见 chinesechess/docs/agent_evab_design.md §10.8。
      */
     float labelHandWeight;
     /* 训练时以 eps 概率随机走子, 保证自对弈数据的多样性 */
@@ -232,7 +232,7 @@ public:
      * 额外做的是**把这次探索的结果蒸馏回价值网络**: 从当前局面滚若干步, 用搜索的
      * 根评分当 TD-leaf 标签更新一次网络。
      *
-     * 保守是刻意的: 实测(见 docs/agent_evab_design.md 8.3)不受约束的在线更新会把
+     * 保守是刻意的: 实测(见 chinesechess/docs/agent_evab_design.md 8.3)不受约束的在线更新会把
      * 评估带偏、棋力反而下降。因此这里 (a) 目标值向手工评估锚定一半, (b) 更新后
      * 检查网络与手工评估的差距, 超过阈值就**整段回滚**。
      */

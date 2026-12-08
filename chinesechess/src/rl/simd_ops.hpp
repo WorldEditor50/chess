@@ -30,7 +30,7 @@
  *     Tensor_::MM 自身会清零, 而 RL 的不会 —— 所以这里绝不能补那次 zero)。
  *   * 目标不得与任一操作数重叠。
  *   * 归约内核 (sum/max/min/dot) 的**加法顺序**与标量版本不同, 浮点结果会有
- *     ~1e-7 量级的相对差异, 这是可接受的 (见 docs/issues_review.md B19 的交叉验证)。
+ *     ~1e-7 量级的相对差异, 这是可接受的 (见 chinesechess/docs/issues_review.md B19 的交叉验证)。
  */
 namespace RL {
 namespace simdops {
@@ -535,7 +535,7 @@ inline void clip(T *z, const T *x, T lo, T hi, std::size_t n)
  *
  * [2026-12 R1.6] `minVolume` = 启用分块内核的最小 MAC 量, 从"全局一个 128^3 门槛"
  * 改成"按内核各带一个"。改动原因与实测见
- * `docs/llm_asm_borrow_plan_2026_12.md` Part 3 B2:
+ * `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 3 B2:
  *   * 旧的 128^3 = 2.10M MAC 门槛让本仓库**实际形状一个都进不去**
  *     (`90x64x192 = 1.10M`、`90x48x48 = 0.39M`, `useBlocked` 恒为 false) ⇒
  *     分块内核形同虚设;
@@ -637,7 +637,7 @@ inline bool mm_ikkj(T *z, std::size_t zRow, std::size_t zCol,
  * 只在 AVX2 构建里可用（要 F16C 的 vcvtph2ps）；其它构建直接返回 false，调用方
  * 回退 fp32 路径 —— 与"没有这个特性"完全等价。
  * 数值口径：与 gemv_ikkj（逐个 dot）的累加顺序逐位一致，唯一差别是权重先被舍入到
- * fp16（parity 见 docs/llm_asm_borrow_plan_2026_12.md Part 14）。
+ * fp16（parity 见 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 14）。
  * ============================================================ */
 inline bool fp16KernelAvailable()
 {

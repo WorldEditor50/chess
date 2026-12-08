@@ -84,7 +84,7 @@ bool ChessBoard::bcSupported(AgentType type)
              * Alpha-Beta 四档 / MCTS : 没有可训练参数 (没有策略头可克隆);
              * PG / DQN / DQN+MCTS / DQN+AB / EVAB: 有策略头, 但本轮只把 BC 接到了
                PPO 与 SAC 两条线 (PG/DQN 已从界面下拉框移除, EVAB/DQN+AB 的 BC 口径
-               需要各自单独定义 —— 见 docs/behavior_cloning_2026_10.md 的"边界");
+               需要各自单独定义 —— 见 chinesechess/docs/behavior_cloning_2026_10.md 的"边界");
              * SAC+AZ-59e5233 两支: 行为还原版, 按本工程惯例不许新机制渗进去。
         */
         return false;
@@ -555,7 +555,7 @@ QString ChessBoard::bcComposeReport() const
        口径说明写在 `bcCollectFromStudent` 的采样处; 这里只把最后那个窗口的读数写进报告。
        `fidelity` 这个词刻意保留英文 (机器要读): verify_bc_ui.ps1 断言这一行。
        ⚠ top-1 是 BC 的**训练目标本身**, 报告末尾那三条边界里写着"它不是棋力证据" ——
-         这一行也不例外 (docs/training_optimization.md §7.10: 一致率涨 9 倍而胜率没动)。
+         这一行也不例外 (chinesechess/docs/training_optimization.md §7.10: 一致率涨 9 倍而胜率没动)。
     */
     if (m_bcLastTop1 >= 0.0) {
         text += QStringLiteral("保真度 (fidelity, 最近 %1 条样本): top-1=%2% P(teacher)=%3% CE=%4\n")

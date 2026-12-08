@@ -652,7 +652,7 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         /*
            量级守卫 —— 目标幅值要落在工程实测过的安全区 (|target| < ~1)。
            这条不是"结构上不可能更大" (critic 头是 Tanh->Linear, 不封顶), 而是
-           "越大越有害"那条剂量曲线的结论 (docs/agent_optimization_plan_2026_11.md §7)。
+           "越大越有害"那条剂量曲线的结论 (chinesechess/docs/agent_optimization_plan_2026_11.md §7)。
         */
         const double maxMaterialReturn = mc * (REWARD_FULL_MATERIAL / 2.0) + cb2 * 15.0;
         std::printf("     量级: 吃光对方一方的材质累计回报 = %.2f (安全区 |target| < ~1)\n",

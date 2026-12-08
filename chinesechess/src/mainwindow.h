@@ -39,7 +39,7 @@ private slots:
        onReplayNext / onReplayIndexChanged / onReplayModeExited, 由 recordcomboBox 与
        Previous/Next Step 两个按键驱动。
        移除的理由不是"没用", 而是**这条链路结构性不可达**: 写入端从未接线
-       (`GameDatabase::startGame/recordMove/endGame` 全仓零调用, 见 docs/issues_review.md
+       (`GameDatabase::startGame/recordMove/endGame` 全仓零调用, 见 chinesechess/docs/issues_review.md
        第 1000 行与 2739 行), 所以"选历史对局"列表里永远只有占位项, 两个步进键
        开局就被禁用、永远不会启用 —— 它们看起来像"功能坏了", 实际是"功能没做"。
        全仓无测试/验证脚本覆盖它们。`GameDatabase` 与 chess_games.db **保留**:

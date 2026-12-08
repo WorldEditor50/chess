@@ -23,7 +23,7 @@ public:
      *  为什么需要它: 在本工程当前的台架下, "和棋"至少是三类**性质完全不同**的事件:
      *
      *    * DRAW_REPEAT       —— 三次重复局面。规则结果, 也是唯一"白嫖和棋"的通道
-     *                           (本工程没有长将/长捉判负, 见 docs/rl_plan_optimized.md §0.2)。
+     *                           (本工程没有长将/长捉判负, 见 chinesechess/docs/rl_plan_optimized.md §0.2)。
      *    * DRAW_NO_CAPTURE60 —— 60 回合 (120 半回合) 无吃子 (自然限着)。
      *                           **注意**: GUI 训练一局上限只有 60 ply, 所以这条在
      *                           训练路径上根本不可达, 只有在 --moves>=120 的 bench 里才会出现。

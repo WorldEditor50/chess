@@ -104,7 +104,7 @@ set(RL_SOURCES
 # 可选: OpenCL GPU 张量后端 (src/rl/gpu/backend.cpp)。
 # 运行时经 LoadLibrary/dlopen 加载 OpenCL，**不链接任何 OpenCL 库/头文件** ——
 # 缺 GPU/驱动的机器上枚举不到设备，上层返回"不可用"并回退 CPU（见
-# docs/gpu_acceleration_recommendations_2026_11.md §3 P2）。默认 ON 只多编译
+# chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3 P2）。默认 ON 只多编译
 # 一个 .cpp + 一个测试目标；-DCHESS_ENABLE_OPENCL=OFF 即回到旧构建。
 # ---------------------------------------------------------------------------
 if(CHESS_ENABLE_OPENCL)
@@ -637,7 +637,7 @@ if(CHESS_BUILD_TESTS)
 
     # ------------------------------------------- 价值/遗憾 秩相关探针 (T1)
     # **不进 ctest**: 需要真实权重与上百个随机开局, 分钟级。
-    # 回答 docs/heads_policy_value_regret_2026_12.md §6 的 T1:
+    # 回答 chinesechess/docs/heads_policy_value_regret_2026_12.md §6 的 T1:
     #   "根孩子的搜索 Q 有多少能被价值头的一步展开 A=(−V(s'))−V(s) 解释掉" ——
     #   决定"再加一个遗憾头"有没有信息空间 (ρ ≤ 0.5 才有)。
     #   cmake --build <build> --target bench_value_rank
@@ -665,7 +665,7 @@ if(CHESS_BUILD_TESTS)
 
     # ------------------------------------------- 决胜率/和棋分桶 (P0.1 + P0.2)
     # **不进 ctest**: 自对弈 N 局, 分钟级。
-    # 回答 docs/opt_plan_from_rl_rgsc_2026_12.md 的 P0.1 (决胜率/平均手数) 与 P0.2
+    # 回答 chinesechess/docs/opt_plan_from_rl_rgsc_2026_12.md 的 P0.1 (决胜率/平均手数) 与 P0.2
     #   (手数上限与"截断算不算和棋"的语义): V12 量过 60 ply 上限下规则判和 0 局,
     #   本工具用**同一个 seed 只改 --plies** 把这件事当场复现出来。
     #   cmake --build <build> --target bench_draw_stat
@@ -693,7 +693,7 @@ if(CHESS_BUILD_TESTS)
 
     # ------------------------------------------- 在线路径 A/B 驱动 (回报加权策略梯度)
     # **不进 ctest**: 跑真实自对弈 + 在线训练 + 配对评估, 分钟级。
-    # 补的是 docs/ppo_optimization_2026_09.md §5 点名的工具空缺:
+    # 补的是 chinesechess/docs/ppo_optimization_2026_09.md §5 点名的工具空缺:
     #   "没有任何 bench 驱动 PPOMCTSAgent::exploreAndTrain 做配对 A/B"。
     #   cmake --build <build> --target probe_online_ab
     #   <build>/probe_online_ab --games=4 --sims=32 --rollout=32 --plies=60 ^
@@ -787,7 +787,7 @@ if(CHESS_BUILD_TESTS)
         # `bench_agent_game`: these are stochastic self-play TRAINING benchmarks
         # that print a learning curve rather than a pass/fail, and they run for
         # minutes. Measured on this machine (Release, MSVC 2022, Qt 6.9.2),
-        # with / without the Tensor::MM optimization (docs/issues_review.md B19):
+        # with / without the Tensor::MM optimization (chinesechess/docs/issues_review.md B19):
         #     test_pg        346 s  ->   26 s
         #     test_dqn      > 900 s ->  536 s   (timed out before)
         #     test_ppomcts  > 900 s ->  233 s   (timed out before)
@@ -842,7 +842,7 @@ if(CHESS_BUILD_TESTS)
     endforeach()
 
     # ------------------------------------------------------------------ EVAB test
-    # EVABAgent (学会评估的 Alpha-Beta, 见 docs/agent_evab_design.md) 的训练与对抗
+    # EVABAgent (学会评估的 Alpha-Beta, 见 chinesechess/docs/agent_evab_design.md) 的训练与对抗
     # 测试。它既要 alpha-beta/MCTS/DQN/PG 这些对手, 也要 RL_CORE 的价值网络,
     # 所以链接面最宽。
     # 默认参数下几分钟内跑完并打出胜/和/负, 因此不注册 ctest (同 test_pg 等)。
@@ -1118,7 +1118,7 @@ if(CHESS_BUILD_TESTS)
     # ------------------------------------------- OpenCL GPU 张量后端 (可选)
     # 只在 CHESS_ENABLE_OPENCL=ON 时构建。没有 GPU 型 OpenCL 设备的机器上测试
     # 自动跳过 (exit 0)；CPU 路径不受影响。等价性容差与 CPU/GPU 速率对比见
-    # test/test_gpu_main.cpp 的头注释与 docs/gpu_acceleration_recommendations_2026_11.md。
+    # test/test_gpu_main.cpp 的头注释与 chinesechess/docs/gpu_acceleration_recommendations_2026_11.md。
     if(CHESS_ENABLE_OPENCL)
         add_executable(test_gpu
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gpu_main.cpp)
@@ -2229,7 +2229,7 @@ if(CHESS_BUILD_TESTS)
     # 为什么需要它 (背景): 2026-09 的 BC 只存在于 `bench_ppo_distill --actor=1` 里,
     # 而且是**全量 8100 维 softmax** 的旧口径; SAC 三支**完全没有** BC 路径。
     # 本工具把它落成生产路径 (合法列掩码口径, 与在线训练同一个学习问题), 见
-    # docs/behavior_cloning_2026_10.md。
+    # chinesechess/docs/behavior_cloning_2026_10.md。
     #   cmake --build <build> --target train_bc
     #   <build>/train_bc --agent=ppo-mlp --positions=4000 --depth=3 --save=weights/bc_ppo
     #   <build>/train_bc --agent=sac --positions=4000 --depth=3 --epochs=8
@@ -2545,7 +2545,7 @@ if(CHESS_BUILD_TESTS)
     set_tests_properties(test_transformer PROPERTIES TIMEOUT 300)
 
     # ------------------- [2026-12] 循环深度 (Loop Transformer, 秒级进 ctest)
-    #   见 docs/loop_transformer_agent_2026_12.md §3.3 / §6 P0。盯六类事:
+    #   见 chinesechess/docs/loop_transformer_agent_2026_12.md §3.3 / §6 P0。盯六类事:
     #     [L1] loopK=1 与堆叠的前向/反向**逐位相同** (纯重构不变量);
     #     [L2] 共享参数在 K 次迭代上的梯度 == 中心差分 (**累加**而不是覆盖);
     #     [L3] 权重往返 + `#LOOP:` 标记 + 标记错配的响亮失败 (子进程退出码);
@@ -2652,7 +2652,7 @@ if(CHESS_BUILD_TESTS)
     # 为什么不在这里跑真对局: `ChessBoard` 是 QWidget, 拉进本测试要额外编一整套 agent 源
     # 码 (20 个 .cpp, 构成本翻倍), 而这条口径里**可证伪**的部分就是采样本身; 对局侧只剩
     # "把 sampleIndex 的结果映射成 AgentType 并记账"那几行, 由界面路径的一次真对局覆盖
-    # (repro_concurrency 把池子当 A 方, 见 docs/mixed_opponent_training_2026_10.md §7)。
+    # (repro_concurrency 把池子当 A 方, 见 chinesechess/docs/mixed_opponent_training_2026_10.md §7)。
     add_executable(test_mixed_opponents
         ${CMAKE_CURRENT_SOURCE_DIR}/test/test_mixed_opponents_main.cpp
         ${SRC_DIR}/chess.cpp
@@ -2832,7 +2832,7 @@ if(CHESS_BUILD_TESTS)
 
     # ------------------- [2026-11] 对**固定锚点 MCTS-N** 的配对评测 + 训练后重测
     # 上一轮实测: 自对弈训练 + 互打这个协议有 **±19pp 的 seed 零带** (co-adaptation
-    # divergence, 见 docs/sparse_reward_optimization_plan_2026_11.md §9.6)。
+    # divergence, 见 chinesechess/docs/sparse_reward_optimization_plan_2026_11.md §9.6)。
     # 本工具走替代协议: **对着固定 MCTS 训练, 对着固定锚点给绝对读数**。MCTS 不学习
     # ⇒ 没有 co-adaptation 通道; 绝对读数也便于跨会话比较。
     # 与 bench_agent_arena 的分工: 那个的 --sims 是 A/B 共用的 (等预算), 而本工程的
@@ -3140,7 +3140,7 @@ if(CHESS_BUILD_TESTS)
     chess_add_header_deps(probe_fp16_parity)
 
     # ------------------- 一次 PPO+MCTS 模拟的成本分解 ([2026-12 R1.8] Part 9 第 0 项)
-    # 为什么：`docs/llm_asm_borrow_plan_2026_12.md` Part 7 记了一个对不上的读数 ——
+    # 为什么：`chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 7 记了一个对不上的读数 ——
     # 本机 bench_ppo_sims ≈ 35 ms/模拟，而 mcts_sims_scaling.md:36-38 是 6–9 ms、
     # 带宽模型只要 0.5 ms。差 1–2 个数量级 ⇒ 在继续抠内核之前必须先钉死 35 ms 的去向。
     # 它用 **public 入口** (encodeStateFor / getLegalActionsBare / evaluateLeaf /

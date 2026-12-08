@@ -11,7 +11,7 @@
 #     [3] the panel's machine-readable "[value] ..." lines.
 #
 # The assertions this script makes are deliberately about the STATE being self-describing:
-# a blank curve is a legitimate outcome (see docs/training_optimization.md §11.2), and the
+# a blank curve is a legitimate outcome (see chinesechess/docs/training_optimization.md §11.2), and the
 # readout line must say which of the three reasons applies. A blank line / blank label would be
 # the real bug.
 #

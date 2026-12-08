@@ -32,7 +32,7 @@
 # numbers": the lifetime total mixes in the search forwards, which outnumber the
 # training-batch forwards by orders of magnitude. RL::PPO::finalizeMoeBatch() feeds it;
 # if that call is ever dropped the widget still looks perfectly healthy while every
-# load conclusion read off it becomes wrong. See docs/moe_gate_experiment_2026_10.md
+# load conclusion read off it becomes wrong. See chinesechess/docs/moe_gate_experiment_2026_10.md
 # section 12.
 #
 # -Live (2026-10) additionally drives a real match and checks the BREATHING HIGHLIGHT data
@@ -41,7 +41,7 @@
 # forward counter (live_serial) that ADVANCES while the AI is searching. That is the whole
 # point of the lock-free probe -- the whole decision holds m_agentMutex, so a lock-taking
 # readout would sit frozen exactly when the highlight is supposed to move.
-# See rl/sparse_moe.hpp and docs/moe_gate_experiment_2026_10.md section 11.
+# See rl/sparse_moe.hpp and chinesechess/docs/moe_gate_experiment_2026_10.md section 11.
 
 param(
     [string]$Exe = "",

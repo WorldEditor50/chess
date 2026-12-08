@@ -38,7 +38,7 @@ inline double clampValue(double v)
 /*
    初始化缩放 (与 sacazagent.cpp / rl/ppo.cpp 同一套依据):
    `iFcLayer` 默认 U(-1,1), 在 1440 维输入下 pre-activation 的标准差约 sqrt(d/3) ≈ 20,
-   Tanh 一上来就饱和、梯度接近 0 (网络"能跑但不学", 见 docs/issues_review.md 的 A 段历史)。
+   Tanh 一上来就饱和、梯度接近 0 (网络"能跑但不学", 见 chinesechess/docs/issues_review.md 的 A 段历史)。
    普通层按 1/sqrt(fan_in) 重缩; 稀疏 MoE 层不是 iFcLayer, 它的专家权重由 SparseMoE
    的构造函数用 scaleExpertInit 缩过 —— 这里不能再缩一遍。
 */
@@ -170,7 +170,7 @@ bool DQNABAgent::canUseWeightPrefix(const std::string &prefix)
    token (第 t 个 token = 19 个平面在第 t 格上的取值), 跑标准 Pre-LN 编码器
    (逐行 softmax 的多头注意力 + 可学位置嵌入), 再逐格投影回 19 维散回 1710 —— 于是它仍然
    满足"专家输入输出同维"的 MoE 契约。与 TB 专家的差别 (外积式注意力 / 全局 softmax)
-   见头文件那段说明与 docs/tb_expert_training_2026_10.md §9。
+   见头文件那段说明与 chinesechess/docs/tb_expert_training_2026_10.md §9。
 
    ⚠ 位置编码必须**显式设上**: 序列专家的默认是它自己的 `LEARN_1D`, 而界面 PPO 支选的是
    可学 `2d`; **设不上就响亮失败** —— 本工程记过很多次"旋钮设了却没生效"的事故
@@ -241,7 +241,7 @@ RL::Net DQNABAgent::buildValueHead(bool withGrad) const
     /*
        V 的输出头用 Tanh: V 的真值区间就是 (-1,1), 有界头顺带挡住
        "初始 Q 落在 ±8、比奖励尺度大一个数量级"那类缺陷 (未训练的槽位被 argmax 选中,
-       见 docs/issues_review.md 六、缺陷 2.2)。
+       见 chinesechess/docs/issues_review.md 六、缺陷 2.2)。
     */
     layers.push_back(RL::Layer<RL::Tanh>::_((std::size_t)hiddenDim, 1, true, withGrad));
     RL::Net net(layers);
@@ -1623,7 +1623,7 @@ void DQNABAgent::resetMoeUsage()
  *      正在用它 moveForward/moveBack。动作双射那一段用**新构造的**标准开局棋盘,
  *      于是那份读数与本实例的棋局无关, 每次打开面板都是同一个确定性结果 (可以当
  *      回归指示器用)。
- *    * **不做任何前向**: TB 骨干一次前向 3.6 ms (docs/agents_design.md §18.1),
+ *    * **不做任何前向**: TB 骨干一次前向 3.6 ms (chinesechess/docs/agents_design.md §18.1),
  *      而本函数每手"探索+预训练"之后都会被调一次; 所以 HandStats 一律读**已有缓存**
  *      (netHandStats 不是 const, 也不该在这里跑)。
  *      (开关 DQNAB_MOE_EXPERT_SEQ=1 的构建里专家是序列 Transformer, 它更便宜 —— 但这条

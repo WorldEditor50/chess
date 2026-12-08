@@ -1,7 +1,7 @@
 /*
  * probe_tb_fwd_bwd_main.cpp — TB 骨干（生产 PPO 形态）的前向/反向真实耗时
  *
- * 为什么需要它（见 docs/gpu_acceleration_recommendations_2026_11.md §3.2）:
+ * 为什么需要它（见 chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3.2）:
  *   把"训练批更新"换算成 GPU 时间时用了一个粗因子 "bwd ≈ 2×fwd"（×6）。这个探针在
  *   **真实的 RL::PPO(TbExperts)** 上把三件事量出来，让"更新被 GEMM 卡住"从推断变成读数：
  *     [1] actor / critic 的单样本前向（ppo.action / ppo.value）
@@ -16,7 +16,7 @@
  *   ⇒ **策略头是 64→8100，不是 8100→1710**（隐藏维 = PPOMCTSAgent 的 hiddenDim = 64）。
  *
  * 运行: cmake --build <build> --target probe_tb_fwd_bwd && <build>\probe_tb_fwd_bwd.exe
- * 口径: 读数随机器状态漂（docs/seq_transformer_design.md §8.4），只比**同一轮**的比值。
+ * 口径: 读数随机器状态漂（chinesechess/docs/seq_transformer_design.md §8.4），只比**同一轮**的比值。
  */
 #include <algorithm>
 #include <chrono>

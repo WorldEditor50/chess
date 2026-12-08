@@ -22,7 +22,7 @@
  *   cl /nologo /O2 /arch:AVX2 /EHsc /MD probe_matmul64_bitexact_main.cpp /Fe:probe_matmul64_bitexact.exe
  *
  * 期望输出: 每个形状 `bit-exact=True`，且 `ns/MAC` 一列是 旧 → 新 的配对读数。
- * 结论与验收口径写在 docs/llm_asm_borrow_plan_2026_12.md Part 3 B2 / Part 9 第 1 项。
+ * 结论与验收口径写在 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 3 B2 / Part 9 第 1 项。
  */
 #include <immintrin.h>
 #include <cstdio>

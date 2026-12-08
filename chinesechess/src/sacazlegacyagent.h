@@ -102,7 +102,7 @@ class ISparseMoE;
  *    * "还原"是靠**枚举差异**实现的 —— 凡是没有被显式钉住的量, 都会随基类默认值一起
  *      漂走。2026-09 就漂过一次: F1 那一轮把基类的目标网同步率默认值改成"硬拷贝 / 每
  *      256 步", 而派生类没钉这一对 ⇒ "59e5233 行为还原版"不再是 59e5233 的行为
- *      (docs/sac_critic_diagnosis_2026_09.md §13.5, 用户发现的就是这一条);
+ *      (chinesechess/docs/sac_critic_diagnosis_2026_09.md §13.5, 用户发现的就是这一条);
  *    * 修法是"再钉一项"——但那是**打地鼠**: 基类以后每加一个开关/改一个默认值, 都有
  *      一次"忘了同步钉住"的机会, 而错误是**静默**的 (两者参数结构完全相同, load 不会
  *      失败、参数量不会变、界面上看不出任何异常)。
@@ -168,7 +168,7 @@ class ISparseMoE;
  *
  *  α 的口径 (0.98 / 1e-3) 与当前实现**恰好相同**, 但原因不同: 2026-09 的受控实验证明
  *  "目标熵 0.5 + αlr 5e-3"那一套在对弈里**有害** (训练后 37.5% vs 未训练 52.5%), 于是
- *  当前实现改回了 59e5233 的值 (见 docs/sac_learn_reward_2026_09.md §9)。本类的这两个
+ *  当前实现改回了 59e5233 的值 (见 chinesechess/docs/sac_learn_reward_2026_09.md §9)。本类的这两个
  *  数来自 59e5233 本身, 不是为了跟随当前实现。
  *
  * ---------------------------------------------------------------------------
@@ -237,7 +237,7 @@ public:
      *      表示: 它不是"第三个表示", 而是"要求对齐表示的专家实现" (见下面 ALIGNED_REPR
      *      与 MOE_EXPERT_SEQ 两段)。
      *
-     *  完整数据与复现命令见 docs/sac_regression_2026_09.md。
+     *  完整数据与复现命令见 chinesechess/docs/sac_regression_2026_09.md。
      * ================================================================ */
     static constexpr int CELLS = 90;                  /* 10x9 */
     static constexpr int PIECE_PLANES = 14;           /* 7 类棋子 x {己方, 对方} */
@@ -314,7 +314,7 @@ public:
        在**当前数据量**下实测净亏约 200 Elo, 机制是参数/数据比失衡。换专家 (容量/算力)
        与换动作空间 (头宽度) 是**两个变量**, 一次只动一个 —— 所以"专家换序列 Transformer"
        这一支里动作空间按用户口径钉在 128 槽上。
-       (这条口径在文档里也被预告过: docs/expert_search_optimization_plan_2026_10.md §8.4
+       (这条口径在文档里也被预告过: chinesechess/docs/expert_search_optimization_plan_2026_10.md §8.4
        第 2 条写着"掉 200 Elo 的锅在**稠密策略头**、不在状态维数", 所以"对齐状态 + 哈希
        动作头 + 序列专家"很可能是这一支的正确配置 —— 2026-10-15 用户把它定成了口径。)
        顺带一条同类事实 (本类结构上也只能这样): 回放池每条经验的合法掩码是
@@ -330,7 +330,7 @@ public:
        **[2026-10-15 修订]** 这条口径改由**界面**显式设置 (`chessboard.cpp` 的
        AGENT_SACAZ_OLD_MOE 构造点: `#if SACAZ_LEGACY_MOE_EXPERT_SEQ` →
        `ag->legacyHashAction = true`), 类默认值保留 false —— 理由: 判据/断言是按表示定标的
-       (见 docs/expert_search_optimization_plan_2026_10.md §10.3: "对齐 + 哈希"这一档在
+       (见 chinesechess/docs/expert_search_optimization_plan_2026_10.md §10.3: "对齐 + 哈希"这一档在
        `test_sacaz_aligned_seq` 上有 4 条学习动力学断言不成立, 而那 4 条是按双射定标的),
        把"界面口径"与"类的默认档"分开, 两种配置才都有人盯着。
     */
@@ -340,7 +340,7 @@ public:
      *  骨干 (backbone): 决定 actor / critic 的中间层长什么样
      *
      *  为什么要有这个开关: d_model=1260 上"专家数"直接乘在算力上, 所以要把
-     *  "容量"和"算力"分开量 —— 见 docs/agents_design.md §11.4。
+     *  "容量"和"算力"分开量 —— 见 chinesechess/docs/agents_design.md §11.4。
      *  四种骨干的参数量/算力对比 (实测见 §11.4.1 与 test_sparse_moe):
      *
      *    Mlp         1260 -> h -> h -> out        基线 (算力最小, 容量也最小)
@@ -387,7 +387,7 @@ public:
        max|Δπ| = 1.8e-07, **max|ΔQ| = 8.9e-06** —— 既不逐位, 也不是"浮点噪声级"。
        而且这个错误当时**测不出来**: 那个开关写成了普通成员, 赋值发生在构造函数建网
        **之后** ⇒ 静默空操作, 于是"两个变体是否等价"的检查永远通过。
-       教训与 docs/sac_regression_2026_09.md §7 第 2 条同源: **"数学上看着等价"不算数,
+       教训与 chinesechess/docs/sac_regression_2026_09.md §7 第 2 条同源: **"数学上看着等价"不算数,
        要拿同一输入比输出**。结论: 需要 59e5233 的那一层, 就用 `Layer<RL::Tanh>` 这一行
        本身。
 
@@ -506,7 +506,7 @@ public:
 
        逐条记账 (与 sacazmoetbagent.h 的 MOE_EXPERT_SEQ 那一段同源):
          * 一个 TB 专家 **12.9 M 参数 / 13.3 M MAC** → 序列专家
-           **91,731 参数 / 9.67 M MAC** (读数见 docs/seq_transformer_design.md §4/§5);
+           **91,731 参数 / 9.67 M MAC** (读数见 chinesechess/docs/seq_transformer_design.md §4/§5);
          * **存量权重全部作废** ⇒ 前缀随之换名 (见 defaultWeightPrefix), 于是"载不到"
            是**看得见**的, 不会是静默错读 (参数量守卫也会拒绝);
          * 位置编码走序列专家自己的旋钮 (`moeSeqPosMode()`, 与界面 PPO 支同选 `2d`);
@@ -646,7 +646,7 @@ public:
        派生类时代, 本类只显式钉住了"5 项口径", 而目标网同步率 (tau + 节拍) 是**基类默认
        值**。F1 那一轮把基类默认改成了"硬拷贝 / 每 256 步", 于是"59e5233 行为还原版"
        **跟着一起变了** —— 而它的全部意义就是行为还原 (用户发现的就是这一条, 见
-       docs/sac_critic_diagnosis_2026_09.md §13.5)。
+       chinesechess/docs/sac_critic_diagnosis_2026_09.md §13.5)。
        现在的做法是结构性的: 步长与节拍是 `POLYAK_TAU` / `TARGET_SYNC_EVERY` 两个
        **编译期常数**, 直接用在使用点 (learnBatch), 没有可以覆盖的成员 ⇒ "面板显示的
        值"与"实际生效的值"不可能不一致, 也不可能被命令行/别的类顺手改掉。
@@ -688,7 +688,7 @@ public:
        SACAZAgent 那一支有两组与**搜索期求值**有关的东西, 本类一个都没有:
          * "搜索叶子值的整体缩放因子" + 它的包装函数 (搜索用缩放 * 软价值): 那是用来
            单独检验"是 critic 的尺度把搜索弄坏了"的对照旋钮 (见
-           docs/arena_sac_vs_ppo_report.md §7)。本类里搜索叶子值就是 `softValueFrom`
+           chinesechess/docs/arena_sac_vs_ppo_report.md §7)。本类里搜索叶子值就是 `softValueFrom`
            本身, 没有任何乘子 —— 59e5233 就是这样。
          * 稀疏头推理 (三个只算合法列的函数: 稀疏策略 / 稀疏 Q / 稀疏软价值): 它们是
            动作空间扩到 8100 双射之后才加的**性能**路径 (全量叶子估值实测 216 ms/步)。
@@ -713,7 +713,7 @@ public:
        损失是 `0.5 * err^2` 的纯 MSE, 梯度走 `RL::Loss::MSE::df` (两者逐位一致)。
 
        ---- 为什么它们当时被加进去 (背景, 也是本类**刻意**不修的那个缺陷) ----
-       实测 (docs/arena_sac_vs_ppo_report.md §5.2, 工具 --mode=probe):
+       实测 (chinesechess/docs/arena_sac_vs_ppo_report.md §5.2, 工具 --mode=probe):
 
            权重         |Q| 均值      Q 区间
            随机初始化     0.063      [-0.14, 0.10]
@@ -858,7 +858,7 @@ public:
                           (终局 ±1 + 即时奖励 0.35 的量级)。持续上涨 = 又在发散。
          m_maxAbsTdErr  : |Q(s,a) − y| 的最大值 —— 发散时这个数会先于 loss 爆掉。
        这两个读数是为了让"critic 是否发散"**当场可看**, 而不是只能靠离线探针
-       (--mode=probe) 事后发现。见 docs/arena_sac_vs_ppo_report.md §5.2。
+       (--mode=probe) 事后发现。见 chinesechess/docs/arena_sac_vs_ppo_report.md §5.2。
     */
     double m_maxAbsTarget = 0.0;
     double m_maxAbsTdErr = 0.0;
@@ -1117,13 +1117,13 @@ public:
  *  这条 static_assert 把那句要求变成**编译错误**, 而不是一条注释:
  *  谁把它改回 `class SACAZLegacyAgent : public SACAZAgent` (那是它 2026-09 之前的样子,
  *  当时"还原"靠"枚举差异 + 逐项钉住", 已经因为基类默认值被改而漂过一次, 见
- *  docs/sac_critic_diagnosis_2026_09.md §13.5), 编译当场失败, 而不是等到某次对局
+ *  chinesechess/docs/sac_critic_diagnosis_2026_09.md §13.5), 编译当场失败, 而不是等到某次对局
  *  读数对不上才发现。
  *  要"让两支共享实现"就得先删掉这一条并说清楚为什么 —— 那正是这条断言存在的意义。
  */
 static_assert(!std::is_base_of<SACAZAgent, SACAZLegacyAgent>::value,
               "SACAZLegacyAgent 必须是独立类, 不许继承 SACAZAgent —— 否则基类的默认值/"
               "行为改动会再次渗进 59e5233 行为还原版 (见本文件头注释与 "
-              "docs/sac_critic_diagnosis_2026_09.md §13.5)");
+              "chinesechess/docs/sac_critic_diagnosis_2026_09.md §13.5)");
 
 #endif // SACAZ_LEGACY_AGENT_H

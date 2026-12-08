@@ -232,7 +232,7 @@ bool RL::PPO::parseBackbone(const char *s, Backbone &out)
         v == "shared" || v == "shared-trunk") {
         out = Backbone::SeqTokenMoeShared; return true;
     }
-    /* [2026-12] 循环深度骨干 (1 块应用 loopK 次, 权重共享; 见 docs/loop_transformer_agent_2026_12.md) */
+    /* [2026-12] 循环深度骨干 (1 块应用 loopK 次, 权重共享; 见 chinesechess/docs/loop_transformer_agent_2026_12.md) */
     if (v == "seq-loop" || v == "seqloop" || v == "loop" || v == "loop-transformer") {
         out = Backbone::SeqLoop; return true;
     }
@@ -340,7 +340,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
         }
         if (backbone == Backbone::SeqTokenMoe || backbone == Backbone::SeqTokenMoeShared) {
             /*
-               [2026-10 第五轮] token 级 MoE 骨干 (`docs/token_moe_design.md`)。
+               [2026-10 第五轮] token 级 MoE 骨干 (`chinesechess/docs/token_moe_design.md`)。
                链里只有**一层**: seq trunk —— 但它的 FFN 已经被换成了"每个 token 各自
                top-k 路由的 E 个小 FFN"(token_moe.hpp)。开关在**构造之后**调用
                `enableTokenMoE(E, K, lastOnly)`, 因为 E/K 是运行时量 (不是模板参数)。
@@ -374,7 +374,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
         if (backbone == Backbone::SeqLoop) {
             /*
                [2026-12] **循环深度骨干**: 1 个块应用 loopK 次 (权重共享), 见
-               `docs/loop_transformer_agent_2026_12.md`。每个专家 = `PPOSeqLoopExpert`
+               `chinesechess/docs/loop_transformer_agent_2026_12.md`。每个专家 = `PPOSeqLoopExpert`
                (`SeqTransformerExpert<90,4,1>`) + `enableLoop(loopK)`。
                actor/critic 两条链由 pushBackbone 统一建 ⇒ 形状/循环开关不可能分叉。
                ⚠ `loopK < 1` 时**响亮 abort**: 不静默退化成"每块应用 1 次" ——
@@ -1161,7 +1161,7 @@ void RL::PPO::applyGradients(float lr)
     }
     /*
        [2026-10 第五轮] **冻结 critic** (`freezeCritic`): 只清零梯度、不移动权重。
-       为什么需要这个开关 (不是"多一个超参"): docs/token_moe_agent_2026_10.md §6.0.1 的
+       为什么需要这个开关 (不是"多一个超参"): chinesechess/docs/token_moe_agent_2026_10.md §6.0.1 的
        混搭消融给出了一个明确的读数 —— 一次 800 模拟的自我对弈微调之后, actor 与 critic
        **双双变差** (62.5% -> 40.0% / 47.5%)。叶子估值用的就是 critic, 所以"只想调策略
        却把估值一起带偏"是那条退化最可能的机制。这个开关把两半拆开:
@@ -1958,7 +1958,7 @@ void RL::PPO::valueGrad(const Tensor &state, float valueTarget)
        顺序与在线路径一致 (ppo.h 的 clampValue): 先夹到 ±clampValue。默认 2.0 对
        [−1, 1] 的监督目标不起作用, 但"两条路夹法一致"比省一次比较重要。
        非有限值**丢弃并计数**: 一个 NaN 目标会静默污染整片价值头权重 —— 这种事故
-       在本工程里出现过 (见 docs/sac_critic_diagnosis_2026_09.md 的同类推导)。
+       在本工程里出现过 (见 chinesechess/docs/sac_critic_diagnosis_2026_09.md 的同类推导)。
     */
     if (!std::isfinite((double)valueTarget)) {
         valueTargetSkips++;
@@ -2042,7 +2042,7 @@ void RL::PPO::valueApplyGradients(float lr)
    调用方回退 CPU 逐样本路径。梯度回读后仍调**同一个** `applyGradients(lr)`，
    所以裁剪（逐张量单位范数）、权重衰减、辅助负载损失的注入顺序都与 CPU 一致。
 
-   为什么这么切：实测（docs/…§3.2 ㉙–㊱）证明收益全部来自"把样本攒成批"，
+   为什么这么切：实测（chinesechess/docs/…§3.2 ㉙–㊱）证明收益全部来自"把样本攒成批"，
    单样本上设备一定更慢；而 `learnFromReplay` 正好天然是批语义。
    `maskedTrainHead` 的稀疏路径不适用 —— 但那条路要求 `sparseOutputSupported()`
    （= 末层 `supportsSparseLogits() && subsetSoftmax()`），`Layer<Softmax>` 不满足，
@@ -2497,7 +2497,7 @@ void RL::PPO::learnSelfPlay(std::vector<Step>& trajectory,
        改成累积整条轨迹再 applyGradients 一次, 同时拿到两件事:
          * 上报的是**批平均**损失 (与 DQN 报"平均平方 TD 误差"同一口径);
          * 优化器调用次数从 N 次降到 1 次 —— 实测每样本便宜 2.9x
-           (见 test_ppomcts 的 [9] 与 docs/agents_design.md §17.3)。
+           (见 test_ppomcts 的 [9] 与 chinesechess/docs/agents_design.md §17.3)。
     */
     resetMoeBatchStats();
     if (advantagePolicy) {

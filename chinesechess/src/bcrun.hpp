@@ -89,7 +89,7 @@ struct Config {
 
     /*
        ---- [2026-10 第五轮] **teacher 换成 MCTS**(用户口径见
-            docs/token_moe_agent_2026_10.md §6.0.3 的"目标换成蒸馏 MCTS 的访问分布") ----
+            chinesechess/docs/token_moe_agent_2026_10.md §6.0.3 的"目标换成蒸馏 MCTS 的访问分布") ----
        `teacherSims > 0` = 老师不是 AB 深度, 而是**纯 MCTS 跑 `teacherSims` 次模拟**,
        标签 = 根节点的访问分布 π ∝ N (见 `MCTS::rootVisitDistribution`)。这些着法天然
        都在合法集里 (树的孩子来自走法生成器), 所以 `TeacherIllegal` 那一档理论上恒为 0 ——
@@ -455,7 +455,7 @@ inline std::string formatHeader(const Config &cfg, const char *agentLabel,
 /*
  * 跑完之后的报告。`totalSec` = 整段耗时 (含建网), 由调用方给。
  * 最后那三条"怎么读这份报告"是刻意写死在报告里的 —— prior top-1 是 BC 的**训练
- * 目标本身**, 不写清楚就会被当成棋力证据 (docs/training_optimization.md §7.10)。
+ * 目标本身**, 不写清楚就会被当成棋力证据 (chinesechess/docs/training_optimization.md §7.10)。
  */
 inline std::string formatReport(const Config &cfg, const Result &r,
                                 const char *agentLabel, const char *backboneDesc,

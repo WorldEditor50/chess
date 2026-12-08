@@ -96,7 +96,7 @@ struct Cfg {
        --no-search-learn: 关掉"每次真实决策从自己的搜索学一次"
        (SACAZAgent::learnFromSearch, 2026-09 新加; 类里默认**开**)。
        开着的效果是: 即使 preTrain=0 (等价于界面不勾 rollout), 对弈过程仍然在训练,
-       而且策略会收到自己的 π_MCTS 当监督 —— 见 docs/sac_learn_reward_2026_09.md §9。
+       而且策略会收到自己的 π_MCTS 当监督 —— 见 chinesechess/docs/sac_learn_reward_2026_09.md §9。
     */
     bool searchLearn = true;
     /*
@@ -643,7 +643,7 @@ int main(int argc, char **argv)
         MCTS mcts(board, 1.414);
         /*
            对手的随机流固定住 (构造之后重播): MCTS 用 std::rand(), 而 srand 播的是 time()
-           —— 不固定的话两版跑的不是同一副牌 (见 docs/sac_regression_2026_09.md §7 第 0 条)。
+           —— 不固定的话两版跑的不是同一副牌 (见 chinesechess/docs/sac_regression_2026_09.md §7 第 0 条)。
         */
         if (g.mctsSrand != 0u) { std::srand(g.mctsSrand); }
         runBench(board, *sac, mcts, cal);
@@ -714,7 +714,7 @@ int main(int argc, char **argv)
  * 还原版**连成员都没有** (奖励塑形 / critic 抑制 / 目标网同步率), 在模板体里写
  * `sac.clampTarget` 这种话会让两支的编译一起挂掉 —— 这正是这次拆分的护栏, 所以这里
  * 刻意只碰"两个类同名同签名"的那部分接口。
- * 打印顺序与拆分前逐字一致, 好让历史日志 (docs/ 与 .r1build 里的那些) 还能对照。
+ * 打印顺序与拆分前逐字一致, 好让历史日志 (chinesechess/docs/ 与 .r1build 里的那些) 还能对照。
  */
 template <class AgentT>
 static void runBench(Chess &board, AgentT &sac, MCTS &mcts, const Caliber &cal)
@@ -899,7 +899,7 @@ static void runBench(Chess &board, AgentT &sac, MCTS &mcts, const Caliber &cal)
 
     /*
        ---- critic 尺度: 分开"学得好"与"发散了" ----
-       两种都会让 loss 变大。文档 (docs/arena_sac_vs_ppo_report.md §5.2) 记过实测:
+       两种都会让 loss 变大。文档 (chinesechess/docs/arena_sac_vs_ppo_report.md §5.2) 记过实测:
        无约束的 critic 从 |Q| 0.063 一路漂到 13.38, 那时搜索的 PUCT 被 Q 压坏。
        这里在**训练后的权重**上量同一组读数 (随机开局 12 个局面)。
     */

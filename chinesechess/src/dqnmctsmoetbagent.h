@@ -37,8 +37,8 @@
    **默认 (宏不开) 的表示、专家、权重前缀与数值读数一位不动** —— 它仍是 1263 的
    "改前表示", 存量权重照旧能载入 (本工程的纪律: 换骨干/换维数必须换前缀, 见
    `defaultWeightPrefix()`)。开关的代价与验收记录见
-   `docs/expert_search_optimization_plan_2026_10.md` §8 与
-   `docs/encoding_optimization_plan_2026_10.md` §1.1/§1.4。
+   `chinesechess/docs/expert_search_optimization_plan_2026_10.md` §8 与
+   `chinesechess/docs/encoding_optimization_plan_2026_10.md` §1.1/§1.4。
 */
 #if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
 #define RL_DQNMCTS_MOE_SEQ_ON 1
@@ -103,7 +103,7 @@ class MoERouteProbe;
  *     `+child.totalReward/visitCount` —— 而 `totalReward` 是**逐层翻号**写进去的
  *     (backprop 里 `reward = -reward`), 所以子节点的价值是**对手视角**的, 父节点
  *     比较时必须取负。漏掉负号的后果 SAC 那边有完整记录 (搜索专挑对自己最差的着法,
- *     "评估越准错得越狠", 症状是不敢吃子), 见 `docs/session_2026_09_sac.md`。
+ *     "评估越准错得越狠", 症状是不敢吃子), 见 `chinesechess/docs/session_2026_09_sac.md`。
  *     本类: `double q = -child.getQ(); return q + c_puct*P*sqrt(N)/(1+n);`
  *     (与 `SACAZMoETbAgent::getPUCT`、`PPOMCTSAgent::getPUCT`、`MCTS::getUCB1`
  *     四处同一口径 —— 工程纪律: 这几个 agent 的符号约定必须一致。)
@@ -158,7 +158,7 @@ class MoERouteProbe;
  * 14. **外部终局通道** (`AgentBase::notifyGameResult`): 人机对弈里"结束这一局的
  *     那一手"是**人**走的, 学习器看不到终局 —— AI 输掉的那一局拿不到 −1, 最后一条
  *     决策样本的 done 仍是 false。本类保留真实决策样本 (`Sample::decision`), 于是
- *     终局时能**回填** done + 终局值 (幂等)。见 `docs/` 里 66ab33c 那次修复的说明。
+ *     终局时能**回填** done + 终局值 (幂等)。见 `chinesechess/docs/` 里 66ab33c 那次修复的说明。
  * 15. **只读诊断 (自检面板)**: 这是 SAC 那条线上唯一"每次都真的抓到东西"的东西 ——
  *     本工程每一次静默失效都是被一个读数抓到的, 不是被测试抓到的。本类报告:
  *     骨干指纹 (专家数/topK/参数/注意力头请求数 vs 实用数)、表示 (状态构成/上下文
@@ -281,7 +281,7 @@ public:
        与 TB 专家的关系 (为什么这不是"换个更方便的写法"): TB 专家收的是 `(d_model × 1)`
        单向量 ⇒ `q·kᵀ` 是 `d_k × d_k` **外积**、`softmax` 是**全局**归一, 结构上不是
        attention; 序列专家把 token 轴和逐行 softmax 都补上了 (七条判定见
-       `docs/tb_expert_training_2026_10.md` §9)。
+       `chinesechess/docs/tb_expert_training_2026_10.md` §9)。
 
        ⚠ `MOE_TB_HEADS / MOE_TB_DFF` 在这一支下**不生效** (那是 TB 专家的参数),
        宽度改由构造签名里的 `expertHidden` 决定 (tokDim, 默认 64, 必须能被

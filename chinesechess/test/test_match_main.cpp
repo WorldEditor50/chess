@@ -583,7 +583,7 @@ int main(int argc, char *argv[])
                学习型 agent 的探索+训练一切照常 —— 只是 AB 自己的棋不进它的数据。
 
                ⚠ **这条断言是已知会偶发失败的, 而且不是本测试自身的问题** (2026-09 实测,
-               见 docs/issues_review.md 零之二点二十九 §7)。实测同一份二进制连跑三次,
+               见 chinesechess/docs/issues_review.md 零之二点二十九 §7)。实测同一份二进制连跑三次,
                这一局分别打出 **32 手 / 8 手 / 32 手** —— 随机流与**墙上时钟**有关
                (`mcts.cpp` 在进程内第一次构造时 `std::srand(time(nullptr))`,
                `ppomcts_agent.cpp` / `dqnmcts_agent.cpp` 更是**每次构造**都播),
@@ -676,7 +676,7 @@ int main(int argc, char *argv[])
      *       所以两边都在学, 而且**每一手**一次更新。
      *   (2) 决定"这是训练还是纯对弈"的是界面上的**探索步数**旋钮, **不是**选了哪个
      *       agent。关掉它, 对弈就退化成"只对弈不学习"的纯对照 —— 而旋钮的名字
-     *       没在说这件事 (仓库里 docs/agents_design.md §10.3 第 7 条写过同一件事:
+     *       没在说这件事 (仓库里 chinesechess/docs/agents_design.md §10.3 第 7 条写过同一件事:
      *       "棋力结论只能来自'预训练 = 0'的对照")。
      *   (3) `AgentBase::exploreAndTrain(int color, int rolloutSteps)` **没有对手参数**
      *       (src/aiagent.h): 共用实现 agentrollout.hpp 从当前局面用**本 agent 自己的**
@@ -2534,7 +2534,7 @@ int main(int argc, char *argv[])
 
     /* --------------------------------- 2.19 奖励曲线改用"学习口径" (2026-09) */
     /*
-       用户在界面导出的 CSV 上实测到 (docs/sac_learn_reward_2026_09.md §1.1): 界面那条
+       用户在界面导出的 CSV 上实测到 (chinesechess/docs/sac_learn_reward_2026_09.md §1.1): 界面那条
        奖励曲线用的是 `Chess::moveForward` 的 totalReward (**材质按原值 x1**), 而 agent
        在线学习用的是**自己的** `computeReward()` (**材质 x0.1** + 每步代价) 加终局值。
        两个口径差 **10 倍**, 于是"曲线上的比例"永远解释不了"学习信号的比例" —— 用户从

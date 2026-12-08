@@ -4,8 +4,9 @@
 > 写明，请按"代价"这一栏判断该不该破例。
 
 > **目录（2026-12 重组）**：中国象棋（本文件主要描述的主工程）的 `src/`、`test/`、
-> `tools/`、`weights/` 都在 **`chinesechess/`** 下；国际象棋在 `intlchess/`（独立构建，
-> 不依赖 Qt）；两个游戏共用 `rlcommon/`。下文所有路径都以**仓库根**为基准书写。
+> `tools/`、`weights/`、`docs/` 都在 **`chinesechess/`** 下（构建产物在
+> `chinesechess/build/`）；国际象棋在 `intlchess/`（独立构建，不依赖 Qt）；两个游戏共用
+> `rlcommon/`。下文所有路径都以**仓库根**为基准书写。
 
 ---
 
@@ -74,7 +75,7 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 ## 规则 3 · 计时只在**同一轮内**可比
 
 **为什么**：本机还有别的负载在跑。实测同一份二进制、同样的命令，跨会话的端到端读数
-会漂 ±25%（`docs/llm_asm_borrow_plan_2026_12.md` Part 19.7 / 17.0 的 C4）。
+会漂 ±25%（`chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 19.7 / 17.0 的 C4）。
 
 **规则**：只报同一轮内的**比值**；报绝对值时必须同时报出同一轮的"对照通道"跨度。
 探针里凡是带"旧实现 / 当前实现"两列的，都必须在同一次运行里各测一遍。
@@ -147,7 +148,10 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 
 - 所有文本文件必须是合法 UTF-8、无 U+FFFD、无乱码签名 —— 用
   `powershell -NoProfile -File chinesechess/tools/check_text_encoding.ps1 -Root .` 验收（硬门禁）。
-- `docs/*.md` 带 UTF-8 BOM；`chinesechess/test/*.cpp` 有的带 BOM 有的不带 —— **改之前先读字节**，
+- `chinesechess/docs/*.md` **多数不带 BOM**（2026-12 实测 68 个里 63 个不带；带 BOM 的 5 个是
+  `gpu_acceleration_recommendations_2026_11` / `gpu_opencl_port_feasibility_2026_11` /
+  `ppo_online_advantage_2026_12` / `rl_eval_2026_12_A_abstract_layer` /
+  `rl_eval_2026_12_B_algorithms`）；`chinesechess/test/*.cpp` 同样有的带 BOM 有的不带 —— **改之前先读字节**，
   保持原样。`edit` 工具会**剥掉 BOM**，用 `edit` 改完要检查并补回。
 - 换行混用（CRLF/LF）在本仓库普遍存在。用 `edit`/`write` 时若报"找不到 old_string"，
   先用字节确认该段是 CRLF 还是 LF。
@@ -158,6 +162,6 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 
 | 文件 | 内容 |
 |---|---|
-| `docs/encoding_safety_for_agents_2026_11.md` | 编码安全（本文件规则 8 的展开） |
-| `docs/llm_asm_borrow_plan_2026_12.md` | 优化台账；Part 17 是唯一权威台账，Part 0 是一句话结论 |
+| `chinesechess/docs/encoding_safety_for_agents_2026_11.md` | 编码安全（本文件规则 8 的展开） |
+| `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` | 优化台账；Part 17 是唯一权威台账，Part 0 是一句话结论 |
 | `CLAUDE.md` / `README.md` | 构建方式与总体结构 |

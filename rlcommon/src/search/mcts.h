@@ -116,7 +116,7 @@ struct SearchOptions
      * (实测开局 max prior 0.064 vs 均匀 0.05), 64 次模拟下几乎没有引导作用; 而
      * 2026-12 修正 prior 口径**之前**的旧代码 (clamp(logit,0) 再归一) 恰好等价于
      * "温度 ~0.2 + 把一半走法硬清零" —— 那点意外的锐化在 400 局规模上竟然更有效
-     * (见 docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 13 条)。
+     * (见 chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 13 条)。
      * 于是把"意外的锐化"变成一个**显式参数**, 这样语义正确性与锐化强度可以分开调,
      * 不必再靠 bug 提供。 */
     float priorTemperature = 1.0f;

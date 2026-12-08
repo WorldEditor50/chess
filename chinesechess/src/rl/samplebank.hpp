@@ -30,7 +30,7 @@ namespace RL {
       为什么不用"只存走法、事后重放重建": 那需要棋盘 + 走法序列 + 编码器版本三条同时对,
       容量小得多但**重建代价高**; 对训练热路径要的只是"把样本装回 deque", 稀疏存更直接。
 
-   2. **口径指纹, 不匹配就拒绝** (照 `docs/agent_optimization_plan_2026_11.md` O9 的纪律)。
+   2. **口径指纹, 不匹配就拒绝** (照 `chinesechess/docs/agent_optimization_plan_2026_11.md` O9 的纪律)。
       样本只在"同一套口径"下才可比: `stateDim/actionDim`、`maskedTrainHead`、`mirrorAugment`、
       以及最重要的 **π 目标是怎么生成的**(sims / 温度 / 塑形 alpha / 对手类型)。
       文件头里放一个 64 位指纹, 加载时算当前口径的指纹去比 ——

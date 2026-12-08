@@ -11,9 +11,9 @@
 # 同 --mcts-srand), 手工一条条敲既容易漏参数, 也容易把两个不同的随机流放在一起比。
 # 脚本把 phase / 并行度 / 输出目录都显式化, 并把**二进制的 sha256** 打进输出头部
 # (本轮踩过"改了源码但二进制没重编"⇒ 得到"改了没差别"的假结论, 见
-#  docs/session_2026_09_sac.md §4 第 5 条)。
+#  chinesechess/docs/session_2026_09_sac.md §4 第 5 条)。
 #
-# Phase 一览 (细节与结论见 docs/sac_critic_diagnosis_2026_09.md):
+# Phase 一览 (细节与结论见 chinesechess/docs/sac_critic_diagnosis_2026_09.md):
 #   1  : ① 诊断三档 + clampTarget x huberDelta 扫描 + 两个干预 + ② 还原版开约束
 #   1b : 第三种子上的机制复现 (带目标网探针的二进制), 6 个 run
 #   1c : "得分率由搜索叶子值的常数决定, 与学习无关" 的直接检验 (--no-train x --value-scale)

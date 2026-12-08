@@ -169,7 +169,7 @@ SACAZMoETbAgent *createSACAZMoETbAgent(Chess &board, bool shared,
        **输入** (19×90 = 1710, 对齐表示) 与 PPO 同构、而**输出**不同构: PPO 的策略是
        8100 双射上的合法集掩码分布, SAC 则把同一局面的着法哈希到 128 个槽位
        (实测同局面平均挤掉 5.16 个着法)。两个 agent 的输出空间不同构 ⇒ "算法对照"
-       那一层没法解释 (见 sacazagent.cpp 的 stepToActionIdx 与 docs/agents_design.md §11)。
+       那一层没法解释 (见 sacazagent.cpp 的 stepToActionIdx 与 chinesechess/docs/agents_design.md §11)。
 
        本次改成**同类输出口径**: 不打开 `legacyHashAction` (保持类默认 false), 于是
        `stepToActionIdx` 走 `canonicalCell(from)*90 + canonicalCell(to)` —— 与
@@ -179,7 +179,7 @@ SACAZMoETbAgent *createSACAZMoETbAgent(Chess &board, bool shared,
        代价与边界 (必须和这条口径一起读, 否则下一步会误读):
          * **不增加任何参数**: `ACTION_DIM` 是编译期常量 (对齐表示下恒为 8100), 头张量
            本来就是 8100 宽 —— 这一改只改"可达槽位", 不改参数/数据比。上一轮"掉约
-           200 Elo 归因于动作头宽度"那条账 (docs/sac_regression_2026_09.md /
+           200 Elo 归因于动作头宽度"那条账 (chinesechess/docs/sac_regression_2026_09.md /
            conv_resnet_moe_analysis.md §7) 量的是**对齐表示 + 稠密 8100 头**这一整档,
            所以本轮这一改的棋力**没有实测**: 它是用户口径变更, 需重训后复核。
          * **盘上没有 seq 口径的 SAC 权重** (只有 `_temp_train_sacaz_moe_shared_*` 这类
@@ -189,7 +189,7 @@ SACAZMoETbAgent *createSACAZMoETbAgent(Chess &board, bool shared,
            可单独隔离"动作空间"这个变量), `test_sacaz_aligned_seq` 验证的正是对齐 +
            双射那一档 —— 界面现在与那条测试同口径了, 不再分叉。
          * 历史记录: 实测"对齐 + 哈希"会让 `test_sacaz_aligned_seq` 的 4 条学习动力学
-           断言不成立 (见 docs/expert_search_optimization_plan_2026_10.md §10.3),
+           断言不成立 (见 chinesechess/docs/expert_search_optimization_plan_2026_10.md §10.3),
            那 4 条是按双射定标的 —— 这也是选双射而非哈希的一条独立佐证。
     */
     /*

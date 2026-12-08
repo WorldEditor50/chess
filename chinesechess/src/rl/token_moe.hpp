@@ -5,7 +5,7 @@
  * token_moe.hpp — **token 级 MoE**（每个 token/格子各自选专家）的 FFN 替换件
  * ============================================================================
  *
- * 设计文档: docs/token_moe_design.md（读之前先读那一份的 §2/§3/§5）。
+ * 设计文档: chinesechess/docs/token_moe_design.md（读之前先读那一份的 §2/§3/§5）。
  *
  * 一句话: 把序列 Transformer 每个 block 里共享的 `ffnUp(D->dff) + ffnDown(dff->D)`
  * 换成“按 token 路由的 E 个小 FFN”:
@@ -93,7 +93,7 @@ public:
        逐 token 做 axpy。
        为什么这比之前的 axpy 快：axpy 版对**每个** token 都要把该专家的 W1ᵀ (48 KB)
        整个读一遍（22 个 token ⇒ 读 22 遍）；GEMM 版对 (m×D)·(D×dff) 只读一遍权重，
-       而且内层是连续的、可以吃满 AVX2。见 docs/token_moe_agent_2026_10.md §5.3。
+       而且内层是连续的、可以吃满 AVX2。见 chinesechess/docs/token_moe_agent_2026_10.md §5.3。
        下标约定：`xxxG[k * 行宽 + ...]`，k ∈ [0, T*K)，与 orderT/orderS 同序；
        槽位布局的 `out` 仍然保留（测试/诊断按 (t,s) 读专家输出，见 §[1] 的不变量 B）。
     */
@@ -130,7 +130,7 @@ public:
        与 orderT/orderS 同序), 所以 (T*K × dff)/(T*K × D) 的缓存全按这个序排布, 每个
        专家那一段是连续的 (m×dff), 可以直接喂 `simdops::mm_*`。
        第一轮改成"专家外层"时实测降了约 11% (546 ms/步那一档); 第三轮的批量 GEMM 才是
-       把每模拟 1.9x 压到 1.15x 的那一步 (docs/token_moe_agent_2026_10.md §5.3)。
+       把每模拟 1.9x 压到 1.15x 的那一步 (chinesechess/docs/token_moe_agent_2026_10.md §5.3)。
     */
     std::vector<int> orderT, orderS;    /* (T*K) 按专家分组的 (t, s) 列表 */
     std::vector<int> orderStart;        /* (E+1) 每个专家的区间 [start, next) */

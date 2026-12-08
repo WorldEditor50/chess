@@ -1,7 +1,7 @@
 /*
  * probe_tb_state_main.cpp — 诊断：生产层 TransformerBlock 的 forward 是否是**纯函数**
  *
- * 起因（见 docs/gpu_acceleration_recommendations_2026_11.md §3.2 ⑯）：
+ * 起因（见 chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3.2 ⑯）：
  * 同一份权重下，生产层的 TB 专家
  *   * 直接调用 `experts[k].forward(x)` 输出 A；
  *   * 经 `SparseMoE::forward` 调用输出 ≈ A / 5.5；

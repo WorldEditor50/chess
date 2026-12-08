@@ -14,7 +14,7 @@
  *  同样有 `getName()` / `chooseMove()`, 但**决策接口带上了"合法走法"参数**,
  *  并把"决策的预算"作为构造参数而不是成员里的写死常量 —— 那边
  *  `getBestMove()` 里预算写死 (PPO 400 次 vs 界面 1600 次) 就是接口没带
- *  预算的后果 (见 docs/rl_eval_2026_12_A_abstract_layer.md 的 A3)。
+ *  预算的后果 (见 chinesechess/docs/rl_eval_2026_12_A_abstract_layer.md 的 A3)。
  */
 
 #include <iosfwd>

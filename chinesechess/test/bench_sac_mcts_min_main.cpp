@@ -252,7 +252,7 @@ int runSacVsMcts(A &sac, Chess &board, const Cfg &g)
        搜索叶子估值默认走**全量口径** (与改动前逐位相同)。
        稀疏头是"8100 动作下每次叶子要算 8100 列 Q"的优化 (216ms -> 75ms); 在 128 槽
        表示下它省不了多少, 却多引入一条与训练路径不同的代码 —— 实测
-       (docs/sac_regression_2026_09.md) 它伴随约 20 个百分点的棋力差, 而这个差目前
+       (chinesechess/docs/sac_regression_2026_09.md) 它伴随约 20 个百分点的棋力差, 而这个差目前
        无法用"等价性"解释 (单局面上两种口径逐元素一致到 1e-8)。保守起见默认关。
     */
     sac.sparseLeafEval = g.sparseLeaf;

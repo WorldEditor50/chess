@@ -17,7 +17,7 @@
  *  于是每一次"既要策略又要价值"的地方都要跑**两遍骨干**。搜索里这件事每模拟发生
  *  一次 (展开要父节点的先验, 叶子估值要 critic), 训练里每条样本也发生一次。
  *
- *  `docs/agent_optimization_plan_2026_11.md` §5 的 O17 早就把它写成"未做, 且它不是
+ *  `chinesechess/docs/agent_optimization_plan_2026_11.md` §5 的 O17 早就把它写成"未做, 且它不是
  *  ppo.h 的一个开关, 而是需要一次 API 改造"。那一轮给的判据是:
  *    ① 默认 Separate ⇒ 现有权重/读数/bench 一个字不动;
  *    ② `Shared` 参数量 ≈ Separate 的 1/2、**每模拟前向次数 2 → 1**(用计数器读);

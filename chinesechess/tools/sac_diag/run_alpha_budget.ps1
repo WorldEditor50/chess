@@ -39,7 +39,7 @@ $seeds = @(20240901, 777)
 # label -> extra flags.  IMPORTANT (2026-10, after the default change): `alphaHBudget`
 # now defaults to 3.0, so the "old caliber" arm must pass `--alpha-h-budget=0`
 # explicitly; the plain `default` arm is what the agent does today.
-# `old-hb0` reproduces docs/sac_critic_diagnosis_2026_09.md 的 diag-new 那一档
+# `old-hb0` reproduces chinesechess/docs/sac_critic_diagnosis_2026_09.md 的 diag-new 那一档
 # (alpha 0.20 -> 2.62, |y| 7.70, 被夹 99% 的 20 局口径下是 71%) --
 # 它是"改动前口径仍然可复现"的回归检查。
 $arms = @(

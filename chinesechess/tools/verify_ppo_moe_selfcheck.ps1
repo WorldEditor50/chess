@@ -8,7 +8,7 @@
 #   weight file, does not enter paramCount() and does not enter the structural
 #   fingerprint. So "did this agent actually get the balancing fix?" is invisible from
 #   every other reading -- the panel line is the only place it can be seen. Same reason
-#   the SAC agents report it (docs/moe_gate_experiment_2026_10.md sections 8 and 12).
+#   the SAC agents report it (chinesechess/docs/moe_gate_experiment_2026_10.md sections 8 and 12).
 #
 # Method: UIA only. The panel is a multi-line Edit control; its ValuePattern carries the
 # whole text. All assertions are on ASCII tokens ("MoE", "MaxVio", "train") so this file

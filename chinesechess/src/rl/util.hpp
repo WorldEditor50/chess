@@ -51,7 +51,7 @@ struct Random {
        ================================================================
        背景 (本工程实测过的一次事故): `MCTS` 与 `PPOMCTSAgent` 的构造函数里都有一句
        `std::srand((unsigned)std::time(nullptr))`。种子取**墙钟** ⇒ 同进程内可复现,
-       **跨进程不可复现** —— `docs/mcts_sims_scaling.md` §4 记的 `800 次选点 vs 800 次
+       **跨进程不可复现** —— `chinesechess/docs/mcts_sims_scaling.md` §4 记的 `800 次选点 vs 800 次
        重跑 = 0/12 相同` 就是它 (两次运行 = 两个进程)。而 `dev_sacmoetb_strength_2026_09.md`
        §5.0 记过更狠的后果: 锚点随机流不一致把一条不存在的单调趋势"量"了出来。
 
@@ -100,7 +100,7 @@ struct Random {
        打开方式: `RL::setFp16Resident(true)` 或环境变量 `CHESS_FP16=1`。
        打开后 FC 层的 `w` 会额外存一份 fp16 副本，前向走 `gemvHalf`
        （权重以 fp16 常驻 ⇒ 每次前向少读一半字节）。数值口径见
-       `docs/llm_asm_borrow_plan_2026_12.md` Part 14（有损但已过 parity 闸门）。
+       `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 14（有损但已过 parity 闸门）。
        ------------------------------------------------------------------ */
     inline static bool& fp16ResidentRef()
     {
@@ -346,7 +346,7 @@ inline Tensor& cos(Tensor& x)
    ============================================================
    这里原来是 `Tensor sqrt/exp/log/tanh/sin/cos(const Tensor& x)`: 每个都
    `Tensor y(x.shape)` 再逐元素算 —— 也就是**每次调用整块深拷贝一个张量**
-   (正是 `docs/tensor_optimization_plan.md` §1.2 里"拷贝构造 vs 赋值 11×"那一类成本)。
+   (正是 `chinesechess/docs/tensor_optimization_plan.md` §1.2 里"拷贝构造 vs 赋值 11×"那一类成本)。
 
    为什么可以删（判据 = `src/` + `test/` 双零命中 + 重载决议）: 全仓只有 2 处
    `RL::tanh(...)` 调用 —— `src/rl/layer.h:927`(`TanhNorm::forward`) 与

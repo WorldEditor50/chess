@@ -1,7 +1,7 @@
 /*
  * test_intl_train.cpp - 训练链路冒烟测试 (走共用层 rlcommon 的通用训练器)
  *
- * 判据 (与 docs/agent_design.md §6 对齐):
+ * 判据 (与 intlchess/docs/agent_design.md §6 对齐):
  *   * 三种骨干 x 两种训练目标 都能跑完"自对弈 -> 训练 -> 落盘 -> 载入"且损失有限;
  *   * 载入后的网络与保存前逐位一致 (前向输出差 < 1e-5);
  *   * RL 玩家能真的下完一局 (合法性由对局循环保证);

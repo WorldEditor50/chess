@@ -517,7 +517,7 @@ int main(int argc, char **argv)
             std::printf("     恒为 r(材质) + gamma*maxQ ⇒ 学到的是\"舍不得丢子\", 不是\"怎么赢\"。\n");
         }
         std::printf("  (对照: DQNABAgent / PPOMCTSAgent 的收尾统一走 getResult(); 见\n");
-        std::printf("   docs/rl_plan_optimized.md 的 Phase 6 \"终局口径统一\"。)\n\n");
+        std::printf("   chinesechess/docs/rl_plan_optimized.md 的 Phase 6 \"终局口径统一\"。)\n\n");
     }
 
     /* ================================================================

@@ -40,7 +40,7 @@ namespace RL {
  *     = "不该走", 这正是 BC 想要的信号)。
  *
  * 本轮**不含** value 目标: 只克隆策略头 (actor)。理由与实测背景见
- * docs/behavior_cloning_2026_10.md —— 价值头蒸馏在历史上被量过, "成功了但选点
+ * chinesechess/docs/behavior_cloning_2026_10.md —— 价值头蒸馏在历史上被量过, "成功了但选点
  * 几乎没动", 而先验才是瓶颈。
  */
 struct BCSample {

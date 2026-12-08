@@ -73,7 +73,7 @@ class ISparseMoE;
  *  (actor 仍是 52,388,888), 存量 `weights/ppomcts_agent.dat_*` **仍可载入, 且同一份
  *  权重的前向输出逐位不变**。唯一差别是"从随机初始化重训"时的初始化随机数流
  *  (原口径构造 16 个 head 再丢掉 1 个, 现在构造 15 个) ⇒ 新初始化的权重与旧的不同。
- *  记录: `docs/tb_expert_training_2026_10.md`。
+ *  记录: `chinesechess/docs/tb_expert_training_2026_10.md`。
  */
 constexpr int PPO_MOE_TB_HEADS = 15;
 constexpr int PPO_MOE_TB_DFF   = 360;
@@ -165,7 +165,7 @@ constexpr int PPO_MOE_MLP_TOPK    = 2;
  * ================================================================
  *  [2026-10] 第三种骨干: 无 MHA 的廉价专家 `LayerExperts`
  * ================================================================
- * 为什么加它 (全部是实测, 见 `docs/tb_expert_training_2026_10.md`):
+ * 为什么加它 (全部是实测, 见 `chinesechess/docs/tb_expert_training_2026_10.md`):
  *
  *   * 实测 (probe, d_model=1710): 一个 TB 专家的 **90.4% 参数是注意力**, 而这条支路
  *     在初始化时**功能上是死的** —— `softmax(z)` 是**全局**归一 (`util.hpp:465` 对整张
@@ -206,7 +206,7 @@ using PPOLayerExpert = Layer<Gelu>;
  *   * `Blocks` 层 Pre-LN + 残差 + GELU FFN;
  *   * 逐格输出投影回 19 维 → 散回 1710 (满足 MoE"输入输出同维"的契约)。
  * 实现与验证细节见 `src/rl/seq_transformer.hpp` 顶部; 实测读数见
- * `docs/tb_expert_training_2026_10.md` §10。
+ * `chinesechess/docs/tb_expert_training_2026_10.md` §10。
  *
  * **为什么 dIn 必须能被 PPO_SEQ_LEN 整除**: 这个 token 化是按格子的, 而本工程的编码是
  * "平面优先" (`state[plane*CELLS + cell]`) ⇒ dIn = 平面数 × 90。PPO 的 STATE_DIM = 1710
@@ -224,7 +224,7 @@ using PPOSeqExpert = SeqTransformerExpert<PPO_SEQ_LEN, PPO_SEQ_HEADS, PPO_SEQ_BL
  * ================================================================
  *  [2026-12] 循环深度骨干 (`SeqLoop`): **1 个块, 应用 loopK 次** (权重共享)
  * ================================================================
- * 背景与全部读数: `docs/loop_transformer_agent_2026_12.md`。
+ * 背景与全部读数: `chinesechess/docs/loop_transformer_agent_2026_12.md`。
  *
  * 这一支存在的意义是 **A0/A1/A2 三臂里的 A2**: 与现役 `SeqExperts` (A1 = 2 块堆叠)
  * **同算力、半参数**, 与 `SeqPlain` (A0 = 1 块一遍) 相比**同参数、双算力**。
@@ -254,10 +254,10 @@ using PPOSeqLoopExpert = SeqTransformerExpert<PPO_SEQ_LEN, PPO_SEQ_HEADS, PPO_SE
  *  结构: `Conv(23->C,3x3)+Tanh` → `Blocks x [Conv(C->C,3x3)+Tanh+残差]` →
  *  `Conv 1x1(C->19)` → 展平回 1710。19 个通道之外还拼了 4 个**坐标/区域通道**
  *  (行 ramp / 列 ramp / 河界 / 九宫, 零参数) —— 纯平移等变在象棋上是**部分错误**的
- *  假设 (兵的过河、九宫), 见 `docs/conv_resnet_moe_analysis.md` §6.1。
+ *  假设 (兵的过河、九宫), 见 `chinesechess/docs/conv_resnet_moe_analysis.md` §6.1。
  *
  *  实现与验证细节见 `src/rl/conv_resnet.hpp` 顶部; 实测与棋力读数见
- *  `docs/conv_resnet_agent_2026_10.md`。
+ *  `chinesechess/docs/conv_resnet_agent_2026_10.md`。
  *
  *  为什么保留 MoE (那份分析文档 §5 建议"先别上 MoE"): 这是**用户口径** ——
  *  "接入 ppo + mcts + alphazero + moe 实现新的 agent"。文档当时的理由是
@@ -320,7 +320,7 @@ using PPOConvExpert = ConvResNetExpert;
  * 再做门控加权和, 于是"专家数"直接乘在算力上 —— 那是稠密混合, 不是 MoE 的卖点。
  * 稀疏版只算门控选中的 top-k 个:
  *   参数量 ~ E×(每个专家)   算力 ~ k×(每个专家)      ← 算力与 E 无关
- * 实测 (docs/agents_design.md §11.4): 28.7 M 参数下 42.0 -> 10.4 ms/模拟 (4.1×)。
+ * 实测 (chinesechess/docs/agents_design.md §11.4): 28.7 M 参数下 42.0 -> 10.4 ms/模拟 (4.1×)。
  *
  * 两个必须配套的东西 —— 缺任何一个, 稀疏 MoE 都学不起来:
  *
@@ -437,7 +437,7 @@ public:
         SeqThenMlpExperts,
         /*
            [2026-10 第五轮 用户口径] **token 级 MoE**: 用户 "按设计实现新的 agent"
-           (设计文档 `docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
+           (设计文档 `chinesechess/docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
 
            与上面 SeqThenMlpExperts 的差别**只有 FFN 的路由粒度**:
              ① token 级骨干 (本枚举): seq trunk 的每个 block 里, 共享 FFN
@@ -468,7 +468,7 @@ public:
                                  (算力 ≈ 1 个 FFN, 参数 ×1)。
            于是 `SeqPlain` vs `SeqTokenMoe` 才是**"每格路由 vs 不路由"的单变量对照**
            (算力相同、参数不同 —— 路由买到的是容量), 而 `SeqPlain` vs `SeqExperts`
-           是"有没有棋盘级路由"的对照。docs/token_moe_agent_2026_10.md §6.2 第 3 条
+           是"有没有棋盘级路由"的对照。chinesechess/docs/token_moe_agent_2026_10.md §6.2 第 3 条
            一直欠的就是这一支。
 
            实现上它极薄: 链里只放**一层** `PPOSeqExpert` —— 它本身就是"序列 Transformer
@@ -509,7 +509,7 @@ public:
            [2026-12] **循环深度骨干** (`SeqLoop`): 1 个块应用 loopK 次 (权重共享)。
            ================================================================
            用户口径: "分析使用 loop transformer 实现 agent 的可行性" +
-           "按照方案实现 agent" (`docs/loop_transformer_agent_2026_12.md`)。
+           "按照方案实现 agent" (`chinesechess/docs/loop_transformer_agent_2026_12.md`)。
            设计要点 (见文档 §3.2 / §4.3):
              * 与 `SeqExperts` (2 块堆叠) **同算力、半参数** —— "循环 vs 堆叠"单变量对照;
              * 与 `SeqPlain` (1 块一遍) **同参数、双算力** —— "循环 vs 不循环"单变量对照;
@@ -562,7 +562,7 @@ public:
                       convCoordPlanes : 是否拼 4 个零参数坐标/区域通道 (行 ramp / 列 ramp /
                                         河界 / 九宫)。默认 true = 与 ConvExperts 同口径;
                                         设 false 就得到 19 通道那一档 —— 这是
-                                        `docs/conv_resnet_moe_analysis.md` §6.1 那条
+                                        `chinesechess/docs/conv_resnet_moe_analysis.md` §6.1 那条
                                         "坐标平面必须加" 假设**唯一**的消融入口。
                     两个参数都**不改变既有骨干的行为** (其它骨干根本不读它们)。
                  */
@@ -744,7 +744,7 @@ public:
            ~lr、与梯度大小无关。
        ⇒ 每走一手, actor 都被推一次**固定尺寸、方向与回报无关**的步子。训练越久,
          策略里被这次随机游走带进去的噪声越多 —— 这正是"跑了很多轮、损失不降、
-         棋力反而变低"的形状 (数值见 docs/ppo_optimization_2026_09.md §5)。
+         棋力反而变低"的形状 (数值见 chinesechess/docs/ppo_optimization_2026_09.md §5)。
 
        做法: 把每一步的策略梯度按**该步的折现回报**加权 (REINFORCE 的加权), 权重用
        轨迹内均值做基线中心化 —— 常数基线不改变期望, 只降方差:
@@ -1407,7 +1407,7 @@ public:
        ⚠ 它**不是**负载均衡的手段: 受控实验里 MLP 门控买到路由纯度 +0.15~0.31, 同时
          把 MaxVio 从 0.30 推到 1.43~1.79。正确用法是与 `moeLossFreeBias` **配对**
          (前者管路由得更准, 后者管负载别塌)。见
-         `docs/moe_gate_experiment_2026_10.md` 的 §0/§7。
+         `chinesechess/docs/moe_gate_experiment_2026_10.md` 的 §0/§7。
        ⚠ 幂等只在"意图"层面 (已经是 MLP 就直接返回): "同一个 hidden 重复调用"由调用方
          (agent 的 `gateMlpHidden`) 去挡。真正的要求是**只调一次、在任何前向之前**。
     */
@@ -1428,7 +1428,7 @@ public:
         CE 对合法 logits 的解析梯度正好是 `p - t` -> 只更新合法行的权重、只从合法行
         反传梯度 (再往下走 `Net::backwardFrom`)。
 
-        这是**换学习问题**, 不是等价优化 (见 docs/issues_review.md 的 R2 一节):
+        这是**换学习问题**, 不是等价优化 (见 chinesechess/docs/issues_review.md 的 R2 一节):
         合法集上的概率和为 1 (Z ≡ 1), 非法槽位不再被训练也不再参与归一化。
 
         legalIdx 必须与该局面的全部合法着法一致; target (targetIdx/targetProb) 是它
@@ -1685,7 +1685,7 @@ public:
        ================================================================
        为什么需要它: 后台训练每轮新建一个 `PPOMCTSAgent clone` (`chessboard_bgtrain.cpp`),
        而回放池是 `RL::PPO` 的实例成员 ⇒ **一轮结束池随 clone 析构** —— 一轮 ≈89 s 的
-       搜索产物只被学 1.07 次就被扔掉 (见 docs/optimization_master_plan_2026_11.md D1)。
+       搜索产物只被学 1.07 次就被扔掉 (见 chinesechess/docs/optimization_master_plan_2026_11.md D1)。
        把池的载体提到 `ChessBoard`, 每轮"交出去 → 训练 → 收回来"即可跨轮复用。
 
        ⚠ 三件事必须在接管的**同一处**做完, 否则读数是错的 (本工程的头号 bug 类是静默错口径):
@@ -1850,7 +1850,7 @@ public:
        [2026-10] 无辅助损失偏置均衡 (Loss-Free Balancing, arXiv:2408.15664)
        ================================================================
        修的是 PPO 这条骨干上实测出来的缺陷: **只靠辅助损失, 专家负载根本拉不平**。
-       `docs/moe_gate_experiment_2026_10.md` 的 [3b] 在同一批真实棋局状态上做过受控对照:
+       `chinesechess/docs/moe_gate_experiment_2026_10.md` 的 [3b] 在同一批真实棋局状态上做过受控对照:
        `linear+softmax` 门控即使把 `coef` 开到 **10**, MaxVio 也恒为理论最大值 3.000、
        有效专家 1.00 —— 根因是 **辅助损失的梯度正比于饿死专家自己的门控概率 (≈0)**,
        放大系数乘的仍然是 0。而把均衡的作用点从"梯度"换到"top-k 的 argmax 比较项"之后,
@@ -1865,7 +1865,7 @@ public:
 
        ⚠ 两个刻度坑 (SAC 支实测): 论文推荐 0.001, 但那是在"学习步密集"的设定下 ——
        本工程的训练节拍很稀疏 (一局一步 RMSProp), 0.001 在会话尺度上几乎不动。
-       `docs/moe_gate_experiment_2026_10.md` §8 用的是 0.01。所以 rate 要**按学习步数**
+       `chinesechess/docs/moe_gate_experiment_2026_10.md` §8 用的是 0.01。所以 rate 要**按学习步数**
        选, 不能照抄论文。
 
        **默认关**: 关着时走与改动前逐位相同的那条分支 (不碰偏置、不清批统计)。
@@ -1875,7 +1875,7 @@ public:
     /*
        [2026-10 第五轮] **token 级 MoE 的 loss-free 偏置** (与上面那条是两套独立开关:
        那一条管棋盘级 SparseMoE, 这一条管 block FFN 里的 token 级路由)。
-       默认 **开** (`TokenMoEFFN` 的构造成员默认值也是开), 理由见 docs/token_moe_design.md
+       默认 **开** (`TokenMoEFFN` 的构造成员默认值也是开), 理由见 chinesechess/docs/token_moe_design.md
        §3.3: token 级路由的选择**离散且无梯度**, 只靠辅助损失拉不平 (梯度 ∝ p≈0)。
        `setTokenMoeLossFreeBias(on, rate)` 转发到 actor + critic 的每个 token MoE 层。
     */
@@ -1888,7 +1888,7 @@ public:
        ================================================================
        [2026-10 第五轮] **冻结 critic** (`--freeze-critic`)
        ================================================================
-       背景是 `docs/token_moe_agent_2026_10.md` §6.0.1 的混搭消融: 一次 800 模拟的自我
+       背景是 `chinesechess/docs/token_moe_agent_2026_10.md` §6.0.1 的混搭消融: 一次 800 模拟的自我
        对弈微调之后, actor 与 critic **双双变差** (相对 BC6k 分别 -22.5 / -15 点)。
        叶子估值用的就是 critic, 而 PPO 的批更新里两半是同一个优化器步 —— 于是"只想调
        策略"必然连带把估值一起拖走。
@@ -1940,7 +1940,7 @@ public:
        ================================================================
        本文件顶部原来自己写着"**无 clip、无 KL 惩罚、无 actorQ**" —— 也就是说策略项
        就是 `cross-entropy(actor, MCTS 访问分布)`, 那是**行为克隆**, 不是 PPO。
-       实测 (docs/arena_sac_vs_ppo_report.md §5.4): 这个 agent 训练 150 局 / 400 局后
+       实测 (chinesechess/docs/arena_sac_vs_ppo_report.md §5.4): 这个 agent 训练 150 局 / 400 局后
        对同一个 MCTS 基线的得分率是 48.3% / 56.7% / 50.0%, **区间全部跨 50%**
        (inconclusive) —— 策略确实在变尖 (熵 0.999 -> 0.906 -> 0.828), 但棋力没有
        任何可测的变化, 和棋率极高 (PPO400 对 MCTS 是 2 胜 2 负 36 和)。
@@ -1970,7 +1970,7 @@ public:
        为什么需要它: 上面 `clampValue` 的注释说"价值目标本身是折扣回报 (|r|<=1 + 势能塑形),
        越界只可能来自自举发散" —— 这个前提**是错的**: 势能项 Φ(s_i)+γΦ(s_{i+1}) 的幅度
        可达 ±1±0.99, 于是 |r'| 的上界约 **2.34** (见 stone.h 的 PBRS 一节与
-       docs/sac_critic_diagnosis_2026_09.md 的同类推导), 已经越过 clampValue=2。
+       chinesechess/docs/sac_critic_diagnosis_2026_09.md 的同类推导), 已经越过 clampValue=2。
        也就是说"夹住多少"是个**可测的事实**, 而不是可以靠注释断言掉的。
 
        与 SAC 那一轮完全同型的教训 (那边 `m_maxAbsTarget` 报的是**夹后**极值, 天生看不见

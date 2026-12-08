@@ -125,7 +125,7 @@ static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
    为什么值得抬: 用户口径是"这两支在界面上应当能公平比较", 而原来 256 vs 40 的差
    会被读成"MLP 骨干比 MoE-MLP 强" (实测:A 臂 mlp@256 = 57.5% vs B 臂 moe-mlp@40 = 51.2%,
    而把 MoE 的模拟数也抬到 256 它回到 56.2% —— 差距跟着预算走, 不跟着骨干走,
-   见 docs/sacmoetb_independent_classes_2026_09.md §8.4)。
+   见 chinesechess/docs/sacmoetb_independent_classes_2026_09.md §8.4)。
 */
 /*
  * 负载均衡辅助损失的系数。0.1 是实测选出来的 (bench_moe --cases=B --pretrain=3):
@@ -140,7 +140,7 @@ static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
  * ================================================================
  *  [2026-10 门控实验] 两个 MoE 骨干的**无辅助损失偏置均衡** (界面口径)
  * ================================================================
- *  依据: docs/moe_gate_experiment_2026_10.md 的"建议 1"。
+ *  依据: chinesechess/docs/moe_gate_experiment_2026_10.md 的"建议 1"。
  *  机制 (Loss-Free Balancing, arXiv:2408.15664 Algorithm 1): 给每个专家一个
  *  **只影响 top-k 选择、不进输出加权** 的偏置 b_i, 每批 b_i += rate*sign(mean-load_i)。
  *  因为它走 argmax 而不是损失, **不产生任何干扰梯度** —— 与"把 SACAZ_MOE_AUX 调大"
@@ -200,7 +200,7 @@ static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
  *    `Backbone::TbExperts`  = `TransformerBlock<15,360>` 专家 (12.94 M 参数/专家,
  *                             实测量级 ~3 ms/次前向)
  *    `Backbone::SeqExperts` = `SeqTransformerExpert<90,4,2>` (91,731 参数/专家,
- *                             Pre-LN 标准编码器, 见 docs/seq_transformer_design.md)
+ *                             Pre-LN 标准编码器, 见 chinesechess/docs/seq_transformer_design.md)
  *    两者都是 E=4 / top-1 的稀疏 MoE, 差别只在**专家内部的结构**。
  *
  *  ⚠ 权重文件跟着换前缀 (见 defaultWeightPath: `weights/ppomcts_seq_agent.dat`):
@@ -242,8 +242,8 @@ static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
  *    8100 双射 (canonicalCell(from)*90 + to) 上、合法集归一化的分布, 于是"算法对照"
  *    这一层才成立 (此前两个 agent 的输出空间不同构)。头张量宽度本来就是 8100
  *    (ACTION_DIM 是编译期常量), 所以这一改**不加参数**; 上一轮"掉 ~200 Elo 归因于
- *    稠密 8100 头"那条账 (docs/expert_search_optimization_plan_2026_10.md §8.4 /
- *    docs/sac_regression_2026_09.md) 量的是"对齐表示 + 稠密头"整档, 本轮的棋力
+ *    稠密 8100 头"那条账 (chinesechess/docs/expert_search_optimization_plan_2026_10.md §8.4 /
+ *    chinesechess/docs/sac_regression_2026_09.md) 量的是"对齐表示 + 稠密头"整档, 本轮的棋力
  *    **没有实测**, 需重训后复核。详见 sacazmoetbagent.h 里 `legacyHashAction`
  *    那段说明 (那个消融开关仍然保留, 类默认值仍是 false)。
  * ================================================================
@@ -255,7 +255,7 @@ static constexpr int PPO_MLP_COT_SIMS_MEASURED = 1280;
  *  用户口径: "chess程序使用2d编码, 模拟次数与mlp专家对齐"。
  *
  *  `1d`(默认) / `2d` / `rope` 三者的实测与理论见
- *  `docs/seq_transformer_encoding_eval_2026_10.md`。选 2d 的依据 (三条, 按权重排):
+ *  `chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`。选 2d 的依据 (三条, 按权重排):
  *   1. **棋力打平**: 100 局 / 50 个配对开局 / 等模拟预算下对纯 MCTS 是
  *      1d 57.5% / **2d 57.0%** / rope 53.0% (区间 ±10 个百分点, 三者互相分不出来),
  *      头对头 6 场全部 inconclusive ⇒ **不能**用"它更强"来当理由;
@@ -287,7 +287,7 @@ static const char *const PPOMCTS_POS_MODE = "2d";
  * 与 PPOMCTS_BACKBONE / applyPpoBalance 同一条纪律: 结构只允许有一个来源。
  *
  * [2026-11-23 ★方案 B] 设不上时**不再 qFatal**, 而是**响亮告知并继续**。
- * 为什么改 (这是一条既有事故, 见 docs/agent_optimization_plan_2026_11.md §14.5):
+ * 为什么改 (这是一条既有事故, 见 chinesechess/docs/agent_optimization_plan_2026_11.md §14.5):
  *   本分支的 `PPOMCTS_BACKBONE = SeqExperts` 与 `PPOMCTS_POS_MODE = "2d"` 配在一起,
  *   在**当前编译口径**下 `setExpertPosMode("2d")` 返回 false ⇒ 这一行 qFatal 让
  *   **app 一启动就 abort** (实测: `[weights] PPO+MCTS: 146 ms` 之后进程直接没了)。
@@ -406,7 +406,7 @@ static const PpoVariantSpec kPpoVariants[] = {
     /*
        [2026-12] 循环深度 (seq-loop, A2 臂): 1 块应用 **2 次** (权重共享);
        与 seq 那一支 (2 块堆叠) 同算力、半参数, 与 seqplain (1 块一遍) 同参数、双算力。
-       读数见 docs/loop_transformer_agent_2026_12.md §9.3/§9.4 (P2 gate = No-Go 但用户口径要求接入)。
+       读数见 chinesechess/docs/loop_transformer_agent_2026_12.md §9.3/§9.4 (P2 gate = No-Go 但用户口径要求接入)。
     */
     { ChessBoard::AGENT_PPOMCTS_SEQLOOP,   RL::PPO::Backbone::SeqLoop,           0, true, 0, true, 4, 1, true, 0.0f, false, false, false, true,  PpoRewardProfile::None, false, false, /*loopK=*/2 },
 };
@@ -446,10 +446,10 @@ PPOMCTSAgent *makePpomctsAgent(Chess &env)
  *  依据: ①用户口径; ②本仓库 2026-10-16 的 E=1 vs E=4 消融
  *  (`bench_gate_moe --experts=1|4`) 在**同等前向算力**下 4 个专家没有降低误差
  *  (XOR 任务上反而更差约 30%) ⇒ "conv 之后上 MoE" 的前提在本工程的数据量下不成立;
- *  ③`docs/conv_resnet_moe_analysis.md` §5 的原始建议就是"先别上 MoE"。
+ *  ③`chinesechess/docs/conv_resnet_moe_analysis.md` §5 的原始建议就是"先别上 MoE"。
  *
  *  ⚠ MoE 版**没有被删**: `RL::PPO::Backbone::ConvExperts` 仍在 (bench/train 工具与
- *    `docs/conv_resnet_agent_2026_10.md` 的读数要靠它对照), 只是界面这个槽位换成了无 MoE 的类。
+ *    `chinesechess/docs/conv_resnet_agent_2026_10.md` 的读数要靠它对照), 只是界面这个槽位换成了无 MoE 的类。
  *  ⚠ 权重前缀随之换名 (见 defaultWeightPath): 结构完全不同 (少 3 份专家 + 门控),
  *    共用前缀就是给"载错权重"留门。存量 `weights/ppomcts_conv_agent*` 从此不被读取,
  *    想对照旧读数请走 bench/train 工具 (它们仍能建 MoE 版)。
@@ -495,7 +495,7 @@ PPOMCTSAgent *makePpomctsSeqMlpAgent(Chess &env)
  * ================================================================
  *  [2026-10 第五轮 用户口径] **AGENT_PPOMCTS_TOKMOE 的构造点**
  * ================================================================
- *  用户: "按设计实现新的 agent" (设计文档 docs/token_moe_design.md)。
+ *  用户: "按设计实现新的 agent" (设计文档 chinesechess/docs/token_moe_design.md)。
  *  构造:
  *    * 骨干 = `Backbone::SeqTokenMoe` = seq trunk, 但 block 里的共享 FFN 被换成
  *      **每格各自 top-k 路由**的 E 个小 FFN (默认 E=4 / K=1 / 只换最后一层);
@@ -638,7 +638,7 @@ static bool s_greedyKillEnabled = true;
 
    ⚠ 为什么**不**把系数抬到 0.5 那种量级: critic 头是 `Tanh(h) -> Linear(1)` (输出**不封顶**),
      所以"越界"不是结构限制, 但工程已实测过"叶子价值越大越有害"的剂量曲线
-     (docs/agent_optimization_plan_2026_11.md §7)。本口径把目标量级控制在 |target| < 1
+     (chinesechess/docs/agent_optimization_plan_2026_11.md §7)。本口径把目标量级控制在 |target| < 1
      (实测最大 0.87), 是那条曲线上的安全区。 */
 static constexpr float KILL_MATERIAL_COEF   = 0.2f;
 static constexpr float KILL_CAPTURE_BONUS   = 0.03f;
@@ -666,7 +666,7 @@ static constexpr float KILL_SHAPING_ALPHA   = 2.0f;
    (1) **塑形衰减** `KILL_SHAPING_DECAY_EPISODES` / `KILL_SHAPING_ALPHA_TO`
        前期 α=2 把稠密信号放大 (让 critic 先学到东西), 在这么多局内线性退到 1.0
        (默认口径), 让真目标接管。**终点是 1.0 而不是 0** —— α=0 等于把稠密信号
-       整个关掉 (实测: 安静着法零信号, 见 docs/kill_reward_densification_2026_11.md)。
+       整个关掉 (实测: 安静着法零信号, 见 chinesechess/docs/kill_reward_densification_2026_11.md)。
        窗口取 **2000 局**: 它是工程里"有效果的训练量"的下界 (SFT 是 2000 个局面,
        DAgger 是 6 轮 x 40 局), 且远长于 critic 的跟随速度。
    (2) **和棋惩罚** `KILL_DRAW_REWARD_FRACTION`
@@ -716,7 +716,7 @@ static constexpr float KILL_DRAW_REWARD_FRACTION      = 0.0f;
  *    * `AGENT_PPOMCTS_MLP_KILL`    → 基座 `AGENT_PPOMCTS_MLP`    (MlpExperts)
  *    * `AGENT_PPOMCTS_TOKMOE_KILL` → 基座 `AGENT_PPOMCTS_TOKMOE` (SeqTokenMoe, transformer)
  *  其余 transformer 骨干 (PPOMCTS / SEQMLP / SEQPLAIN / TOKMOE_SHARED) 的接线清单见
- *  docs/sparse_reward_optimization_plan_2026_11.md §11。
+ *  chinesechess/docs/sparse_reward_optimization_plan_2026_11.md §11。
  * ================================================================ */
 struct DenseRewardReg {
     ChessBoard::AgentType type;   /* 拿到这套口径的类型 */
@@ -920,7 +920,7 @@ PPOMCTSAgent *makePpomctsTokMoeAgent(Chess &env)
  *  expertHidden 64 / aux 0.1), 加 2d 位置编码 —— 必须在 `loadModel` **之前**设置
  *  (模式是权重文件自描述的一部分, 顺序写反会变成"权重与网不匹配")。
  *  它进界面的目的不是"更可能赢", 而是让"路由 vs 不路由"能在同一套搜索/训练/评估下对打
- *  (`docs/token_moe_agent_2026_10.md` §6.5: 与 tok-moe 的 CE 只差 0.031 nats、
+ *  (`chinesechess/docs/token_moe_agent_2026_10.md` §6.5: 与 tok-moe 的 CE 只差 0.031 nats、
  *  200 局头对头 52.8%、材料差 CI 跨 0 ⇒ 路由没换来棋力, 却要多付 4 倍 FFN 参数)。
  * ================================================================
  */
@@ -929,7 +929,7 @@ PPOMCTSAgent *makePpomctsSeqLoopAgent(Chess &env)
     /*
        [2026-12] **循环深度 (Loop Transformer, A2 臂) 的唯一构造点**:
        1 块 seq transformer 应用 loopK=2 次 (权重共享), 见
-       `docs/loop_transformer_agent_2026_12.md`。参数全在 spec 表那一行 (loopK 列):
+       `chinesechess/docs/loop_transformer_agent_2026_12.md`。参数全在 spec 表那一行 (loopK 列):
          * backbone = SeqLoop, loopK = 2, 2d 位置编码, 奖励/档位/融合都是默认关;
          * 权重带 `#LOOP:2` 标记 (循环不改参数量 ⇒ 只能靠标记拦错配)。
        读数: P1 (BC 300 局面) A2 vs A1 −0.085 nats inconclusive; P2 200 局 50.7%
@@ -1007,7 +1007,7 @@ PPOMCTSAgent *makePpomctsMlpKillAgent(Chess &env)
  *  `kDenseRewardRegs` 注册表给出 (与 MLP_KILL 共用同一份五个数)。
  *  ⚠ 这是"把同一套优化应用到 transformer 骨干"的**第一支样板**: 其余四支
  *    (PPOMCTS / SEQMLP / SEQPLAIN / TOKMOE_SHARED) 照本函数复制即可, 清单见
- *    docs/sparse_reward_optimization_plan_2026_11.md 的 §11。
+ *    chinesechess/docs/sparse_reward_optimization_plan_2026_11.md 的 §11。
  *  ⚠ 构造必须走这里: 手抄参数会得到一个"结构对、口径没换"的实例, 而奖励不进权重文件
  *    ⇒ 载入/存盘/对弈全都不报错 (只有棋风与读数安静地不同)。
  * ================================================================

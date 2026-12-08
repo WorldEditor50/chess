@@ -323,7 +323,7 @@ void ChessBoard::setDynamicRewardEnabled(bool on)
  *                      `PPOMCTSConvAgent`, 6 个残差块; 2026-10-17 起替代原 MoE 版)
  *                      (**同 1600 次模拟** —— 它的每模拟代价与 seq 同量级)
  *    AGENT_DQNMCTS   : DQN+MCTS (默认 200 次迭代, 见 DQNMCTS_ITERATIONS)
- *    AGENT_EVAB      : EVAB - 学会评估的 Alpha-Beta (见 docs/agent_evab_design.md)
+ *    AGENT_EVAB      : EVAB - 学会评估的 Alpha-Beta (见 chinesechess/docs/agent_evab_design.md)
  * ================================================================ */
 /*
  * opponentStepForRollout - "问对手一手" (P1)

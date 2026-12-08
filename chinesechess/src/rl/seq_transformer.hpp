@@ -12,7 +12,7 @@
  *     * 而 `softmax(z)` 是 `util.hpp:465` 那个**对整张张量求和**的全局 softmax
  *       ⇒ 每行只分到 `1/d_k` 的质量 ⇒ 单头输出被**恰好 d_k 倍**衰减
  *       (实测: d_k=114 时 `|attn_out|` 只有按行归一的 1/114, 这条支路只占块输出
- *        方差的 5.6e-07, 初始化时等于死的 —— 见 docs/tb_expert_training_2026_10.md §9)。
+ *        方差的 5.6e-07, 初始化时等于死的 —— 见 chinesechess/docs/tb_expert_training_2026_10.md §9)。
  *   这两件事都不是"调参能修"的: 前者是接口形态错了 (没有序列就没有 attention),
  *   后者是归一化轴错了。所以这个文件给出一条**新的**、可以独立验证的路:
  *
@@ -52,7 +52,7 @@
  *   ==== 参数与代价 (默认 PPO 口径: dIn=1710, SeqLen=90, tokDim=64, Heads=4, Blocks=2) ====
  *   每个专家 ≈ 92 K 参数 (旧 TB 专家是 12.9 M), 前向 ≈ 9.7 M MAC (旧的是 13.3 M) ——
  *   也就是"更小、更快、而且是对的"。具体读数由 `test_transformer` 与
- *   `docs/tb_expert_training_2026_10.md` §10 给出。
+ *   `chinesechess/docs/tb_expert_training_2026_10.md` §10 给出。
  *
  *   ==== 验证 (不是"看起来对") ====
  *     * 逐参数组的**有限差分**梯度审计 (embed / 位置嵌入 / wq,wk,wv,wo / LN γ,β /
@@ -691,7 +691,7 @@ public:
     */
     std::vector<SeqLayerNorm> ln1, ln2;
     /*
-       [2026-10 第五轮] token 级 MoE（docs/token_moe_design.md）。
+       [2026-10 第五轮] token 级 MoE（chinesechess/docs/token_moe_design.md）。
        `moeFFN` 非空 = 本支启用；“空 = 关闭”是默认，所以既有骨干的参数量/权重/数值
        一个字节都不变。启用时**只**替换 block 的共享 FFN（ffnUp/ffnDown 保留分配但不用），
        注意力/LN/残差/位置编码全都不动。
@@ -720,7 +720,7 @@ public:
     float dropP = 0.0f;
 
     /*
-       [2026-12] **循环深度 (Loop Transformer)**, 见 `docs/loop_transformer_agent_2026_12.md`。
+       [2026-12] **循环深度 (Loop Transformer)**, 见 `chinesechess/docs/loop_transformer_agent_2026_12.md`。
 
        `loopK > 0` 时, 每个 block 的**同一组参数**被应用 `loopK` 次 (权重共享):
            cur ← block_b(cur) × K 次, 再进下一个 block

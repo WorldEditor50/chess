@@ -25,7 +25,7 @@
  *   cmake --build <build> --target probe_softmax_vec
  *   <build>\probe_softmax_vec.exe
  *
- * 结论写回 docs/llm_asm_borrow_plan_2026_12.md Part 20。
+ * 结论写回 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 20。
  */
 #include <cstdio>
 #include <cstdlib>

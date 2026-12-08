@@ -31,7 +31,7 @@
 #   REFUSAL TO CONCLUDE: if there are fewer than -MinPairs decisive pairs
 #   (default 10) the protocol carries no information -- e.g. a ply limit that
 #   truncates every game into a draw, which is exactly the failure recorded in
-#   docs/moe_gate_experiment_2026_10.md Sec 9.4 ("32 games, only 4 decisive").
+#   chinesechess/docs/moe_gate_experiment_2026_10.md Sec 9.4 ("32 games, only 4 decisive").
 #   In that case the gate prints INCONCLUSIVE and exits 2 instead of pretending
 #   the numbers meant something.
 #
@@ -330,7 +330,7 @@ if ($vsAcc -ne $null) {
                     $p.MeanPairScore, $p.Pairs, $p.NPlus, $p.NMinus, $p.Ties, $p.PWorse)
         if ($p.NDecisive -lt $MinPairs) {
             $inconclusive = $true
-            $reasons += ("only {0} decisive pairs (< {1}): the protocol carries no information -- raise -Games, or the ply limit is truncating every game into a draw (see docs/moe_gate_experiment_2026_10.md Sec 9.4)" -f $p.NDecisive, $MinPairs)
+            $reasons += ("only {0} decisive pairs (< {1}): the protocol carries no information -- raise -Games, or the ply limit is truncating every game into a draw (see chinesechess/docs/moe_gate_experiment_2026_10.md Sec 9.4)" -f $p.NDecisive, $MinPairs)
         } elseif ($p.PWorse -lt $Alpha) {
             $reasons += ("paired test says the candidate is WORSE (p_worse={0:F4} < {1})" -f $p.PWorse, $Alpha)
         }

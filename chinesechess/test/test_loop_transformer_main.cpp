@@ -1,7 +1,7 @@
 /*
  * test_loop_transformer_main.cpp — 循环深度 (Loop Transformer) 的断言测试 (2026-12)
  * ============================================================================
- * 见 `docs/loop_transformer_agent_2026_12.md` §3.3 与 §6 P0。
+ * 见 `chinesechess/docs/loop_transformer_agent_2026_12.md` §3.3 与 §6 P0。
  *
  * 盯六类事, 每一类都能在"看起来完全正常"的情况下错:
  *

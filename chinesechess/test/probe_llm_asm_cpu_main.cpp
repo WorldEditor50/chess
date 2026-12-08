@@ -24,7 +24,7 @@
  *           max|err| 那一列是**单独重跑一次**（z 先清零）与 fp64 参考之差 —— 计时循环
  *           里 z 是累加的，直接拿来对拍没有意义。
  *
- * 结论见 docs/llm_asm_borrow_plan_2026_12.md Part 2 / Part 3。
+ * 结论见 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 2 / Part 3。
  */
 #include <immintrin.h>
 #include <cstdio>

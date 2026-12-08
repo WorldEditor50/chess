@@ -53,7 +53,7 @@ public:
        从张量反推局面评估 —— 而 Φ 需要真实的棋盘 (材质 + 位置 + 将安全)。
        相邻两步之间 Φ_before(i+1) = Φ_after(i), 所以一条轨迹只需要这个字段, 配合
        首手之前的 Φ 初值, 就能在 commitEpisode 里一次性完成塑形。
-       详见 stone.h 的 potentialReward() 与 docs/agents_design.md 的 Phase 2 一节。
+       详见 stone.h 的 potentialReward() 与 chinesechess/docs/agents_design.md 的 Phase 2 一节。
     */
     float potential;
 public:

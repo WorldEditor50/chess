@@ -97,7 +97,7 @@ public:
        原来它只复制 inputDim/outputDim, 于是 w/b/o/e/g/v/m 全部退化空张量 ——
        任何"按值返回 / 拷贝一个 Layer"的写法都会**静默丢掉所有权重**, 之后
        前向就是空张量上的越界读, 结果是垃圾值/NaN (实测: 稀疏 MoE 的专家用
-       工厂按值返回时命中, 见 docs/rl_sync.md §1.2)。
+       工厂按值返回时命中, 见 chinesechess/docs/rl_sync.md §1.2)。
        Net 的拷贝语义不受影响: Net 复制的是 shared_ptr 容器 (浅拷贝, 有意为之),
        真正的深拷贝仍然走 Net::copyTo()。
     */
@@ -291,7 +291,7 @@ public:
 
        开关: RL::setFp16Resident(true) 或环境变量 CHESS_FP16=1。
        **默认关 ⇒ 与改动前逐位相同**（存量 golden 指纹不动）。
-       数值: 权重被舍入到 fp16；parity 见 docs/llm_asm_borrow_plan_2026_12.md Part 14
+       数值: 权重被舍入到 fp16；parity 见 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 14
        （真实权重: max|dp|=5.4e-5、40/40 局面 argmax 与选点不变、200 局对打 50.2%±1.8%）。
        ------------------------------------------------------------------ */
     std::vector<std::uint16_t> wHalf;

@@ -812,7 +812,7 @@ Step ChessBoard::bgThink_DQNMCTS(int color)
  */
 Step ChessBoard::bgThink_EVAB(int color)
 {
-    /* EVAB: 学会评估的 Alpha-Beta (见 docs/agent_evab_design.md) */
+    /* EVAB: 学会评估的 Alpha-Beta (见 chinesechess/docs/agent_evab_design.md) */
     if (m_sfEVAB == nullptr) {
         m_sfEVAB = new EVABAgent(env, 48, EVAB_DEPTH, EVAB_BUDGET_MS);
         auto it = s_weightPaths.find(AGENT_EVAB);
@@ -868,7 +868,7 @@ Step ChessBoard::bgThink_SACAZ_MOE(int color)
        SAC + MCTS + AlphaZero, 骨干 = 稀疏路由 MoE + TransformerBlock 专家
        (E=4, top-1)。刻意用很少的模拟次数: 一次模拟 ~10.9 ms, 16 次约 175 ms。
        注意这 175 ms **只是搜索**: 每步还要跑一次在线 learnBatch, 界面上实测
-       约 2.3 s/手 (见 docs/agents_design.md 13.6)。
+       约 2.3 s/手 (见 chinesechess/docs/agents_design.md 13.6)。
     */
     if (m_sfSACAZMoe == nullptr) {
         /*

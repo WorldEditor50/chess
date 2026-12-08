@@ -12,7 +12,7 @@
     * 留出 top-1 = 同一行的 `prior top-1 …%`;
     * KL 口径   = `CE − H(t)`, 软目标下**唯一**能与 one-hot 口径比的那一列;
     * 总耗时    = 进程内墙钟 (`总耗时 … s`) —— ⚠ 只在**同一轮、同一并发度**下可比,
-                  见 docs/seq_transformer_design.md §8.4 的计时纪律。
+                  见 chinesechess/docs/seq_transformer_design.md §8.4 的计时纪律。
 
   用法示例 (PPO 支, 2D 网格 3x3):
     pwsh -File tools/sweep_expert_width.ps1 -Exe build/sweep/train_bc.exe `

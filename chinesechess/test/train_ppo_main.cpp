@@ -67,7 +67,7 @@ struct Cfg {
        [2026-11 D4 验证] 回放池容量 (0 = 不改, 用 RL::PPO 的默认 20000)。
        存在的唯一理由: 把"D4 的推论"变成可复现的 A/B ——
        复用因子 `R = 抽取次数 / 入池条数` 与**容量无关**, 容量只改变"复用发生在样本
-       多大岁数上"(见 docs/optimization_master_plan_2026_11.md §D4)。
+       多大岁数上"(见 chinesechess/docs/optimization_master_plan_2026_11.md §D4)。
        所以同一 seed、同样局数下改容量, R 必须**逐位相同**, 而年龄分位数必须变。
        这两条只要有一条不成立, D4 的前提就错了, 缩小池子这条改动也就不该做。
     */
@@ -121,7 +121,7 @@ struct Cfg {
 
        为什么必须带**口径指纹**: 池里的样本不是自洽的 —— 同一条 state 配上
        "800 sims 采出来的 π" 和 "50 sims 采出来的 π" 是两个不同的监督信号,
-       混在一个池里学, 读数就没法归因 (见 docs/optimization_master_plan_2026_11.md D8)。
+       混在一个池里学, 读数就没法归因 (见 chinesechess/docs/optimization_master_plan_2026_11.md D8)。
        指纹不符一律**拒绝加载**并打印两边, 不做"差不多就用"。
     */
     std::string bankSave;
@@ -168,7 +168,7 @@ struct Cfg {
     float learningRate = -1.0f;
     /*
        ---- [2026-10 第五轮] 冻结 critic (`--freeze-critic=0|1`, 默认 0) ----
-       背景: docs/token_moe_agent_2026_10.md §6.0.1 的混搭消融 —— 一次 800 模拟的自我
+       背景: chinesechess/docs/token_moe_agent_2026_10.md §6.0.1 的混搭消融 —— 一次 800 模拟的自我
        对弈微调之后 actor 与 critic **双双变差**。叶子估值用的就是 critic, 所以这个开关
        的作用是"只调策略" (实现: rl/ppo.cpp 的 applyGradients 里走 lr=0 的同一条
        RMSProp 调用, 位移为 0 且顺带清零梯度)。默认关 ⇒ 既有训练路径逐位不变。
@@ -180,7 +180,7 @@ struct Cfg {
        负载** —— 在同一批真实棋局状态上 `coef` 开到 10, MaxVio 仍恒为理论最大值 3.000、
        有效专家 1.00 (根因: 辅助损失的梯度正比于饿死专家自己的门控概率 ≈0, 放大系数乘的
        仍是 0)。把均衡的作用点从"梯度"换到"top-k 的 argmax 比较项"之后, 同一实验里
-       MaxVio 0.29~0.32、有效专家 4.00。见 docs/moe_gate_experiment_2026_10.md 的 [3b]。
+       MaxVio 0.29~0.32、有效专家 4.00。见 chinesechess/docs/moe_gate_experiment_2026_10.md 的 [3b]。
 
        `lossFreeBiasRate` 的刻度坑: 论文推荐 0.001, 但那是在"学习步密集"的前提下。
        本工程的节拍很稀疏 (默认一局一步 RMSProp), 所以默认给 0.01 (与上面那份实验一致)。
@@ -237,7 +237,7 @@ struct Cfg {
     bool tokenGiven = false;
     /*
        [2026-12] 只对 `--backbone=seq-loop` 生效: 1 个块应用 loopK 次 (权重共享),
-       见 rl/ppo.h 的 SeqLoop 与 docs/loop_transformer_agent_2026_12.md。
+       见 rl/ppo.h 的 SeqLoop 与 chinesechess/docs/loop_transformer_agent_2026_12.md。
        其它骨干会**响亮失败**, 与 --token-* 同一条纪律; seq-loop 上必须 >= 1。
     */
     int loopK = 0;
@@ -333,11 +333,11 @@ bool parseArgs(int argc, char **argv)
         /*
            [2026-10 第五轮] **`--lr=F`** —— 学习率。
 
-           ⚠ 为什么现在才加: `docs/token_moe_agent_2026_10.md` §6.0 的 rl3/rl4/rl5 三档在
+           ⚠ 为什么现在才加: `chinesechess/docs/token_moe_agent_2026_10.md` §6.0 的 rl3/rl4/rl5 三档在
            命令行里写的是 `--lr=0.0002`, 但这个开关**以前根本不存在** ⇒ 那三档其实全部跑在
            类默认的 0.001 上 (程序只打了一行 `[警告] 未知参数: --lr=...`, 而报告里没有任何
            一行能反映它)。这正是"参数写了但没生效"这一族事故的又一例 —— 与
-           docs/expert_width_search_2026_10.md §6 的宏事故同源。
+           chinesechess/docs/expert_width_search_2026_10.md §6 的宏事故同源。
            所以: 现在它是**真开关** (打印在配置那几行里), 并且 `<=0` 表示"不改默认"。
         */
         else if (k == "--lr") { g_cfg.learningRate = (float)std::atof(v.c_str()); }
@@ -463,7 +463,7 @@ bool parseArgs(int argc, char **argv)
                 "                 [--token-aux=F]         tok-moe 的 Switch 辅助损失系数 (默认 0 = 只用\n"
                 "                                          loss-free 偏置均衡)\n"
                 "                 [--loop-k=N]            seq-loop 的循环深度 (1 个块应用 N 次, 权重共享;\n"
-                "                                          必须 >=1, 2 = A2 臂; 见 docs/loop_transformer_agent_2026_12.md)\n"
+                "                                          必须 >=1, 2 = A2 臂; 见 chinesechess/docs/loop_transformer_agent_2026_12.md)\n"
                 "                 [--opponents=mixed]     [2026-10] **混合对手训练**: 每局抽一个对手\n"
                 "                                         (MCTS 占 --mcts-share, 其余平分给 AB-L1..--ab-max-depth)\n"
                 "                 [--mcts-share=F]        MCTS 的对局占比 (默认 0.5)\n"

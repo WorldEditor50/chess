@@ -2,7 +2,7 @@
  * test_transformer_main.cpp — Transformer 这条线的断言测试 (2026-10)
  * ============================================================================
  * 盯四类事, 每一类都对应之前审计出来的一个真问题 (见
- * `docs/tb_expert_training_2026_10.md` §9/§10):
+ * `chinesechess/docs/tb_expert_training_2026_10.md` §9/§10):
  *
  *   [1] **真 Transformer 专家 (`SeqTransformerExpert`) 的解析梯度 == 有限差分**。
  *       这是本轮唯一"能证明新实现是对的"的读数 —— 仓库此前的 `test_grad` 只查

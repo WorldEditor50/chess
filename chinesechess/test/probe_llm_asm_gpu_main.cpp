@@ -23,7 +23,7 @@
  *       （行跨距 K4 = ceil(K/64)*16 float4，行数 ceil(M/64)*64 —— 见 backend.cpp:1658,1729），
  *       否则生产内核尾部会读到自己补齐区之外的垃圾，读数与数值都不可信。
  *
- * 结论见 docs/llm_asm_borrow_plan_2026_12.md Part 6。
+ * 结论见 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 6。
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX

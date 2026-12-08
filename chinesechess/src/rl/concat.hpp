@@ -42,7 +42,7 @@ public:
  *     g   = softmax(gateScale · z)            (N·u)     逐单元门控
  *     o   = tanh( W1·(g∘h) + W2·x + b )       (Out)     (+ x, 若 residual 且 Out==d)
  *
- * 为什么这么改 (逐条都有实测, 见 docs/rl_sync.md 的 ScaledConcat 一节):
+ * 为什么这么改 (逐条都有实测, 见 chinesechess/docs/rl_sync.md 的 ScaledConcat 一节):
  *
  *  1. **门控 logits 必须无界。** 旧实现是 `softmax(sigmoid(W·x+b))`, 而
  *     Sigmoid::f ∈ (0,1) => logits 跨度 < 1 => gate_max/gate_min < e^1 = 2.718,
@@ -530,7 +530,7 @@ public:
  *  ScaledConcatLegacy — 上游 snakeAI 的旧实现, **保留但不要用**
  *
  *  数学: softmax(sigmoid(W_i·x + b_i)) 之后再做 W1 混合 + W2 跳连。
- *  它有两个结构性缺陷 (实测见 docs/rl_sync.md):
+ *  它有两个结构性缺陷 (实测见 chinesechess/docs/rl_sync.md):
  *    * Sigmoid 把 logits 压进 (0,1) => gate_max/gate_min < e = 2.718, 门控永远
  *      接近均匀 (有效路数 58.6~61.3/64);
  *    * 特征与门控共用同一批数 => 幅度信息被 softmax 抹掉, W1·g 退化成列平均;

@@ -4,7 +4,7 @@
 经典 alpha-beta AI + 命令行对弈 + Qt6 图形界面。
 
 > 与仓库根目录的中国象棋程序(`src/chess.*`)是**两套独立的东西**,共用零行代码。
-> 设计动机与取舍见 `docs/rl_eval_and_intlchess_plan_2026_12.md` §4。
+> 设计动机与取舍见 `chinesechess/docs/rl_eval_and_intlchess_plan_2026_12.md` §4。
 
 ---
 
@@ -31,7 +31,7 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build
 ## RL agent (PPO · MCTS · AlphaZero · MoE · SeqTransformer/MLP)
 
 模块里有一套**自研、纯 C++17、无外部依赖**的神经/搜索栈 (设计与逐项读数见
-`docs/agent_design.md`):
+`intlchess/docs/agent_design.md`):
 
 | 组件 | 说明 |
 |---|---|
@@ -100,7 +100,7 @@ build\intlchess_eval.exe --a rl:model.dat:mlp:sims=64 --b random --pairs 30 --te
 
 ⚠ **诚实读数**: 训练链路完整可复现 (ctest 里 3 骨干 × 2 目标全过), 但本机训出的
 小模型**还不强** —— AB(depth=2) 仍以 4:0 赢它。要更强需要 10⁴~10⁵ 局自对弈 +
-更大的网 + 更多模拟 (CPU 上数小时到数天), 见 `docs/agent_design.md` §7。
+更大的网 + 更多模拟 (CPU 上数小时到数天), 见 `intlchess/docs/agent_design.md` §7。
 ## 自检
 
 ```bat
@@ -197,9 +197,9 @@ build\intlchess_gui_selftest.exe   :: 点 e2 -> e4 -> 悔棋 -> 跳开局 -> 新
 
 * AI 有两条路: 经典 alpha-beta (`ab:N`) 与 RL/搜索 (`rl:` 与无网络 `mcts:`)。
   两者都已用 `intlchess_eval` 做过**同轮配对**锚定; 当前本机训出的小模型**仍明显弱于**
-  AB(depth=2) (3000 局自对弈的模型实测 −645 Elo, CI 上界 −287), 见 `docs/agent_design.md` §7。
+  AB(depth=2) (3000 局自对弈的模型实测 −645 Elo, CI 上界 −287), 见 `intlchess/docs/agent_design.md` §7。
 * AI 搜索在后台线程 (QtConcurrent), UI 不再卡; 但"悔棋/新局"期间回来的过期结果靠 generation 计数丢弃。
 * 撤销走"整盘重算哈希";深度 4 足够快,更深时会偏慢(可换增量方案)。
 * 棋子字形依赖系统字体;字体缺了会退化成方框。
-* **未完成项统一记在 `docs/rlcommon_shared_layer_plan_2026_12.md` §8**(每条带现状证据 /
+* **未完成项统一记在 `chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md` §8**(每条带现状证据 /
   阻塞 / 代价 / 验收标准);本模块相关的 U1~U5 在那里,不要另立清单。

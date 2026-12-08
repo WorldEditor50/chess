@@ -157,7 +157,7 @@ namespace {
  *    ② 前导空白 12 格 (纯对齐)
  *    ③ 5 个 public 成员调用加 self. 前缀 (只在代码区替换, 注释里一字未动)
  *  ⚠ 别名块是为了让函数体**零重命名**: 别名与原先的局部变量同名, 于是
- *    "只搬家、不改语义" 可以用 diff 自证 (见 docs/code_structure_optimization_plan_2026_11.md §7)。
+ *    "只搬家、不改语义" 可以用 diff 自证 (见 chinesechess/docs/code_structure_optimization_plan_2026_11.md §7)。
  * ============================================================================
  */
 struct BgRoundCtx
@@ -1297,7 +1297,7 @@ static bool bgAgentTrainable(ChessBoard::AgentType type)
  *  (声明在 chessboard.h 的 `private:` 段; 公开 API 一位不动)
  * ============================================================================
  *  四段都是**逐字搬运**, 唯一变换是缩进 (12sp->4sp) 与闸门段的 break/continue -> 返回值。
- *  于是"只搬家、不改语义"可以用 diff 自证 (docs/code_structure_optimization_plan_2026_11.md §7)。
+ *  于是"只搬家、不改语义"可以用 diff 自证 (chinesechess/docs/code_structure_optimization_plan_2026_11.md §7)。
  *  剩下留在主循环里的是"连接件": 本轮规模、trainable 闸门、四态读数、训练轮分发、drop。
  * ============================================================================
  */

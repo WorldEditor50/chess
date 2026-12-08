@@ -4,7 +4,7 @@
  *
  * 为什么单独一个可执行文件而不是测试: 它跑的是"对局", 结果依赖随机开局, 而且
  * TB 专家骨干一步要几十毫秒 —— 放进 ctest 会既慢又不稳定。这里只负责**量**,
- * 结论写进 docs/agents_design.md §11.4.2。
+ * 结论写进 chinesechess/docs/agents_design.md §11.4.2。
  *
  * 四个参赛者 (同一个 SAC+MCTS+AlphaZero 算法, 只换骨干):
  *   A  MLP              1260 -> 64 -> 64 -> 128            参数量最小, 算力最小
@@ -468,7 +468,7 @@ int main(int argc, char **argv)
     std::printf("    (负载均衡辅助损失系数 = %.3g; 它只在 learnBatch 里起作用, 所以\n"
                 "     预训练 0 局时这里反映的是**随机初始门控**的偏好, 不是坍缩。\n"
                 "     系数的影响见 --pretrain 下的\"训练期专家使用\"一行:\n"
-                "     aux=0 时 8 个专家里有 3 个一次都没被选中, 见 docs/agents_design.md §11.4.2)\n",
+                "     aux=0 时 8 个专家里有 3 个一次都没被选中, 见 chinesechess/docs/agents_design.md §11.4.2)\n",
                 (double)g_cfg.aux);
 
     for (int i = 0; i < 4; i++) {

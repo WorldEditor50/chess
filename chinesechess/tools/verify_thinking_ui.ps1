@@ -1,7 +1,7 @@
 ﻿# tools/verify_thinking_ui.ps1
 #
 # Reproducible check for the "AI is thinking" feedback added in
-# docs/issues_review.md section "零之二点八". Launches chess.exe, locates the
+# chinesechess/docs/issues_review.md section "零之二点八". Launches chess.exe, locates the
 # board by its tan background, plays one move, and samples pixels to prove:
 #
 #   * the on-board status strip appears WHILE the AI thinks

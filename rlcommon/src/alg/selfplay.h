@@ -9,7 +9,7 @@
  *  这一层只认两个接口: `IGameEnv`(环境) 与 `Evaluator`(叶子估值)。
  *  ****不允许** include 任何游戏头文件** —— 两个游戏分别实现 adapter:
  *    * 国际象棋: `intlchess/src/intl_chess_env.{h,cpp}` (4096 双射动作空间)
- *    * 中国象棋: 下一阶段 (8100/128 两套动作空间, 见 docs/rlcommon_shared_layer_plan_2026_12.md)
+ *    * 中国象棋: 下一阶段 (8100/128 两套动作空间, 见 chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md)
  *
  *  从这里开始, "算法"与"规则"彻底分家:
  *    * 算法 (本文件): PUCT 树、终局裁决、π 目标、GAE/优势、Adam、落盘;

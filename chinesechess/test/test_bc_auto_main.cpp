@@ -232,7 +232,7 @@ int main()
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
     if (g_fail != 0) {
         std::printf("**判据错了**: 检查 src/rl/bc_auto.hpp 的 advance() ——\n"
-                    "界面那一支的口径是\"连续负 5 局触发, 胜一局结束\" (docs/behavior_cloning_2026_10.md §11)。\n");
+                    "界面那一支的口径是\"连续负 5 局触发, 胜一局结束\" (chinesechess/docs/behavior_cloning_2026_10.md §11)。\n");
     }
     return g_fail == 0 ? 0 : 1;
 }

@@ -1,7 +1,7 @@
 ﻿# tools/verify_match_ui.ps1
 #
 # End-to-end check of the Agent-vs-Agent arena through the real GUI
-# (see docs/agents_design.md section 9). Launches chess.exe, optionally selects
+# (see chinesechess/docs/agents_design.md section 9). Launches chess.exe, optionally selects
 # the two competing agents in the combo boxes, sets the number of games, starts
 # the match, and reads the result text back.
 #
@@ -32,7 +32,7 @@
 #   第 5 项是"同一套 PPO+MCTS 实现 + 另一种骨干", 所以 4 与 5 可以直接对弈比较。
 #   **插入新 agent 时必须同步改这里的 $shortName 表**(它是按下标取短名的)。
 #   注: 9 = SAC+AZ-MoE 每步 16 次模拟只是**搜索**约 175 ms, 一手还要跑一次在线
-#   learnBatch, 端到端实测 ~2.3 s/手 (docs/agents_design.md 13.6)。
+#   learnBatch, 端到端实测 ~2.3 s/手 (chinesechess/docs/agents_design.md 13.6)。
 #
 # ASCII only in code; the Chinese literals below are matched against the UI, so
 # this file must be saved as UTF-8 **with BOM** for Windows PowerShell to

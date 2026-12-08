@@ -1,7 +1,7 @@
 /*
  * probe_fp16_main.cpp — P1' 验证：FP16（半精度）权重存储的收益与代价
  *
- * 为什么需要它（docs/gpu_acceleration_recommendations_2026_11.md §3 P1'）:
+ * 为什么需要它（chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3 P1'）:
  *   P1' 的建议是"权重/优化器状态用 half 存储、FP32 运算"（FluidX3D 的 FP16S 套路）。
  *   它声称的收益只有一条：**存储与带宽减半**（算力不变）。这个探针在真实形状上量:
  *     [1] fp32 存储 vs fp16 存储的 GEMV 速率（CPU，AVX2+F16C；64 样本）
@@ -9,7 +9,7 @@
  *     [3] 真实权重文件（weights/ppomcts_agent.dat_actor）的读取速率 ⇒ 半精度文件
  *         体积/解码字节减半的**加载时间**估计
  *
- * 口径: 读数随机器漂（docs/seq_transformer_design.md §8.4）；只比同一轮内的比值。
+ * 口径: 读数随机器漂（chinesechess/docs/seq_transformer_design.md §8.4）；只比同一轮内的比值。
  * 运行: cmake --build <build> --target probe_fp16 && <build>\probe_fp16.exe
  */
 #include <algorithm>

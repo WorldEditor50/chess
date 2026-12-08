@@ -2,8 +2,8 @@
  * probe_sim_cost_main.cpp —— 一次 PPO+MCTS 模拟的钱花在哪（2026-12 R1.8 / Part 9 第 0 项）
  * ============================================================================
  *
- * 为什么需要它: `docs/llm_asm_borrow_plan_2026_12.md` Part 7 记了一个**对不上**的读数 ——
- *   本机 `bench_ppo_sims` ≈ **35 ms/模拟**，而 `docs/mcts_sims_scaling.md:36-38`
+ * 为什么需要它: `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 7 记了一个**对不上**的读数 ——
+ *   本机 `bench_ppo_sims` ≈ **35 ms/模拟**，而 `chinesechess/docs/mcts_sims_scaling.md:36-38`
  *   记的是 6–9 ms（另一台机器 / 另一骨干），按带宽模型（3.75 MB/模拟 ÷ 8 GB/s）又只要
  *   **0.5 ms/模拟**。差 1–2 个数量级，所以在继续动内核之前必须先把 35 ms 的去向钉死。
  *
@@ -24,7 +24,7 @@
  *   cmake --build <build> --target probe_sim_cost
  *   <build>/probe_sim_cost.exe
  *
- * 结论写回 `docs/llm_asm_borrow_plan_2026_12.md` Part 7 / Part 13。
+ * 结论写回 `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 7 / Part 13。
  */
 #include <cstdio>
 #include <cstdlib>

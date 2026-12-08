@@ -688,7 +688,7 @@ int main(int argc, char **argv)
         /*
            [2026-10] 软目标开关的**默认**: `soft=0`。这条看起来很小, 但它盯住的是
            "新开关默认关" —— 默认打开的话, 所有人读到的 CE 都会换口径 (软目标的 CE 下界
-           是 H(t), 见 docs/behavior_cloning_2026_10.md §9), 而界面上没有任何东西会
+           是 H(t), 见 chinesechess/docs/behavior_cloning_2026_10.md §9), 而界面上没有任何东西会
            提醒这一点 (复选框不勾也是它)。顺带也证明这个字段真的走到了 GUI 那条路。
         */
         check(rep.contains(QStringLiteral("soft=0")),

@@ -304,7 +304,7 @@ struct MoEFFN
             expertParamGrads[(size_t)e * 4 + 2] = Tensor((size_t)ex.fc2.outDim, (size_t)ex.fc2.inDim);
             expertParamGrads[(size_t)e * 4 + 3] = Tensor((size_t)ex.fc2.outDim);
         }
-        /* gate 的梯度: top-k 是分段常数, 这里不往 gate 传梯度 (见 docs/agent_design.md) */
+        /* gate 的梯度: top-k 是分段常数, 这里不往 gate 传梯度 (见 intlchess/docs/agent_design.md) */
         /* --- gate 的梯度 ---
          * out = Σ_k w_k·fx_k, w_k = gp[e_k]/Σgp。严格来说 w 依赖 gate 的 logits:
          *   dw_k/dgp[e_k] = 1/Σ - gp[e_k]/Σ^2,  dw_k/dgp[e_j] = -gp[e_k]/Σ^2

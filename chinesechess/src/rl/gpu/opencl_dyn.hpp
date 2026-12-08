@@ -13,7 +13,7 @@
        是系统加载器（注册表里登记厂商 ICD），**没有 GPU 也不影响本层加载**，只是
        枚举不到设备 ⇒ 上层返回"不可用"、回退 CPU。
      * 与 FluidX3D 的相同点：设备探测 → Context/Queue → 缓冲 → kernel 的调用序列
-       几乎一一对应（见 docs/gpu_opencl_port_feasibility_2026_11.md §1.1），
+       几乎一一对应（见 chinesechess/docs/gpu_opencl_port_feasibility_2026_11.md §1.1），
        所以从它的封装搬到本工程的学习成本很低。
    ============================================================
 */

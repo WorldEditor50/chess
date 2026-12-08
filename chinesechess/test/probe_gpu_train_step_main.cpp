@@ -12,7 +12,7 @@
  *
  * 每一步都与 CPU 参考实现逐步对照（Y / dX / 更新后的 W），并报告两端耗时。
  * 运行: cmake --build <build> --target probe_gpu_train_step && <build>\probe_gpu_train_step.exe
- * 口径: 读数随机器漂（docs/seq_transformer_design.md §8.4）；只比同一轮内的比值。
+ * 口径: 读数随机器漂（chinesechess/docs/seq_transformer_design.md §8.4）；只比同一轮内的比值。
  */
 #include <algorithm>
 #include <chrono>

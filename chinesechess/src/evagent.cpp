@@ -7,7 +7,7 @@
 #include <cstdio>
 
 /*
- * EVABAgent - 实现说明见 evagent.h 与 docs/agent_evab_design.md。
+ * EVABAgent - 实现说明见 evagent.h 与 chinesechess/docs/agent_evab_design.md。
  */
 
 namespace {
@@ -1443,7 +1443,7 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
            (下面 encodeCanonical(turn, ...)), searchV = -negamax(next, ...) 也是 turn
            的视角。原来 hand 用 next、另两项用 turn, 于是手工那一半的符号是反的 ——
            两项按 0.5/0.5 相加等于互相抵消掉一半信号, 而且不报任何错。
-           见 docs/agents_design.md §17。
+           见 chinesechess/docs/agents_design.md §17。
         */
         const double hand = std::tanh((turn == Stone::COLOR_RED ? -chess.evaluate()
                                                                 : chess.evaluate())
@@ -1543,7 +1543,7 @@ bool EVABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolic
        的过程就是**拿没有验证过的评估去换掉手工评估**。
        现在的规则: 只有偏差**真的下降** (至少 0.001) 才爬一步; 其余情况停在原处。
        blend 仍然会爬 —— 但只在有证据时 (与离线那条 `acceptNet` 门控的语义对齐:
-       "只有通过才把 blend 往上抬"，见 docs/agent_evab_design.md §8.3)。
+       "只有通过才把 blend 往上抬"，见 chinesechess/docs/agent_evab_design.md §8.3)。
     */
     const float blendBefore = blend;
     if (gapAfter < gapBefore - 1e-3) {
@@ -1616,7 +1616,7 @@ std::string EVABAgent::selfCheckReport() const
     /*
        blend 的阶梯规则 (2026-10)：**只有偏差真的下降才上升**。以前是"没变差就爬"，
        等时对局实测那一版是负收益 (每手训练的一侧 35.0% vs 只搜的一侧)，见
-       docs/agent_evab_design.md §10.8b。
+       chinesechess/docs/agent_evab_design.md §10.8b。
     */
     std::snprintf(buf, sizeof(buf),
                   "  blend 阶梯: 只在 |net-hand| 真下降 (>=0.001) 时 +%.2f; "

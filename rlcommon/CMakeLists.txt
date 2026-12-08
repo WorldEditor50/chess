@@ -2,7 +2,7 @@
 #  rlcommon/CMakeLists.txt - 两个游戏共用的深度学习 / RL 算法层
 # ============================================================================
 #
-#  目标 (见 docs/rlcommon_shared_layer_plan_2026_12.md):
+#  目标 (见 chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md):
 #    * 纯 C++17, 不依赖 Qt, **不 include 任何游戏头文件**;
 #    * 中国象棋 (src/rl) 与国际象棋 (intlchess) 都只依赖这里;
 #    * 可独立构建与自测 (不装 Qt 的机器也能验)。

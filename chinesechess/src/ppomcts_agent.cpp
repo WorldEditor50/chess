@@ -206,7 +206,7 @@ void PPOMCTSAgent::setLossFreeBias(bool on, float rate)
    理由** (三个类互不继承, 所以是三份实现而不是一份继承 —— 与那两个类之间的处理一致)。
 
    为什么 PPO 这条骨干也该有它: 现状的线性门控只能用 E 张超平面切状态空间, 而真实棋局
-   状态的**方向几乎共线** (实测随机对平均余弦 0.9032, 见 docs/moe_gate_experiment_2026_10.md
+   状态的**方向几乎共线** (实测随机对平均余弦 0.9032, 见 chinesechess/docs/moe_gate_experiment_2026_10.md
    的 [3a]) —— 在这么窄的一个锥里放超平面, 表达力先于均衡成为瓶颈。MLP 门控实测买到
    路由纯度 +0.15~+0.31 (线性路由只能"两个专家凑一个区域")。
 
@@ -311,7 +311,7 @@ void PPOMCTSAgent::encodeStateFor(int color, RL::Tensor &state)
     /* ---- 威胁平面 ----
        逐格问 Chess::isAttacked(): 它是按棋子类型做几何判定 (而不是为每个敌方棋子
        重新生成一遍走法形状), 本来就是为搜索热路径写的。90 次调用/次编码, 代价实测
-       见 docs/agents_design.md 的性能一节。
+       见 chinesechess/docs/agents_design.md 的性能一节。
        先在**绝对坐标**下算一遍, 再统一映射到规范视角 —— 两个坐标系混用是这类
        编码最容易出的错。
     */
@@ -490,7 +490,7 @@ float PPOMCTSAgent::computeReward(const Step &s, int color)
        100 (即时) 与 1 (终局常量) 两种量级, 而 100 还会经折现递推放大成 ±100 量级的
        价值目标。现在按终局量级给。
 
-       符号约定 (2026-09 修正, 见 docs/agents_design.md §17.2): 即时奖励是**走子方
+       符号约定 (2026-09 修正, 见 chinesechess/docs/agents_design.md §17.2): 即时奖励是**走子方
        视角**的 —— 吃掉对方一个子永远是收益。原来写的是
        `(color == COLOR_BLACK) ? reward : -reward` (黑方视角), 于是红方白吃一个
        黑车会拿到负奖励, 与同一批经验里的终局奖励 (走子方视角的 ±1) 正好相反。
@@ -1693,7 +1693,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
         break;
     case Backbone::SeqTokenMoe:
         /*
-           [2026-10 第五轮] token 级 MoE (`docs/token_moe_design.md`)。
+           [2026-10 第五轮] token 级 MoE (`chinesechess/docs/token_moe_design.md`)。
            面板要把"变的是什么"写全: 路由粒度 (每 token 各自 top-k)、E/K、换了哪几层
            block 的 FFN、均衡机制 (loss-free 偏置 / 辅助损失)。否则只看到"又一个骨干",
            而实际上**每一个 token 都在独立选专家** —— 这是与棋盘级 MoE 唯一的差别。
@@ -1751,7 +1751,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
              * 算力 ≈ token MoE 那一支 (K=1 时 FFN 的 MAC 相同);
              * 参数 = 1 份 seq 专家 (tok-moe 是 E 份) ⇒ 它买的是"容量"而不是"算力"。
            这一句是它存在的全部意义: 没有它, "每格路由值不值"这个问题的对照臂是缺的
-           (docs/token_moe_agent_2026_10.md §6.2 第 3 条)。
+           (chinesechess/docs/token_moe_agent_2026_10.md §6.2 第 3 条)。
         */
         {
             const int tok = (seqTokDim > 0) ? seqTokDim : expertHidden;
@@ -1808,7 +1808,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
        ---- [2026-10] 优化器的裁剪口径 + 梯度范数 ----
        `clipGrad` 的真实语义是"逐张量梯度归一化到单位长度" (不是裁剪), 而 RMSProp 的逐坐标
        归一又会把整张量的等比缩放抵消掉 ⇒ 换裁剪口径**不是**训练问题的解药 (实测见
-       docs/tb_expert_training_2026_10.md §3)。梯度范数默认不采集, 这里宁可说"未采集"
+       chinesechess/docs/tb_expert_training_2026_10.md §3)。梯度范数默认不采集, 这里宁可说"未采集"
        也不打一个恒为 0 的假数。
     */
     {
@@ -2086,7 +2086,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
     if (ppo.replayDraws() > 0 && ppo.reuseFactor() < 2.0) {
         out += "  判读: R<2 ⇒ 每份数据平均只被学一次（回放池在当队列用）。"
                "加 `reuseTarget`/`learnStepsPerEpisode` 是唯一能改变它的阀门"
-               "（见 docs/optimization_master_plan_2026_11.md D2）\n";
+               "（见 chinesechess/docs/optimization_master_plan_2026_11.md D2）\n";
     }
     /*
        ---- [2026-11 Q6] 设备与口径 ----
@@ -2154,7 +2154,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
     out += buf;
     if (shapingDecayEpisodes > 0 && shapingAlphaTo <= 0.0f) {
         out += "  ⚠ 判读: 退火**终点是 0** ⇒ 训练后期稠密信号被整个关掉 (安静着法零信号)。\n"
-               "     建议退到 1.0 (默认口径), 不要退到 0 —— 见 docs/kill_reward_densification_2026_11.md\n";
+               "     建议退到 1.0 (默认口径), 不要退到 0 —— 见 chinesechess/docs/kill_reward_densification_2026_11.md\n";
     } else if (shapingDecayEpisodes > 0) {
         out += "  判读: 衰减中 —— α 是**非平稳**的 (critic 在追一个移动的尺度), 所以窗口不能短于"
                " critic 的跟随速度\n";
@@ -2351,7 +2351,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
        与 SAC 那两支同一个理由: 无辅助损失偏置是**非参数缓冲** —— 不进权重文件、
        不进 paramCount、不进结构指纹, 所以"这一支到底开没开"从别处**一个读数都看不出来**,
        而它直接决定专家负载是 MaxVio≈0 还是 0.3~0.5 (见
-       docs/moe_gate_experiment_2026_10.md §12)。
+       chinesechess/docs/moe_gate_experiment_2026_10.md §12)。
        门控结构同理: "以为开了 MLP 门控其实没开"完全静默。
     */
     std::snprintf(buf, sizeof(buf),
@@ -4186,7 +4186,7 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                而不是只有 PFSP 才需要的东西。第一版把两件事绑在一起, 于是 PFSP 关着时
                报告里每一档都显示"得分率 0.14 (0/10 分)" —— 而那些局其实是**截断和棋**
                (应当记 1 分)。那是"读数会说谎"的又一例 (本工程同型事故见
-               docs/moe_gate_experiment_2026_10.md §8.3)。int 累加不舍入、不画随机数 ⇒
+               chinesechess/docs/moe_gate_experiment_2026_10.md §8.3)。int 累加不舍入、不画随机数 ⇒
                对训练数值没有任何影响, 默认路径仍然逐位相同。
             */
             m_opponents[(std::size_t)oppIdx].score2 += learnerScore2;
@@ -4677,7 +4677,7 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                P0.1: 按局统计 —— 截断局必须与"规则判和"分开记 (END_TRUNCATED)。
                这是本工程最容易被误读的一个数: 一局上限 60 ply 时,"和棋多"里的大头
                往往是**台架截断**, 不是规则和棋, 更不是"棋力到顶"
-               (见 docs/rl_plan_optimized.md §0.2)。
+               (见 chinesechess/docs/rl_plan_optimized.md §0.2)。
             */
             if (gameLog != nullptr) {
                 RL::Diag::GameStat gs;

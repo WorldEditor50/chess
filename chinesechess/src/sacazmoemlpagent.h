@@ -71,7 +71,7 @@ class MoERouteProbe;
  *   已知局限: 该哈希会碰撞 (最多 ~50 个合法走法挤进 128 格), 碰撞会让两个不同的
  *   走法共用同一个策略/Q 槽位。选择走法是按**节点访问数**取的 (不是按动作索引),
  *   所以落子本身仍然正确; 受影响的是策略目标的精度。要彻底解决就换成无碰撞的
- *   id*90 + x*9 + y (32x90=2880) 动作空间, 见 docs/agents_design.md §11。
+ *   id*90 + x*9 + y (32x90=2880) 动作空间, 见 chinesechess/docs/agents_design.md §11。
  */
 class SACAZMoEMlpAgent : public AgentBase
 {
@@ -101,7 +101,7 @@ public:
      *    * 两边都保留 critic 值域约束与 Huber —— 它们在**两种**表示下都不损失棋力
      *      (改前表示 + 钳位 = 73.1%, 与不加钳位的 72.5% 同水平)。
      *
-     *  完整数据与复现命令见 docs/sac_regression_2026_09.md。
+     *  完整数据与复现命令见 chinesechess/docs/sac_regression_2026_09.md。
      * ================================================================ */
     static constexpr int CELLS = 90;                  /* 10x9 */
     static constexpr int PIECE_PLANES = 14;           /* 7 类棋子 x {己方, 对方} */
@@ -222,7 +222,7 @@ public:
        一个恒为 -1 的读数与一个恒不生效的开关 (读面板的人还得先判断骨干才知道该不该
        看那几行)。现在**结构上就没有**: 本类的自检报告里不会出现"TB 专家头数"这一节。
        来龙去脉 (降级机制 / 为什么参数指纹没报警 / 实测 15.71 ms vs 5.37 ms) 见
-       `src/sacazmoetbagent.h` 的同名小节与 `docs/dev_sacazmoetb_2026_09.md`。
+       `src/sacazmoetbagent.h` 的同名小节与 `chinesechess/docs/dev_sacazmoetb_2026_09.md`。
        ================================================================
      */
 
@@ -259,7 +259,7 @@ public:
        max|Δπ| = 1.8e-07, **max|ΔQ| = 8.9e-06** —— 既不逐位, 也不是"浮点噪声级"。
        而且这个错误当时**测不出来**: 那个开关写成了普通成员, 赋值发生在构造函数建网
        **之后** ⇒ 静默空操作, 于是"两个变体是否等价"的检查永远通过。
-       教训与 docs/sac_regression_2026_09.md §7 第 2 条同源: **"数学上看着等价"不算数,
+       教训与 chinesechess/docs/sac_regression_2026_09.md §7 第 2 条同源: **"数学上看着等价"不算数,
        要拿同一输入比输出**。结论: 需要 59e5233 的那一层, 就用 `Layer<RL::Tanh>` 这一行
        本身。
 
@@ -416,7 +416,7 @@ public:
        b_i += rate * sign(mean_load - load_i)。它走 argmax 而不是损失, 所以**不产生
        任何干扰梯度** —— 与"把 auxLossCoef 调大"有本质区别 (后者会往主目标注入梯度)。
 
-       实测依据 (报告 `docs/moe_gate_experiment_2026_10.md` [3b]): 在真实棋局状态分布上,
+       实测依据 (报告 `chinesechess/docs/moe_gate_experiment_2026_10.md` [3b]): 在真实棋局状态分布上,
        靠辅助损失的 softmax 门控即使 coef=10 也拉不动负载 (MaxVio 恒为理论最大 3.000、
        有效专家 1.00), 因为它的梯度正比于饿死专家自己的门控概率(≈0); 而本开关能做到
        MaxVio 0.29~0.32、有效专家 4.00。
@@ -472,7 +472,7 @@ public:
        ================================================================
        [F1 2026-09] 目标网的 Polyak 步长 —— 本轮实测出来的**主缺陷**
        ================================================================
-       症状 (docs/sac_critic_diagnosis_2026_09.md): 一次 20 局的对弈 (~1300~2900 次
+       症状 (chinesechess/docs/sac_critic_diagnosis_2026_09.md): 一次 20 局的对弈 (~1300~2900 次
        learn) 之后,**目标网的 |Q| 仍然是 0.072~0.097**, 也就是"随机初始化尺度"
        (0.06~0.074) —— 而软备份用的就是这张网 (`qTargetValues`) ⇒ 自举项
        `V(s') = E[min Q_target] + α·H` 里的游戏信息恒为 0, TD 目标退化成
@@ -486,7 +486,7 @@ public:
        修法: 把 tau 变成可调成员 (`targetTau`) + 节拍可调 (`replaceTargetIter`),
        **但默认值保持 61a974d 的口径不变** (`tau=1e-3` / 每 64 步):
          * 为什么没有把实测最好的那一档设成默认 (逐臂 200 局 x 4 种子的配对实测见
-           docs/sac_critic_diagnosis_2026_09.md §13): 三种"把目标网动起来"的变体都让
+           chinesechess/docs/sac_critic_diagnosis_2026_09.md §13): 三种"把目标网动起来"的变体都让
            目标网与在线网**对齐** (|Q_target| 0.113 → 1.27~2.01, E[minQ] −0.068 → −1.5~−1.7),
            但**棋力差别不显著** —— 最好的那一档 (硬拷贝每 256 步) 65.0% → 67.3%,
            Fisher **p = 0.43**; 另两档是 65.3% (p = 0.88) 与 62.0% (p = 0.55)。
@@ -498,7 +498,7 @@ public:
            重构只把硬编码的常量变成成员, 已用参考二进制对照验证过。
        **注意**: `SACAZLegacyAgent`(59e5233 行为还原版) 把这个对也**显式钉住**了 ——
        基类默认值的任何改动都不许渗进"行为还原版"(2026-09 就渗进过一次: 见
-       docs/ppo_optimization_2026_09.md 之后的那次修正)。
+       chinesechess/docs/ppo_optimization_2026_09.md 之后的那次修正)。
        ================================================================
     */
     float targetTau = 1e-3f;
@@ -533,7 +533,7 @@ public:
        为什么需要它: 训练后的 critic 尺度会漂到 |Q|≈13 且几乎无区分度, 而搜索用的是
        PUCT `Q + c_puct·P·√N/(1+n)` —— Q 的量级一旦远大于探索项, 搜索就退化成
        "按 Q 排序", 丢掉先验与访问计数的信息。把 Q 缩回初始量级可以**单独**检验
-       "是 critic 的尺度把搜索弄坏了" 这个假设 (见 docs/arena_sac_vs_ppo_report.md §7)。
+       "是 critic 的尺度把搜索弄坏了" 这个假设 (见 chinesechess/docs/arena_sac_vs_ppo_report.md §7)。
     */
     float valueScale = 1.0f;
 
@@ -545,7 +545,7 @@ public:
      * 这件事从"约定"变成了**结构事实**: TB 专家那一支在 `SACAZMoETbAgent` 里,
      * 两边连文件都不同, 改这里改不到那里。
      *
-     * 背景是实测出来的那一条耦合 (见 docs/dev_sacmoetb_strength_2026_09.md §3.1/§6.1):
+     * 背景是实测出来的那一条耦合 (见 chinesechess/docs/dev_sacmoetb_strength_2026_09.md §3.1/§6.1):
      *     V(s') = E_π[min Q] + α·H,   y = r − γ·V(s')
      *   实测 α·H ≈ 1.9, 而游戏真实值域只有 ±1（终局）±0.35（满材质）——
      *   熵偏置是值域的**两倍** ⇒ 44% 的 TD 目标被 clampTarget 夹住、
@@ -580,7 +580,7 @@ public:
        `tanh(0.029) = 0.02899` —— **就是恒等**，gain=1 等于什么都没做。
        要让 tanh 起作用必须先放大（gain 十几以上），而那正好**已经测过**：
        `rewardScale` 5x / 20x 对 critic 读数与得分率都**没有效果**
-       （docs/dev_sacmoetb_strength_2026_09.md §6），因为 TD 目标的主项是
+       （chinesechess/docs/dev_sacmoetb_strength_2026_09.md §6），因为 TD 目标的主项是
        `−γ·V(s')` 而不是 `r`。
        所以这一条要么是恒等、要么是已测过的负结果；仍然实测，因为"算出来的"不算数。
        **注意终局不参与**：终局 ±1 是环境的真值，`tanh(±1) = ±0.7616` 会把它压小，
@@ -633,7 +633,7 @@ public:
          min(alphaCeiling, alphaHBudget / 本批 H 均值)
        ⇒ 熵项**按构造**不超过这个预算, 与 H 有没有响应、目标熵可不可达都无关。
        `0` = 关 = 改动前逐位相同。默认 3.0 的实测依据见 sacazagent.h 与
-       `docs/sac_alpha_bound_2026_10.md` (α 停在 0.96 / 全程最大 1.03; Qspread
+       `chinesechess/docs/sac_alpha_bound_2026_10.md` (α 停在 0.96 / 全程最大 1.03; Qspread
        0.083~0.084 vs 基线 0.076~0.081; 得分率 75%/80% vs 67.5%/65%, 不显著)。
     */
     float alphaHBudget = 3.0f;
@@ -755,7 +755,7 @@ public:
        ================================================================
        critic 值域约束 (2026-09 新增, 修的是实测到的**发散**)
        ================================================================
-       实测 (docs/arena_sac_vs_ppo_report.md §5.2, 工具 --mode=probe):
+       实测 (chinesechess/docs/arena_sac_vs_ppo_report.md §5.2, 工具 --mode=probe):
 
            权重         |Q| 均值      Q 区间
            随机初始化     0.063      [-0.14, 0.10]
@@ -787,7 +787,7 @@ public:
        ================================================================
        [2026-09 ①] 熵项的**去处**与目标熵的**分母** (两个实验开关, 默认 = 现状)
        ================================================================
-       背景 (本轮要验证的机制假设, 见 docs/session_2026_09_sac.md §3-①):
+       背景 (本轮要验证的机制假设, 见 chinesechess/docs/session_2026_09_sac.md §3-①):
        软价值是 `softValueFrom = E_π[min Q] + α·H(π)` (H = 策略熵), 而 TD 目标是
            y = r − γ(1−done)·V(s')
        于是 **熵项以 −γ·α·H(s') 的形式直接进入 critic 的回归目标** —— 它与棋局无关,
@@ -859,7 +859,7 @@ public:
            decisiveSamples ≈ 0 (一局大多走到手数上限或重复判和), **这个旋钮在训练里
            是"死的"而不是"没用的"**。于是"把杀将信号变重"的下一步只剩两条: 让自对弈
            真的打到终局 (改课程/改截断口径), 或给价值函数任务外的直接监督 (蒸馏)。
-           见 docs/sacmoetb_pos_reward_2026_09.md 的 §10。
+           见 chinesechess/docs/sacmoetb_pos_reward_2026_09.md 的 §10。
         */
         long long doneSamples = 0;
         long long decisiveSamples = 0;
@@ -998,7 +998,7 @@ public:
        一句话: 关心的不是"第几手", 而是"这盘棋还剩多少子、差多少子 —— 因此现在
        该惦记吃子还是该惦记杀将"。
 
-       实测口径与结果见 `docs/sacmoetb_pos_reward_2026_09.md`
+       实测口径与结果见 `chinesechess/docs/sacmoetb_pos_reward_2026_09.md`
        (工具: `bench_sacmoetb_train --reward-shape=3 --pos-mat-boost=.. --pos-mate-boost=..`)。
     */
     int mateScoreMode = 0;          /* 局面评估的因子组合 (0 数量+价值+优势 / 1 价值 / 2 数量 / 3 数量+价值 / 4 只看优势) */
@@ -1089,7 +1089,7 @@ public:
                           (终局 ±1 + 即时奖励 0.35 的量级)。持续上涨 = 又在发散。
          m_maxAbsTdErr  : |Q(s,a) − y| 的最大值 —— 发散时这个数会先于 loss 爆掉。
        这两个读数是为了让"critic 是否发散"**当场可看**, 而不是只能靠离线探针
-       (--mode=probe) 事后发现。见 docs/arena_sac_vs_ppo_report.md §5.2。
+       (--mode=probe) 事后发现。见 chinesechess/docs/arena_sac_vs_ppo_report.md §5.2。
     */
     double m_maxAbsTarget = 0.0;
     double m_maxAbsTdErr = 0.0;

@@ -16,7 +16,7 @@ namespace RL {
      * `PositionalEncoder` (attention.hpp)  —— 最早的"位置编码"尝试
      * `Attention<N>`      (attention.hpp)  —— "单向量 + 外积伪注意力", 见 tb 文档 §9
      * `Dropout<Fn>`       (layer.h)        —— 而且它的 mask 语义本身是错的, 见那里的注
-   它们与上游 snakeAI 同源 (`docs/rl_sync.md`), 所以**保留不删**; 但"静默不生效的代码"
+   它们与上游 snakeAI 同源 (`chinesechess/docs/rl_sync.md`), 所以**保留不删**; 但"静默不生效的代码"
    在本工程被咬过多次 (旧 TB 的头数降级、`pe` 未分配越界写)。所以这里给一个**响亮失败**的守卫:
 
      * 默认**禁止**被调用 —— 一旦有人把它们接进 Net, 立刻 abort 并打印"要走 Transformer
@@ -168,7 +168,7 @@ public:
         ============================================================
          R1 (2026-09): 稀疏输出前向 —— 只算 idx 里那些输出下标的 logits
         ============================================================
-        动机 (实测见 docs/training_optimization.md §9.4): 策略头是
+        动机 (实测见 chinesechess/docs/training_optimization.md §9.4): 策略头是
         `64 -> 8100` 的一层, 权重 64x8100x4B = 2.07 MB; 而一次搜索模拟里它**要整块
         读一遍**, 只为了拿那几十个合法着法的概率。而搜索是访存带宽受限的 (P7),
         于是"把 8100 列里的 8060 列白读掉"直接吃掉了模拟吞吐。
@@ -294,7 +294,7 @@ public:
        [2026-10 第五轮 · 诊断] **每格 × 每专家**的累计选中计数 (长度 T*E, 行主序 t*E+i)。
        默认空 = 这一层没有 token 级 MoE。它是"专家到底学到了什么分工"的唯一读数:
        只有每专家总量时, "E 个专家各 1/E"与"专家按格子分工"在数字上长得一样
-       (见 docs/token_moe_design.md §6.10 与 docs/token_moe_agent_2026_10.md §6.2)。
+       (见 chinesechess/docs/token_moe_design.md §6.10 与 chinesechess/docs/token_moe_agent_2026_10.md §6.2)。
     */
     virtual void tokenMoeCellUsage(std::vector<long long> &out) const { out.clear(); }
     /*

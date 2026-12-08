@@ -1,7 +1,7 @@
 # tools/verify_busy_ui.ps1
 #
 # Verifies that loading/saving model weights pops up the hourglass wait dialog
-# (see src/busydialog.h and docs/agents_design.md section 15).
+# (see src/busydialog.h and chinesechess/docs/agents_design.md section 15).
 #
 # How: launch chess.exe and enumerate the process' top-level windows every
 # 250 ms, recording

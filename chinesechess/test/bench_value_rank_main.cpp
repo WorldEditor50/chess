@@ -2,8 +2,8 @@
  * bench_value_rank_main.cpp - T1「价值一步展开 vs 搜索 Q」的秩相关探针 (不进 ctest)
  * ============================================================================
  *
- * 回答的是 `docs/heads_policy_value_regret_2026_12.md` §6 的 T1, 也就是
- * `docs/opt_plan_from_rl_rgsc_2026_12.md` §3 的 P0.3:
+ * 回答的是 `chinesechess/docs/heads_policy_value_regret_2026_12.md` §6 的 T1, 也就是
+ * `chinesechess/docs/opt_plan_from_rl_rgsc_2026_12.md` §3 的 P0.3:
  *
  *   「再加一个遗憾头 (逐动作优势 ρ = Q − V) 到底有没有信息空间?」
  *
@@ -30,7 +30,7 @@
  *   3. Q 的极差很小 (|Q| ~ 1e-2) 时秩相关仍然"有定义但没意义" —— 工具会单独打印
  *      「|Q| < 1e-3 的孩子占比」和「Q 极差中位数」, 并给出退化警告。
  *
- * 判读 (阈值来自 `docs/heads_policy_value_regret_2026_12.md` §6 T1):
+ * 判读 (阈值来自 `chinesechess/docs/heads_policy_value_regret_2026_12.md` §6 T1):
  *   * ρ* ≤ 0.5 且 top-1 ≤ 0.4  ⇒ 一步展开严重不足, 遗憾头有真实信息空间 (进 T2/T3);
  *   * ρ* ≥ 0.8 且 top-1 ≥ 0.6  ⇒ 能补的上界很小, **三头方案的理论基础不成立 (No-Go)**;
  *   * 其余 ⇒ inconclusive, 需要更多局面/权重。
@@ -306,7 +306,7 @@ int main(int argc, char **argv)
     }
 
     const bool ok = ag.loadModel(g_cfg.loadPrefix);
-    std::printf("=== 价值/遗憾 秩相关探针 T1 (docs/heads_policy_value_regret_2026_12.md §6) ===\n");
+    std::printf("=== 价值/遗憾 秩相关探针 T1 (chinesechess/docs/heads_policy_value_regret_2026_12.md §6) ===\n");
     std::printf("权重     : %s  (%s)  骨干=%s\n", g_cfg.loadPrefix.c_str(),
                 ok ? "载入成功" : "**失败 —— 读数是随机权重, 不能当结论**",
                 RL::PPO::backboneName(bb));
@@ -542,7 +542,7 @@ int main(int argc, char **argv)
     /*
         "塌平"监控: V(s) 在所有探针局面上的标准差。
         V 塌平 (输出近似常数) 时, 搜索的叶子值没有区分度 —— 这正是本仓库
-        `docs/mcts_sims_scaling.md` §4 记录过的形状 (随机 rollout 85% 回和棋 = 常数)。
+        `chinesechess/docs/mcts_sims_scaling.md` §4 记录过的形状 (随机 rollout 85% 回和棋 = 常数)。
     */
     if (vCount > 0) {
         const double vm = vSum / (double)vCount;

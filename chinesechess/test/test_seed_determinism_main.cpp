@@ -15,8 +15,8 @@
    `MCTS` / `PPOMCTSAgent` 的构造函数里曾用 `std::srand((unsigned)std::time(nullptr))`。
    同一秒内的多次构造会撞到同一个种子(看起来"可复现"), 而**两个进程**之间必然不同:
 
-     * `docs/mcts_sims_scaling.md` §4: `800 次选点 vs 800 次重跑 = 0/12 相同`;
-     * `docs/dev_sacmoetb_strength_2026_09.md` §5.0: 锚点随机流不一致, 把一条
+     * `chinesechess/docs/mcts_sims_scaling.md` §4: `800 次选点 vs 800 次重跑 = 0/12 相同`;
+     * `chinesechess/docs/dev_sacmoetb_strength_2026_09.md` §5.0: 锚点随机流不一致, 把一条
        **不存在的单调趋势**(18.8→31.2→45.3)量了出来, 修完是 37.5→34.4→42.2。
 
    做法: 本程序自己当子进程跑两遍(`--child` 模式只做决策并打印), 父进程比较输出。

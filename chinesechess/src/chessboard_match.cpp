@@ -154,7 +154,7 @@ QString ChessBoard::MatchStats::detail() const
     }
     if (!learnsSomething) {
         d += QStringLiteral("\n  注: 本场**不能**当作棋力结论 —— 只有固定参照物 +"
-                            " 对照口径下的比分才可归因 (见 docs/agents_design.md §10.3"
+                            " 对照口径下的比分才可归因 (见 chinesechess/docs/agents_design.md §10.3"
                             " 与 bench_anchor 的锚点对局)");
     }
     d += QStringLiteral("\n\n每局明细 (每局交换先后手):\n");

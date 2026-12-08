@@ -26,7 +26,7 @@
  *   * --csv=<path> 写机读结果, 供后续汇总脚本用 (一行一场)。
  *
  * 统计口径 (为什么必须给区间):
- *   11 局的比分差在 ±8.8% 噪声带以内是分辨不出来的 (见 docs/mcts_sims_scaling.md §3)。
+ *   11 局的比分差在 ±8.8% 噪声带以内是分辨不出来的 (见 chinesechess/docs/mcts_sims_scaling.md §3)。
  *   所以这里一律同时报 **得分率 + Wilson 95% 置信区间**, 并把"区间跨过 50%"显式标成
  *   `inconclusive` —— 避免把一个噪声读数读成"算法更高效"。
  *
@@ -227,7 +227,7 @@ struct Cfg {
     bool tokenGivenA = false, tokenGivenB = false;
     /*
        [2026-12] 每侧的**循环深度** (只对 `--backbone-ppo-*=seq-loop` 有效; 见
-       rl/ppo.h 的 SeqLoop 与 docs/loop_transformer_agent_2026_12.md)。
+       rl/ppo.h 的 SeqLoop 与 chinesechess/docs/loop_transformer_agent_2026_12.md)。
          * 默认 2 = A2 臂 (1 个块应用 2 次, 与 2 块堆叠同算力、半参数);
          * 非 seq-loop 骨干上显式给 `--loop-k-ppo-a/b` 会**响亮失败**;
          * seq-loop 骨干上给 <1 也会**响亮失败** (不静默退化成 1 次应用)。
@@ -358,7 +358,7 @@ struct ScoreStat {
        [2026-11 R2] 把"无信息对局"从统计里摘出来的分桶。
 
        为什么要分: 本工程的训练局 87% 和棋, 而纯 MCTS 回放 85% 以和棋收尾返回 0.0
-       (`docs/mcts_sims_scaling.md` §4) —— 那些对局对"谁更强"这个问题的**互信息≈0**,
+       (`chinesechess/docs/mcts_sims_scaling.md` §4) —— 那些对局对"谁更强"这个问题的**互信息≈0**,
        却都按 0.5 计进了得分率, 把 50% 附近的动态范围压扁。所以:
          * `truncated`  = 走到 `--plies` 上限 (台架截断, **不是**棋力结论);
          * `drawRule`   = 规则判和 (重复/60 回合无吃子);
@@ -1092,7 +1092,7 @@ static void parseArgs(int argc, char **argv)
        || cotA == 3)`) 又在按档位号判断 ⇒ **实测跑的是"全开", 日志里却记着我传的 2/3**。
        这正是本工程反复记的那一类事故: *读数说它没生效, 而口令打对了* —— 只是这次反了,
        口令被静默改写、日志跟着说谎 (2026-11-22 那几组"只复核/只候选带"的消融读数因此
-       **全部作废**, 见 docs/agent_optimization_plan_2026_11.md §12)。
+       **全部作废**, 见 chinesechess/docs/agent_optimization_plan_2026_11.md §12)。
        现在改成原样接收并在 0..3 之外**响亮失败**。
     */
     else if (const char *v = val("--cot-ppo-a"))   { g_cfg.cotA = std::atoi(v); }
@@ -1525,7 +1525,7 @@ int main(int argc, char **argv)
        [2026-10] 终局**材料差** (A 视角, 单位 = Stone::value 的和): 和棋占多数时,
        "得分率"的分辨力被和棋吃光 (全和 = 50%), 而材料差是同一批对局里天然带出的
        连续读数 —— 只当**代理**, 不当棋力结论 (本工程的"代理读数"纪律: 见
-       docs/mcts_sims_scaling.md §3 的终局评估代理)。
+       chinesechess/docs/mcts_sims_scaling.md §3 的终局评估代理)。
     */
     double aMatDiffAcc = 0.0;
     /* [2026-10 第五轮 · 下一步实验] 材料差的二阶矩与样本数 (用来给 95% CI) */
@@ -1553,7 +1553,7 @@ int main(int argc, char **argv)
        [2026-11 R6] 代理指标标定的原始数据: 每局 (材料差, 得分, 是否截断)
        ================================================================
        位置: 这是 R6 的**唯一**数据源。没有它, "材料差能替代得分率"就只是一句经验之谈
-       (本工程在 docs/mcts_sims_scaling.md §3 用它在 7 局上给过方向, 但那不是标定)。
+       (本工程在 chinesechess/docs/mcts_sims_scaling.md §3 用它在 7 局上给过方向, 但那不是标定)。
        ================================================================ */
     std::vector<double> gMatDiff;
     std::vector<int>    gScore;

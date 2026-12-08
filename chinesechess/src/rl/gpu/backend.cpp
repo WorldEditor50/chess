@@ -14,12 +14,12 @@
    ============================================================
     [2026-11] GPU 张量后端（OpenCL，运行时加载）的实现
    ============================================================
-   设计要点（为什么长这样，见 docs/gpu_acceleration_recommendations_2026_11.md §3 P2）:
+   设计要点（为什么长这样，见 chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3 P2）:
 
    1. **不依赖 OpenCL SDK/头文件**：用 `opencl_dyn.hpp` 的运行时加载层，
       构建期零依赖；设备不可用时所有入口返回 false，调用方回退 CPU。
       这对应 FluidX3D 封装里的"先探测再选设备"，但把 Khronos 头换成了本地
-      的函数指针表（见 docs/gpu_opencl_port_feasibility_2026_11.md §2.2）。
+      的函数指针表（见 chinesechess/docs/gpu_opencl_port_feasibility_2026_11.md §2.2）。
 
    2. **权重驻留设备**：`GpuMatrix` 把 W 按 float4 行（K4 = ceil(K/4) 个 float4）
       补零后一次性上传；同一矩阵的后续调用只传激活（X），不再传权重。

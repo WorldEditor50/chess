@@ -122,12 +122,12 @@ const AgentChoice kAgents[] = {
          * 结构: 一份主干 (23 通道 -> 6 个残差块, 比 MoE 版的 4 块深) -> Tanh(h) -> 头;
            没有门控/专家集合/负载均衡, 也没有辅助损失;
          * 依据: 本仓库 2026-10-16 的 E=1 vs E=4 消融 (`bench_gate_moe --experts=1|4`)
-           在等算力下 4 专家没有降低误差 (XOR 任务上反而更差), 与 `docs/conv_resnet_moe_analysis.md`
+           在等算力下 4 专家没有降低误差 (XOR 任务上反而更差), 与 `chinesechess/docs/conv_resnet_moe_analysis.md`
            §5 的原始建议一致;
          * 权重前缀随之换成 `weights/ppomcts_conv_dense_agent.dat_actor/_critic`
            (结构不同 ⇒ 与 MoE 版不能共用前缀)。存量 `ppomcts_conv_agent*` 不再被读取。
        ⚠ MoE 版**没有删**: `Backbone::ConvExperts` 仍在, bench/train 工具与
-         `docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
+         `chinesechess/docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
     */
     { "PPO+MCTS (深卷积残差,无MoE)",  ChessBoard::AGENT_PPOMCTS_CONV },
     /*
@@ -141,7 +141,7 @@ const AgentChoice kAgents[] = {
     { "PPO+MCTS (seq提特征+摘要适配+MLP专家)", ChessBoard::AGENT_PPOMCTS_SEQMLP },
     /*
        [2026-10 第五轮 用户口径] PPO+MCTS 的**第五个骨干 / token 级 MoE** —— 用户:
-       "按设计实现新的 agent" (设计文档 docs/token_moe_design.md)。
+       "按设计实现新的 agent" (设计文档 chinesechess/docs/token_moe_design.md)。
        它 = 序列 Transformer, 但每个 block 里的共享 FFN 被换成**每格各自 top-k 路由**的
        E 个小 FFN (默认 E=4 / K=1 / 只换最后一层)。与上面那一支的差别**只有路由粒度**:
        上一支是"整局面选一次专家", 这一支是"每个 token 各自选"。
@@ -153,7 +153,7 @@ const AgentChoice kAgents[] = {
        [2026-10 第五轮 · 下一步实验] PPO+MCTS 的**第六个骨干 / 无路由对照臂** ——
        单 trunk 序列 Transformer + **共享 FFN** (没有棋盘级、也没有每格路由)。
        它进下拉框不是为了"更强", 而是让"路由 vs 不路由"能在**同一套搜索/训练/评估**下
-       对打 (读数见 docs/token_moe_agent_2026_10.md §6.5: 与 tok-moe 的留出 CE 只差
+       对打 (读数见 chinesechess/docs/token_moe_agent_2026_10.md §6.5: 与 tok-moe 的留出 CE 只差
        0.031 nats、200 局头对头 52.8%、材料差 CI 跨 0 ⇒ 路由没换来棋力, 却要多付 4 倍
        FFN 参数)。权重前缀独立: weights/ppomcts_seqplain_agent.dat_actor / _critic。
        代价与 seq 同档 (~2.1 ms/模拟), 所以模拟预算同为 PPO_SIMS = 1600。
@@ -163,7 +163,7 @@ const AgentChoice kAgents[] = {
        [2026-12 用户口径] **循环深度 (1 块 × loopK, 权重共享)**: 与"seq主干/无路由"同一个
        seq token 化, 差别是每个 block 应用 2 次 (权重共享) —— A2 臂。
        它进下拉框的理由是**做对照**: 与 seq (2 块堆叠) 同算力、半参数, 与 seqplain
-       (1 块一遍) 同参数、双算力。读数见 docs/loop_transformer_agent_2026_12.md
+       (1 块一遍) 同参数、双算力。读数见 chinesechess/docs/loop_transformer_agent_2026_12.md
        (§9.3 P1 BC 冒烟 inconclusive / §9.4 P2 200 局 50.7% inconclusive) —— 接入是
        用户口径的显式要求, 不是"更可能赢"的结论。
        权重前缀独立: weights/ppomcts_seqloop_agent.dat_actor / _critic (带 #LOOP:2 标记)。
@@ -181,7 +181,7 @@ const AgentChoice kAgents[] = {
        [2026-11 用户口径] **MLP 专家 + 贪婪杀敌**: 骨干与上面那个 "稀疏MoE+MLP专家"
        完全相同, 差别只有**奖励口径** —— 材质 x0.2 + 每吃一个子再 +0.03 / 终局 ±1 缩到 ±0.15 /
        势能 Φ **保留**位置/将安全项 (与默认口径同一份) 但强度放大到 α=2
-       (见 PPOMCTSAgent::greedyKill 与 docs/kill_reward_densification_2026_11.md)。
+       (见 PPOMCTSAgent::greedyKill 与 chinesechess/docs/kill_reward_densification_2026_11.md)。
        设计目的是**把奖励稠密化并放大信号**: 位置/空间/机动性/将安全是 Φ 里唯一逐手变化的
        成分, 去掉它安静着法就零信号 (实测 |target|>0.1 占比 0% → 83.3%)。
        它进下拉框的理由同样是**做对照**: 同一骨干、同一套搜索/训练/预算, 只换奖励。
@@ -255,7 +255,7 @@ const AgentChoice kAgents[] = {
        [2026-10-16 用户口径] 下拉框移除 **DQN+AB**
        ================================================================
        用户口径 (第 3 项评估的结论落地): "评估 DQN+AB 设计是否合理, 合理就改 MLP 专家,
-       不合理就删除" —— **评估结论: 设计不合理** (证据见 docs/agent_dqnab_design.md
+       不合理就删除" —— **评估结论: 设计不合理** (证据见 chinesechess/docs/agent_dqnab_design.md
        与本次评估记录), 而且"改 MLP 专家"打在非瓶颈上 (更便宜的专家换来的是搜索深度,
        而"更深搜索"这一条单变量实测反而更差 12.5%->0%)。所以按"不再作为产品面"处理。
 
@@ -1004,7 +1004,7 @@ MainWindow::~MainWindow()
 
    为什么删: 这条链路**结构性不可达**, 不是"没用"。
      * 写入端从未接线 —— `GameDatabase::startGame/recordMove/endGame` **全仓零调用点**
-       (本工程自己的文档就记着: docs/analysis.md 第 357 行、docs/issues_review.md
+       (本工程自己的文档就记着: chinesechess/docs/analysis.md 第 357 行、chinesechess/docs/issues_review.md
         第 1000 行与第 2739 行"每步落库 -> 可回放 实际未接线, 需要设计决定");
      * 于是 `chess_games.db` 只有表结构、没有新增行; 列表里永远只有占位项;
        两个步进键开局 `setEnabled(false)`、只有选中一局之后才会启用 => **永远点不动**。
@@ -1209,7 +1209,7 @@ void MainWindow::populateAgentComboBox()
             "  终局倍数 1+0.5e, 两者之和恒为 2.5; 两条都**永不归零**。\n\n"
             "⚠ 三条边界 (实测, 不是推测):\n"
             "  1. **它不是棋力旋钮**: 四条训练臂 (各 60 局自对弈 + 16 局/锚点) 的得分率\n"
-            "     全部落在噪声里 (docs/sacmoetb_pos_reward_2026_09.md §9)。\n"
+            "     全部落在噪声里 (chinesechess/docs/sacmoetb_pos_reward_2026_09.md §9)。\n"
             "  2. **\"杀将\"那一半的作用面很窄**: 终局倍率只作用在 terminalReward() 上, 而\n"
             "     自对弈里一局大多走到手数上限被截断 (截断那一步 done 仍是 false) ——\n"
             "     实测 60 局自对弈里\"分胜负的终局样本\"只占 ~0.14% (53/37504)。\n"
@@ -1235,7 +1235,7 @@ void MainWindow::populateAgentComboBox()
        用户口径: **先用 MCTS 当对手练, 才谈得上对 AB 有胜率** —— 实测支持它:
        对 AB level=1 时 SAC 四臂一局都没赢 (0/23/57 等), 得分率只能在"输多输少"之间动;
        换 MCTS 锚点才有胜/负 (8 胜 / 2 负 / 30 和)。
-       见 docs/sacmoetb_independent_classes_2026_09.md §9。
+       见 chinesechess/docs/sacmoetb_independent_classes_2026_09.md §9。
     */
     {
         QLabel *lb = new QLabel(QStringLiteral("每轮训练局数"), this);
@@ -1934,7 +1934,7 @@ void MainWindow::setupMetricsPanel()
        [④] 奖励曲线的**口径** (2026-09): 现在取 agent **自己学的那一份** —— 材质 x0.1
        + 每步代价 + 终局 (SAC 塑形开着时终局是 ±(1+败方材质/3.5))。纯搜索 agent
        (Alpha-Beta / MCTS / EVAB) 没有学习口径, 仍旧画引擎口径 (材质 x1 + 终局 ±1)。
-       两个口径差 10 倍 (docs/sac_learn_reward_2026_09.md §1.1), 所以
+       两个口径差 10 倍 (chinesechess/docs/sac_learn_reward_2026_09.md §1.1), 所以
          * 曲线名上标出各自的口径 (见 resetMetricsForMatch);
          * 标题里写清规则 —— 曲线上的比例现在**就是**学习信号的比例。
     */
@@ -2080,7 +2080,7 @@ void MainWindow::setupChartTabs()
     m_bcChart->setObjectName(QStringLiteral("bcChart"));
     /*
        标题把"怎么读这张图"写进去: 这是一条**代理指标**曲线 —— 它上升说明"更像老师",
-       不是"更强" (docs/training_optimization.md §7.10 的负面结果就写在标题里, 免得
+       不是"更强" (chinesechess/docs/training_optimization.md §7.10 的负面结果就写在标题里, 免得
        曲线被单独引用)。
     */
     m_bcChart->setTitle(QStringLiteral(
@@ -2627,7 +2627,7 @@ void MainWindow::showAllAgentsSelfCheck()
    注意这里必须用 `removeAllSeries()` 而不是 `clearData()`: 后者只清点、不清线,
    于是每跑一场图上就**多挂两条**空线 —— 第三场时读数标签会变成
    "SAC+AZ-MoE: 暂无 | Alpha-Beta: 暂无 | SAC+AZ-MoE: 最新 0 ... | Alpha-Beta: ..."
-   (用户在 100 局对弈里的实录, 见 docs/agents_design.md 13.8), 导出的 CSV 也会多出
+   (用户在 100 局对弈里的实录, 见 chinesechess/docs/agents_design.md 13.8), 导出的 CSV 也会多出
    几列同名空数据。
 */
 void MainWindow::resetMetricsForMatch(const QString &agentA, const QString &agentB)
@@ -2638,7 +2638,7 @@ void MainWindow::resetMetricsForMatch(const QString &agentA, const QString &agen
        与 aiagent.h 的说明), 而纯搜索 agent 没有学习口径、画的是引擎口径 —— 两个口径差
        10 倍, 同一张图上混着两种口径的线时**不能直接比大小**。标签是这件事唯一的提示
        (用户以前就是拿引擎口径 CSV 里的 4.5 推出"材质比赢棋重要 3.5 倍", 而 agent 学的
-       是 0.35 : 1, 见 docs/sac_learn_reward_2026_09.md §1.1)。
+       是 0.35 : 1, 见 chinesechess/docs/sac_learn_reward_2026_09.md §1.1)。
     */
     const QString suffixA = ChessBoard::agentHasLearningReward(m_matchTypeA)
                                 ? QStringLiteral(" [学习口径]")

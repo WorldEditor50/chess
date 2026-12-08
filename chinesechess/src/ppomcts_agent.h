@@ -154,7 +154,7 @@ public:
        损失的梯度正比于饿死专家自己的门控概率 ≈0, 放大系数乘的仍是 0)。
        而把均衡的作用点换到"top-k 的 argmax 比较项"之后, 同一实验里 MaxVio 0.29~0.32、
        有效专家 4.00。机制与刻度坑见 `src/rl/ppo.h` 里同名成员的说明; 受控实验见
-       `docs/moe_gate_experiment_2026_10.md` 的 [3b] 与 §8。
+       `chinesechess/docs/moe_gate_experiment_2026_10.md` 的 [3b] 与 §8。
 
        这两个成员是"转发": agent 构造时把它们交给 `ppo` (见 ppomcts_agent.cpp 的构造
        函数) —— 与 SAC 那两个 MoE agent 暴露同名成员的**口径一致**, 于是"开均衡"这件事
@@ -186,7 +186,7 @@ public:
        负荷反而更偏 (MaxVio 0.30 -> 1.43~1.79、有效专家 3.9 -> 2.0~2.5), 端到端在 SAC
        支上"训练侧更均衡 (0.049->0.009) 而评测侧更偏 (0.264->0.598)"。所以正确用法是
        **MLP 门控 + 无辅助损失偏置均衡配对**: 前者负责"路由得更准", 后者负责"负载别塌"
-       (见 docs/moe_gate_experiment_2026_10.md 的 §0/§7 与 chessboard.cpp 的同名常量)。
+       (见 chinesechess/docs/moe_gate_experiment_2026_10.md 的 §0/§7 与 chessboard.cpp 的同名常量)。
 
        ⚠⚠ **打开它会让旧权重文件作废**: 线性门控的 `wg` 是 (E, d_model), MLP 门控是
        `wg1(hidden,d_model) + wg2(E,hidden)` —— 形状不同, `Net::load` 的参数量守卫会
@@ -399,7 +399,7 @@ public:
     /* ================================================================
      *  [2026-10 第六轮] 训练侧防漂移的三个旋钮（**全部默认关**）
      * ================================================================
-     *  背景（`docs/moe_gate_experiment_2026_10.md` §12 与第六轮的诊断）：
+     *  背景（`chinesechess/docs/moe_gate_experiment_2026_10.md` §12 与第六轮的诊断）：
      *  弱对手能把训练拖慢、把价值基线抬高，而"实力是否下降"在本工程**从来没有
      *  被测出过**（`bench_agent_arena` 等时对局全是和棋）。所以这三项都不是
      *  "更强的训练法"，而是**降低漂移概率**的手段；每一项都独立可测、可单独回退。
@@ -608,7 +608,7 @@ public:
     /*
      *  势能塑形总开关 (默认开)。留它出来**只为做 A/B 消融**: 关掉之后 Φ 恒为 0,
      *  价值目标就退回到"自举 + 材质"这条基线, 于是"塑形到底有没有用"能被量出来
-     *  (见 docs/training_optimization.md 的验证一节)。
+     *  (见 chinesechess/docs/training_optimization.md 的验证一节)。
      *  做成**成员**而不是全局静态: 多线程分身训练的每个 worker 都要能各带一份设置,
      *  用全局变量会变成数据竞争。
      */
@@ -649,7 +649,7 @@ public:
      *      学习方轨迹的稠密回报 **系统性偏高** (缺了"对手吃我的子"那一项),
      *      而 V 正是 MCTS 的叶子估值 ⇒ 搜索会**低估对手的威胁**。
      *
-     *  这条偏差不在混合池那一轮的账里 (`docs/mixed_opponent_training_2026_10.md`
+     *  这条偏差不在混合池那一轮的账里 (`chinesechess/docs/mixed_opponent_training_2026_10.md`
      *  §2.1 只讨论了"off-policy 却打着 on-policy 标签"的策略面问题)。
      *
      *  置 true 时的口径 (区间一致): 对手走完那一手之后, 把**学习方材质的变化**
@@ -703,7 +703,7 @@ public:
      *       即 `evaluatePositional()` 里的空间/机动性/将安全/士象完整度是 Φ **唯一逐手
      *       变化**的来源 (材质与终局天生稀疏)。**它仍是状态函数** ⇒ PBRS 的"不改变最优
      *       策略"不变性依然成立, 所以保留它既稠密化了信号, 又不改最优解。
-     *       完整的口径表与读数见 `docs/kill_reward_densification_2026_11.md`。
+     *       完整的口径表与读数见 `chinesechess/docs/kill_reward_densification_2026_11.md`。
      *   (5) `greedyShapingAlpha` (**α = 2.0**) 把稠密那一部分放大一倍 —— 这是"放大奖励
      *       信号"的旋钮。α·Φ 仍是状态函数 ⇒ 对任何 α 都不改最优策略, 所以可以放心扫。
      *       实测: α=1 → |target|>0.1 占 53.9% / σ 0.144; α=2 → 83.3% / σ 0.403
@@ -711,7 +711,7 @@ public:
      *
      *  ⚠ 量级约束 (这四个数**不能**随手放大): critic 头是 `Tanh(h) -> Linear(1)`
      *    (**输出不封顶**, 所以不是结构限制), 但工程实测过"叶子价值越大越有害"的剂量
-     *    曲线 (`docs/agent_optimization_plan_2026_11.md` §7)。本口径把 `max|target|`
+     *    曲线 (`chinesechess/docs/agent_optimization_plan_2026_11.md` §7)。本口径把 `max|target|`
      *    控制在 **0.87** (默认口径 0.46); α=3 会到 1.41 并进入那条剂量区 ——
      *    所以 α=3 是下一轮该用**配对局**验证的臂, 不是现在就该写进默认值的数。
      *
@@ -742,7 +742,7 @@ public:
      *    非贪婪 agent 上生效 (两者不会同时被读)。
      *
      *  为什么是 2.0 (实测, 见 test/probe_kill_reward_main.cpp 与
-     *  docs/kill_reward_densification_2026_11.md):
+     *  chinesechess/docs/kill_reward_densification_2026_11.md):
      *      α=1: |target|>0.1 占 53.9%, 目标 σ=0.144, 相对 MSE 0.98
      *      α=2: |target|>0.1 占 83.3%, 目标 σ=0.403, 相对 MSE 0.83  ← 选它
      *  即 α=2 同时提高稠密度与幅值, 而且 critic 的**尺度无关**拟合误差还更低。
@@ -764,7 +764,7 @@ public:
      *      前期把稠密信号放大 (α=2) 让 critic 先学到东西, 后期退回默认口径 (α=1)
      *      让"真正的目标"接管 —— 否则 agent 会长期优化塑形项而不是赢棋。
      *      ⚠ 退火**终点不要给 0**: α=0 等于把稠密信号整个关掉 (安静着法零信号, 见
-     *        docs/kill_reward_densification_2026_11.md 的实测)。退到 1.0 就够。
+     *        chinesechess/docs/kill_reward_densification_2026_11.md 的实测)。退到 1.0 就够。
      *      ⚠ 退火让 α 变成**非平稳**的, 于是 critic 要追一个移动的尺度 —— 工程里
      *        `shapingAlpha` 的注释本来就写了"留它出来是为了退火", 所以这是**被设计
      *        允许**的用法, 但退火窗口不能短于 critic 的跟随速度 (经验值: 数百局以上)。
@@ -912,7 +912,7 @@ public:
      *  于是 **(state, 策略目标, 价值目标) 三元组可以整体翻一倍使用**: 数据量白拿一倍,
      *  而且两个样本是同一个权重的同一侧, 不存在"红黑权重不共享"的老问题。
      *  验证见 test_ppomcts 的 [测试10] (镜像走法序列 + 增广接线),
-     *  多线程下的数据效率见 docs/agents_design.md §17.7。
+     *  多线程下的数据效率见 chinesechess/docs/agents_design.md §17.7。
      * ---------------------------------------------------------------- */
     /* 规范视角下格子 (x, y) -> (x, 8-y) 的像; 自反 (mirrorCell(mirrorCell(c)) == c) */
     static int mirrorCell(int cell) { return (cell / 9) * 9 + (8 - cell % 9); }
@@ -938,7 +938,7 @@ public:
      *  先验完全没参与"展开哪个孩子"。中局约 40 个合法着法, 而一次决策只有 80 次模拟,
      *  于是前 ~40 次模拟全花在随机铺开 40 个孩子上 (每次还都要跑一遍 actor + critic
      *  前向), PUCT 根本没机会起作用。按先验挑之后, 最初几次模拟就集中在最有希望的
-     *  候选上 —— 这正是"把有效搜索空间压小"的机制本身 (见 docs/agents_design.md 的
+     *  候选上 —— 这正是"把有效搜索空间压小"的机制本身 (见 chinesechess/docs/agents_design.md 的
      *  搜索一节)。
      *
      *  顺带: 搜索里不再用 std::rand(), 于是 RL::Random::setSeed() 能真正控制整条搜索的
@@ -946,7 +946,7 @@ public:
      *
      *  R1 之后, 先验不再来自"全量 8100 维策略", 而是来自 ppo.actionMasked ——
      *  **只算这个节点完整合法着法集合那几列** (策略头 2.07 MB -> ~10 KB 权重流量,
-     *  见 docs/training_optimization.md §9.4)。数值上等价于"全量 softmax 后取合法集
+     *  见 chinesechess/docs/training_optimization.md §9.4)。数值上等价于"全量 softmax 后取合法集
      *  再归一化", 所以**合法动作之间的相对大小完全不变 ⇒ 展开顺序不变**。
      *
      *  返回 untriedActionIndices 里的下标 (调用方还要从 untriedSteps 里取同步的那一项);
@@ -1062,7 +1062,7 @@ public:
     /* ================================================================
      *  [2026-11 C1] 最佳变化线 (principal variation)
      * ================================================================
-     *  背景 (docs/agent_optimization_plan_2026_11.md C1): 搜索树里本来就有
+     *  背景 (chinesechess/docs/agent_optimization_plan_2026_11.md C1): 搜索树里本来就有
      *  一整条"推理链" —— 每一步的 N / Q / P 都在 `nodes` 里 —— 但选完招就丢了。
      *  于是三件事同时做不到:
      *    ① 人看不到"它到底想了什么" (面板只有根的横截面);
@@ -1121,7 +1121,7 @@ public:
      *  只有后者比前者高出 verifyMargin 才换手 (平手不换 —— Q 是 O(N) 个样本的估计)。
      *  **默认关** (verifyPass=false) ⇒ 一行都不执行, 与改动前**逐位相同**。
      *  读数: verifyRuns / verifySwaps (面板会印) —— "复核有没有起作用"只能靠这两个数
-     *  回答, 棋力读数太滞后 (见 docs/agent_optimization_plan_2026_11.md 的 C2)。
+     *  回答, 棋力读数太滞后 (见 chinesechess/docs/agent_optimization_plan_2026_11.md 的 C2)。
      * ================================================================ */
     bool      verifyPass = false;
     int       verifySims = 0;        /* 0 = 自动: simulations/8, 夹在 [8,256] */
@@ -1134,7 +1134,7 @@ public:
     /* ================================================================
      *  [2026-11 C3] 候选带宽 (两阶段: 先想 k 个方案, 再在 k 个里论证)
      * ================================================================
-     *  动机 (见 docs/agent_optimization_plan_2026_11.md C3): 1600 次模拟摊到 40+ 个
+     *  动机 (见 chinesechess/docs/agent_optimization_plan_2026_11.md C3): 1600 次模拟摊到 40+ 个
      *  根孩子 ≈ 每个 40 次, 深度上不去。做法: 先跑 `bandWarmupSims` 次不设带宽的模拟,
      *  再按访问数取前 k 个孩子作为**候选带**, 之后根层选择只在带内进行。
      *  **默认关** (candidateBand=0) ⇒ m_band 恒空 ⇒ 与改动前逐位相同。
@@ -1210,7 +1210,7 @@ public:
 
        这与 SAC 那一轮定位到的主缺陷 (目标网 20 局只移动 2~4%) 是同一类问题:
        学习节拍相对于会话长度太小。设成 K 表示每局把池子里的经验过 K 个批
-       (每个批都重新抽样), 用来做 A/B; 判据见 docs/train_ppo_optimization_2026_09.md。
+       (每个批都重新抽样), 用来做 A/B; 判据见 chinesechess/docs/train_ppo_optimization_2026_09.md。
     */
     int learnStepsPerEpisode = 1;
     /*
@@ -1276,7 +1276,7 @@ public:
        做法: 把"完整合法集 + 其先验"缓存进 `AZNode` (见那里字段的说明),
        首次展开算一次, 之后按**动作下标**查表。
 
-       收益 (推导, 见 docs/expert_search_optimization_plan_2026_10.md §5.1):
+       收益 (推导, 见 chinesechess/docs/expert_search_optimization_plan_2026_10.md §5.1):
        N 次模拟的骨干前向从 `2N` 降到 `N + D` (D = 树里被展开过的节点数),
        D 由搜索树形状决定 ⇒ 约 1.4~1.6× (上界 2×)。D 可通过下面的
        `azPriorCacheMisses()` (它就是"真正做了前向的节点数") 直接读出来。
@@ -1664,7 +1664,7 @@ public:
                  bool boundedCriticHead_ = false,
                  /*
                     [2026-12] **只对 Backbone::SeqLoop 生效**的循环深度
-                    (见 rl/ppo.h 的 loopK 与 docs/loop_transformer_agent_2026_12.md)。
+                    (见 rl/ppo.h 的 loopK 与 chinesechess/docs/loop_transformer_agent_2026_12.md)。
                     带默认值 0 ⇒ 既有调用方行为逐位不变; SeqLoop 骨干上必须 >= 1,
                     否则 RL::PPO 构造期响亮 abort。
                  */

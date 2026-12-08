@@ -1,7 +1,7 @@
 /*
  * 独立探针 (probe), **故意不注册进 CMakeLists.txt** —— 那里的测试源列表是显式的,
  * 所以本文件不会被自动编译, 也不进 ctest。编译方法 (需要已构建的 RL_CORE.lib) 见
- * docs/tanh_norm_analysis.md §12。用法: 无参数, 一次跑完 A/B/C 三节。
+ * chinesechess/docs/tanh_norm_analysis.md §12。用法: 无参数, 一次跑完 A/B/C 三节。
  *
  * TanhNorm vs RMSNorm: 三条可证伪的断言
  *   A. 有限差分梯度检查: TanhNorm::backward 是否给出真梯度? RMSNorm::backward 呢?

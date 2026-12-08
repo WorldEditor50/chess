@@ -28,7 +28,7 @@
  *   负载均衡     需要 (辅助损失 / 偏置回路)              **不需要** (没有路由)
  *   坐标通道     由 `ConvResNetExpert` 默认开            由构造参数 `coordPlanes` 决定
  *
- * 为什么"加深"是 6 块: `docs/conv_resnet_moe_analysis.md` §2.2 记的 scaling 轴是**深度**
+ * 为什么"加深"是 6 块: `chinesechess/docs/conv_resnet_moe_analysis.md` §2.2 记的 scaling 轴是**深度**
  * (3 层感知野 7x7、5 层 11x11 覆盖 9 列), 而 ConvExperts 用的是 4; 本轮按"加深"取 6,
  * 它是本类的**默认值**、可被构造参数覆盖, 于是 A/B 只差这一个变量。
  *

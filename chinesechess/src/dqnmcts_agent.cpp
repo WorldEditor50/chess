@@ -228,7 +228,7 @@ float DQNMCTSAgent::computeReward(const Step &s, int color)
     if (victim == nullptr) return stepReward(false, false, 0.0);
 
     /*
-       符号约定 (2026-09 修正, 见 docs/agents_design.md §17.2): 即时奖励是**走子方
+       符号约定 (2026-09 修正, 见 chinesechess/docs/agents_design.md §17.2): 即时奖励是**走子方
        视角**的 —— 吃掉对方一个子永远是收益。原来的黑方视角写法会让红方白吃一个
        黑车拿到负奖励, 与终局 (走子方视角 ±1) 相反。
        回归钉在 test_match 的 [2.6] 节。
@@ -253,7 +253,7 @@ double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
     /*
       [2026-12 P0-1 修] 终局走**完整**判定: `isGameOver()` 只看将帅是否还活着,
       于是"被将死""困毙""三次重复/60 回合判和"都不是终局 —— 叶子会按"还能走"去估值,
-      价值目标里也就没有终局信号 (docs/rl_eval_2026_12_B_algorithms.md 的 B17)。
+      价值目标里也就没有终局信号 (chinesechess/docs/rl_eval_2026_12_B_algorithms.md 的 B17)。
       改用 Chess::getResult(走子方) + outcomeForMover (仓库里唯一一份终局换算),
       返回值一律是**走子方视角**; 和棋 0。
     */
@@ -354,7 +354,7 @@ double DQNMCTSAgent::getUCB1(int childID, int parentVisits) const
 
       原写法直接用子节点均值, 等于专门挑对自己最差的一手, 而且表面上照样能下完一局
       (值/访问数都还在动)。同一类 bug 在共用层的 PUCT 里被玩具环境钉死过:
-      docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 2 条 (pile=4 必败局却报
+      chinesechess/docs/rlcommon_shared_layer_plan_2026_12.md §4.1 第 2 条 (pile=4 必败局却报
       bestValue=+1.000)。
     */
     double exploitation = -child.totalReward / (double)child.visitCount;
@@ -794,7 +794,7 @@ void DQNMCTSAgent::trainSelfPlay(int episodes, int iterations,
             /* 视角换算 (2026-09): 本 agent 的编码是"黑为正", 而 computeReward 给的
                是走子方视角 —— 红方走子时符号要翻。终局常量 (gameResult == BLACK ?
                1 : -1) 本来就是黑方视角, 所以只有即时奖励那一支需要换算。
-               见 docs/agents_design.md §17。 */
+               见 chinesechess/docs/agents_design.md §17。 */
             reward = moverRewardToBlackFrame(reward, currentColor);
 
             double dummy = 0.0;
@@ -995,7 +995,7 @@ void DQNMCTSAgent::recordExperience(const Step &chosenStep, int color)
     oneHotAction.zero();
     oneHotAction[selectedAction] = 1.0f;
     float reward = computeReward(chosenStep, color);
-    /* 视角换算 (2026-09): 走子方视角 -> 黑方视角 (见 docs/agents_design.md §17) */
+    /* 视角换算 (2026-09): 走子方视角 -> 黑方视角 (见 chinesechess/docs/agents_design.md §17) */
     reward = moverRewardToBlackFrame(reward, color);
 
     RL::Tensor nextState(STATE_DIM, 1);
@@ -1205,7 +1205,7 @@ bool DQNMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
     };
     /* 视角换算 (2026-09, 同 trainSelfPlay): rolloutFromCurrent 给的 r 是走子方视角的,
        本 agent 的编码是"黑为正", 用 chosen.id 认出走子方再翻符号。
-       见 docs/agents_design.md §17。 */
+       见 chinesechess/docs/agents_design.md §17。 */
     auto onTrans = [this](const Step &chosen, int actionIdx,
                           const RL::Tensor &s, const RL::Tensor &ns,
                           float r, bool done) {

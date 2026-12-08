@@ -12,7 +12,7 @@
  *              · 决策链      (chessboard.cpp 的 bgThink_* / bgDecide_*)
  *              · 训练与对弈  (bgTrainRound_* / bgMatchGameSeries / backgroundTrainLoop)
  *              · 构造与析构  (ChessBoard::ChessBoard / ~ChessBoard 仍在 chessboard.cpp)
- *              · 诊断面板    (待搬, 见 docs/code_structure_optimization_plan_2026_11.md)
+ *              · 诊断面板    (待搬, 见 chinesechess/docs/code_structure_optimization_plan_2026_11.md)
  * 依赖:        chessboard.h (类声明) + chessboard_internal.hpp (kPi)
  */
 

@@ -2,7 +2,7 @@
  * probe_fp16_parity_main.cpp —— FP16 旁挂副本的 **parity 闸门**（2026-12 R1.9）
  * ============================================================================
  *
- * 背景: `docs/llm_asm_borrow_plan_2026_12.md` Part 13 的 profile 结论 —— 每模拟 84%(探针口径)
+ * 背景: `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` Part 13 的 profile 结论 —— 每模拟 84%(探针口径)
  * / 67%(bench 口径) 是一次前向，而那一次前向是**纯带宽**（TB 专家 49.4 MB ÷ 4.57 ms
  * ≈ 10.8 GB/s，算力只用了峰值 0.2%）。⇒ 唯一能线性放大的杠杆是**少读字节**。
  *
@@ -29,7 +29,7 @@
  *   <build>/probe_fp16_parity.exe                      # 随机初始化权重（最快，只验数值敏感性）
  *   <build>/probe_fp16_parity.exe --load=weights/ppomcts_agent.dat --positions=12
  *
- * 结论写回 docs/llm_asm_borrow_plan_2026_12.md Part 14。
+ * 结论写回 chinesechess/docs/llm_asm_borrow_plan_2026_12.md Part 14。
  */
 #include <cstdio>
 #include <cstdlib>

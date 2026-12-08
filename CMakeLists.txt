@@ -11,7 +11,7 @@
 #                    →  intlchess/CMakeLists.txt
 #    rlcommon/       两个游戏共用的深度强化学习 / 搜索层
 #                    →  rlcommon/CMakeLists.txt  (由 chinesechess 与 intlchess 各编一份)
-#    docs/           台账与设计文档
+#    chinesechess/docs/           台账与设计文档
 #
 #  构建 (从仓库根; 产物落在 chinesechess/build/<配置>/ 根目录):
 #    call "...\vcvars64.bat"
