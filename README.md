@@ -44,9 +44,9 @@ Alpha-Beta 到 SAC + MCTS + AlphaZero）、一个**纯 C++ 的强化学习内核
 
 ```bat
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-C:\Qt\Tools\CMake_64\bin\cmake.exe -S . -B build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release ^
+C:\Qt\Tools\CMake_64\bin\cmake.exe -S . -B chinesechess/build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release ^
     -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.9.2/msvc2022_64 -DCMAKE_BUILD_TYPE=Release
-C:\Qt\Tools\CMake_64\bin\cmake.exe --build build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release
+C:\Qt\Tools\CMake_64\bin\cmake.exe --build chinesechess/build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release
 ```
 
 或者直接跑 `build_main.bat`。
@@ -55,14 +55,15 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build/Desktop_Qt_6_9_2_MSVC2022_64bit
 > `chinesechess/`（本文件描述的 Qt 主工程：`src/`、`test/`、`tools/` 与运行期
 > `weights/` 都在这一层）与 `intlchess/`（国际象棋，独立构建、不需要 Qt）；
 > 共用层在 `rlcommon/`。根目录的 `CMakeLists.txt` 只是聚合入口，**构建命令与
-> 产物路径都没有变化**（`cmake -S . -B build/...` 照旧，`chess.exe` 仍在 build 根）。
+> 产物位置都没变**（`cmake -S . -B chinesechess/build/...`，`chess.exe` 在
+> `chinesechess/build/...` 根）。
 
 
 **运行 / 测试**：
 
 ```bat
-build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe
-cd build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-on-failure
+chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe
+cd chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release && ctest --output-on-failure
 ```
 
 `ctest` 的 `test_match` 需要 Qt 的 DLL：脚本里用 `ENVIRONMENT_MODIFICATION` 把 Qt 的
@@ -400,7 +401,7 @@ ctest -L slow                 :: 5 个重型套件 (分钟级, [2026-11 O23] 起
 依赖随机开局，放进去只是偶发失败：
 
 ```bat
-build\...\bench_moe.exe --games=4 --plies=30 --budget=60 --pretrain=3
+chinesechess\build\...\bench_moe.exe --games=4 --plies=30 --budget=60 --pretrain=3
 ```
 
 **`bench_gate_moe`** 是 MoE **门控变体**的受控实验（同样**不进 ctest** —— 它打印读数与判定，
@@ -410,8 +411,8 @@ build\...\bench_moe.exe --games=4 --plies=30 --budget=60 --pretrain=3
 [`docs/moe_gate_experiment_2026_10.md`](docs/moe_gate_experiment_2026_10.md)：
 
 ```bat
-build\...\bench_gate_moe.exe --quick                                  :: 冒烟 (~14 s)
-build\...\bench_gate_moe.exe --seeds=8 --steps=2000 --states=1200     :: 正式读数
+chinesechess\build\...\bench_gate_moe.exe --quick                                  :: 冒烟 (~14 s)
+chinesechess\build\...\bench_gate_moe.exe --seeds=8 --steps=2000 --states=1200     :: 正式读数
 ```
 
 **`bench_ppo_moe_balance`** 是同一个问题的**生产链路**版本（**不进 ctest** —— 跑真自对弈
@@ -422,9 +423,9 @@ build\...\bench_gate_moe.exe --seeds=8 --steps=2000 --states=1200     :: 正式�
 每臂重建 agent、同 seed、同优化器步数，读数按**批边界**拆成训练侧/推理侧。
 
 ```bat
-build\...\bench_ppo_moe_balance.exe --quick                                   :: 冒烟
-build\...\bench_ppo_moe_balance.exe --games=20 --batches=200 --seed=20240901  :: 正式读数
-build\...\bench_ppo_moe_balance.exe --backbone=tb --only=aux,lossfree         :: 界面现役配置
+chinesechess\build\...\bench_ppo_moe_balance.exe --quick                                   :: 冒烟
+chinesechess\build\...\bench_ppo_moe_balance.exe --games=20 --batches=200 --seed=20240901  :: 正式读数
+chinesechess\build\...\bench_ppo_moe_balance.exe --backbone=tb --only=aux,lossfree         :: 界面现役配置
 ```
 
 结论（两种子，20 局 × 30 手，200 次批学习）：**MLP 门控单独用会让负载更偏**
@@ -444,7 +445,7 @@ cmake --build <build> --target bench_ppo_backbone_tb
 <build>\bench_ppo_backbone_tb.exe --quick
 :: 峰值内存必须走外部采样器 (windows.h 的 PLANES 宏会撞 agent 的成员名, 见 §13.6)
 powershell -ExecutionPolicy Bypass -File tools\measure_peak_working_set.ps1 ^
-  -Exe build\...\bench_ppo_backbone_tb.exe -Args "--games=1 --plies=8 --ui-sims=400 --backbone=tb" ^
+  -Exe chinesechess\build\...\bench_ppo_backbone_tb.exe -Args "--games=1 --plies=8 --ui-sims=400 --backbone=tb" ^
   -LogFile build\mem_ppo_tb.txt
 ```
 
@@ -482,9 +483,9 @@ ms/模拟再反推每步模拟次数）。**不进 ctest** 的理由同上，而
 几局之内翻转结论是常事。
 
 ```bat
-build\...\bench_ppo_vs_ab.exe --games=20 --plies=120 --budget=106     # 等时间
-build\...\bench_ppo_vs_ab.exe --games=6 --sims=80 --depth=4           # 固定预算
-build\...\bench_ppo_vs_ab.exe --load=weights/ppomcts_seq_agent.dat    # 用 GUI 存下的权重
+chinesechess\build\...\bench_ppo_vs_ab.exe --games=20 --plies=120 --budget=106     # 等时间
+chinesechess\build\...\bench_ppo_vs_ab.exe --games=6 --sims=80 --depth=4           # 固定预算
+chinesechess\build\...\bench_ppo_vs_ab.exe --load=weights/ppomcts_seq_agent.dat    # 用 GUI 存下的权重
 ```
 
 > **[2026-10-11] 界面 `AGENT_PPOMCTS` 的骨干换成序列 Transformer 专家**（用户口径：
@@ -516,8 +517,8 @@ build\...\bench_ppo_vs_ab.exe --load=weights/ppomcts_seq_agent.dat    # 用 GUI 
 以及"每线程每模拟成本"。同样**不进 ctest**（跑真实自对弈、依赖线程调度，耗时以分钟计）。
 
 ```bat
-build\...\bench_ppo_mt.exe --games=12 --sweep=1,2,3,4,6 --sims=80 --repeat=2
-build\...\bench_ppo_mt.exe --games=6  --sweep=1,2,3,4,6,8 --batch=2000000000   # 只搜索
+chinesechess\build\...\bench_ppo_mt.exe --games=12 --sweep=1,2,3,4,6 --sims=80 --repeat=2
+chinesechess\build\...\bench_ppo_mt.exe --games=6  --sweep=1,2,3,4,6,8 --batch=2000000000   # 只搜索
 ```
 
 实测数字与**它暴露出的并行上限问题**（搜索受访存带宽限制，不是 learner 拖后腿）记在
@@ -701,10 +702,10 @@ cmake --build <build> --target train_bc
 
 ```bat
 :: 小网络冒烟（几十秒）
-build\...\bench_diag.exe --games=2 --plies=40 --sims=40 --hidden=16 --expert=16 --tactics=20
+chinesechess\build\...\bench_diag.exe --games=2 --plies=40 --sims=40 --hidden=16 --expert=16 --tactics=20
 
 :: 真实权重 + CSV（逐手宽表 + TensorBoard 长表）
-build\...\bench_diag.exe --games=6 --plies=80 --sims=80 --tactics=20 --tactic-sims=80 ^
+chinesechess\build\...\bench_diag.exe --games=6 --plies=80 --sims=80 --tactics=20 --tactic-sims=80 ^
     --dirichlet-ab=10 --print-root=1 --csv=diag --load=<工作区>\weights\ppo_bc_d4
 ```
 
@@ -734,15 +735,15 @@ build\...\bench_diag.exe --games=6 --plies=80 --sims=80 --tactics=20 --tactic-si
 
 ```bat
 :: 常驻训练（一个进程连跑 K 局, 每局零磁盘往返 —— GUI 路径是每局 3 趟 x ~555 MB 权重往返）
-build\...\train_ppo.exe --games=20 --sims=400 --moves=60 --opening=8 --csv=run1
+chinesechess\build\...\train_ppo.exe --games=20 --sims=400 --moves=60 --opening=8 --csv=run1
 
 :: P1.1 的 PBRS 消融: 同一批参数跑两次, 比报告里的吃子与和棋构成
-build\...\train_ppo.exe --games=40 --opening=8 --no-shaping            --csv=shaping_off
-build\...\train_ppo.exe --games=40 --opening=8 --shaping-alpha=0.25    --csv=shaping_25
+chinesechess\build\...\train_ppo.exe --games=40 --opening=8 --no-shaping            --csv=shaping_off
+chinesechess\build\...\train_ppo.exe --games=40 --opening=8 --shaping-alpha=0.25    --csv=shaping_25
 
 :: 锚点对局（固定开局集 + 换先手成对计分 + 95% 区间; 对 AB 可等时间）
-build\...\bench_anchor.exe --a=weights/run_10k --b=weights/run_5k --openings=20 --plies=8
-build\...\bench_anchor.exe --a=weights/run_10k --ab-depth=4 --budget=100 --openings=20
+chinesechess\build\...\bench_anchor.exe --a=weights/run_10k --b=weights/run_5k --openings=20 --plies=8
+chinesechess\build\...\bench_anchor.exe --a=weights/run_10k --ab-depth=4 --budget=100 --openings=20
 ```
 
 | 工具 | 量什么 |
@@ -761,13 +762,13 @@ build\...\bench_anchor.exe --a=weights/run_10k --ab-depth=4 --budget=100 --openi
 
 ```bat
 :: 离线自检 (秒级, **不需要引擎**) —— 已进默认 ctest
-build\...\bench_uci_anchor.exe --self-test
+chinesechess\build\...\bench_uci_anchor.exe --self-test
 
 :: 接上新引擎时**先跑这个**: 对开局问一手, 并当场判定它在我方棋盘上合不合法
-build\...\bench_uci_anchor.exe --probe --engine=C:\path\to\pikafish.exe
+chinesechess\build\...\bench_uci_anchor.exe --probe --engine=C:\path\to\pikafish.exe
 
 :: 对局: 固定开局集 (与 bench_anchor 同源) + 成对换先 + 得分率/Elo/95% 区间
-build\...\bench_uci_anchor.exe --engine=C:\path\to\pikafish.exe ^
+chinesechess\build\...\bench_uci_anchor.exe --engine=C:\path\to\pikafish.exe ^
     --agent=ab:4 --openings=20 --plies=8 --movetime=100
 ```
 
@@ -800,7 +801,7 @@ build\...\bench_uci_anchor.exe --engine=C:\path\to\pikafish.exe ^
 
 ```bat
 cmake --build <build> --target probe_dqnmcts_aliasing
-build\...\probe_dqnmcts_aliasing.exe --positions=48 --plies=24
+chinesechess\build\...\probe_dqnmcts_aliasing.exe --positions=48 --plies=24
 ```
 
 | 段 | 量什么 | 实测（本机） |

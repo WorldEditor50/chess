@@ -90,7 +90,7 @@ Add-Type -MemberDefinition @'
 '@ -Name MU -Namespace W32 -PassThru | Out-Null
 
 if ($Exe -eq "") {
-    $Exe = Join-Path $PSScriptRoot "..\..\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe"
+    $Exe = Join-Path $PSScriptRoot "..\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe"
 }
 $Exe = (Resolve-Path $Exe).Path
 $exeDir = Split-Path $Exe -Parent

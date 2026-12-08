@@ -42,9 +42,9 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
-$exe  = Join-Path (Split-Path -Parent $root) "$Build\bench_sac_mcts_min.exe"
+$exe  = Join-Path $root "$Build\bench_sac_mcts_min.exe"
 $gold = Join-Path $root 'test\golden'
-$out  = Join-Path (Split-Path -Parent $root) 'build\golden_out'
+$out  = Join-Path $root 'build\golden_out'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 if (-not (Test-Path $exe)) { Write-Host "[错误] 找不到: $exe" -ForegroundColor Red; exit 2 }

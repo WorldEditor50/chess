@@ -28,7 +28,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$build = Join-Path $root "build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release"
+$build = Join-Path $root "chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release"
 $arena = Join-Path $build "bench_agent_arena.exe"
 $bt = Join-Path $build "bench_bt_fit.exe"
 

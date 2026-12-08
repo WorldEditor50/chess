@@ -29,7 +29,7 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $exe = "$root\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_sac_learn.exe"
 if ($OutDir -eq '') { $OutDir = "$root\build\exp\phase$Phase" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

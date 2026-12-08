@@ -7,7 +7,7 @@
 # 本文件必须 ASCII only (PowerShell 5.1 + 无 BOM 的中文会吃掉下一行, 见 run_matrix.ps1)。
 # ============================================================================
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
 if ($Dir -eq '') { $Dir = "$root\build\exp\alpha_budget" }
 
 # log is UTF-8 (the exe prints UTF-8); read it as such no matter the console codepage.

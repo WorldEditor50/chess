@@ -13,12 +13,12 @@
 #                    →  rlcommon/CMakeLists.txt  (由 chinesechess 与 intlchess 各编一份)
 #    docs/           台账与设计文档
 #
-#  构建 (从仓库根; 产物仍落在 build/<配置>/ 根目录, 与重组前的位置逐字一致):
+#  构建 (从仓库根; 产物落在 chinesechess/build/<配置>/ 根目录):
 #    call "...\vcvars64.bat"
-#    cmake -S . -B build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release -G Ninja ^
+#    cmake -S . -B chinesechess/build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release -G Ninja ^
 #          -DCMAKE_PREFIX_PATH=C:/Qt/6.9.2/msvc2022_64 -DCMAKE_BUILD_TYPE=Release
-#    cmake --build build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release
-#    ctest --test-dir build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release --output-on-failure
+#    cmake --build chinesechess/build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release
+#    ctest --test-dir chinesechess/build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release --output-on-failure
 #
 #  chinesechess 也可以单独构建 (不经过本聚合文件):
 #    cmake -S chinesechess -B chinesechess/build -G Ninja ... && cmake --build chinesechess/build
@@ -35,7 +35,7 @@ project(chess-all LANGUAGES CXX)
 enable_testing()
 
 # 可执行文件统一放到构建根目录 —— 与重组前 `cmake -S . -B build/...` 的位置逐字一致,
-# 于是 tools/ 下的验证脚本 (按 `..\..\build\Desktop_...\*.exe` 找二进制) 不用改。
+# 于是 tools/ 下的验证脚本按 `..\build\Desktop_...\*.exe` 就能找到二进制。
 # 单独构建 chinesechess 时 CMAKE_BINARY_DIR 就是 chinesechess/build, 效果相同。
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 

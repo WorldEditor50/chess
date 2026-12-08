@@ -5,7 +5,7 @@ param([string[]]$Dirs = @('phase1','phase1b','phase2'))
 # variable unset, which silently shifts every later {N} placeholder) when a column
 # is missing from the CSV (phase1 CSVs predate the qTargetAbsMean column).
 $rows = @()
-$root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
 foreach ($d in $Dirs) {
     $p = "$PSScriptRoot\$d"
     if (-not (Test-Path $p)) { $p = "$root\build\exp\$d" }

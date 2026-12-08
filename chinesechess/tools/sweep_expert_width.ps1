@@ -47,9 +47,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$exePath  = if ([System.IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path (Split-Path -Parent $repoRoot) $Exe }
+$exePath  = if ([System.IO.Path]::IsPathRooted($Exe)) { $Exe } else { Join-Path $repoRoot $Exe }
 if (-not (Test-Path $exePath)) { throw "找不到可执行文件: $exePath" }
-if (-not [System.IO.Path]::IsPathRooted($OutDir)) { $OutDir = Join-Path (Split-Path -Parent $repoRoot) $OutDir }
+if (-not [System.IO.Path]::IsPathRooted($OutDir)) { $OutDir = Join-Path $repoRoot $OutDir }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 function Get-ArmLog([string]$tag, [int]$h, [int]$e) { Join-Path $OutDir ("{0}_h{1}_e{2}.txt" -f $tag, $h, $e) }

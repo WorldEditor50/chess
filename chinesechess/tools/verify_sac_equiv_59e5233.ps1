@@ -29,10 +29,10 @@ param(
     [int]   $MctsSrand = 12345
 )
 $ErrorActionPreference = 'Continue'
-$root = Split-Path -Parent $PSScriptRoot          # chinesechess/ (2026-12 目录重组; 仓库根是它的父目录)
-$cur  = Join-Path (Split-Path -Parent $root) "$Build\bench_sac_mcts_min.exe"
+$root = Split-Path -Parent $PSScriptRoot          # chinesechess/ (2026-12 重组: src/build 都在这一层)
+$cur  = Join-Path $root "$Build\bench_sac_mcts_min.exe"
 $base = Join-Path $BaseWorktree "$BaseBuild\bench_sac_mcts_min.exe"
-$out  = Join-Path (Split-Path -Parent $root) 'build\equiv_out'
+$out  = Join-Path $root 'build\equiv_out'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 if (-not (Test-Path $cur))  { Write-Host "[错误] 找不到当前树的可执行: $cur"  -ForegroundColor Red;  exit 2 }

@@ -34,7 +34,7 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -MemberDefinition '[DllImport("user32.dll")]public static extern void mouse_event(uint f,uint dx,uint dy,uint d,int e);' -Name MU -Namespace W32 -PassThru | Out-Null
 
 if ($Exe -eq "") {
-    $Exe = Join-Path $PSScriptRoot "..\..\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe"
+    $Exe = Join-Path $PSScriptRoot "..\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe"
 }
 $Exe = (Resolve-Path $Exe).Path
 $exeDir = Split-Path $Exe -Parent

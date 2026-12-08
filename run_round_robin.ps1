@@ -11,9 +11,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-Location E:\home\code\chess
-$tp = 'build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\train_ppo.exe'
-$ar = 'build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_agent_arena.exe'
-$bt = 'build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_bt_fit.exe'
+$tp = 'chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\train_ppo.exe'
+$ar = 'chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_agent_arena.exe'
+$bt = 'chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_bt_fit.exe'
 
 $env:CHESS_GPU_TRAIN = '0'
 # Per-arm switches. NOTE: a new arm needs BOTH a name here and an entry in the
