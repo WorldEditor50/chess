@@ -34,6 +34,10 @@ void Tensor::init(const Shape &shape, DType dt, Device dev)
 
 Tensor Tensor::zeros(const Shape &shape, DType dt, Device dev)
 {
+    if (dev == Device::GPU) {
+        /* 设备上没有"填零"的原语 (T3 只做拷贝); 先在主机填零再上传 */
+        return zeros(shape, dt, Device::CPU).to(Device::GPU);
+    }
     Tensor t(shape, dt, dev);
     t.fill(0.0f);
     return t;
@@ -280,6 +284,13 @@ Tensor Tensor::broadcastTo(const Shape &shape) const
 Tensor Tensor::contiguous() const
 {
     if (!valid()) { throw std::logic_error("rlcore::Tensor::contiguous: 空张量"); }
+    if (m_device != Device::CPU) {
+        if (!isContiguous()) {
+            throw std::runtime_error(
+                "rlcore::Tensor::contiguous: T3 不做设备侧连续化, 先 to(Device::CPU) 再拷回");
+        }
+        return *this;
+    }
     if (isContiguous()) { return *this; }        /* 共享, 零拷贝 */
     Tensor out(m_shape, m_dtype, m_device);
     const int64_t n = numel();
@@ -303,6 +314,10 @@ Tensor Tensor::contiguous() const
 Tensor Tensor::clone() const
 {
     if (!valid()) { throw std::logic_error("rlcore::Tensor::clone: 空张量"); }
+    if (m_device != Device::CPU) {
+        throw std::runtime_error(
+            "rlcore::Tensor::clone: T3 不支持设备侧克隆; 先 to(Device::CPU), clone 之后再 to(GPU)");
+    }
     Tensor out(m_shape, m_dtype, m_device);
     const int64_t n = numel();
     if (n == 0) { return out; }
@@ -329,6 +344,9 @@ Tensor Tensor::clone() const
 void Tensor::fill(float v)
 {
     if (!valid()) { throw std::logic_error("rlcore::Tensor::fill: 空张量"); }
+    if (m_device != Device::CPU) {
+        throw std::runtime_error("rlcore::Tensor::fill: T3 不支持设备侧填充 (先 to(CPU) 填好再上传)");
+    }
     float *base = data();
     const int64_t n = numel();
     if (isContiguous()) {
@@ -351,13 +369,87 @@ void Tensor::fill(float v)
 
 void Tensor::markMutated() { m_storage.bumpVersion(); }
 
+void *Tensor::deviceHandle() const
+{
+    if (!valid()) { throw std::logic_error("rlcore::Tensor::deviceHandle: 空张量"); }
+    if (m_device != Device::GPU) {
+        throw std::logic_error("rlcore::Tensor::deviceHandle: 该张量在主机侧 (device()==CPU)");
+    }
+    return m_storage.block()->handle;
+}
+
 Tensor Tensor::to(Device dev) const
 {
-    if (dev == Device::CPU) {
-        if (m_device == Device::CPU) { return clone(); }
-        throw std::runtime_error("rlcore::Tensor::to: GPU->CPU 拷贝在 T3 落地 (data_copy)");
+    if (!valid()) { throw std::logic_error("rlcore::Tensor::to: 空张量"); }
+
+    if (dev == m_device) {
+        /* 同设备: GPU 侧直接共享 (设备张量必须是连续的); CPU 侧保持"拷贝"语义
+           —— `to(CPU)` 一直是 clone(): 既有调用点把它当独立副本用 */
+        if (dev == Device::GPU) {
+            if (!isContiguous()) {
+                throw std::runtime_error("rlcore::Tensor::to: 设备张量必须是连续的 (T3)");
+            }
+            return *this;
+        }
+        return clone();
     }
-    throw std::runtime_error("rlcore::Tensor::to: CPU->GPU 拷贝在 T3 落地 (data_copy)");
+
+    /* ---- 主机 -> 设备: 先保证连续, 再按字节上传 ---- */
+    if (dev == Device::GPU) {
+        if (!data_copy::available()) {
+            throw std::runtime_error(std::string("rlcore::Tensor::to(GPU): 无可用设备 — ") +
+                                     (data_copy::lastError() != nullptr ? data_copy::lastError()
+                                                                       : "unknown"));
+        }
+        Tensor src = isContiguous() ? *this : contiguous();
+        const std::size_t bytes = (std::size_t)src.numel() * dtypeBytes(src.m_dtype);
+        void *handle = data_copy::allocDevice(bytes);
+        if (handle == nullptr) {
+            throw std::runtime_error(std::string("rlcore::Tensor::to(GPU): 设备缓冲分配失败 — ") +
+                                     (data_copy::lastError() != nullptr ? data_copy::lastError()
+                                                                       : "unknown"));
+        }
+        if (!data_copy::uploadDevice(handle, src.data(), bytes)) {
+            data_copy::releaseDevice(handle);
+            throw std::runtime_error(std::string("rlcore::Tensor::to(GPU): 上传失败 — ") +
+                                     (data_copy::lastError() != nullptr ? data_copy::lastError()
+                                                                       : "unknown"));
+        }
+        Tensor t;
+        auto b = std::make_shared<Block>();
+        b->data = nullptr;
+        b->handle = handle;
+        b->bytes = (std::int64_t)bytes;
+        b->dtype = src.m_dtype;
+        b->device = Device::GPU;
+        b->owns = true;
+        t.m_storage = Storage(b, 0);
+        t.m_offset = 0;
+        t.m_shape = src.m_shape;
+        t.m_stride = src.m_stride;
+        t.m_dtype = src.m_dtype;
+        t.m_device = Device::GPU;
+        return t;
+    }
+
+    /* ---- 设备 -> 主机 ---- */
+    if (!data_copy::available()) {
+        throw std::runtime_error(std::string("rlcore::Tensor::to(CPU): 无可用设备 — ") +
+                                 (data_copy::lastError() != nullptr ? data_copy::lastError()
+                                                                   : "unknown"));
+    }
+    if (!isContiguous()) {
+        throw std::runtime_error(
+            "rlcore::Tensor::to(CPU): T3 只回读连续的设备张量 (先别取不连续视图)");
+    }
+    Tensor out(m_shape, m_dtype, Device::CPU);
+    const std::size_t bytes = (std::size_t)numel() * dtypeBytes(m_dtype);
+    if (!data_copy::downloadDevice(m_storage.block()->handle, out.data(), bytes)) {
+        throw std::runtime_error(std::string("rlcore::Tensor::to(CPU): 回读失败 — ") +
+                                 (data_copy::lastError() != nullptr ? data_copy::lastError()
+                                                                   : "unknown"));
+    }
+    return out;
 }
 
 } // namespace rlcore

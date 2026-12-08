@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace RL {
+namespace rlcore {
 namespace gpu {
 
 /* ============================== DeviceTB ============================== */
@@ -732,4 +732,4 @@ bool DeviceMoE::downloadLogitGrad(float* out) const
 const char* DeviceMoE::last_error() const { return m_state ? m_state->error.c_str() : "DeviceMoE 未建"; }
 
 }  // namespace gpu
-}  // namespace RL
+}  // namespace rlcore

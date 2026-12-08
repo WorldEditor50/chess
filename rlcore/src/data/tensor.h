@@ -105,6 +105,8 @@ public:
 
     /* ---------------- 设备 (T3 落地) ---------------- */
     Tensor to(Device dev) const;
+    /* 设备缓冲句柄 (仅 device()==GPU 时有意义; 类型是 void*, 不暴露 OpenCL 类型) */
+    void *deviceHandle() const;
 
 private:
     void init(const Shape &shape, DType dt, Device dev);

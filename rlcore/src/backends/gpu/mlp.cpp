@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace RL {
+namespace rlcore {
 namespace gpu {
 
 struct DeviceMLP::State
@@ -287,4 +287,4 @@ const GpuAct& DeviceMLP::preActivation(std::size_t i) const
 const char* DeviceMLP::last_error() const { return m_state ? m_state->error.c_str() : "DeviceMLP 未建链"; }
 
 }  // namespace gpu
-}  // namespace RL
+}  // namespace rlcore

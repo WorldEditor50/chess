@@ -38,7 +38,7 @@
    ============================================================
 */
 
-namespace RL {
+namespace rlcore {
 namespace gpu {
 
 using namespace ocl;
@@ -1541,7 +1541,7 @@ std::vector<float> &gateSnap()
 }
 }  // namespace dbg
 
-/* GpuMatrix 的私有状态。定义必须落在 RL::gpu 作用域（成员类型的定义不能写进
+/* GpuMatrix 的私有状态。定义必须落在 rlcore::gpu 作用域（成员类型的定义不能写进
    匿名命名空间里），所以它放在上面那组辅助函数之后。 */
 struct GpuMatrix::State
 {
@@ -3384,4 +3384,4 @@ bool vec_add(const GpuAct& src, GpuAct& dst)
 }
 
 }  // namespace gpu
-}  // namespace RL
+}  // namespace rlcore

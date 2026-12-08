@@ -1,10 +1,11 @@
 # rlcore Tensor 设计（参考 simple-tensor，2026-12 评估稿）
 
-> 状态：**T1 已实现**（2026-12）—— 代码在 `rlcore/src/data/{shape.h, storage.h,
-> tensor.h, tensor.cpp}`，测试在 `rlcore/test/test_rlcore_tensor.cpp`
-> （形状表迁移自 `chinesechess/test` 的 `probe_matmul64_bitexact` / `probe_gemv_bits` /
-> `probe_alloc`），**1308 条断言 0 失败**。T2–T4（视图接入热路径 / 设备维度 / 旧类降级）
-> 仍未实施，等 §8 的决策项确认后再动。
+> 状态：**T1 / T3 已实现**（2026-12）—— T1 代码在 `rlcore/src/data/{shape.h, storage.h,
+> tensor.h, tensor.cpp}`，测试在 `rlcore/test/test_rlcore_tensor.cpp`（形状表迁移自
+> `chinesechess/test` 的 `probe_matmul64_bitexact` / `probe_gemv_bits` / `probe_alloc`），
+> **1308 条断言 0 失败**；T3 的 `data_copy` + 设备维度在 `rlcore/src/data_copy/` 与
+> `rlcore/src/backends/gpu/`，测试 `rlcore/test/test_rlcore_device.cpp` 在 RTX 4060 上
+> **5851 条断言 0 失败**。T2（视图接入热路径）与 T4（旧类降级为 shim）仍未实施。
 > 参考实现：`E:\home\code\simple-tensor`（C++17，约 4 k 行：`Storage` + `Shape/IndexArray`
 > + 表达式模板 + 动态图 autograd）。本文只吸收它**关于 Tensor 本体的设计**，
 > 数据层（MNIST/Cifar）与 `nn/` 模块不借鉴。
@@ -217,7 +218,7 @@ class Tensor {                                  // 值语义的"视图描述"
 |---|---|---|
 | **T1** ✅ | 新 `Tensor`（CPU/F32 + 视图骨架）+ 单测 | **已完成 (2026-12)**：迁移 25 组 MM 形状 + 4 组 GEMV 形状 + 4 组 probe_alloc 形状，逐点校验 `at(ids)` 偏移 == `posOf` 公式；视图/广播/别名/版本各有断言 —— **1308 断言 0 失败**（`rlcore_tensor` 0.02 s）；rlcore ctest 5/5；chinesechess `test_xiangqi_env` 通过 |
 | **T2** | 视图接入热路径：MHA q/k/v、MoE gather/scatter、批 GEMM 切片 | 逐位对拍；生产形状读数（90×64×192 / 90×48×48 / 195k / 2.9M）同轮比值 |
-| **T3** | 设备维度：`data_copy` + GPU 句柄接入（gpu/ 自包含，预期低风险） | 标量 vs AVX2 vs GPU 三方逐位对拍；`probe_gpu_*` 读数不劣化 |
+| **T3** ✅ | 设备维度：`data_copy` + GPU 句柄接入（gpu/ 自包含，预期低风险） | **已完成 (2026-12)**：`gpu/` 9 文件 5.4 k 行整体迁入 `rlcore/src/backends/gpu`（namespace → `rlcore::gpu`；象棋侧留 `rl/gpu/*.hpp` 兼容 shim，`RL::gpu` 走命名空间别名，调用点零改动）；新增 `data_copy/device_buffer`（OpenCL 运行期加载）与 `Tensor::to(Device)` / `deviceHandle()`。读数：`test_rlcore_device` **5851 断言 0 失败**（RTX 4060；19x1 / 90x64 / 8100x64 / 90x64x192 / 2x90x64 往返**逐位相同**；4 MB 往返 2.20 ms ≈ **4.0 GB/s**）；`probe_gpu_softmax` 全部 PASS（\|Δ\| ≤ 7.45e-09，行式 64×8100 前向 1.83 ms / 反向 2.96 ms）；chinesechess `ctest` 仍 42 项、`test_gpudevice` + `test_xiangqi_env` 通过 |
 | **T4** | 旧 `Tensor_` 降级为 shim（`using Tensor = rlcore::Tensor`），删拷贝型 `block/tr/flatten` | 42 项 ctest + 编码门禁；`src/rl` 内不再有实现体 |
 
 ---

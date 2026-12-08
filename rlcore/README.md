@@ -28,7 +28,11 @@ src/data/               张量 (T1; 参考 simple-tensor 的 Storage + 零拷贝
   shape.h               Shape / Stride (std::array + rank; 超秩响亮失败; 秩 1 也校验步长)
   storage.h             Block / Storage (引用计数 + version 别名保护 + 32B 对齐分配)
   tensor.{h,cpp}        Tensor: view/reshape/transpose/permute/slice/squeeze/unsqueeze/
-                        broadcastTo + contiguous()/clone(); GPU 维度留给 T3
+                        broadcastTo + contiguous()/clone() + to(Device)/deviceHandle()
+src/data_copy/          设备维度 (T3): OpenCL 运行期加载, 无 SDK 依赖
+  device_buffer.{h,cpp} allocDevice/releaseDevice/uploadDevice/downloadDevice + 统计
+src/backends/gpu/       设备后端内核 (T3 从 chinesechess/src/rl/gpu 迁入, namespace rlcore::gpu)
+  backend/block/mlp/ppo + opencl_dyn.hpp
 src/env/
   ienv.h                IEnv / IGameEnv: 游戏无关的一步交互接口
 src/search/             游戏无关的 PUCT 骨架 (S6)
@@ -48,6 +52,9 @@ test/
                        张量语义: 形状/步长/索引映射(== posOf 公式)/视图/广播/别名/版本;
                        形状表迁移自 chinesechess/test 的 probe_matmul64_bitexact /
                        probe_gemv_bits / probe_alloc (1308 条断言)
+  test_rlcore_device.cpp
+                       设备维度: CPU -> GPU -> CPU 往返逐位相同 + 统计/负路径
+                       (真机 RTX 4060 上 5851 条断言; 没设备时显式 SKIP)
 ```
 
 **目标布局**（`docs/architecture.md` §1，参考 MetaNN 的
@@ -83,6 +90,8 @@ ctest --test-dir build --output-on-failure
 
 :: SIMD: 默认开 (MSVC /arch:AVX2); 运行时可用 RLCORE_NO_SIMD=1 退回标量
 :: 想要一个"没有 AVX2 的老 CPU 也能跑"的构建: -DRLCORE_ENABLE_AVX2=OFF
+:: 设备后端 (T3): 默认开 (OpenCL 运行期加载, 无需 SDK); -DRLCORE_ENABLE_OPENCL=OFF 即不编译设备内核
+:: 没有 GPU/驱动的机器上 to(GPU) 会响亮失败并留在主机侧, 不会崩
 ```
 
 作为子项目被 include 时设 `-DRLCORE_BUILD_TESTS=OFF`(国际象棋的 CMake 已经这么做,

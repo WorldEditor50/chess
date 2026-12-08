@@ -28,7 +28,8 @@ rlcore/
 │   ├── storage.h                #   Block / Storage (引用计数 + version + 32B 对齐分配) ✅ T1
 │   ├── tensor.{h,cpp}           #   张量: shape / strides / storage / 视图 ✅ T1 (设计见 tensor_design_2026_12.md)
 │   └── facilities/              #   allocator(对齐) / category_tags / device_tags / traits
-├── data_copy/                   # 拷贝路径: host<->device (MetaNN: data_copy/)
+├── data_copy/                   # 拷贝路径: host<->device (MetaNN: data_copy/) ✅ T3
+│   └── device_buffer.{h,cpp}    #   设备缓冲分配/释放/上传/回读 (OpenCL 运行期加载)
 ├── evaluate/                    # 惰性求值: eval_plan / eval_item / eval_group / eval_handle
 │   │                            #   (MetaNN: evaluate/ —— 把"层图"编成计划再执行, buffer 复用)
 ├── operation/                   # 张量级算子 (前向 + 反向), 与 layers 同构子树
@@ -37,8 +38,9 @@ rlcore/
 │   ├── nn/                      #   softmax/relu/nll_loss/...
 │   └── facilities/              #   operation_frame / organizer / tags / tail_calculator
 ├── backends/                    # ★ 应用户要求收拢进来的优化内核 (MetaNN 只有 CPU, 我们用 device tag)
-│   ├── simd/                    #   avx2func / sse2func / dispatch  (从 src/rl/simd 迁)
-│   └── gpu/                     #   OpenCL 运行期加载: backend/block/mlp/ppo + opencl_dyn (从 src/rl/gpu 迁)
+│   ├── simd/                    #   avx2func / sse2func / dispatch  (从 src/rl/simd 迁; 待做)
+│   └── gpu/                     #   OpenCL 运行期加载: backend/block/mlp/ppo + opencl_dyn ✅ T3
+│                                #   (namespace rlcore::gpu; 象棋侧 rl/gpu/*.hpp 是兼容 shim)
 ├── facilities/                  # 通用工具: traits / type_id / var_type_dict / cont_metafuns
 ├── policies/                    # 编译期策略标签 (MetaNN: policies/ + policy_container + 宏批量生成)
 ├── layers/                      # ★ 组件类: 每个实现一个类, 与 operation/ 同构

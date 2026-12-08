@@ -101,23 +101,17 @@ set(RL_SOURCES
 )
 
 # ---------------------------------------------------------------------------
-# 可选: OpenCL GPU 张量后端 (src/rl/gpu/backend.cpp)。
-# 运行时经 LoadLibrary/dlopen 加载 OpenCL，**不链接任何 OpenCL 库/头文件** ——
-# 缺 GPU/驱动的机器上枚举不到设备，上层返回"不可用"并回退 CPU（见
-# chinesechess/docs/gpu_acceleration_recommendations_2026_11.md §3 P2）。默认 ON 只多编译
-# 一个 .cpp + 一个测试目标；-DCHESS_ENABLE_OPENCL=OFF 即回到旧构建。
+# [2026-12 T3] OpenCL GPU 后端已迁到 rlcore (`rlcore/src/backends/gpu/`), 由
+# rlcore 的 RLCORE_ENABLE_OPENCL 编译; 本工程的 rl/ 代码只用 `rl/gpu/*.hpp` 的
+# 兼容 shim (`RL::gpu` == `rlcore::gpu`)。这里仍保留 CHESS_ENABLE_OPENCL 宏 ——
+# 它是 "本工程里 GPU 学习路径要不要编进去" 的开关 (与 rlcore 的选项同步见文件末尾)。
 # ---------------------------------------------------------------------------
 if(CHESS_ENABLE_OPENCL)
-    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/backend.cpp)
-    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/mlp.cpp)
-    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/block.cpp)
-    list(APPEND RL_SOURCES ${SRC_DIR}/rl/gpu/ppo.cpp)
-endif()
-add_library(RL_CORE STATIC ${RL_SOURCES})
-if(CHESS_ENABLE_OPENCL)
-    # gpu/ 下的源文件只在开了这个选项时才编进去；其它 TU（如 rl/ppo.cpp 的 GPU 学习路径）
-    # 用这个宏决定要不要写相关代码。
+    # 其它 TU（如 rl/ppo.cpp 的 GPU 学习路径）用这个宏决定要不要写相关代码。
+    add_library(RL_CORE STATIC ${RL_SOURCES})
     target_compile_definitions(RL_CORE PUBLIC CHESS_ENABLE_OPENCL=1)
+else()
+    add_library(RL_CORE STATIC ${RL_SOURCES})
 endif()
 
 # PUBLIC so consumers may `#include "rl/xxx.h"` as well as `#include "xxx.h"`.
@@ -3479,7 +3473,13 @@ endif()
 #    内核, 并用 41 个 ctest 基线兜底) —— 这一步只把"环境层"接通。
 # ===========================================================================
 set(RLCORE_BUILD_TESTS OFF CACHE BOOL "由主工程关闭 rlcore 自己的测试")
+# [2026-12 T3] rlcore 的 OpenCL 设备后端跟本工程的 CHESS_ENABLE_OPENCL 同步:
+# 关掉任何一个都不编设备内核 (to(GPU) 直报不可用, 主机路径不受影响)。
+set(RLCORE_ENABLE_OPENCL ${CHESS_ENABLE_OPENCL} CACHE BOOL "由主工程同步的 rlcore OpenCL 开关" FORCE)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../rlcore ${CMAKE_CURRENT_BINARY_DIR}/rlcore)
+
+# RL_CORE 现在要用 rlcore 的设备后端 (gpu/ 已迁走) 与 rl/gpu/*.hpp 的兼容 shim
+target_link_libraries(RL_CORE PUBLIC rlcore)
 
 add_library(XIANGQI_ENV STATIC ${SRC_DIR}/xiangqi_env.cpp)
 target_link_libraries(XIANGQI_ENV PUBLIC CHESS_CORE rlcore)

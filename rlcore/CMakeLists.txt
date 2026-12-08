@@ -40,17 +40,37 @@ option(RLCORE_BUILD_TESTS "构建 rlcore 自己的测试 (被当作子项目时�
 # SIMD: 默认开 (MSVC 用 /arch:AVX2)。关掉只在"要跑在没有 AVX2 的老 CPU 上"时有意义;
 # 运行时还能用环境变量 RLCORE_NO_SIMD=1 退回标量通道 (基准测试的对照通道)。
 option(RLCORE_ENABLE_AVX2 "编译 AVX2 内核 (需要 CPU 支持 AVX2)" ON)
+# OpenCL 设备后端 (T3): 运行期 LoadLibrary/dlopen 加载, **不链接任何 OpenCL 库/头文件**;
+# 缺 GPU/驱动时枚举不到设备, Tensor::to(GPU) 响亮失败并留在主机侧。
+option(RLCORE_ENABLE_OPENCL "编译 OpenCL 设备后端 (运行期加载; 无需 OpenCL SDK)" ON)
 
-# --- 公共库: 神经内核 (张量 / 层 / 三种骨干) + 搜索骨架 + 训练器 ---
+# --- 公共库: 神经内核 (张量 / 层 / 三种骨干) + 数据/设备拷贝 + 搜索骨架 + 训练器 ---
 add_library(rlcore STATIC
     src/nn/nn_tensor.cpp
     src/nn/nn_simd.cpp
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
     src/data/tensor.cpp
+    src/data_copy/device_buffer.cpp
     src/search/mcts.cpp
     src/alg/selfplay.cpp
 )
+if (RLCORE_ENABLE_OPENCL)
+    # 设备后端内核 (从 chinesechess/src/rl/gpu 迁入; 自包含: 只 include 自身头 + <std*>)
+    target_sources(rlcore PRIVATE
+        src/backends/gpu/backend.cpp
+        src/backends/gpu/block.cpp
+        src/backends/gpu/mlp.cpp
+        src/backends/gpu/ppo.cpp
+    )
+    target_compile_definitions(rlcore PUBLIC RLCORE_ENABLE_OPENCL=1)
+    message(STATUS "rlcore: OpenCL 设备后端已编入 (运行期加载, 无 SDK 依赖)")
+    if (NOT WIN32)
+        target_link_libraries(rlcore PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+else()
+    message(STATUS "rlcore: RLCORE_ENABLE_OPENCL=OFF, 设备后端不编译 (to(GPU) 直报不可用)")
+endif()
 target_include_directories(rlcore PUBLIC src)
 
 if (RLCORE_ENABLE_AVX2 AND MSVC)
@@ -92,4 +112,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_tensor test/test_rlcore_tensor.cpp)
     target_link_libraries(test_rlcore_tensor PRIVATE rlcore)
     add_test(NAME rlcore_tensor COMMAND test_rlcore_tensor)
+
+    # 设备维度 (T3): data_copy 往返逐位相同; 没有设备时显式 SKIP + 断掉负路径
+    add_executable(test_rlcore_device test/test_rlcore_device.cpp)
+    target_link_libraries(test_rlcore_device PRIVATE rlcore)
+    add_test(NAME rlcore_device COMMAND test_rlcore_device)
 endif()

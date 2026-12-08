@@ -101,6 +101,8 @@
 |---|---|---|---|
 | **P0** | 目录/命名：`rlcommon` → `rlcore`、建 `rlcore/docs`、写契约与规则 | 构建 + 既有 42 项 ctest 全绿 | 本轮完成 |
 | **P1** | 迁 L0：`backends/simd` + `backends/gpu` + `allocator` | 逐位对拍（标量 vs AVX2 vs GPU）；`probe_*` 读数与迁移前同轮一致 | 1–2 轮 |
+| **P1-gpu** ✅ | **GPU 后端已迁**（2026-12 T3）：`gpu/` 9 文件 5.4 k 行 → `rlcore/src/backends/gpu`（`rlcore::gpu`），象棋侧 `rl/gpu/*.hpp` 兼容 shim 保持 `RL::gpu` 调用点零改动；配套 `data_copy/device_buffer` + `Tensor::to(Device)` / `deviceHandle()` | `test_rlcore_device` 5851 断言 0 失败（真机往返逐位相同）；`probe_gpu_softmax` PASS；chinesechess ctest 42 项不变 | ✅ 完成 |
+| **P1-simd** | 迁 `simd/`（avx2func + sse2func + dispatch）与 `alignallocator` | 标量 vs AVX2 逐位对拍；`probe_matmul64_bitexact` 40+ 形状逐位相同 | 待做 |
 | **P2** | 迁 L1：统一 `Tensor`（含 fp16/Q8 内核与 `MatMul` 三个内核） | 42 项 ctest + `probe_matmul64_bitexact` 逐位相同 | 2–3 轮 |
 | **P3** | L2 组件类化：`iOptimizer` / Loss 类 / 组件接口收敛 | 每类一个有限差分单测；默认路径逐位不变 | 2–3 轮 |
 | **P4** | L3 骨干 + `Net` 组装器；消灭硬编码维度 | 骨干参数数与迁移前逐位相同；`test_ppo_backbone`/`test_transformer` 全绿 | 2–3 轮 |

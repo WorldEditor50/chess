@@ -23,12 +23,14 @@
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 #ifdef _MSC_VER
 #include <malloc.h>   /* _aligned_malloc / _aligned_free */
 #endif
 
 #include "data/shape.h"
+#include "data_copy/device_buffer.h"
 
 namespace rlcore {
 
@@ -77,9 +79,11 @@ inline void alignedFree(void *p) noexcept
 #endif
 }
 
-/* 物理缓冲: 一次对齐分配 + 元信息。引用计数由 Storage 的 shared_ptr 持有。 */
+/* 物理缓冲: 一次对齐分配 + 元信息。引用计数由 Storage 的 shared_ptr 持有。
+   CPU 时 data 指向主机缓冲; GPU 时 data==nullptr, handle 是设备缓冲句柄 (T3)。 */
 struct Block {
     void *data = nullptr;
+    void *handle = nullptr;      /* GPU 设备缓冲句柄 (data_copy::allocDevice 的返回值) */
     std::int64_t bytes = 0;
     Device device = Device::CPU;
     DType dtype = DType::F32;
@@ -92,7 +96,11 @@ struct Block {
 
     ~Block()
     {
-        if (owns) { alignedFree(data); }
+        if (handle != nullptr) {
+            data_copy::releaseDevice(handle);      /* GPU 缓冲 */
+        } else if (owns) {
+            alignedFree(data);
+        }
     }
 
     static std::shared_ptr<Block> allocate(std::int64_t elements, DType dt, Device dev)
@@ -118,6 +126,21 @@ public:
     static Storage allocate(std::int64_t elements, DType dt = DType::F32, Device dev = Device::CPU)
     {
         Storage s;
+        if (dev == Device::GPU) {
+            auto b = std::make_shared<Block>();
+            b->bytes = elements * (std::int64_t)dtypeBytes(dt);
+            b->device = Device::GPU;
+            b->dtype = dt;
+            b->handle = data_copy::allocDevice((std::size_t)(b->bytes > 0 ? b->bytes : 1));
+            if (b->handle == nullptr) {
+                throw std::runtime_error(std::string("rlcore::Storage: 设备缓冲分配失败 — ") +
+                                         (data_copy::lastError() != nullptr
+                                              ? data_copy::lastError()
+                                              : "unknown"));
+            }
+            s.m_block = std::move(b);
+            return s;
+        }
         s.m_block = Block::allocate(elements, dt, dev);
         return s;
     }
@@ -133,13 +156,19 @@ public:
     std::int64_t offset() const noexcept { return m_offset; }
     std::int64_t bytes() const noexcept { return m_block ? m_block->bytes : 0; }
 
-    /* 视图起点 (按元素类型寻址; T1 只有 F32) */
-    float *f32() noexcept
+    /* 视图起点 (按元素类型寻址; T1/T3 只有 F32 与 CPU 可寻址) */
+    float *f32()
     {
+        if (!m_block || m_block->device != Device::CPU) {
+            throw std::runtime_error("rlcore::Storage: 设备缓冲不可在主机侧寻址 (T3)");
+        }
         return reinterpret_cast<float *>(static_cast<char *>(m_block->data)) + m_offset;
     }
-    const float *f32() const noexcept
+    const float *f32() const
     {
+        if (!m_block || m_block->device != Device::CPU) {
+            throw std::runtime_error("rlcore::Storage: 设备缓冲不可在主机侧寻址 (T3)");
+        }
         return reinterpret_cast<const float *>(static_cast<const char *>(m_block->data)) + m_offset;
     }
 

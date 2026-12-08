@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "data/tensor.h"
+#include "data_copy/device_buffer.h"
 
 using rlcore::Shape;
 using rlcore::Tensor;
@@ -402,10 +403,21 @@ static void testCopyAliasVersion()
     /* contiguous() 对已连续张量零拷贝 */
     CHECK(a.contiguous().sharesStorageWith(a));
 
-    /* to(CPU) = 拷贝; to(GPU) 在 T3 之前响亮失败 */
+    /* to(CPU) = 拷贝 (与设备无关的语义, T1 就钉住) */
     Tensor cpuCopy = a.to(rlcore::Device::CPU);
     CHECK(!cpuCopy.sharesStorageWith(a));
-    CHECK_THROWS(a.to(rlcore::Device::GPU), std::runtime_error);
+
+    /* to(GPU): 有设备时往返逐位相同; 没设备时必须响亮失败 (两条都要断, 不能静默跳过)。
+       设备维度的完整用例在 test_rlcore_device.cpp (T3)。 */
+    if (rlcore::data_copy::available()) {
+        Tensor g = a.to(rlcore::Device::GPU);
+        CHECK(g.device() == rlcore::Device::GPU);
+        Tensor gback = g.to(rlcore::Device::CPU);
+        CHECK(!gback.sharesStorageWith(a));
+        CHECK(gback.at(1, 1) == a.at(1, 1));
+    } else {
+        CHECK_THROWS(a.to(rlcore::Device::GPU), std::runtime_error);
+    }
 
     /* fromHost: 别名外部缓冲, 不接管所有权 */
     float external[6] = {1, 2, 3, 4, 5, 6};
