@@ -15,6 +15,7 @@
 #ifndef RLCORE_LAYERS_ACTIVATION_H
 #define RLCORE_LAYERS_ACTIVATION_H
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,6 +26,9 @@
 
 namespace RL {
 namespace layers {
+
+/* 激活的种类标签 (组装用; 变体靠"换标签/换类", 不在热路径里堆分支) */
+enum class ActKind { Tanh = 0, Relu = 1, Gelu = 2 };
 
 /* 三个激活共用的骨架: 前向 = 拷贝输入 -> 就地变换; 反向 = 逐元素乘导数 */
 class iActivation : public iLayer
@@ -104,6 +108,27 @@ protected:
         RL::linalg::geluBackwardTo(out, m_x, dY);   /* gelu' 要输入, 不是输出 */
     }
 };
+
+/* 按标签造激活 (组装层用: FFN / Transformer 的隐层激活可配) */
+inline std::unique_ptr<iActivation> makeActivation(ActKind kind)
+{
+    switch (kind) {
+    case ActKind::Tanh: return std::unique_ptr<iActivation>(new Tanh());
+    case ActKind::Relu: return std::unique_ptr<iActivation>(new Relu());
+    case ActKind::Gelu: return std::unique_ptr<iActivation>(new Gelu());
+    }
+    throw std::invalid_argument("RL::layers::makeActivation: 未知激活种类");
+}
+
+inline const char *actKindName(ActKind kind)
+{
+    switch (kind) {
+    case ActKind::Tanh: return "Tanh";
+    case ActKind::Relu: return "Relu";
+    case ActKind::Gelu: return "Gelu";
+    }
+    return "?";
+}
 
 }  // namespace layers
 }  // namespace RL

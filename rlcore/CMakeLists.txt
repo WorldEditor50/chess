@@ -161,4 +161,14 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_moe test/test_rlcore_moe.cpp)
     target_link_libraries(test_rlcore_moe PRIVATE rlcore)
     add_test(NAME rlcore_moe COMMAND test_rlcore_moe)
+
+    # 池化 (Max/Avg/GlobalAvg, 1-D 与 2-D): 与 chess 参考逐位对拍 + 有限差分
+    add_executable(test_rlcore_pool test/test_rlcore_pool.cpp)
+    target_link_libraries(test_rlcore_pool PRIVATE rlcore)
+    add_test(NAME rlcore_pool COMMAND test_rlcore_pool)
+
+    # Transformer 组件 (FFN / pre-LN Block / 因果掩码 / LayerNorm 3-D)
+    add_executable(test_rlcore_transformer test/test_rlcore_transformer.cpp)
+    target_link_libraries(test_rlcore_transformer PRIVATE rlcore)
+    add_test(NAME rlcore_transformer COMMAND test_rlcore_transformer)
 endif()

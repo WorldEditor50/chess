@@ -1,13 +1,17 @@
 /*
  * ============================================================================
- *  rlcore/layers/layernorm.h - LayerNorm (逐行, 有偏方差)
+ *  rlcore/layers/layernorm.h - LayerNorm (沿最后一维逐行, 有偏方差)
  * ============================================================================
  *
- *  形状:  x (B, D)   gamma (D)   beta (D)   y (B, D)
+ *  形状:  x (..., D)   gamma (D)   beta (D)   y (..., D)
+ *        秩 >= 2 (B,D) 与 (B,T,D) 都支持: 前面的维**摊平成行**, 每行独立归一化。
+ *        摊平实现 (而不是给 3-D 单开一份) 的理由: 两套循环迟早漂, 而"沿最后一维"
+ *        的定义与秩无关。
+ *
  *  前向:  mu = mean_d(x);  var = mean_d((x-mu)²) (有偏, 与生产实现同口径);
  *         sig = sqrt(var + eps);  xhat = (x-mu)/sig;  y = gamma*xhat + beta
  *  反向:  dX = (gamma/sig) ⊙ (dY - mean_d(dY) - xhat·mean_d(dY·xhat))
- *         dGamma += Σ_b dY·xhat;   dBeta += Σ_b dY
+ *         dGamma += Σ_rows dY·xhat;   dBeta += Σ_rows dY
  *  反向公式是标准结果 (逐行独立), 与有限差分闸门对拍过 (见 test_rlcore_layers)。
  */
 #ifndef RLCORE_LAYERS_LAYERNORM_H
@@ -41,22 +45,29 @@ public:
 
     Tensor forward(const Tensor &x) override
     {
-        detail::requireInput(x, 2, "LayerNorm::forward");
-        if ((int)x.shape()[1] != m_dim) {
-            throw std::invalid_argument("RL::layers::LayerNorm: 输入列数不匹配");
+        detail::requireAnyRank(x, "LayerNorm::forward");
+        if (x.rank() < 2) {
+            throw std::invalid_argument("RL::layers::LayerNorm: 输入至少 2 维 (..., D)");
         }
-        const int B = x.shape()[0];
+        if ((int)x.shape()[x.rank() - 1] != m_dim) {
+            throw std::invalid_argument("RL::layers::LayerNorm: 末维 " +
+                                        std::to_string((long long)x.shape()[x.rank() - 1]) +
+                                        " 与 dim " + std::to_string(m_dim) + " 不符");
+        }
+        const int rows = (int)(x.numel() / (int64_t)m_dim);   /* 前面各维摊平成行 */
+        m_shape = x.shape();
+        m_rows = rows;
         m_x = x.isContiguous() ? x : x.contiguous();
-        m_xhat = Tensor{B, m_dim};
-        m_sig = Tensor{B};
-        Tensor y{B, m_dim};
+        m_xhat = Tensor{rows, m_dim};
+        m_sig = Tensor{rows};
+        Tensor y{rows, m_dim};
         const float *xp = m_x.data();
         const float *gp = m_gamma.data();
         const float *bp = m_beta.data();
         float *yp = y.data();
         float *xh = m_xhat.data();
         float *sg = m_sig.data();
-        for (int b = 0; b < B; ++b) {
+        for (int b = 0; b < rows; ++b) {
             const float *row = xp + (std::size_t)b * (std::size_t)m_dim;
             float *oh = xh + (std::size_t)b * (std::size_t)m_dim;
             float *oy = yp + (std::size_t)b * (std::size_t)m_dim;
@@ -77,16 +88,20 @@ public:
                 oy[j] = gp[j] * v + bp[j];
             }
         }
-        return y;
+        /* 把 (rows, dim) 还原成原形状 (秩 ≥ 2 时 view 是零拷贝) */
+        return y.view(m_shape);
     }
 
     Tensor backward(const Tensor &dY) override
     {
-        detail::requireInput(dY, 2, "LayerNorm::backward");
+        detail::requireAnyRank(dY, "LayerNorm::backward");
         if (!m_x.valid()) { throw std::logic_error("RL::layers::LayerNorm::backward: 先 forward"); }
-        const int B = m_x.shape()[0];
+        if (dY.numel() != m_x.numel()) {
+            throw std::invalid_argument("RL::layers::LayerNorm::backward: dY 元素数不符");
+        }
+        const int rows = m_rows;
         const Tensor dYc = dY.isContiguous() ? dY : dY.contiguous();
-        Tensor dX{B, m_dim};
+        Tensor dX{rows, m_dim};
         const float *dp = dYc.data();
         const float *xh = m_xhat.data();
         const float *gp = m_gamma.data();
@@ -94,7 +109,7 @@ public:
         float *dxp = dX.data();
         float *gg = m_grads[0]->data();
         float *gb = m_grads[1]->data();
-        for (int b = 0; b < B; ++b) {
+        for (int b = 0; b < rows; ++b) {
             const float *drow = dp + (std::size_t)b * (std::size_t)m_dim;
             const float *hrow = xh + (std::size_t)b * (std::size_t)m_dim;
             float *orow = dxp + (std::size_t)b * (std::size_t)m_dim;
@@ -114,7 +129,7 @@ public:
                 gb[j] += drow[j];
             }
         }
-        return dX;
+        return dX.view(m_shape);
     }
 
     std::vector<Tensor *> params() override { return m_params; }
@@ -130,6 +145,8 @@ public:
 private:
     int m_dim;
     float m_eps;
+    int m_rows = 0;
+    Shape m_shape;
     Tensor m_gamma;
     Tensor m_beta;
     Tensor m_x, m_xhat, m_sig;

@@ -58,6 +58,21 @@ public:
         return m_q.paramCount() + m_k.paramCount() + m_v.paramCount() + m_o.paramCount();
     }
 
+    /*
+     *  因果掩码 (decoder / 自回归用): 打开后 scores[r][c] 在 c > r 处置 −1e30,
+     *  于是 softmax 在那些位置给出**严格 0** (浮点下 exp(−1e30 − max) = 0)。
+     *
+     *  反向不需要任何额外代码: dS = p⊙(dP − Σp·dP) 在 p = 0 处恒为 0, 掩码区天然
+     *  不回传梯度。这也是"掩码作用于 logits 而不是输出"的好处 —— 写成"输出后置零"
+     *  就得到处补一条反向。(按 rule 9, 变体靠参数/新类而不是复制一份 MHA。)
+     */
+    void setCausal(bool on) { m_causal = on; }
+    bool causal() const { return m_causal; }
+
+    /* 最近一次前向里逐 (b,h) 的注意力概率 (诊断/断言用; 因果掩码应当在这些矩阵的
+       上三角里给出**严格 0**) */
+    const std::vector<Tensor> &probs() const { return m_p; }
+
     Tensor forward(const Tensor &x) override
     {
         detail::requireInput(x, 3, "MultiHeadAttention::forward");
@@ -91,6 +106,13 @@ public:
                 matmulNtAcc(scores, qb, kb);                 /* scores = q·kᵀ */
                 float *sp = scores.data();
                 for (int64_t i = 0; i < scores.numel(); ++i) { sp[i] *= scale; }
+                if (m_causal) {
+                    /* 上三角 (c > r) 置 −1e30 ⇒ softmax 后严格 0; 反向无需额外处理 */
+                    for (int r = 0; r < T; ++r) {
+                        float *row = sp + (std::size_t)r * (std::size_t)T;
+                        for (int c = r + 1; c < T; ++c) { row[c] = -1e30f; }
+                    }
+                }
                 Tensor p{T, T};
                 softmaxRows(p, scores);
                 Tensor ob{T, m_dk};
@@ -246,6 +268,7 @@ private:
 
     int m_dim, m_heads, m_dk;
     int m_B = 0, m_T = 0, m_D = 0;
+    bool m_causal = false;
     Linear m_q, m_k, m_v, m_o;
     Tensor m_xc, m_qf, m_kf, m_vf, m_of;
     std::vector<Tensor> m_qbh, m_kbh, m_vbh, m_p;
