@@ -5,6 +5,7 @@
 
 > 目标架构与类契约: `docs/architecture.md`（参考 MetaNN 的目录组织，`AGENTS.md` 规则 9 的展开）
 > 从 `chinesechess/src/rl` 迁入的路线与可行性再评估: `docs/migration_from_srcrl_2026_12.md`
+> 张量重设计（参考 `E:\home\code\simple-tensor`，评估稿）: `docs/tensor_design_2026_12.md`
 > 共用层的来历与迁移进度: `docs/rlcore_shared_layer_plan_2026_12.md`
 
 ## 铁律
