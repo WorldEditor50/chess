@@ -142,6 +142,18 @@ inline void matmulNtAcc(Tensor &C, const Tensor &A, const Tensor &B)
     float *c = C.data();
     const float *a = Ac.data();
     const float *b = Bc.data();
+    /*
+     *  M == 1 快路径 (2026-12 探针驱动): `mmShapeOk` 要求四个维度都 >= 内核步长
+     *  (AVX2 float = 32), batch=1 必然不满足 ⇒ 原来会掉进标量三重循环。
+     *  而 M==1 的 NT 乘恰好是"B 的每一行与 A 那一行做点积", 正是 gemv_ikkj 的形状:
+     *      C[0][j] += Σ_k A[0][k]·B[j][k] = dot(B[j], A[0])
+     *  读数见 rlcore/test/probe_layer_return_cost.cpp 的 E 列: 该路径比标量快
+     *  3.96–4.63×（1265→64 80.7us → 19.3us; 64→8100 347us → 87.6us）。
+     *
+     *  口径: 走 SIMD dot (多累加器, 与 k 升序标量**非**逐位) —— 与本文件其它 NT 路径
+     *  同一口径 (C3), 验收用容差闸门而不是 memcmp。
+     */
+    if (M == 1 && simdops::gemv_ikkj(c, N, b, K, a)) { return; }
     if (simdops::mm_ikjk(c, M, N, a, M, K, b, N, K)) { return; }
     detail::mulNtAccScalar(c, M, N, a, K, b);
 }
