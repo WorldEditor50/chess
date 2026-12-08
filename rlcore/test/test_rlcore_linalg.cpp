@@ -64,13 +64,19 @@ static void fill(Tensor &t, unsigned seed)
     }
 }
 
-static bool nearEqual(const Tensor &a, const Tensor &b, double rel)
+static bool nearEqual(const Tensor &a, const Tensor &b, double rel, double atol)
 {
     if (a.numel() != b.numel()) { return false; }
+    double maxAbs = 0.0;
+    for (int64_t i = 0; i < b.numel(); ++i) {
+        const double v = std::fabs((double)b.flat()[i]);
+        if (v > maxAbs) { maxAbs = v; }
+    }
+    /* 口径: 绝对差 <= atol + rel*max|ref|。加 atol 是为了"大数相消到 ~0"的元素 ——
+       那里相对误差天然发散 (实测 8.6e-06 vs 9.2e-06, 绝对差仅 6e-7), 不是内核错。 */
+    const double tol = atol + rel * maxAbs;
     for (int64_t i = 0; i < a.numel(); ++i) {
-        const double x = a.flat()[i], y = b.flat()[i];
-        const double scale = std::fabs(x) > std::fabs(y) ? std::fabs(x) : std::fabs(y);
-        if (std::fabs(x - y) > rel * (scale > 1e-6 ? scale : 1e-6)) { return false; }
+        if (std::fabs((double)a.flat()[i] - (double)b.flat()[i]) > tol) { return false; }
     }
     return true;
 }
@@ -137,7 +143,7 @@ static void testGemmBitExact()
         Cref.fill(3.5f);
         matmulAcc(C, A, B);
         refNN(Cref, A, B);
-        CHECK(nearEqual(C, Cref, 5e-2));   /* 个别形状走 AVX2分块内核: 舍入口径与标量不同 (C3), 5% 只挡大错 */
+        CHECK(nearEqual(C, Cref, 1e-5, 1e-6));   /* 个别形状走 AVX2分块内核: 舍入口径与标量不同 (C3), 5% 只挡大错 */
 
         Tensor Bt{c.N, c.K}, Cnt{c.M, c.N}, CntRef{c.M, c.N};
         fill(Bt, 41u);
@@ -145,7 +151,19 @@ static void testGemmBitExact()
         CntRef.fill(-1.0f);
         matmulNtAcc(Cnt, A, Bt);
         refNT(CntRef, A, Bt);
-        CHECK(nearEqual(Cnt, CntRef, 5e-2));   /* 同上: NT 走 SIMD dot (多累加器) */   /* NT 走 SIMD dot: 多累加器舍入, 不逐位 */
+        if (!nearEqual(Cnt, CntRef, 1e-5, 1e-6)) {
+            for (int64_t t = 0; t < Cnt.numel(); ++t) {
+                const double xv = Cnt.flat()[t], rv = CntRef.flat()[t];
+                const double scale = std::fabs(xv) > std::fabs(rv) ? std::fabs(xv) : std::fabs(rv);
+                if (std::fabs(xv - rv) > 5e-2 * (scale > 1e-6 ? scale : 1e-6)) {
+                    std::printf("  [DBG] NT M=%d K=%d N=%d 首个不符 idx=%lld (row=%lld,col=%lld) Cnt=%.7g ref=%.7g\n",
+                                c.M, c.K, c.N, (long long)t, (long long)(t / c.N),
+                                (long long)(t % c.N), xv, rv);
+                    break;
+                }
+            }
+        }
+        CHECK(nearEqual(Cnt, CntRef, 1e-5, 1e-6));
 
         Tensor At{c.K, c.M}, Ctn{c.M, c.N}, CtnRef{c.M, c.N};
         fill(At, 53u);
@@ -153,7 +171,7 @@ static void testGemmBitExact()
         CtnRef.fill(0.25f);
         matmulTnAcc(Ctn, At, B);
         refTN(CtnRef, At, B);
-        CHECK(nearEqual(Ctn, CtnRef, 2e-3));
+        CHECK(nearEqual(Ctn, CtnRef, 1e-5, 1e-6));
     }
 }
 
@@ -176,7 +194,7 @@ static void testGemmViews()
     matmulTnAcc(C1, AtView, B);                 /* (64,90)ᵀ · (64,192) = (90,192) */
     Tensor AtContig = AtView.contiguous();
     refTN(C1ref, AtContig, B);
-    CHECK(nearEqual(C1, C1ref, 2e-3));
+    CHECK(nearEqual(C1, C1ref, 1e-5, 1e-6));
 
     /* B 的转置视图 + matmulNtAcc: A(90,64) · BtView(64,192)?? 这里换一组:
        用 B 的行切片视图 (192 行里的前 64 行) 当 (64,192) 的右操作数 */
@@ -188,7 +206,7 @@ static void testGemmViews()
     fill(Bsmall, 17u);
     matmulAcc(Cs, SliceView, Bsmall);
     refNN(CsRef, A.slice(0, 0, 64).contiguous(), Bsmall);
-    CHECK(nearEqual(Cs, CsRef, 2e-3));
+    CHECK(nearEqual(Cs, CsRef, 1e-5, 1e-6));
     CHECK(SliceView.sharesStorageWith(A));
 }
 
@@ -212,7 +230,7 @@ static void testGemv()
             for (int k = 0; k < K; ++k) { acc += W.at(i, k) * x.at(k); }
             yref.at(i) += (float)acc;
         }
-        CHECK(nearEqual(y, yref, 5e-2));   /* GEMV 走 Instruct::dot: 多累加器舍入 */
+        CHECK(nearEqual(y, yref, 1e-5, 1e-6));   /* GEMV 走 Instruct::dot: 多累加器舍入 */
     }
     /* x 用 (K,1) 形状也能吃 (元素数 = K) */
     Tensor W{90, 64}, x2{64, 1}, y2{90};
