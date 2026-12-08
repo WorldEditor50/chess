@@ -70,7 +70,7 @@
 | `tokDim`（= `expertHidden`） | `SeqTransformerExpert::tokDim`（token 宽度 `D`） | 64 | 专家**内部**的模型宽：`embed`/QKV/`Wo`/FFN 全部按它定宽；MAC ≈ `O(D²)`；`d_k = D / Heads` 必须整除 |
 | `hiddenDim` | `PPOMCTSAgent` / `SACAZMoETbAgent` / `DQNMCTSMOETbAgent` / `DQNABAgent` 构造第 1~2 参 | 64 | 骨干**之后**、输出头之前那一层的宽度 `h`（PPO 的 actor/critic 头都吃它） |
 
-两者在仓库里都没有被搜过：`chinesechess/docs/seq_transformer_design.md` §9.8 自己把
+两者在仓库里都没有被搜过：`../../rlcore/docs/seq_transformer_design.md` §9.8 自己把
 "超参搜索"列为**未做**，`chinesechess/docs/expert_search_optimization_plan_2026_10.md` §5 的 ★Z2'
 把它列成待办。而它们**很可能是本工程最便宜的收益**：`hiddenDim` 只是头部宽度，
 改它不作废任何"结构口径"，而 §5.3 的参数账（`chinesechess/docs/dev_sacmoetb_architecture.md`）
@@ -267,7 +267,7 @@ top-1 = 合法列上 Q 的 argmax 命中率（尺度无关，不受 T 影响）
 
 | 读数 | `tokDim=64` | `tokDim=128` | 出处 |
 |---|---:|---:|---|
-| 每专家 MAC（文档算术） | 9.67 M | ≈ 4× | `chinesechess/docs/seq_transformer_design.md` §5.1 |
+| 每专家 MAC（文档算术） | 9.67 M | ≈ 4× | `../../rlcore/docs/seq_transformer_design.md` §5.1 |
 | **每步搜索耗时**（同进程、同一次对局内的 A/B 配对） | **417.1 ms/步** | **1021.1 ms/步**（2.45×） | §5.3 的 4 局冒烟（同一条命令的 A/B 两侧） |
 | 留出 CE（同 `h`） | 2.5994 | 2.5966 | §3.3 |
 
@@ -376,7 +376,7 @@ CSV：`.r1build/sweep/match_hidden_32vs64.csv`、`.r1build/sweep/match_expert_12
 
 **边界（必须先说）**：这里比的是**两块纯 BC 权重**（没有 RL 微调），所以它回答的是
 "**先验质量差**在 64 次模拟的搜索下能不能变成比分差"，不是"final 棋力"。
-参照 `chinesechess/docs/seq_transformer_encoding_eval_2026_10.md` §4.1 的教训：40 局会给假 decisive，
+参照 `../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md` §4.1 的教训：40 局会给假 decisive，
 **100 局 / 50 配对开局**才是本工程的最低口径，而 `inconclusive` 是合法结论 ——
 本轮两场都落在 `inconclusive` 上，且都**没有被读成"没有差别"**（第 1 场方向为正）。
 
@@ -461,7 +461,7 @@ pwsh -File tools/sweep_expert_width.ps1 -Exe build/sweep/train_bc_dqn.exe ^
 
 输出：每个臂一份完整报告 `.r1build/sweep/<Tag>_h<h>_e<e>.txt` + 一份汇总 CSV。
 ⚠ **`Sec` 一列只作量级**：本轮是多臂并发跑的，同一批臂之间可比，**跨批不可比**
-（`chinesechess/docs/seq_transformer_design.md` §8.4 的计时纪律）。
+（`../../rlcore/docs/seq_transformer_design.md` §8.4 的计时纪律）。
 
 **逐位复现检查**（换二进制之后必须做）：`ppo-seq --positions=300 --hidden=32 --expert=64`
 在改动前后各跑一次，留出 CE 都是 **2.9897 / top-1 23.33%**（逐位相同）⇒ 新增的
@@ -482,7 +482,7 @@ cd build/sweep && mkdir weights && ctest --output-on-failure
 （要求"只换对手 ⇒ 第一次训练损失逐位相同"，而回放池不在快照/还原范围内）+ `[2.7k]` 的两条
 后台训练**时间窗**断言；README 与文档都记了"把改动全部 `git stash`、重建 HEAD 之后
 **逐条相同**地失败（HEAD: 367 项 / 3 失败）"——见 `README.md` 的 `test_match` 条与
-`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md` §7.1 的实测表。
+`../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md` §7.1 的实测表。
 本轮**没有碰**这三条断言，也没有碰它们覆盖的路径（后台训练同步 / 回放池快照）。
 
 与本次改动直接相关的套件全部通过：
@@ -509,7 +509,7 @@ cd build/sweep && mkdir weights && ctest --output-on-failure
    还有**别名**（同一槽的多个着法只算一次）。
 4. **数据规模只有一个点**：1000 局面 / 200 条留出（Q 类那一支的筛选轮是 600/120）。
    本工程自己量过"0.01~0.09 nats 在 300 局面下单 seed 不足以当结论"
-   （`chinesechess/docs/seq_transformer_design.md` §9.7）⇒ 本轮用**两个 seed × 更大留出**来挡这件事，
+   （`../../rlcore/docs/seq_transformer_design.md` §9.7）⇒ 本轮用**两个 seed × 更大留出**来挡这件事，
    但**没有做 3 seed 以上**，也没有扫 `Blocks` / `Heads` / `dropout` / 位置编码
    （那几项分别有各自的文档与 A/B）。
 5. **`hiddenDim` 对 PPO 是 actor 与 critic 共用的宽度**。BC 只训 actor，所以 CE 只反映
@@ -520,13 +520,13 @@ cd build/sweep && mkdir weights && ctest --output-on-failure
    （`DQNMCTSMOETbAgent` 原来是编译期常量 `MOE_SEQ_TOKDIM=64`），默认值不变由
    `test_gui_seq_wiring` 的三条结构断言钉住。
 7. **没有量峰值内存与建网时间**：`tokDim` / `hiddenDim` 都会改参数量与缓存
-   （`chinesechess/docs/seq_transformer_design.md` §5.2），本轮只记了参数量（`test_gui_seq_wiring` 的读数）
+   （`../../rlcore/docs/seq_transformer_design.md` §5.2），本轮只记了参数量（`test_gui_seq_wiring` 的读数）
    与每步耗时（§5.2 的配对列）。
 8. **`AGENT_SACAZ_OLD_MOE` 没扫**：它已经从界面下拉框移除，本轮没有为它开变体二进制；
    按四支一致的形状**推断**它同在 20~32（**未实测**）。
 9. **要判读 `hiddenDim` 的棋力效应，还差一轮**：100 局 / 50 配对开局在两个纯 BC 权重之间
    只给到 ±10pp，而和棋率 73%。下一步应当 **≥200~400 局**，或者先给两臂各做一轮 RL
-   再比（`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md` 的相位 2b/3 就是这个做法）。
+   再比（`../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md` 的相位 2b/3 就是这个做法）。
 10. **界面级运行没有做**：§6 的验证是"编译期 + 参数量 + 前缀 + 二进制字符串"，
     没有真的启动 GUI 走一局（本会话没有 UI 运行）。要完全闭环应再跑一次
     `tools/verify_agent_combo.ps1` 那类 UI 检查。

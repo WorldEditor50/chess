@@ -691,7 +691,7 @@ public:
     */
     std::vector<SeqLayerNorm> ln1, ln2;
     /*
-       [2026-10 第五轮] token 级 MoE（chinesechess/docs/token_moe_design.md）。
+       [2026-10 第五轮] token 级 MoE（rlcore/docs/token_moe_design.md）。
        `moeFFN` 非空 = 本支启用；“空 = 关闭”是默认，所以既有骨干的参数量/权重/数值
        一个字节都不变。启用时**只**替换 block 的共享 FFN（ffnUp/ffnDown 保留分配但不用），
        注意力/LN/残差/位置编码全都不动。

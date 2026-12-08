@@ -12,7 +12,7 @@
 > 本机的实测读数来自 `.r1build/gpu_probe/gpu_probe.cpp`（2026-11 新增的探针，见 §4 复现命令；
 > `.r1build/` 在 .gitignore 里，是临时产物目录）。所有数字都标了出处：**probe = 本次探针实测**、
 > **仓库文档 = `chinesechess/docs/` 或 README 里的实测读数**、**估算 = 由两者的算术推出来的**。
-> 按本仓库纪律（`chinesechess/docs/seq_transformer_design.md` §8.4）：**跨机读数不可比**，这里是同一台机
+> 按本仓库纪律（`../../rlcore/docs/seq_transformer_design.md` §8.4）：**跨机读数不可比**，这里是同一台机
 > （i5-10400F + RTX 4060，Win10 x64）同轮测的；量级结论可以引用，具体数字不要搬去别处。
 
 ---
@@ -159,7 +159,7 @@ kernel），把 batch=1 时几十次 kernel 启动（每次 ~10–16 µs，见 �
 
 | 量 | 值 | 出处 |
 |---|---|---|
-| seq 专家前向 | 9.67 M MAC（T=90, D=64, H=4, dff=192） | `chinesechess/docs/seq_transformer_design.md` §5.1 |
+| seq 专家前向 | 9.67 M MAC（T=90, D=64, H=4, dff=192） | `../../rlcore/docs/seq_transformer_design.md` §5.1 |
 | conv 专家前向 | 3.97 M MAC（19ch×10×9） | `chinesechess/docs/conv_resnet_agent_2026_10.md` |
 | TB 专家前向 | 13.3 M MAC（d_model=1710, heads=15, dff=360） | `ppo.h` 头部注释 |
 | MLP 专家前向 | 2.92 M MAC | `ppo.h` 头部注释 |

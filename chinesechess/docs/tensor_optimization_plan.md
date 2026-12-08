@@ -34,7 +34,7 @@
 | **32 B 对齐契约** | `src/rl/tensor.hpp:15-46`、`test_transformer [9a/9c/9d]` | `AlignAllocator32` + AVX2 的 `_mm256_store_ps` |
 | **与上游的分歧要记账** | `chinesechess/docs/rl_sync.md:17,20,40,55-56,89` + `tensor.hpp:326-335` | 上游同源代码的删改要走 `rl_sync` 那条线，并在文件内注释标明 |
 
-另外两条本仓库的通用纪律（Part 5）：**计时只信"同进程同一轮"的成对比值 + 对照通道**（`chinesechess/docs/seq_transformer_design.md` §8.4）；**警告基线**只允许 `rl/util.hpp:65` 与 `rl/tensor.hpp:558` 两条（`chinesechess/docs/issues_review.md:1989`）。
+另外两条本仓库的通用纪律（Part 5）：**计时只信"同进程同一轮"的成对比值 + 对照通道**（`../../rlcore/docs/seq_transformer_design.md` §8.4）；**警告基线**只允许 `rl/util.hpp:65` 与 `rl/tensor.hpp:558` 两条（`chinesechess/docs/issues_review.md:1989`）。
 
 ---
 
@@ -284,7 +284,7 @@ P0 记账(零代码) ──┬─> P1 语言层+热点 ──┬─> P2 删死�
 
 ## Part 5 · 测量与验证纪律（摘要）
 
-### 5.1 计时口径（`chinesechess/docs/seq_transformer_design.md` §8.4）
+### 5.1 计时口径（`../../rlcore/docs/seq_transformer_design.md` §8.4）
 
 - 这台机器（i7-12650H，6P+4E）**同一个二进制**的绝对耗时会漂几倍 ⇒ **只信"同一进程、同一轮"的成对比值**；
 - ⚠ **【2026-10-10 换机】新机器不是同一台**：`Win32_Processor` 读到的是 **Intel i5-10400F（6 核 / 12 线程 / 2.9 GHz）**，而本文档与 `seq_transformer_design.md` 里所有"这台机器"的读数（含 §1.2 的分配/拷贝绝对值、§5.1.1 的 WER 13.8 s）都来自 **i7-12650H（6P+4E = 16 线程、P 核睿频更高）**。影响面：凡是**按固定时间窗**判定的断言（"等 30 s 看后台训练有没有把新权重同步回来"、"并发窗口内必须真的重叠若干次"）在两台机器上**不可比**；本轮 `test_match` 的两条 `[2.7k]` 正对照、`test_sparse_moe [11]` 的并发计数都属于这一类（见 Part 6 的 P1-复跑/P2 行）。**换机后的任何绝对耗时都不能与文档里的旧数字直接比较**；
@@ -491,7 +491,7 @@ inputDim ≠ outputDim 的用法；`test_pretrain` 会遍历多个 agent，stdou
 | 目标文件 | `src/rl/tensor.hpp`（2266 行）；`src/rl/alignallocator.hpp`；`src/rl/simd_ops.hpp`；`src/rl/seq_transformer.hpp` |
 | 与上游差异与纪律 | `chinesechess/docs/rl_sync.md:1-24`（同步结果）、`:40-78`（chess 侧修补五处）、`:129-136`（为什么不整类替换）、`:283-299`（权重格式 v2）、`:270-273`（跨构建比对不成立）、`:360-365`（`embedding` 的既有记录） |
 | 问题清单 | `chinesechess/docs/issues_review.md:1047-1093`（B19）、`:1360-1412`（R1.5：累加契约 + `requireShape2d` 必须留在 `NDEBUG`）、`:1989`（警告基线） |
-| 注意力/序列骨干 | `chinesechess/docs/seq_transformer_design.md`（§8.4 计时口径、§9.2 代价分解、§9.4-9.6 位置编码/dropout/死代码守卫、§10.2 不变量） |
+| 注意力/序列骨干 | `../../rlcore/docs/seq_transformer_design.md`（§8.4 计时口径、§9.2 代价分解、§9.4-9.6 位置编码/dropout/死代码守卫、§10.2 不变量） |
 | 方案文档先例 | `chinesechess/docs/rl_plan_optimized.md`（"原建议 → 优化后" + 实施记录） |
 | 事故记录 | `src/rl/sac.h:99-104`（Release 静默读错，MM 形状契约失守） |
 

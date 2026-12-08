@@ -9,7 +9,7 @@
 > **2026-12 追加**：§8 记录了本会话围绕本文档的三个追问与回答 —— 推理时间预计多少、
 > 对象棋值不值得实现、循环在象棋里落点在哪与优势是什么（以原话摘要记录，与正文互为索引）。
 >
-> 相关：`chinesechess/docs/seq_transformer_design.md`（骨干结构）· `chinesechess/docs/token_moe_agent_2026_10.md`
+> 相关：`../../rlcore/docs/seq_transformer_design.md`（骨干结构）· `chinesechess/docs/token_moe_agent_2026_10.md`
 > （本工程结构增量的先验读数）· `chinesechess/docs/behavior_cloning_2026_10.md`（BC 先验口径）·
 > `chinesechess/docs/agent_optimization_plan_2026_11.md`（C1–C7 思维链）· `rl/ppo.h`（骨干枚举与预算账）
 
@@ -553,11 +553,11 @@ bench_agent_arena --mode=match --a=ppo --b=ppo --backbone-ppo-a=seq-loop --loop-
 ## 10. 参考
 
 **本仓库**
-- `chinesechess/docs/seq_transformer_design.md`（骨干结构、FD 验证、代价分解、计时口径 §8.4）
+- `../../rlcore/docs/seq_transformer_design.md`（骨干结构、FD 验证、代价分解、计时口径 §8.4）
 - `chinesechess/docs/token_moe_agent_2026_10.md`（结构增量 → 棋力的先验读数 §6.0/§6.4/§6.5）
 - `chinesechess/docs/behavior_cloning_2026_10.md`（BC 口径与 `A − P` 读数）
 - `chinesechess/docs/agent_optimization_plan_2026_11.md` §4（C1–C7 思维链；C7 默认档）
-- `chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`（权重自描述标记的两次事故）
+- `../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md`（权重自描述标记的两次事故）
 - `src/rl/ppo.h`（骨干枚举、预算账、`SeqPlain`/`LayerExperts` 的"加一支"纪律）
 - `src/rl/shared_trunk.hpp`（O17 共享 trunk：每模拟前向 2 → 1）
 

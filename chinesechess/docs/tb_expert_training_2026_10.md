@@ -494,7 +494,7 @@ build\...\bench_agent_arena.exe --mode=match --a=ppo --b=ppo ^
 （`2.0979/2.6545` vs 当前 `2.0936/2.6510`）。定位方式是"把那个已知错法重新注入再跑",
 读数**逐位复现**了旧值。⇒ 教训补一条：**"四臂一起跑的，应该都可信"本身就是陷阱**；
 跨轮比较任何训练读数之前，先问"这支二进制是什么时候编的"。全过程见
-`chinesechess/docs/seq_transformer_design.md` §8.3 与 §5.3 的注。
+`../../rlcore/docs/seq_transformer_design.md` §8.3 与 §5.3 的注。
 
 **顺带一条运行环境的坑（2026-10-09）**：`test_sacaz` 在 ctest 里配了 `TIMEOUT 600`，
 机器清闲时跑 **146~147 s**，但那天下午在**机器同时跑别的东西**时同一支二进制跑到了
@@ -508,7 +508,7 @@ build\...\bench_agent_arena.exe --mode=match --a=ppo --b=ppo ^
 的耗时在几小时内能漂 5~6 倍（`test_transformer.exe`：0.60 s → 3.38 s），同一进程内 9 轮之间
 也有 2.3 倍。**所以本工程凡涉及计时的结论，一律只比"同一进程、同一轮、交替测量"的成对比值，
 并同时印出对照通道的跨度**；跨会话/跨机器的绝对 ms、ns/MAC 只能当量级。完整口径（含
-`start /affinity … /wait` 会给出假读数这个坑）见 `chinesechess/docs/seq_transformer_design.md` §8.4。
+`start /affinity … /wait` 会给出假读数这个坑）见 `../../rlcore/docs/seq_transformer_design.md` §8.4。
 
 ### 10.8 `MM::ikjk` 的标量分支：**所有骨干共用**的一个 12~25× 成本（2026-10）
 

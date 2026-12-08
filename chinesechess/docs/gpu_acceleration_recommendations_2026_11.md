@@ -5,7 +5,7 @@
 > ② `E:\home\code\N-spirits\simcl`（是否值得参考）。
 > 细节证据见 `chinesechess/docs/gpu_opencl_port_feasibility_2026_11.md`（可行性正文）；本机实测来自
 > `.r1build/gpu_probe/gpu_probe.cpp`（临时目录，已 gitignore）。所有数字按仓库纪律读
-> （`chinesechess/docs/seq_transformer_design.md` §8.4）：**同机同轮可比，跨机不可比**。
+> （`../../rlcore/docs/seq_transformer_design.md` §8.4）：**同机同轮可比，跨机不可比**。
 
 ---
 
@@ -151,7 +151,7 @@ key=形状+宏）；⑤ `simd_ops` 同构的分派：GPU 可用则走 GPU，否�
 | 权重上传 11.15 MB | 5.5 ms | — | 一次性 |
 
 * 等价性：与 double 参考的最大相对误差 **≤ 2.0e-5**；同一输入调两次 = 两倍（累加语义）。
-* ⚠ 读数会随负载漂（仓库纪律 `chinesechess/docs/seq_transformer_design.md` §8.4），**只作量级参考**；
+* ⚠ 读数会随负载漂（仓库纪律 `../../rlcore/docs/seq_transformer_design.md` §8.4），**只作量级参考**；
   首次运行的 GEMV 是 72.9 µs / GEMM 是 797 µs，同轮内 CPU 也会漂（49.8 → 39.9 ms）。
 
 **尚未做（保持诚实）**：训练路径仍逐样本（**P1 未接入任何 agent**）；设备侧还**没有层调度器**
@@ -1288,7 +1288,7 @@ test_simcl.exe   :: Mul 正确；运行到 Exp 时访问冲突退出
 ## 8. 验证矩阵（2026-11 汇总：列举所有优化验证项）
 
 > 每一项 = 一个"优化假设" + 怎么验证 + 读数 + 判定。读数均为本机（i5-10400F + RTX 4060）
-> 同轮成对测得；跨机/跨轮不可比（口径纪律 `chinesechess/docs/seq_transformer_design.md` §8.4）。
+> 同轮成对测得；跨机/跨轮不可比（口径纪律 `../../rlcore/docs/seq_transformer_design.md` §8.4）。
 > 复跑：`ctest -R test_gpu`、`bench_ppo_backbone_tb --backbone=tb …`、`probe_tb_fwd_bwd`、
 > `probe_fp16`（命令见 §3.2 与各探针头注释）。
 

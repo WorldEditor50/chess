@@ -3299,14 +3299,14 @@ mainwindow    kAgents 里多一行, 于是两个骨干能在界面上直接对�
 >
 > ⚠ **后果要说清**：界面那一支的存量权重（279 MB × 2）**从此不再被使用**。要恢复棋力得
 > 用 `train_ppo --backbone=seq`（或 `train_bc --agent=ppo-seq` 克隆后接着训）重训一份
-> seq 权重；seq 专家本身的设计与验证见 `chinesechess/docs/seq_transformer_design.md`（91,731 参数/专家，
+> seq 权重；seq 专家本身的设计与验证见 `../../rlcore/docs/seq_transformer_design.md`（91,731 参数/专家，
 > 21 组有限差分 + 置换等变断言），2026-10 的 P5/P6 两项优化（批量 FC + 矩阵化注意力）也在
 > 它身上：`forward+backward` 相对优化前合计 **1.6~2.0×**（见
 > `chinesechess/docs/tensor_optimization_plan.md` 的 Part 6 台账）。
 
 > **[2026-10-11 第二轮] 界面 `AGENT_PPOMCTS`：位置编码 = 可学 2D，模拟次数与 MLP 专家对齐。**
 > 用户口径："chess程序使用2d编码，模拟次数与mlp专家对齐"。
-> 完整实测/理论/复现命令见 **`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`**（本轮新文档）。
+> 完整实测/理论/复现命令见 **`../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md`**（本轮新文档）。
 >
 > | 改动 | 内容 | 为什么 |
 > |---|---|---|

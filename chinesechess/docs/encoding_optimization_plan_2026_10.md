@@ -25,7 +25,7 @@
 
 | 判定项 | 结论 | 依据 |
 |---|---|---|
-| 形状：每格一个 token（T=90） | **合理**，且在"无 mask/padding"的实现约束下几乎是唯一解 | `chinesechess/docs/seq_transformer_design.md:462`（没有 mask）；变长的替子 token 方案见 §5.2 |
+| 形状：每格一个 token（T=90） | **合理**，且在"无 mask/padding"的实现约束下几乎是唯一解 | `../../rlcore/docs/seq_transformer_design.md:462`（没有 mask）；变长的替子 token 方案见 §5.2 |
 | 形状：token 的线性序 `t=9x+y` | **不是表达力问题**，只是先验问题 | `test_transformer [2a]` 关位置编码 ⇒ 置换等变（`\|dx\|=2.9e-6`） |
 | 内容：14 个棋子平面 | **合理**，15 类（空 + 7×2）无 aliasing | `src/ppomcts_agent.h:93-103`、`src/ppomcts_agent.cpp:205-215` |
 | 内容：第 15 维 `under_attack` | **纯冗余**：可由前 15 维推出 ⇒ 有效内容维 ≤ 18 | §C2 |
@@ -104,7 +104,7 @@ scatter:  o[f*SeqLen + t] = YS[t*featDim + f]                 (seq_transformer.h
 | `tokDim % Heads == 0` | `seq_transformer.hpp:879-884` | **abort** |
 | `dff == 3 × tokDim` | `seq_transformer.hpp:886` | 硬编码 |
 | 专家输入输出同维（MoE 契约） | `src/rl/sparse_moe.hpp` / `src/rl/expert.hpp` | 门控是 `d_model` 上的加权和 |
-| **没有 mask / padding** | `chinesechess/docs/seq_transformer_design.md:462` | 变长序列不可用 |
+| **没有 mask / padding** | `../../rlcore/docs/seq_transformer_design.md:462` | 变长序列不可用 |
 
 ### 1.4 谁在用这份编码（改一处牵动谁）
 
@@ -136,7 +136,7 @@ scatter:  o[f*SeqLen + t] = YS[t*featDim + f]                 (seq_transformer.h
   + 头 `Tanh 1710→64` = 109,504 与 `Softmax 64→8100` = 526,500，合计 636,004 ⇒ actor **2,448,204**
   （与 `chinesechess/docs/arena_sac_vs_ppo_report.md:169` 的读数逐位一致）。
 * seq：`4 × 91,731 + 门控 6,844 = 373,768`；+ 636,004 ⇒ actor **1,009,772**
-  （`chinesechess/docs/seq_transformer_design.md` §4.1）。
+  （`../../rlcore/docs/seq_transformer_design.md` §4.1）。
 * conv：`6,656 + 4×9,248 + 627 = 44,275`/专家（`conv_resnet.hpp:59`）；
   `4×44,275 + 6,844 = 183,944`；+ 636,004 ⇒ actor **819,948**（`conv_resnet.hpp:61`）。
 
@@ -172,7 +172,7 @@ seq 每参数摊 **105 个 MAC**，MLP 只摊 **2.0 个** —— "MLP 便宜所�
 ### R3 token 顺序不影响表达力，只影响先验
 `test_transformer [2a]` 实测：关掉位置编码后对 token 置换等变（`|dx| = 2.9e-6`）。
 所以 `t = 9x+y` 这个光栅序本身不限制模型能表示什么；它只对**依赖线性序的机制**有害
-（RoPE / 1D 卷积 / 正弦编码）。`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md` §9.3 已经把这件事
+（RoPE / 1D 卷积 / 正弦编码）。`../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md` §9.3 已经把这件事
 量化了：323 种盘内二维位移只折成 179 个 `Δt`、行尾回卷 9 处、`base=10000` 对 T=90 过长。
 ⇒ **形状没问题；"把 90 个 token 当一维序列配 1D 相对编码"才是问题**，而界面现役是 2d。
 
@@ -195,7 +195,7 @@ seq 每参数摊 **105 个 MAC**，MLP 只摊 **2.0 个** —— "MLP 便宜所�
 只因位置嵌入相加而不同。
 
 后果两条：
-* **位置编码成为唯一的位置载体**。`chinesechess/docs/seq_transformer_encoding_eval_2026_10.md:531` 原话：
+* **位置编码成为唯一的位置载体**。`../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md:531` 原话：
   "共享同一个 `Linear(19→64)` ⇒ 内容对'我在哪个格子'**完全盲**；**位置的唯一载体就是位置编码**"；
 * **每行 softmax 在 ~60 个"同词不同位"的 key 上分摊质量**（`S = QKᵀ` 是 90×90，
   `seq_transformer.hpp:1558` 起的 `attnFwd`）。
@@ -227,7 +227,7 @@ seq 支只有 2D 位置嵌入，河界/九宫要靠 FFN 从 `(row+col)` 的非�
 * **平面顺序进入模型语义，但没有任何自描述**：权重文件只自描述位置编码模式
   （`POS2D` / `POSROPE`）。把棋子平面从 `type*2+isMine` 改成 `isMine*7+type`
   ⇒ `PLANES` 仍是 19、`STATE_DIM` 仍是 1710、参数量逐位相同 ⇒ **参数量守卫放行、
-  权重被静默错位读入**。`chinesechess/docs/seq_transformer_design.md` §10.2 把"改编码布局会静默错位"
+  权重被静默错位读入**。`../../rlcore/docs/seq_transformer_design.md` §10.2 把"改编码布局会静默错位"
   列为不变量，但**没有守卫**（对比：位置编码模式有 `test_transformer [6g]` 的子进程退出码）。
 * `POS_ROWS × POS_COLS == SeqLen` 是**无条件**断言（`seq_transformer.hpp:856`），
   于是"每平面一个 token（T=19）"这种 tokenization A/B 会被当场挡住。
@@ -497,7 +497,7 @@ cmake --build <build> --target test_transformer test_ppo_backbone test_weights t
    实测改进（`chinesechess/docs/tensor_optimization_plan.md` 的 P5/P6 行）：真专家 **forward
    2.99 → 1.87 ms（1.60×）**、**forward+backward 8.81~9.12 → 5.51~5.61 ms（1.57~1.66×）**、
    BC 训练段 **24.7 → 14.0 s**。
-   ⇒ **`chinesechess/docs/seq_transformer_design.md` §9.2 那些"12 次逐 token FC / 逐 token 标量循环 /
+   ⇒ **`../../rlcore/docs/seq_transformer_design.md` §9.2 那些"12 次逐 token FC / 逐 token 标量循环 /
    反向占 88%"是 P5/P6 之前的读数**；本文引用的 `3.71 ms/模拟` 出自 README/编码评估文档，
    **它是否在 P6 之后测得无法从注释判定** ⇒ **任何 seq/MLP 的墙钟比值在使用前必须重测**
    （结构性 MAC 比值不受影响，本文 §1.5 的第一列就是为此保留的）。
@@ -538,8 +538,8 @@ cmake --build <build> --target test_transformer test_ppo_backbone test_weights t
   `src/rl/ppo.h`（四支常量与口径）、`src/rl/sparse_moe.hpp`（MoE `d→d` 契约）。
 * 界面口径：`src/chessboard.cpp:313/326`（模拟次数）、`:481`（骨干）、`:509`（位置编码）、
   `:5934-5942`（权重前缀）、`:1271-1291`（权重名单单一来源）、`src/chessboard.h:584`（300 手上限）。
-* 既有文档：`chinesechess/docs/seq_transformer_design.md`（含 §9.2 的**改造前**代价分解与 §8.4 的计时纪律）、
-  `chinesechess/docs/seq_transformer_encoding_eval_2026_10.md`（§9 三种位置编码的理论分析、§9.0 事实基础）、
+* 既有文档：`../../rlcore/docs/seq_transformer_design.md`（含 §9.2 的**改造前**代价分解与 §8.4 的计时纪律）、
+  `../../rlcore/docs/seq_transformer_encoding_eval_2026_10.md`（§9 三种位置编码的理论分析、§9.0 事实基础）、
   `chinesechess/docs/conv_resnet_agent_2026_10.md`（§4 棋力读数）、`chinesechess/docs/conv_resnet_moe_analysis.md`（§2/§6.1 空间归纳偏置）、
   `chinesechess/docs/tb_expert_training_2026_10.md`（§9 TB 审计、§10 序列专家读数）、
   `chinesechess/docs/mixed_opponent_training_2026_10.md`（§2.1 对手不可辨识）、

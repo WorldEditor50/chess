@@ -61,7 +61,7 @@ state (1710 = 19 平面 x 90 格)
 ## 2. 参数量与代价（可对账的推导）
 
 ```
-seq trunk (1d)        91,731         <- chinesechess/docs/seq_transformer_design.md §4.1
+seq trunk (1d)        91,731         <- ../../rlcore/docs/seq_transformer_design.md §4.1
 SeqSummaryAdapter        741         <- 19*38 (Wp) + 19 (bp)
 MoE: 8 x MlpExpert 1,798,512         <- 8 x 224,814
      门控               13,688         <- 8*1710 + 8
@@ -78,7 +78,7 @@ actor 合计         2,540,676
   MLP 专家（约 0.45 M MAC）与适配层（O(1710)）—— 合计不到 5%。
 - **训练**：每样本 fwd+bwd 从 MLP 骨干的 ~1.94 ms 涨到 ~53 ms 一档（seq 文档 §9.2.1 的实测，
   本支与它同量级）；BC 训练段约 15×（与 seq 骨干同一档）。这是"拿算力换结构"的那笔账，
-  与 `chinesechess/docs/seq_transformer_design.md` §5.3 的结论一致。
+  与 `../../rlcore/docs/seq_transformer_design.md` §5.3 的结论一致。
 
 ---
 

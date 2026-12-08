@@ -5,7 +5,7 @@
 > Transformer 的 FFN 里。本文只给设计，不改代码；最后给出实现落点、验证清单与 A/B 方案。
 >
 > 相关背景：
-> * `chinesechess/docs/seq_transformer_design.md` —— 现有 `SeqTransformerExpert` 的结构（T=90、D=tokDim、
+> * `seq_transformer_design.md` —— 现有 `SeqTransformerExpert` 的结构（T=90、D=tokDim、
 >   dff=3D、Pre-LN 残差、手写反向）；
 > * `chinesechess/docs/seqmlp_agent_2026_10.md` —— 现有的“每局面选一次专家”的 MoE + 摘要适配层；
 > * `chinesechess/docs/moe_gate_experiment_2026_10.md` —— 门控变体、路由偏斜、无辅助损失偏置的实测。
@@ -64,7 +64,7 @@ x'_t = x1_t + F_t                     (残差)
 - `E_i` 的形态：**token 内 FFN**，`W1_i ∈ R^{dff×D}`、`b1_i ∈ R^{dff}`、
   `W2_i ∈ R^{D×dff}`、`b2_i ∈ R^{D}`，激活 GELU（与既有 FFN 相同）。
 - **LN / 残差 / dropout / 位置编码全部不动**：MoE 只替换 `ffnUp+ffnDown` 这一段；
-  这样“换 FFN”是唯一的变量（与 `chinesechess/docs/seq_transformer_design.md` 的 D6 同一做法）。
+  这样“换 FFN”是唯一的变量（与 `rlcore/docs/seq_transformer_design.md` 的 D6 同一做法）。
 - **k=1 优先**：先实现 top-1（与现有 `SeqExperts` 的 E=4/top-1 对齐），它让
   **每 block 算力 ≈ 原共享 FFN**、参数 ×E —— 这是“容量不按算力付费”的最小实验。
   k=2 作为后续（算力 ×2 的 FFN）。
@@ -123,7 +123,7 @@ x' = x1 + F
    dW1_i += Σ_{t∈T_i} g_{t,i} · (dY_t ⊙ act′(pre1_t)) ⊗ h_tᵀ
    dW2_i += Σ_{t∈T_i} g_{t,i} · dY_t ⊗ fh_tᵀ
    （bias 同理；GELU 的 act′ 用 `pre1` 重算，不能拿 `fh` 当导数 —— 与
-     `chinesechess/docs/seq_transformer_design.md` D8 的教训同源）
+     `rlcore/docs/seq_transformer_design.md` D8 的教训同源）
 
 4) 对输入的梯度（两条路）：
    dH_t = Σ_{i∈S_t} g_{t,i} · W1_iᵀ·(dY_t ⊙ act′(pre1_t))      （专家路）
@@ -255,7 +255,7 @@ bool enableTokenMoE(...);   // 构造后、载入权重之前调用一次；写�
   如果连它都不赚，k=2 只会再多付 2× FFN 的算力。
 - **不要做“稠密全算再加权”**：那会变成 E× 的 FFN 算力（与旧 `moe.hpp` 同一个坑）。
 - **按专家分组做批量 GEMM**：`T=90` 很小，逐 token 调 `Layer` 会让反向重跑前向；
-  按组（`T_i` 个 token）一次算完是这层能不能用的前提（`chinesechess/docs/seq_transformer_design.md`
+  按组（`T_i` 个 token）一次算完是这层能不能用的前提（`rlcore/docs/seq_transformer_design.md`
   §9.2 的教训：逐 token 壳的搬运成本远大于 GEMM 本身）。
 
 ---

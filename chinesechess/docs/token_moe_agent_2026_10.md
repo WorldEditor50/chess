@@ -6,7 +6,7 @@
 热图与路由纯度（§6.3）；[棋力] 做了三件实验（加数据 / 冻结 critic / MCTS teacher，§6.4）——
 **200 局头对头的结论是"三支臂都与 BC6k 打平（inconclusive）"**，并顺手抓出两个真事故
 （`train_ppo` 的 `--lr` 从未生效、`freeze` 只设 `lr=0` 还不够）。
-**设计文档**：[`token_moe_design.md`](token_moe_design.md)（§0–§10 是设计，§11 是实现状态）。
+**设计文档**：[`../../rlcore/docs/token_moe_design.md`](token_moe_design.md)（§0–§10 是设计，§11 是实现状态）。
 **没做的事**：**对 MCTS/AB 这类外部基线的每臂 ≥200 局评估**（§6.4 做的是 200 局**头对头**
 —— 对手是生产 BC6k 自己；对 MCTS-800 的那一条 62.5% 仍是上一轮的 20 局读数）。
 

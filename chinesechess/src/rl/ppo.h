@@ -437,7 +437,7 @@ public:
         SeqThenMlpExperts,
         /*
            [2026-10 第五轮 用户口径] **token 级 MoE**: 用户 "按设计实现新的 agent"
-           (设计文档 `chinesechess/docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
+           (设计文档 `rlcore/docs/token_moe_design.md`, 实现 `rl/token_moe.hpp`)。
 
            与上面 SeqThenMlpExperts 的差别**只有 FFN 的路由粒度**:
              ① token 级骨干 (本枚举): seq trunk 的每个 block 里, 共享 FFN
@@ -1875,7 +1875,7 @@ public:
     /*
        [2026-10 第五轮] **token 级 MoE 的 loss-free 偏置** (与上面那条是两套独立开关:
        那一条管棋盘级 SparseMoE, 这一条管 block FFN 里的 token 级路由)。
-       默认 **开** (`TokenMoEFFN` 的构造成员默认值也是开), 理由见 chinesechess/docs/token_moe_design.md
+       默认 **开** (`TokenMoEFFN` 的构造成员默认值也是开), 理由见 rlcore/docs/token_moe_design.md
        §3.3: token 级路由的选择**离散且无梯度**, 只靠辅助损失拉不平 (梯度 ∝ p≈0)。
        `setTokenMoeLossFreeBias(on, rate)` 转发到 actor + critic 的每个 token MoE 层。
     */

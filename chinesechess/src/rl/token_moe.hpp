@@ -5,7 +5,7 @@
  * token_moe.hpp — **token 级 MoE**（每个 token/格子各自选专家）的 FFN 替换件
  * ============================================================================
  *
- * 设计文档: chinesechess/docs/token_moe_design.md（读之前先读那一份的 §2/§3/§5）。
+ * 设计文档: rlcore/docs/token_moe_design.md（读之前先读那一份的 §2/§3/§5）。
  *
  * 一句话: 把序列 Transformer 每个 block 里共享的 `ffnUp(D->dff) + ffnDown(dff->D)`
  * 换成“按 token 路由的 E 个小 FFN”:

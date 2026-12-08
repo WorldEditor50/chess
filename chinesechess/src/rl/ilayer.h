@@ -294,7 +294,7 @@ public:
        [2026-10 第五轮 · 诊断] **每格 × 每专家**的累计选中计数 (长度 T*E, 行主序 t*E+i)。
        默认空 = 这一层没有 token 级 MoE。它是"专家到底学到了什么分工"的唯一读数:
        只有每专家总量时, "E 个专家各 1/E"与"专家按格子分工"在数字上长得一样
-       (见 chinesechess/docs/token_moe_design.md §6.10 与 chinesechess/docs/token_moe_agent_2026_10.md §6.2)。
+       (见 rlcore/docs/token_moe_design.md §6.10 与 chinesechess/docs/token_moe_agent_2026_10.md §6.2)。
     */
     virtual void tokenMoeCellUsage(std::vector<long long> &out) const { out.clear(); }
     /*
