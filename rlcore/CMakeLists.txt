@@ -133,6 +133,11 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_sampling PRIVATE rlcore)
     add_test(NAME rlcore_sampling COMMAND test_rlcore_sampling)
 
+    # 组件类 (Linear/Conv1d/Conv2d/LayerNorm/RoPE/MHA) 的 f/df 有限差分闸门
+    add_executable(test_rlcore_layers test/test_rlcore_layers.cpp)
+    target_link_libraries(test_rlcore_layers PRIVATE rlcore)
+    add_test(NAME rlcore_layers COMMAND test_rlcore_layers)
+
     # Tensor I/O (权重 save/load 往返): v2 逐位无损 / v1 老文件兼容 / 损坏响亮失败
     add_executable(test_rlcore_io test/test_rlcore_io.cpp)
     target_link_libraries(test_rlcore_io PRIVATE rlcore)

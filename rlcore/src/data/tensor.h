@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 
@@ -41,6 +42,16 @@ public:
     Tensor(std::initializer_list<int> dims, DType dt = DType::F32, Device dev = Device::CPU)
     {
         init(Shape(dims), dt, dev);
+    }
+    /* 变参整型构造: Tensor(a, b, c) —— 与 initializer_list 版本互补
+       (花括号 `Tensor{a,b}` 走上面那个; 圆括号走这里; 只接受整型, 不与 Shape/拷贝冲突) */
+    template <typename... Dims,
+              typename = std::enable_if_t<
+                  (sizeof...(Dims) >= 1) &&
+                  (std::is_integral<std::decay_t<Dims>>::value && ...)>>
+    explicit Tensor(Dims... dims)
+    {
+        init(Shape({static_cast<int>(dims)...}), DType::F32, Device::CPU);
     }
 
     /* 全 0 */

@@ -184,3 +184,39 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 | 动作维度可注入 | `8100` 硬编码 44 处 / 12 文件；合法性掩码 105 处 / 7 文件 | 需 `ActionSpace` + mask 参数化 |
 | 单一 Tensor | `src/rl/tensor.hpp`（1 677 行，含分派）与 `rlcore/src/nn/nn_tensor.*` 两套并存 | 必须二选一 |
 | 无 Qt / 无游戏头 | Qt 命中 0、`#include "../` 命中 0、游戏类型引用 15 处 | 游戏耦合集中在算法层少量点位 |
+
+---
+
+## 6. layers/ 首批组件（2026-12 已落地）
+
+组件类全部继承 `iLayer`（`name/paramCount/forward/backward/params/grads/zeroGrad`），
+数值全走 `RL::linalg` 自由函数，**类里不做矩阵乘**（§3.6 成员边界）：
+
+| 类 | 形状约定 | 前向 | 反向 |
+|---|---|---|---|
+| `layers::Linear` | x (B,in) → (B,out) | `matmulNtAcc` (x·Wᵀ) + b | `matmulAcc` dX、`matmulTnAcc` dW、逐列求和 db |
+| `layers::LayerNorm` | x (B,D) → (B,D) | 逐行 (x−μ)/σ·γ+β，σ 用**有偏**方差 | `dX=(γ/σ)⊙(dY−mean dY−x̂·mean(dY·x̂))` |
+| `layers::Conv1d` | x (N,C,L) → (N,O,L−k+1) | 朴素三循环 | `dX += g·W`、`dW += g·x`（先读后写） |
+| `layers::Conv2d` | x (N,C,H,W) → (N,O,H−kh+1,W−kw+1) | 朴素四循环 | 同上 |
+| `layers::RoPE` | x (B,T,D)，D 偶数 | 相邻维对 (2i,2i+1) 旋转 | 转置旋转（逆）；paramCount=0 |
+| `layers::MultiHeadAttention` | x (B,T,D) → (B,T,D) | q/k/v Linear → 逐头 `matmulNtAcc` 打分/√dk → 行 softmax → `matmulAcc` p·v → 输出投影 | `dP=dOut·vᵀ`、`dV=pᵀ·dOut`、`dS=p·(dP−Σp·dP)`、`dQ=dS·k/√dk`、`dK=dSᵀ·q/√dk`，再穿 3 个 Linear + dX 求和 |
+
+**验收方式**：`test/test_rlcore_layers.cpp` 对每一层做**有限差分闸门**
+（L=0.5·Σy²，中心差分 eps=1e-3，atol=2e-4 / rel=2e-2），输入梯度与首个参数梯度全量对拍，
+按规则 4 打印最坏点的 idx / 解析值 / 差分值。当前读数（24 项全绿，最坏 err 均 ≤ 1 tol）：
+
+| 层 | 输入梯度 err | 参数梯度 err |
+|---|---|---|
+| Linear(3,5,bias) 20 参数 | 1.31e-03 tol | 9.49e-04 tol |
+| Linear(3,5,无 bias) 15 参数 | 8.17e-04 tol | 7.07e-04 tol |
+| LayerNorm(4) 8 参数 | 7.80e-03 tol | 1.54e-03 tol |
+| Conv1d(2,3,3) 21 参数 | 1.75e-04 tol | 1.75e-04 tol |
+| Conv2d(1,2,3,3) 20 参数 | 8.71e-04 tol | 6.69e-04 tol |
+| RoPE(4) 0 参数 | 6.20e-04 tol | （无参数） |
+| MultiHeadAttention(4,2) 68 参数 | 2.04e-04 tol | 2.79e-04 tol |
+
+**踩过的坑（写下来省下一次调试）**：`params()` 是**按值返回** `std::vector<Tensor*>`，
+写 `v.insert(v.end(), l->params().begin(), l->params().end())` 会取到**两个不同临时对象**的
+迭代器（UB，MSVC 下表现为 `0xC0000409` fastfail，且**与构建有关、时而复发**）；
+必须先绑局部变量再取 `begin/end`。MHA 构造器就是这个坑，现已修好并复跑 5 次稳定 24/24。
+
