@@ -445,15 +445,14 @@ intlchess\build\intlchess_train.exe --quick --backbone mlp
 ```
 
 本轮实测读数(2026-12, 全部代码改动之后):
-- `ctest --test-dir build-main` → **42/42 通过, 0 失败, 3148.1 s (52 min)**, 在当前 HEAD
-  (`bd115ed`: 修完 §4.1 第 13 条 + 加了两条门禁) 上重跑; 上一轮同口径是 3259.8 s @
-  `94c3811` —— 两次都是 42/42, 时间差 3% 属于本机负载漂移 (规则 3), 不当作性能变化。
-  新增 `test_xiangqi_env`(45 条断言) 已在其中。
-- `ctest rlcommon` **4/4**(`rlcommon_env` 14 / `rlcommon_nn` 37 / `rlcommon_search` 84 /
-  `rlcommon_alg` **62**, 本轮从 31 加到 62: 新增"prior 必须是 softmax"与"PPO 首更新前
-  clipFrac==0"两组); `ctest intlchess` **6/6**(`intl_rules` 190 / `intl_nn` 322 /
-  `intl_train` 169 / `intl_search_common` **693** / `intl_bench` 33 / `intl_gui_selftest`)。
-  合计 **1603 条断言**。
+- `ctest --test-dir build-main` → **42/42 通过, 0 失败**。三次同口径读数:
+  **3259.8 s @ `94c3811`** / **3148.1 s @ `bd115ed`** / **3327.5 s @ 当前 HEAD**。
+  第三次那 55 min 里有并发的评估作业在跑 (规则 3: 跨轮绝对值只作参考, 不当性能结论);
+  三次全绿才是要记的事实。
+- `ctest rlcommon` **4/4**(`rlcommon_env` 14 / `rlcommon_nn` 37 / `rlcommon_search` **96**
+  / `rlcommon_alg` **62**); `ctest intlchess` **6/6**(`intl_rules` 190 / `intl_nn` 322 /
+  `intl_train` 169 / `intl_search_common` **706** / `intl_bench` 33 / `intl_gui_selftest`)。
+  合计 **1629 条断言**。
 - 动作空间别名 (同一局面 44 个合法着法): **8100 双射 44 个互异 (别名 0)**;
   **128 槽位哈希 38 个互异 (挤掉 6 手, 最挤 3 手/槽)**。
 - 编码上下文: 同一棋盘只翻走子方 —— 老 90 维编码**逐位差 0**(零通道);
