@@ -78,9 +78,9 @@ GaussianElimination / lineRegression / xTAx / USVT / PCA / Interplate / Kernel(r
 | L1 ✅ | `rlcore/src/linalg/elementwise.h`：`addTo/subTo/mulTo/divTo`（广播 + 累加）、`scaleTo`、`lerpTo/lerpInPlace`、`copyTo` | 已落地：`test_rlcore_ops` [1] 段（累加语义、`(1,3)×(2,3)` 广播、转置视图操作数、错误路径） |
 | L2 ✅ | `rlcore/src/linalg/stats.h`：`columnMean/columnVariance`（有偏）、`dot/cosine/distL1/distL2`（`dot` 走 `simdops::dot`） | 已落地：`test_rlcore_ops` [2] 段 —— 90×64 列统计对 double 参考；**非连续列切片视图**（行跨距 128）与连续一致；dot/cosine 对 double 参考 |
 | L3 ✅ | `rlcore/src/linalg/matops.h`：`eye/upTriangle/lowTriangle/trace/diag`、`exchangeRow/Col`、`selectRow`、`copyRowInto` | 已落地：`test_rlcore_ops` [3] 段 —— 1/0 模式逐项精确相等；**因果掩码 = `eye + lowTriangle`（j ≤ i）**，`upTriangle` 是未来位（j > i），已用断言写死 |
-| L4（可选） | 采样：挂到 rlcore 的 `Rng` 上，`bernoulliInto/gaussianInto` | 未做（同种子可复现是闸门） |
+| L4 ✅ | 采样：`rlcore/src/linalg/sampling.h` 的 `bernoulliInto/gaussianInto`（Box–Muller，只用 uniform01）/`dropoutMaskInto`（inverted dropout）；rng 由调用方传入、模板化不依赖 `nn` | 已落地：`test_rlcore_sampling` **19 断言 0 失败**；闸门是**同种子逐位相同**（含"形状无关"：4096 与 64×64 同序列、交替调用顺序可复现）；读数 bernoulli p=0.30→0.3045，gaussian μ=2/σ=0.5→1.9987/0.5038 |
 
-**L1–L3 合计读数**：`test_rlcore_ops` **434 断言 0 失败**；rlcore `ctest` **8/8**。
+**L1–L4 合计读数**：`test_rlcore_ops` **434 断言 0 失败** + `test_rlcore_sampling` **19 断言 0 失败**；rlcore `ctest` **9/9**。
 
 ## 5. 不做
 

@@ -127,4 +127,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_ops test/test_rlcore_ops.cpp)
     target_link_libraries(test_rlcore_ops PRIVATE rlcore)
     add_test(NAME rlcore_ops COMMAND test_rlcore_ops)
+
+    # L4: 采样 (bernoulli/gaussian/dropout), 闸门是"同种子逐位相同"
+    add_executable(test_rlcore_sampling test/test_rlcore_sampling.cpp)
+    target_link_libraries(test_rlcore_sampling PRIVATE rlcore)
+    add_test(NAME rlcore_sampling COMMAND test_rlcore_sampling)
 endif()

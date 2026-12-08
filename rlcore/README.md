@@ -52,6 +52,7 @@ test/
                        张量语义: 形状/步长/索引映射(== posOf 公式)/视图/广播/别名/版本;
                        形状表迁移自 chinesechess/test 的 probe_matmul64_bitexact /
                        probe_gemv_bits / probe_alloc (1308 条断言)
+  test_rlcore_ops.cpp      逐元素/统计/矩阵小工具 (L1-L3) + 采样 (L4): 见 rlcore/src/linalg/
   test_rlcore_device.cpp
                        设备维度: CPU -> GPU -> CPU 往返逐位相同 + 统计/负路径
                        (真机 RTX 4060 上 5851 条断言; 没设备时显式 SKIP)

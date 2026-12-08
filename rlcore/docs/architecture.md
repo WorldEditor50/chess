@@ -131,7 +131,8 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 - 数值算子一律是 `RL::linalg` 的**自由函数**（累加到出参）：`matmulAcc/NtAcc/TnAcc`、
   `gemvAcc`；`addTo/subTo/mulTo/divTo/scaleTo/lerpTo/lerpInPlace/copyTo`；
   `columnMean/columnVariance/dot/cosine/distL1/distL2`；`eye/upTriangle/lowTriangle/
-  trace/diag/exchangeRow/exchangeCol/selectRow/copyRowInto`。
+  trace/diag/exchangeRow/exchangeCol/selectRow/copyRowInto`；采样
+  `bernoulliInto/gaussianInto/dropoutMaskInto`（rng 由调用方传入；模板化，不依赖 `nn`）。
 - 三条理由：① v1（已弃用）就是 2 000 行"Tensor 里塞 MM/激活/codec"的教训；
   ② `data/` 一旦 include `simdops` 就绑死后端，换 GPU/SIMD 内核要改类内部；
   ③ 多操作数/出参语义下"接收者是谁"没有好写法（`C.matmulAcc(A,B)` 还是 `A.matmulAcc(B,C)`）。
