@@ -122,4 +122,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_linalg test/test_rlcore_linalg.cpp)
     target_link_libraries(test_rlcore_linalg PRIVATE rlcore)
     add_test(NAME rlcore_linalg COMMAND test_rlcore_linalg)
+
+    # L1-L3 (迁移自 N-spirits 语义): 逐元素 / 统计度量 / 矩阵小工具
+    add_executable(test_rlcore_ops test/test_rlcore_ops.cpp)
+    target_link_libraries(test_rlcore_ops PRIVATE rlcore)
+    add_test(NAME rlcore_ops COMMAND test_rlcore_ops)
 endif()

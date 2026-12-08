@@ -124,7 +124,20 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
   （运行期开关沿用 `RLCORE_NO_SIMD` 之类环境变量）。
 - 新增后端 = `backends/` 加一份内核 + 分派表加一项，**不改组件与算法**。
 
-### 3.6 默认路径逐位不变
+### 3.6 成员边界：Tensor 管表示，linalg 管计算（2026-12 定）
+
+- `Tensor` 成员**只保留表示与布局**：`shape/stride/numel/view/reshape/transpose/permute/
+  slice/squeeze/unsqueeze/broadcastTo/contiguous/clone/fill/at/data/to/deviceHandle`。
+- 数值算子一律是 `RL::linalg` 的**自由函数**（累加到出参）：`matmulAcc/NtAcc/TnAcc`、
+  `gemvAcc`；`addTo/subTo/mulTo/divTo/scaleTo/lerpTo/lerpInPlace/copyTo`；
+  `columnMean/columnVariance/dot/cosine/distL1/distL2`；`eye/upTriangle/lowTriangle/
+  trace/diag/exchangeRow/exchangeCol/selectRow/copyRowInto`。
+- 三条理由：① v1（已弃用）就是 2 000 行"Tensor 里塞 MM/激活/codec"的教训；
+  ② `data/` 一旦 include `simdops` 就绑死后端，换 GPU/SIMD 内核要改类内部；
+  ③ 多操作数/出参语义下"接收者是谁"没有好写法（`C.matmulAcc(A,B)` 还是 `A.matmulAcc(B,C)`）。
+- 想要 `t.sum()` 的手感就加**薄 sugar 头**（只转发，不进 Tensor 本体、不进 `data/`）。
+
+### 3.7 默认路径逐位不变
 - 任何重组/迁移/类化，默认路径必须与迁移前**逐位相同**（可回归对拍）。
 - 新增能力走显式开关或新类；"顺手改语义"与"搬家"不许混在一次改动里。
 

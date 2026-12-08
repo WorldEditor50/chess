@@ -75,10 +75,12 @@ GaussianElimination / lineRegression / xTAx / USVT / PCA / Interplate / Kernel(r
 
 | 步 | 内容 | 验收 |
 |---|---|---|
-| L1 | `rlcore/src/linalg/elementwise.h`：`addTo/subTo/mulTo/divTo`（带广播、累加语义）、`lerpTo`/`lerpInPlace`、标量版 | 与 double 参考比（rel 1e-5 + atol 1e-6）；广播 case 与手工展开一致 |
-| L2 | `rlcore/src/linalg/stats.h`：`columnMean/columnVariance`（有偏）、`dot/cosine/normL1/normL2`（走 simdops） | 与 double 参考比；视图输入 == 连续副本结果 |
-| L3 | `rlcore/src/linalg/matops.h`：`eye/upTriangle/lowTriangle/trace/diag`、`exchangeRow/exchangeCol/embeddingRow/embeddingCol` | 形状与取值逐项断言（小矩阵穷举） |
-| L4（可选） | 采样：挂到 rlcore 的 `Rng` 上，`bernoulliInto/gaussianInto` | 同种子两次采样逐位相同（可复现性闸门） |
+| L1 ✅ | `rlcore/src/linalg/elementwise.h`：`addTo/subTo/mulTo/divTo`（广播 + 累加）、`scaleTo`、`lerpTo/lerpInPlace`、`copyTo` | 已落地：`test_rlcore_ops` [1] 段（累加语义、`(1,3)×(2,3)` 广播、转置视图操作数、错误路径） |
+| L2 ✅ | `rlcore/src/linalg/stats.h`：`columnMean/columnVariance`（有偏）、`dot/cosine/distL1/distL2`（`dot` 走 `simdops::dot`） | 已落地：`test_rlcore_ops` [2] 段 —— 90×64 列统计对 double 参考；**非连续列切片视图**（行跨距 128）与连续一致；dot/cosine 对 double 参考 |
+| L3 ✅ | `rlcore/src/linalg/matops.h`：`eye/upTriangle/lowTriangle/trace/diag`、`exchangeRow/Col`、`selectRow`、`copyRowInto` | 已落地：`test_rlcore_ops` [3] 段 —— 1/0 模式逐项精确相等；**因果掩码 = `eye + lowTriangle`（j ≤ i）**，`upTriangle` 是未来位（j > i），已用断言写死 |
+| L4（可选） | 采样：挂到 rlcore 的 `Rng` 上，`bernoulliInto/gaussianInto` | 未做（同种子可复现是闸门） |
+
+**L1–L3 合计读数**：`test_rlcore_ops` **434 断言 0 失败**；rlcore `ctest` **8/8**。
 
 ## 5. 不做
 

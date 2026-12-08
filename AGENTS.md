@@ -187,6 +187,13 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 - **GPU / SIMD 只进 `backends/`**：内核只认 `float*` + 显式形状 + 布局约定，不依赖 Tensor 类型；
   新增后端 = 加一份内核 + 分派表加一项，**不改组件与算法**。
 - **迁移/重组必须默认路径逐位不变**：一次一项、逐项编译、没有读数不算完成（同规则 2）。
+- **成员边界（2026-12 定）**：`Tensor` 只放**表示与布局**（shape/stride/view/reshape/
+  transpose/permute/slice/squeeze/unsqueeze/broadcastTo/contiguous/clone/fill/at/data/
+  to/deviceHandle）；**数值算子一律是 `RL::linalg` 的自由函数**（累加到出参，
+  如 `matmulAcc/lerpTo/addTo/columnMean/dot/eye`）。理由：① v1 就是"把 MM/激活/codec
+  全塞进 Tensor"的 2 000 行巨型类，我们刚把它弃用；② `data/` 一旦 include `simdops`
+  就绑死了后端，GPU/SIMD 换内核要改类内部；③ 多操作数/出参语义下"接收者是谁"没有好写法。
+  想要 `t.sum()` 的手感就加**薄 sugar 头**（只转发，不进 Tensor 本体、不进 `data/`）。
 
 ---
 
