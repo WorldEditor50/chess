@@ -93,8 +93,16 @@ MctsPlayer::MctsPlayer(int sims, float c_puct, int rolloutPlies, float temperatu
 
 std::string MctsPlayer::name() const
 {
-    return "MCTS(sims=" + std::to_string(m_sims) + ",rollout=" +
-           std::to_string(m_rolloutPlies) + ")";
+    std::string s = "MCTS(sims=" + std::to_string(m_sims) + ",rollout=" +
+                    std::to_string(m_rolloutPlies);
+    if (m_temperature > 0.0f) {
+        /* 选点温度写进名字: 评估表里两臂(temp=0 与 temp=1)必须能分开 */
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), ",t=%.2f", (double)m_temperature);
+        s += buf;
+    }
+    s += ")";
+    return s;
 }
 
 Move MctsPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
