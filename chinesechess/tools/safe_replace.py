@@ -65,15 +65,19 @@ def write_atomic(path, text, expect_bom):
     fd, tmp = tempfile.mkstemp(prefix=".saferep_", suffix=".tmp", dir=d)
     os.close(fd)
     try:
+        # read_text() 用 encoding="utf-8" 解码, 带 BOM 的文件读回来时**首字符就是
+        # U+FEFF**。若这里再补写一个 BOM 就成了双 BOM, 回读自检永远不等 (2026-12 修:
+        # 8 个带 BOM 的 .ps1 全部因此被拒写)。所以先剥掉文本里的 BOM, 只从文件头写一份。
+        body = text[1:] if text.startswith("\ufeff") else text
         with open(tmp, "w", encoding="utf-8", newline="") as f:
             if expect_bom:
                 f.write("\ufeff")
-            f.write(text)
+            f.write(body)
         # 自检: 回读比对（防编码/换行被悄悄改掉）
         back = read_text(tmp)
         if expect_bom:
             back = back.lstrip("\ufeff")
-        if back != text:
+        if back != body:
             die(3, "回读内容与待写内容不一致（编码或换行被改动），已放弃替换")
         os.replace(tmp, path)          # 同目录 rename —— 原子
         tmp = None

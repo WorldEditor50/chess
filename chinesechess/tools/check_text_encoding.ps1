@@ -69,7 +69,7 @@ $SkipDirRegex = '\\(\.git|node_modules|build[\w\-]*|\.r1build|\.cache|\.vs|__pyc
 $SkipExtRegex = '\.(exe|dll|lib|obj|o|a|pdb|ilk|dat|bin|png|jpg|jpeg|gif|ico|zip|7z|zstd|db|so|dylib|pdf|docx|xlsx)$'
 
 if ([string]::IsNullOrWhiteSpace($Root)) {
-    $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+    $Root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
 }
 if (-not (Test-Path -LiteralPath $Root)) {
     Write-Error "root not found: $Root"

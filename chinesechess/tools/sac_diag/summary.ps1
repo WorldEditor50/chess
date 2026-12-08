@@ -5,7 +5,7 @@ param([string]$Dir = 'phase1')
 #
 # One run per line, TSV (Format-Table drops trailing columns on an 80-column host).
 # Dir: looks in <repo>/build/exp/<Dir> (where run_matrix.ps1 writes), or an absolute path.
-$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $out = $Dir
 if (-not (Test-Path $out)) { $out = "$PSScriptRoot\$Dir" }
 if (-not (Test-Path $out)) { $out = "$root\build\exp\$Dir" }

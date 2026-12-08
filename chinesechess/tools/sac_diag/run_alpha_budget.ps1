@@ -27,7 +27,7 @@
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $exe = "$root\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_sac_learn.exe"
 if (-not (Test-Path $exe)) { throw "missing exe: $exe" }
 if ($OutDir -eq '') { $OutDir = "$root\build\exp\alpha_budget" }

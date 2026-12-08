@@ -51,6 +51,13 @@ C:\Qt\Tools\CMake_64\bin\cmake.exe --build build/Desktop_Qt_6_9_2_MSVC2022_64bit
 
 或者直接跑 `build_main.bat`。
 
+> **目录结构（2026-12 重组）**：两个游戏现在是两个对等的独立工程 ——
+> `chinesechess/`（本文件描述的 Qt 主工程：`src/`、`test/`、`tools/` 与运行期
+> `weights/` 都在这一层）与 `intlchess/`（国际象棋，独立构建、不需要 Qt）；
+> 共用层在 `rlcommon/`。根目录的 `CMakeLists.txt` 只是聚合入口，**构建命令与
+> 产物路径都没有变化**（`cmake -S . -B build/...` 照旧，`chess.exe` 仍在 build 根）。
+
+
 **运行 / 测试**：
 
 ```bat

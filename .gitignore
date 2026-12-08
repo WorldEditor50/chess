@@ -23,3 +23,6 @@ weights/
 # 建出来的本地 SQLite 文件。同样是运行期产物 —— 仓库里从来没有提交过 .db (git log --all -- '*.db'
 # 为空), 需要时跑一局就有了。
 chess_games.db
+
+# Python 字节码缓存 (跑 chinesechess/tools/*.py 时产生; 不属于仓库内容)
+__pycache__/

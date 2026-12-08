@@ -21,7 +21,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 if ($Exe -eq "") {
-    $Exe = Join-Path $PSScriptRoot "..\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe"
+    $Exe = Join-Path $PSScriptRoot "..\..\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\chess.exe"
 }
 $srcDir = (Resolve-Path (Join-Path $PSScriptRoot "..\src")).Path
 $icoPath = Join-Path $srcDir "app.ico"

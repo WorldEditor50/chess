@@ -3,6 +3,10 @@
 > 这些规则不是风格偏好，每一条都是**用真实损失换来的**。违反它们的代价在本文件里
 > 写明，请按"代价"这一栏判断该不该破例。
 
+> **目录（2026-12 重组）**：中国象棋（本文件主要描述的主工程）的 `src/`、`test/`、
+> `tools/`、`weights/` 都在 **`chinesechess/`** 下；国际象棋在 `intlchess/`（独立构建，
+> 不依赖 Qt）；两个游戏共用 `rlcommon/`。下文所有路径都以**仓库根**为基准书写。
+
 ---
 
 ## 规则 1 · 改文件只走三条允许的路径
@@ -12,7 +16,7 @@
 但 PowerShell 默认 `ErrorActionPreference = 'Continue'`，**脚本没有中断**，下一行
 `[System.IO.File]::WriteAllText($p, $null, ...)` 照样执行 —— 把文件写成 **0 字节**。
 
-损失：`src/rl/simd/avx2func.hpp` 里 R1.6–R1.20 的 **623 行**内核工作全部消失
+损失：`chinesechess/src/rl/simd/avx2func.hpp` 里 R1.6–R1.20 的 **623 行**内核工作全部消失
 （`matMul64` 6×16、`MatMul::kikj`/`ikjk`、fp16、Q8_0、向量化 tanh/Gelu），
 且**没有任何可恢复的副本**（git 未提交、无 stash、无悬空对象、无编辑器历史）。
 
@@ -30,7 +34,7 @@
 
 1. **`edit` 工具**（定点替换）—— 首选。锚点不匹配就报错，失败不落盘。
 2. **`write` 工具**（整文件覆写）—— 新建文件或本来就是全文重写时用。
-3. **`python tools/safe_replace.py`** —— 需要脚本化时**唯一**允许的入口。
+3. **`python chinesechess/tools/safe_replace.py`** —— 需要脚本化时**唯一**允许的入口。
    它把三条硬约束做进了代码，任何一条不满足就非零退出、原文件一个字节不动：
    * 锚点必须**恰好出现 1 次**（`--expect-count`）；
    * **绝不原地写**：先写 `.tmp` → 回读自检 → `os.replace` **原子**替换；
@@ -39,9 +43,9 @@
 
 ```bash
 # 先看（不落盘）
-python tools/safe_replace.py --file src/rl/foo.hpp --old-file /tmp/o.txt --new-file /tmp/n.txt
+python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --old-file /tmp/o.txt --new-file /tmp/n.txt
 # 确认后落盘
-python tools/safe_replace.py --file src/rl/foo.hpp --old-file /tmp/o.txt --new-file /tmp/n.txt --apply
+python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --old-file /tmp/o.txt --new-file /tmp/n.txt --apply
 ```
 
 **禁止**：`sed -i`、`perl -i`、`Set-Content`、`[IO.File]::WriteAllText`、`Out-File`
@@ -62,7 +66,7 @@ python tools/safe_replace.py --file src/rl/foo.hpp --old-file /tmp/o.txt --new-f
 - 一个"重大结论"= 一组改动 + 它的**验证证据**（探针读数 / 测试通过 / 逐位对拍）。
 - 验证通过后**立刻提交**，commit message 里带上结论与读数（本仓库的既有习惯就是这样，
   见 `git log`：每条都在标题里写清"做了什么 + 量到什么"）。
-- 提交前必须：构建通过 + 相关探针跑过 + `tools/check_text_encoding.ps1` 通过。
+- 提交前必须：构建通过 + 相关探针跑过 + `chinesechess/tools/check_text_encoding.ps1` 通过。
 - 不确定能否跑完完整 `ctest`（约 25 分钟）时，至少跑受影响的套件并在 message 里写明。
 
 ---
@@ -142,8 +146,8 @@ python tools/safe_replace.py --file src/rl/foo.hpp --old-file /tmp/o.txt --new-f
 ## 规则 8 · 编码与换行
 
 - 所有文本文件必须是合法 UTF-8、无 U+FFFD、无乱码签名 —— 用
-  `powershell -NoProfile -File tools/check_text_encoding.ps1 -Root .` 验收（硬门禁）。
-- `docs/*.md` 带 UTF-8 BOM；`test/*.cpp` 有的带 BOM 有的不带 —— **改之前先读字节**，
+  `powershell -NoProfile -File chinesechess/tools/check_text_encoding.ps1 -Root .` 验收（硬门禁）。
+- `docs/*.md` 带 UTF-8 BOM；`chinesechess/test/*.cpp` 有的带 BOM 有的不带 —— **改之前先读字节**，
   保持原样。`edit` 工具会**剥掉 BOM**，用 `edit` 改完要检查并补回。
 - 换行混用（CRLF/LF）在本仓库普遍存在。用 `edit`/`write` 时若报"找不到 old_string"，
   先用字节确认该段是 CRLF 还是 LF。

@@ -152,14 +152,14 @@ if ($Candidate -eq "" -and -not $SelfTest) {
 # ---- locate tool + output dir ----------------------------------------------
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ($Arena -eq "") {
-    $Arena = Join-Path $repoRoot "build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_agent_arena.exe"
+    $Arena = Join-Path (Split-Path -Parent $repoRoot) "build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\bench_agent_arena.exe"
 }
 if (-not (Test-Path $Arena)) {
     Write-Host "[ERROR] bench_agent_arena.exe not found: $Arena" -ForegroundColor Red
     Write-Host "        build it first: cmake --build <build> --target bench_agent_arena"
     exit 2
 }
-if ($OutDir -eq "") { $OutDir = Join-Path $repoRoot "build\gate_out" }
+if ($OutDir -eq "") { $OutDir = Join-Path (Split-Path -Parent $repoRoot) "build\gate_out" }
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 
 function Resolve-Prefix([string]$p) {
