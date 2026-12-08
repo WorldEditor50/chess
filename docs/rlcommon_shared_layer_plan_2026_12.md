@@ -414,7 +414,7 @@ S9 又补两处(P0 级, 都在算法层):
 
 | 步骤 | 内容 |
 |---|---|
-| 1 | `ACTION_DIM` 128 -> 8100: 网络输出维、回放池、自检面板、测试断言 (`test_dqnmcts` 里有 `ACTION_DIM == 128`) |
+| 1 | `ACTION_DIM` 128 -> 8100: 网络输出维、回放池、自检面板、测试断言。**2026-12 更正**: 原文写"`test_dqnmcts` 里有 `ACTION_DIM == 128` 断言" —— 实测 grep 不到, `test_dqn_main.cpp:283` 只是**打印**该值, 所以这一步的测试改动比原估小; 真正会因形状变化失败的是权重载入与 golden 读数 |
 | 2 | `stepToActionIdx` -> `xqact::indexOf`; 所有"按 idx 反查着法"改为 `xqact::stepOf(chess, idx)` |
 | 3 | 权重文件不再兼容 (load 会因形状不符拒绝) -> 重新训练, 或在 `load` 里显式提示"旧格式"|
 | 4 | `STATE_DIM` 90 -> 93: 调 `xqctx::writeContextChannels(out, 90, chess, repetition)`; 同上, 权重不兼容 |
@@ -463,3 +463,79 @@ intlchess\build\intlchess_train.exe --quick --backbone mlp
 
 > 如果改动过任何 `.h`, 先确认 `ninja -t deps CMakeFiles/<target>.dir/src/<file>.obj`
 > 里有非零 `#deps`(见 §4.2), 否则你测的是旧二进制。
+
+---
+
+## 8. 未完成项台账 (2026-12)
+
+**怎么用这张表**: 优先级 P0 = 卡着别的结论 / P1 = 有价值可延后 / P2 = 卫生收尾。
+每条必须带**验收标准**——一句"能失败的判据"。没有判据的条目不许开工, 否则做完也不知道
+算不算完(这一条是 §4.1 第 13 条用真实错误换来的: 当时"clipFrac≈0.98 = 更新过大"读起来
+很合理, 其实是 bug)。
+
+### 8.0 本轮已完成(别再重复做)
+
+`NetEvaluator` logits→softmax 概率(§4.1 第 13 条) / 两条门禁(prior 是 softmax、PPO 首更新
+`clipFrac==0`) / `RLCOMMON_PRIOR_LEGACY` 对照通道 / 先验温度 `priorTemperature`
+(`--prior-temp`、`rl:...:priortemp=`) / 无网络 MCTS agent (`mcts:` spec) / GUI 选项表合一 /
+`intlchess_eval --temp`(选点采样温度) / 四臂训练端 A/B + 400→1200 续训复测 / 全量 42 项基线
+(42/42, 三次)。
+
+### 8.1 训练与评估(P0)
+
+| ID | 项 | 现状(证据) | 为什么还没做 | 代价 | 验收标准 |
+|---|---|---|---|---|---|
+| **U1** | 修好先验后重跑 **3000 局/臂** | 原"1200→3000 局 −191 Elo CI[−360,−22]"测于**先验 bug 存在期间**; 修好后 400→1200 两臂互打 **0.500**(11/38/11), 未复现 | 时间 | ~1.5 h/臂 | 3000 局模型 vs 1200 局模型 60 局配对(带 `--temp 1.0`), 报得分率 + Elo±CI + LOS; 若区间跨 0 就写"规模不改变棋力", 不许写"更弱" |
+| **U2** | PPO 超参重标定 | ratio 现在才是真 ratio(ρ≡1 门禁); 目前只用 `epochs=2 lr=1e-3 batch=64`, 且 `policyLoss` 是占位读数 | 需先有 U1 的量级认知 | 半天 | 在**同一批样本**上扫 `epochs∈{1,2,4}` × `lr∈{3e-4,1e-3,3e-3}`, 报 `clipFrac` 落在 0.02~0.4 的组合 + 对 random 的得分率; 至少要有一格显著优于当前配方 |
+| **U3** | MoE aux 的真实训练 A/B | 只在 `w=0.01 / 200 局` 下"看不出差别"(§4.3); 路由直方图确实变平但棋力没动 | 需要与 U1 同样量级 | 1 h | 同预算两臂(`--moe-aux 0` vs `0.01`), 60 局配对 + 报路由最大专家占比; 结论按区间写 |
+| **U4** | 没有**验证集** | `policyLoss` 全是训练集读数(同一批自对弈样本), 所以"损失下降"不能当"变强" | 需设计口径 | 半天 | 定义 hold-out: 每代用**新一代自对弈**当验证集(不参与梯度), 打印 `valPolicyLoss/valValueLoss`; 至少证明"训练 loss 降而 val loss 不降"能被区分出来 |
+| **U5** | GUI 人眼复核 | `intlchess_gui_selftest` 只钉了"点 e2 → e4 / 字形覆盖 / 像素占比 / agent 选项可构造"; **渲染好不好看、拖拽顺不顺手只有人能判断** | 需要人 | 10 min | 人打开 `intlchess_gui.exe` 走过: 选中高亮 / 拖拽 / 升变弹窗 / 悔棋后退 / 提示按钮; 在 issue 或提交里写一行"看过, 通过/问题清单" |
+
+### 8.2 主工程迁移: P1-1 / P1-2 的**主体**(P1)
+
+公式与量化已落 (`src/rl/action_space.h`、`src/rl/context_encode.h`), 但**生产代码一处都没用**:
+`grep 'xqact::|xqctx::'` 只命中这两个头自己。逐支现状(行号为实测):
+
+| agent | `ACTION_DIM` | `STATE_DIM` | 备注 |
+|---|---|---|---|
+| `dqnagent` | **128** (`dqnagent.h:38`) | **90** (`:35`) | 无上下文通道 |
+| `dqnmcts_agent` | **128** (`dqnmcts_agent.h:35`) | **90** (`:34`) | 上面这四支的 `LEGACY_ACTION_DIM = 128` |
+| `dqnmctsmoetbagent` | **128** (`:253`) | 90 / 对齐表示 1710 |  |
+| `pgagent` | **128** (`pgagent.h:38`) | **90** (`:35`) |  |
+| `sacaz` / `sacazmoemlp` / `sacazmoetb` / `sacazlegacy` | 已有 **8100** 对齐表示 (+ `LEGACY_ACTION_DIM=128`) | 1263 = 17×90+3 ✅ | **可作参考实现** |
+
+| ID | 项 | 阻塞/理由 | 代价 | 验收标准 |
+|---|---|---|---|---|
+| **U6** | P1-1 主体: 4 支 agent 的 128 → 8100 | 改输出维 ⇒ **已存权重全部失效**(`load` 会因形状不符拒绝) | 1–2 天 | 每支: 该支 `test_*` 全绿 + `test_seed_determinism` 同种子逐位一致 + `bench_dqnmcts_vs_ab` 与 `bench_anchor` 重打基线; 并写清"旧权重不可用"的提示文案 |
+| **U7** | P1-2 主体: 同上 4 支的 90 → 93 | 同上, 且所有 golden 读数要重算 | 1 天 | `xqctx::writeContextChannels` 被真调用(不是只在头里); 断言"同一棋盘换先手编码必须不同"(现在老编码差 0) |
+| **U8** | §6.1 第 1 步的说明已更正(2026-12) | "`test_dqnmcts` 硬断言 `ACTION_DIM==128`" 是错的: 实测 grep 不到, `test_dqn_main.cpp:283` 只打印; 迁移的测试改动比原估小 | 已改 | — |
+| **U9** | `XIANGQI_ENV` 接进 GUI / agent 工厂 | `src/xiangqi_env.*` 目前**只被 `test_xiangqi_env` 用**, 没有任何 GUI 或工厂入口 (S7 只完成 env-only) | 半天 | GUI 里能选到一个走 `rlcommon` 训练/推理的象棋 agent, 或至少 `--agent` 规格能构造它; 否则就把它标成"仅供测试/实验" |
+
+### 8.3 共用层剩余(P1 / P2)
+
+| ID | 项 | 现状 | 代价 | 验收标准 |
+|---|---|---|---|---|
+| **U10** | S7 后半: 主工程 PPO 内部算法换成 `rlcommon` | 现在只有 intlchess 侧走共用层; 主工程仍是自己的 `src/rl/ppo.h` | 2–3 天 | 同一份 `rlcommon::alg` 训练器能跑象棋 adapter, 且 `test_ppo_backbone`/`test_sacaz` 全绿 + 一次同轮 A/B |
+| **U11** | S11: 无 TT / 无 killer 的 alpha-beta 对照 | 没做; 现在无法回答"搜索里哪部分真的有用" | 半天 | 三个臂(全量 / −TT / −killer)同轮互打, 报 Elo±CI |
+| **U12** | S12: `IMDPEnv` 抽象 | 没做 | 1 天 | 至少有一个连续动作玩具环境跑通共用层训练器 |
+| **U13** | P0-5: `advantagePolicy=true` 时 V-std 0.0023→0.0020 的下降 | 未解释 | 半天 | 找出机制或给出"已排除"的证据(逐层探针) |
+| **U14** | P0-6: `SnapshotPpoOpponent` 去向 | `BudgetMcts` **已实现**(`src/ppo_train_opponents.cpp:39`); `SnapshotPpoOpponent` **同名类 grep 不到** | 15 min | 确认是改名/合并还是没做; 文档写清对应关系 |
+| **U15** | P2: DQN 对手池 / SAC 最大熵温度 / AZ、EVAB 改进 | 全未动 | 数天 | 每项单独给"改了 → 哪格读数变了"的对照 |
+
+### 8.4 性能与仓库卫生(P2)
+
+| ID | 项 | 现状 | 代价 | 验收标准 |
+|---|---|---|---|---|
+| **U16** | GEMM 寄存器分块 | Transformer 训练只有 **1.59x**(20 局 12.54→7.90 s), MLP 2.35x; 分块内核未做 | 半天 | 同轮同形状的 `matMul` 比值 > 2.0, 且与标量通道差 <= 1e-5 |
+| **U17** | `rr/` 未分类产物 | 10 个 13 MB 权重(`mlp_base_*`, `mlp_D4_*` …) + `rr_pairs_base_*.txt` 未跟踪、无来源说明 | 20 min | 要么移进 `weights/` 并写来源与用途, 要么删掉; `git status` 干净 |
+| **U18** | 文档过期扫描 | 本轮已修: `intlchess_selfplay`(不存在的目标)、`clipFrac≈0.98` 的错归因、`test_dqnmcts` 的 128 断言; 仍需一次全量扫描 | 30 min | 把 README / docs 里所有"可执行命令"逐条跑一遍, 不能跑的删掉或改正 |
+| **U19** | 基线的时间口径 | 三次 42/42 的墙钟 3259.8 / 3148.1 / 3327.5 s, 但第三次有并发作业, 不能作性能结论 | — | 需要一次"空机"基线才能谈性能; 在此之前只报"全绿" |
+
+### 8.5 已经明确**不做**的(避免反复讨论)
+
+| 项 | 理由 |
+|---|---|
+| SAC / DQN / DQN+MCTS / EVAB 在 `intlchess` 里重写 | 主工程已有, 且共用 `rlcommon` 内核; 重写等于第二套实现 (见 `intlchess/docs/agent_design.md` §0.1) |
+| 把 `src/rl` 整体搬进 `rlcommon` | §1.0: 66 文件 1.3 万行里通用部分只有 ~3300 行, 且现在搬会造成三件麻烦 |
+| 在 CPU 上跑 10⁴~10⁵ 局自对弈 | 单机数小时到数天; 先解决 U1/U2/U4 的口径, 再谈规模 |
+
