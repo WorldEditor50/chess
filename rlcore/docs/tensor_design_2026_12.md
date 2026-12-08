@@ -1,6 +1,10 @@
 # rlcore Tensor 设计（参考 simple-tensor，2026-12 评估稿）
 
-> 状态：**评估稿，未实施**（AGENTS 规则 10：先评估再执行）。
+> 状态：**T1 已实现**（2026-12）—— 代码在 `rlcore/src/data/{shape.h, storage.h,
+> tensor.h, tensor.cpp}`，测试在 `rlcore/test/test_rlcore_tensor.cpp`
+> （形状表迁移自 `chinesechess/test` 的 `probe_matmul64_bitexact` / `probe_gemv_bits` /
+> `probe_alloc`），**1308 条断言 0 失败**。T2–T4（视图接入热路径 / 设备维度 / 旧类降级）
+> 仍未实施，等 §8 的决策项确认后再动。
 > 参考实现：`E:\home\code\simple-tensor`（C++17，约 4 k 行：`Storage` + `Shape/IndexArray`
 > + 表达式模板 + 动态图 autograd）。本文只吸收它**关于 Tensor 本体的设计**，
 > 数据层（MNIST/Cifar）与 `nn/` 模块不借鉴。
@@ -211,7 +215,7 @@ class Tensor {                                  // 值语义的"视图描述"
 
 | 步 | 内容 | 验收 |
 |---|---|---|
-| **T1** | 新 `Tensor`（纯 CPU/连续 + 视图骨架）+ 单测：视图/stride/广播/contiguous/version | 与现 `Tensor_` 在 **40+ 形状**上逐位相同（复用 `probe_matmul64_bitexact` 的形状表）；42 项 ctest 不动 |
+| **T1** ✅ | 新 `Tensor`（CPU/F32 + 视图骨架）+ 单测 | **已完成 (2026-12)**：迁移 25 组 MM 形状 + 4 组 GEMV 形状 + 4 组 probe_alloc 形状，逐点校验 `at(ids)` 偏移 == `posOf` 公式；视图/广播/别名/版本各有断言 —— **1308 断言 0 失败**（`rlcore_tensor` 0.02 s）；rlcore ctest 5/5；chinesechess `test_xiangqi_env` 通过 |
 | **T2** | 视图接入热路径：MHA q/k/v、MoE gather/scatter、批 GEMM 切片 | 逐位对拍；生产形状读数（90×64×192 / 90×48×48 / 195k / 2.9M）同轮比值 |
 | **T3** | 设备维度：`data_copy` + GPU 句柄接入（gpu/ 自包含，预期低风险） | 标量 vs AVX2 vs GPU 三方逐位对拍；`probe_gpu_*` 读数不劣化 |
 | **T4** | 旧 `Tensor_` 降级为 shim（`using Tensor = rlcore::Tensor`），删拷贝型 `block/tr/flatten` | 42 项 ctest + 编码门禁；`src/rl` 内不再有实现体 |

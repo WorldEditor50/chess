@@ -47,6 +47,7 @@ add_library(rlcore STATIC
     src/nn/nn_simd.cpp
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
+    src/data/tensor.cpp
     src/search/mcts.cpp
     src/alg/selfplay.cpp
 )
@@ -85,4 +86,10 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_alg test/test_rlcore_alg.cpp)
     target_link_libraries(test_rlcore_alg PRIVATE rlcore)
     add_test(NAME rlcore_alg COMMAND test_rlcore_alg)
+
+    # 张量语义 (T1): 形状表迁移自 chinesechess/test 的 probe_matmul64_bitexact /
+    # probe_gemv_bits / probe_alloc; 钉住 索引映射 == posOf 公式 与视图/拷贝语义
+    add_executable(test_rlcore_tensor test/test_rlcore_tensor.cpp)
+    target_link_libraries(test_rlcore_tensor PRIVATE rlcore)
+    add_test(NAME rlcore_tensor COMMAND test_rlcore_tensor)
 endif()

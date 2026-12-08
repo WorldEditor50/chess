@@ -24,8 +24,10 @@ MetaNN 的分区是 `data / data_copy / evaluate / facilities / operation / laye
 rlcore/
 ├── include/rlcore/rlcore.h      # umbrella: 一个 include 拿到全部公开接口 (MetaNN: meta_nn.h)
 ├── data/                        # 数据表示 (只描述数据, 不做计算)
-│   ├── tensor.{h,cpp}           #   张量: shape / strides / storage / 视图 (设计见 tensor_design_2026_12.md)
-│   └── facilities/              #   allocator(对齐) / shape / category_tags / device_tags / traits
+│   ├── shape.h                  #   Shape / Stride (std::array + rank; 超秩响亮失败) ✅ T1
+│   ├── storage.h                #   Block / Storage (引用计数 + version + 32B 对齐分配) ✅ T1
+│   ├── tensor.{h,cpp}           #   张量: shape / strides / storage / 视图 ✅ T1 (设计见 tensor_design_2026_12.md)
+│   └── facilities/              #   allocator(对齐) / category_tags / device_tags / traits
 ├── data_copy/                   # 拷贝路径: host<->device (MetaNN: data_copy/)
 ├── evaluate/                    # 惰性求值: eval_plan / eval_item / eval_group / eval_handle
 │   │                            #   (MetaNN: evaluate/ —— 把"层图"编成计划再执行, buffer 复用)

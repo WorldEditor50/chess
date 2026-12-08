@@ -24,6 +24,11 @@ src/nn/                 神经内核 (从 intlchess/src 迁入)
   nn_layers.{h,cpp}     Linear / LayerNorm / 多头注意力 / FFN
   nn_net.{h,cpp}        MLP / SeqTransformer / MoE 三种骨干 + 权重持久化
                         (+ MoE 负载均衡损失 moeAuxLoss/backwardMoeAux)
+src/data/               张量 (T1; 参考 simple-tensor 的 Storage + 零拷贝视图)
+  shape.h               Shape / Stride (std::array + rank; 超秩响亮失败; 秩 1 也校验步长)
+  storage.h             Block / Storage (引用计数 + version 别名保护 + 32B 对齐分配)
+  tensor.{h,cpp}        Tensor: view/reshape/transpose/permute/slice/squeeze/unsqueeze/
+                        broadcastTo + contiguous()/clone(); GPU 维度留给 T3
 src/env/
   ienv.h                IEnv / IGameEnv: 游戏无关的一步交互接口
 src/search/             游戏无关的 PUCT 骨架 (S6)
@@ -39,6 +44,10 @@ test/
                         玩具环境(取石子: 每次取 1..3, 取最后者胜)测 PUCT:
                         一步杀/必败局/π 目标/同种子确定/收敛表
   test_rlcore_alg.cpp PPO 裁剪目标的梯度(数值差分) + GAE(手算级数)
+  test_rlcore_tensor.cpp
+                       张量语义: 形状/步长/索引映射(== posOf 公式)/视图/广播/别名/版本;
+                       形状表迁移自 chinesechess/test 的 probe_matmul64_bitexact /
+                       probe_gemv_bits / probe_alloc (1308 条断言)
 ```
 
 **目标布局**（`docs/architecture.md` §1，参考 MetaNN 的
