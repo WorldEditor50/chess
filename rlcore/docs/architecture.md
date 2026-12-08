@@ -27,6 +27,8 @@ rlcore/
 │   ├── shape.h                  #   Shape / Stride (std::array + rank; 超秩响亮失败) ✅ T1
 │   ├── storage.h                #   Block / Storage (引用计数 + version + 32B 对齐分配) ✅ T1
 │   ├── tensor.{h,cpp}           #   张量: shape / strides / storage / 视图 ✅ T1 (设计见 tensor_design_2026_12.md)
+│   ├── tensor_codec.h           #   文本格式的底层件 (parseLine/crc32/base64)
+│   ├── tensor_io.h              #   权重 save/load: v2(`shape|b64:<crc>:<b64>`) 无损 / v1 十进制兼容 ✅
 │   └── facilities/              #   allocator(对齐) / category_tags / device_tags / traits
 ├── data_copy/                   # 拷贝路径: host<->device (MetaNN: data_copy/) ✅ T3
 │   └── device_buffer.{h,cpp}    #   设备缓冲分配/释放/上传/回读 (OpenCL 运行期加载)

@@ -53,6 +53,8 @@ test/
                        形状表迁移自 chinesechess/test 的 probe_matmul64_bitexact /
                        probe_gemv_bits / probe_alloc (1308 条断言)
   test_rlcore_ops.cpp      逐元素/统计/矩阵小工具 (L1-L3) + 采样 (L4): 见 rlcore/src/linalg/
+  test_rlcore_io.cpp       权重 save/load 往返: v2 逐位无损(含 NaN/Inf/-0)、v1 十进制兼容、
+                           损坏(CRC/截断)响亮失败、多张量行序
   test_rlcore_device.cpp
                        设备维度: CPU -> GPU -> CPU 往返逐位相同 + 统计/负路径
                        (真机 RTX 4060 上 5851 条断言; 没设备时显式 SKIP)

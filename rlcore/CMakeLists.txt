@@ -132,4 +132,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_sampling test/test_rlcore_sampling.cpp)
     target_link_libraries(test_rlcore_sampling PRIVATE rlcore)
     add_test(NAME rlcore_sampling COMMAND test_rlcore_sampling)
+
+    # Tensor I/O (权重 save/load 往返): v2 逐位无损 / v1 老文件兼容 / 损坏响亮失败
+    add_executable(test_rlcore_io test/test_rlcore_io.cpp)
+    target_link_libraries(test_rlcore_io PRIVATE rlcore)
+    add_test(NAME rlcore_io COMMAND test_rlcore_io)
 endif()
