@@ -151,4 +151,9 @@ if (RLCORE_BUILD_TESTS)
     # 探针 (不进 ctest): "按值返回 Tensor" 与 "出参" 的开销差
     add_executable(probe_rlcore_layer_cost test/probe_layer_return_cost.cpp)
     target_link_libraries(probe_rlcore_layer_cost PRIVATE rlcore)
+
+    # P-A2: 动作合法掩码位图, 闸门是"与 chess 的 maskToBits/bitsToMask 逐位相同"
+    add_executable(test_rlcore_maskbits test/test_rlcore_maskbits.cpp)
+    target_link_libraries(test_rlcore_maskbits PRIVATE rlcore)
+    add_test(NAME rlcore_maskbits COMMAND test_rlcore_maskbits)
 endif()
