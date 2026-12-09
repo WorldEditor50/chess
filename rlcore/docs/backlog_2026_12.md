@@ -48,7 +48,10 @@
 
 | # | 项 | 状态 | 说明 |
 |---|---|---|---|
-| D1 | **`chinesechess` 编译不过** | ⬜ 🔴 | `RL::Tensor` 改名（TensorV2→Tensor）未同步；这是**当前主干唯一的破损**，优先级最高 |
+| D1 | **`chinesechess` 编译不过** | 🟡 进行中（分批） | `RL::Tensor` 改名（v1 → 新栈）未同步。**读数纠正**：单 `RL_CORE` 的 626 条**不是真实错误数** —— MSVC 每个 TU 报满 100 条就 `C1003` 停止，去重后仅前 14 个 TU 就有 **160 个唯一 file:line**。真实调用点规模（`chinesechess/src/rl/` 实测）：`.size()` 802、`.zero()` 309、`.shape`(成员) 117、`.empty()` 66、`.begin/.end` 59、`simdops::` 58、`.argmax()` 25、`.mean()` 20、`.norm2()` 10，另有 `op=` 形式 426 处、`x(i,j)` 调用；新 Tensor **没有** `operator()`/算术运算符/`argmax/mean/norm2/max/flatten/copyValuesFrom`。错误码分布 C2039 790 / C2676 138 / C2653 104 / C3861 79 / C2737 49 / C2064 34 |
+| D1a | **两条语义断裂（比 API 缺失更危险）** | ✅ 已定口径 | 从 `git show a8aa96e^:rlcore/src/data/tensor_v1.hpp` 逐条核对：①**构造**：v1 `Tensor_(Shape)` 是 `vector(n, T(0))` 零填充，新 Tensor 的 `init()` 只 allocate **不填零** ⇒ 每处 `Tensor x(shape)` 必须写成 `zeros`，否则权重/梯度是垃圾值；②**拷贝**：v1 深拷贝（`val(r.val)`），新 Tensor 拷贝只共享引用计数的 Storage（`clone()` 才深拷）⇒ 每处 `Tensor y = x;` 之后写 `y` 会**静默改写 x**（`activate.h::Softmax::f` 的 `Tensor y = x; y -= max;` 就是这个形状）。口径：构造一律 `zeros`、拷贝一律 `clone()`（与 v1 深拷贝同开销，无性能回归） |
+| D1b | 迁移分批推进 | 🟡 批次1-3 已落地 | **已清零**：门面 9 文件（`tensor.hpp`/`util.hpp`/`activate.h`/`optimize.h`/`ilayer.h`/`parameter.hpp` 等）错误 1140→0；`layer.h` 816→0；8 个小文件 36→0。**未清零（按剩余错误行）**：`attention.hpp` 336、`net.hpp` 198、`conv2d.hpp` 104、`lstm.cpp` 99、`mamba.cpp` 87、`gru.cpp` 64、`bcq.cpp` 26、六个小头 ≤9；`RL_CORE` 尚未到 0（可见错误行 1340→938，唯一 file:line 去重 160→430）。**M2/M3/M4 未测**（CHESS_CORE/chess/test 都静态依赖 RL_CORE）。`ppo.cpp`（30k 行）与 `seq_transformer.hpp`（112KB）**不在 D1 里逐行改名**，随 C3 重写 |
+| D1c | 7 条"能编但算错"的语义断裂 | ✅ 已固化文档 | 见 `docs/tensor_v1_to_v2_semantic_breaks_2026_12.md`：TD 目标写进前向输出（`convdqn.cpp:97`）⇒ 梯度恒 0、softmax 就地改输入 logits、回放缓冲共用一块内存、`copyTo` 浅赋值、`GradValue` 共用梯度、`TanhNorm` 别名清零、构造不填零。附完整 v1→v2 对照表与"何时必须 clone/zeros"的判据 |
 | D2 | `intlchess` 未接 rlcore | ⬜ | 独立构建，仍用旧框架 |
 | D3 | 棋侧接线试点 | ⬜ | `SparseMoE` → `layers::Moe` 薄包装、`ConvResNetExpert` → `layers::ConvResNet` |
 | D4 | P-A3 稀疏状态 | ⏸ | 按用户指示延后评估 |
