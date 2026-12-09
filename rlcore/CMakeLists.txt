@@ -200,4 +200,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_tokenmoe test/test_rlcore_tokenmoe.cpp)
     target_link_libraries(test_rlcore_tokenmoe PRIVATE rlcore)
     add_test(NAME rlcore_tokenmoe COMMAND test_rlcore_tokenmoe)
+
+    # 优化器类化 (C8): 六个算法与 chess 参考逐位对拍 + 裁剪三模式 + 状态语义
+    add_executable(test_rlcore_optim test/test_rlcore_optim.cpp)
+    target_link_libraries(test_rlcore_optim PRIVATE rlcore)
+    add_test(NAME rlcore_optim COMMAND test_rlcore_optim)
 endif()
