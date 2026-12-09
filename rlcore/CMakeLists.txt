@@ -190,4 +190,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_conv test/test_rlcore_conv.cpp)
     target_link_libraries(test_rlcore_conv PRIVATE rlcore)
     add_test(NAME rlcore_conv COMMAND test_rlcore_conv)
+
+    # 卷积残差骨干 ConvResNet (C5): 参数量与 chess 公式对齐 + FD 闸门 + 残差恒等路
+    add_executable(test_rlcore_convresnet test/test_rlcore_convresnet.cpp)
+    target_link_libraries(test_rlcore_convresnet PRIVATE rlcore)
+    add_test(NAME rlcore_convresnet COMMAND test_rlcore_convresnet)
 endif()
