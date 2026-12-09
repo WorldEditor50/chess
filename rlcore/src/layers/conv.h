@@ -39,6 +39,7 @@
 #include <string>
 #include <vector>
 
+#include "backends/simd/conv3x3.h"
 #include "backends/simd/im2col.h"
 #include "data/tensor.h"
 #include "layers/layer.h"
@@ -168,8 +169,21 @@ public:
     /* 参考实现 / 快速路径切换（默认 im2col） */
     void setNaive(bool on) { m_naive = on; }
     bool naive() const { return m_naive; }
+    /*
+     *  3x3/s1/p1 的 direct 内核开关。
+     *  ⚠ 默认 **false**: C3 实测 direct(15–17 GF/s) 比 im2col+GEMM(29–38 GF/s) 慢
+     *  1.9–2.3 倍 —— 见 docs/conv_simd_gpu_plan_2026_12.md §3.2。留这个口子是为了
+     *  继续试验与同轮 A/B，不是因为它更好。
+     */
+    void setDirect3x3(bool on) { m_direct3x3 = on; }
+    bool direct3x3Enabled() const { return m_direct3x3; }
     int stride() const { return m_stride; }
     int padding() const { return m_pad; }
+    /* 本条实例实际会走哪条快速路径（诊断/测试用） */
+    bool usesDirect3x3() const
+    {
+        return !m_naive && m_direct3x3 && m_kh == 3 && m_kw == 3 && m_stride == 1 && m_pad == 1;
+    }
 
     Tensor forward(const Tensor &x) override
     {
@@ -191,6 +205,18 @@ public:
                 detail::convForwardNaive(m_x.data() + (std::size_t)n * inPer, C, H, Wd,
                                          m_W.data(), m_cout, m_kh, m_kw, m_stride, m_pad, Ho, Wo,
                                          bp, yp + (std::size_t)n * outPer);
+            }
+            return y;
+        }
+        /* --- 3x3 / s1 / p1 的 direct 内核（免 im2col 搬运） --- */
+        if (usesDirect3x3()) {
+            const int Hp = H + 2, Wp = Wd + 2;
+            ensurePadBuffers(C, Hp * Wp);
+            for (int n = 0; n < N; ++n) {
+                simdops::pad3x3(m_x.data() + (std::size_t)n * (std::size_t)C * H * Wd,
+                                C, H, Wd, m_xpad.data());
+                simdops::conv3x3s1p1FwdPad(m_xpad.data(), C, H, Wd, m_W.data(), m_cout, bp,
+                                           yp + (std::size_t)n * (std::size_t)m_cout * Ho * Wo);
             }
             return y;
         }
@@ -239,6 +265,22 @@ public:
                                           m_W.data(), m_cout, m_kh, m_kw, m_stride, m_pad, Ho, Wo,
                                           dyc.data() + (std::size_t)n * outPer,
                                           dX.data() + (std::size_t)n * inPer, gw, gb);
+            }
+            return dX;
+        }
+        /* --- 3x3 / s1 / p1 的 direct 内核 --- */
+        if (usesDirect3x3()) {
+            const int Hp = H + 2, Wp = Wd + 2;
+            ensurePadBuffers(C, Hp * Wp);
+            for (int n = 0; n < N; ++n) {
+                const float *xn = m_x.data() + (std::size_t)n * inPer;
+                simdops::pad3x3(xn, C, H, Wd, m_xpad.data());
+                m_dxpad.fill(0.0f);
+                simdops::conv3x3s1p1BwdPad(m_xpad.data(), C, H, Wd, m_W.data(), m_cout,
+                                           dyc.data() + (std::size_t)n * outPer,
+                                           m_dxpad.data(), gw, gb);
+                simdops::unpad3x3(m_dxpad.data(), C, H, Wd,
+                                  dX.data() + (std::size_t)n * inPer);
             }
             return dX;
         }
@@ -298,15 +340,25 @@ private:
             m_out = Tensor{m_cout, colN};
         }
     }
+    /* 3x3 direct 内核的零填充缓冲: (C, Hp*Wp) 与它的梯度副本 */
+    void ensurePadBuffers(int C, int hwPad)
+    {
+        if (!m_xpad.valid() || m_xpad.shape()[0] != C || m_xpad.shape()[1] != hwPad) {
+            m_xpad = Tensor{C, hwPad};
+            m_dxpad = Tensor{C, hwPad};
+        }
+    }
 
     int m_cin, m_cout, m_kh, m_kw, m_stride, m_pad;
     bool m_bias;
     bool m_naive = false;
+    bool m_direct3x3 = false;    /* C3 实测在 GEMM 面前不划算, 默认关 (见 setDirect3x3) */
     int m_N = 0, m_H = 0, m_Wd = 0, m_Ho = 0, m_Wo = 0;
     Tensor m_W, m_b;
     Tensor m_x;
     Shape m_xshape;
     Tensor m_col, m_dcol, m_out;
+    Tensor m_xpad, m_dxpad;      /* 3x3 direct 内核用: (C, (H+2)*(W+2)) */
     std::vector<Tensor *> m_params;
     std::vector<Tensor> m_gradStore;
     std::vector<Tensor *> m_grads;

@@ -20,6 +20,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "backends/simd/conv3x3.h"
+#include "backends/simd/im2col.h"
 #include "data/tensor.h"
 #include "layers/conv.h"
 
@@ -270,37 +272,41 @@ static void compareWorst(const char *what, const float *a, const float *b, int64
 
 static void testIm2colVsNaive()
 {
-    std::printf("[B] im2col 路径 vs 朴素路径（容差 atol=1e-5, rel=1e-4）\n");
+    std::printf("[B] 快速路径 (im2col / direct3x3) vs 朴素路径（容差 atol=1e-5, rel=1e-4）\n");
     const Shape2d cases[] = {
         { 2, 3, 4, 5, 5, 3, 1, 1, "N2 C3 O4 5x5 K3 p1 s1" },
         { 1, 2, 3, 7, 6, 2, 0, 2, "N1 C2 O3 7x6 K2 p0 s2" },
         { 2, 4, 3, 6, 7, 3, 2, 2, "N2 C4 O3 6x7 K3 p2 s2" },
     };
     for (const Shape2d &c : cases) {
-        Conv2d fast(c.C, c.O, c.K, c.K, true, 13u, c.s, c.p);
-        Conv2d slow(c.C, c.O, c.K, c.K, true, 13u, c.s, c.p);
-        slow.setNaive(true);
-        CHECK(!fast.naive() && slow.naive());
-        Tensor x{c.N, c.C, c.H, c.W};
-        for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+        for (const bool useDirect : { false, true }) {
+            Conv2d fast(c.C, c.O, c.K, c.K, true, 13u, c.s, c.p);
+            fast.setDirect3x3(useDirect);
+            Conv2d slow(c.C, c.O, c.K, c.K, true, 13u, c.s, c.p);
+            slow.setNaive(true);
+            CHECK(!fast.naive() && slow.naive());
+            const bool reallyDirect = fast.usesDirect3x3();
+            Tensor x{c.N, c.C, c.H, c.W};
+            for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
 
-        const Tensor yf = fast.forward(x);
-        const Tensor ys = slow.forward(x);
-        CHECK(yf.numel() == ys.numel());
-        if (yf.numel() != ys.numel()) { continue; }
-        std::printf("  %s\n", c.what);
-        compareWorst("y", yf.data(), ys.data(), yf.numel(), 1e-5, 1e-4);
+            const Tensor yf = fast.forward(x);
+            const Tensor ys = slow.forward(x);
+            CHECK(yf.numel() == ys.numel());
+            if (yf.numel() != ys.numel()) { continue; }
+            std::printf("  %s%s\n", c.what, reallyDirect ? "  [direct3x3]" : "  [im2col]");
+            compareWorst("y", yf.data(), ys.data(), yf.numel(), 1e-5, 1e-4);
 
-        const Tensor dy = yf.clone();
-        fast.zeroGrad();
-        slow.zeroGrad();
-        const Tensor dxf = fast.backward(dy);
-        const Tensor dxs = slow.backward(dy);
-        compareWorst("dX", dxf.data(), dxs.data(), dxf.numel(), 1e-5, 1e-4);
-        compareWorst("dW", fast.grads()[0]->data(), slow.grads()[0]->data(),
-                     fast.grads()[0]->numel(), 1e-5, 1e-4);
-        compareWorst("db", fast.grads()[1]->data(), slow.grads()[1]->data(),
-                     fast.grads()[1]->numel(), 1e-5, 1e-4);
+            const Tensor dy = yf.clone();
+            fast.zeroGrad();
+            slow.zeroGrad();
+            const Tensor dxf = fast.backward(dy);
+            const Tensor dxs = slow.backward(dy);
+            compareWorst("dX", dxf.data(), dxs.data(), dxf.numel(), 1e-5, 1e-4);
+            compareWorst("dW", fast.grads()[0]->data(), slow.grads()[0]->data(),
+                         fast.grads()[0]->numel(), 1e-5, 1e-4);
+            compareWorst("db", fast.grads()[1]->data(), slow.grads()[1]->data(),
+                         fast.grads()[1]->numel(), 1e-5, 1e-4);
+        }
     }
 
     /* 1-D 同样两条路径 */
@@ -407,7 +413,7 @@ static void testFdGates()
     }
 }
 
-/* ================= [D] 同轮计时 A/B ================= */
+/* ================= [D] 同轮三路计时 A/B/C ================= */
 static double nowMs()
 {
     using clock = std::chrono::steady_clock;
@@ -416,18 +422,25 @@ static double nowMs()
 
 static void testTiming()
 {
-    std::printf("[D] 同轮计时 A/B（ConvResNet 生产形状，规则 3）\n");
+    std::printf("[D] 同轮三路计时（ConvResNet 生产形状，规则 3）\n");
     struct C { int Cin, Cout, K, H, W, p; const char *what; };
     const C cases[] = {
         { 23, 32, 3, 10, 9, 1, "conv1 23->32 3x3 p1 @10x9" },
         { 32, 32, 3, 10, 9, 1, "block 32->32 3x3 p1 @10x9" },
         { 32, 19, 1, 10, 9, 0, "head  32->19 1x1 @10x9" },
     };
-    std::printf("  %-28s %10s %10s %10s %8s\n", "形状", "朴素 ms", "im2col ms", "加速", "前向/反向");
+    std::printf("  %-26s %10s %10s %10s | %9s %9s %9s | %8s %8s\n",
+                "形状", "朴素fwd", "im2col", "direct", "朴素f+b", "im2col", "direct",
+                "im2col/朴素", "direct/im2col");
     for (const C &c : cases) {
-        Conv2d fast(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
+        /* 三个实例: 同一份权重 (同 seed), 只换路径 */
         Conv2d slow(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
         slow.setNaive(true);
+        Conv2d im2c(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
+        Conv2d dir(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
+        dir.setDirect3x3(true);
+        const bool hasDirect = dir.usesDirect3x3();
+
         Tensor x{1, c.Cin, c.H, c.W};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         const int iters = 30;
@@ -448,12 +461,69 @@ static void testTiming()
             }
             return best;
         };
-        const double sF = run(slow, false), fF = run(fast, false);
-        const double sB = run(slow, true), fB = run(fast, true);
-        std::printf("  %-28s %10.4f %10.4f %9.2fx  fwd %.4f vs %.4f ms (%.2fx)\n", c.what, sB, fB,
-                    sB / fB, sF, fF, sF / fF);
-        CHECK(fF < sF);
-        CHECK(fB < sB);
+        const double sF = run(slow, false), iF = run(im2c, false);
+        const double dF = hasDirect ? run(dir, false) : -1.0;
+        const double sB = run(slow, true), iB = run(im2c, true);
+        const double dB = hasDirect ? run(dir, true) : -1.0;
+        if (hasDirect) {
+            std::printf("  %-26s %10.4f %10.4f %10.4f | %9.4f %9.4f %9.4f | %7.2fx %7.2fx\n",
+                        c.what, sF, iF, dF, sB, iB, dB, sF / iF, iF / dF);
+        } else {
+            std::printf("  %-26s %10.4f %10.4f %10s | %9.4f %9.4f %9s | %7.2fx %8s\n",
+                        c.what, sF, iF, "-", sB, iB, "-", sF / iF, "-");
+        }
+        CHECK(iF < sF);
+        CHECK(iB < sB);
+        if (hasDirect) {
+            /* direct 不保证更快 —— 这里只钉住"它确实更快才会被启用"的事实,
+               所以不断言方向, 只把读数打出来 (C3 的结论就是它不划算) */
+            CHECK(dF > 0.0);
+        }
+    }
+
+    /* 宽特征图: direct vs im2col 的 GEMM 段, 给"什么时候值得用 direct"留证据 */
+    std::printf("  -- 宽特征图 (direct 内核 vs 等价 GEMM 数学, 同轮) --\n");
+    struct Wide { int C, O, H, Wd; };
+    const Wide wides[] = { { 32, 32, 32, 32 }, { 32, 32, 64, 64 } };
+    for (const Wide &wd : wides) {
+        Tensor xsrc{wd.C, wd.H, wd.Wd};
+        Tensor xp{wd.C, (wd.H + 2) * (wd.Wd + 2)};
+        Tensor yo{wd.O, wd.H, wd.Wd};
+        for (int64_t i = 0; i < xsrc.numel(); ++i) { xsrc.data()[i] = nextRand(-1.0f, 1.0f); }
+        Tensor wt{wd.O, wd.C, 3, 3};
+        for (int64_t i = 0; i < wt.numel(); ++i) { wt.data()[i] = nextRand(-0.2f, 0.2f); }
+        Tensor bi{wd.O};
+        bi.fill(0.0f);
+        RL::simdops::pad3x3(xsrc.data(), wd.C, wd.H, wd.Wd, xp.data());
+        const int KK = wd.C * 9, NN = wd.H * wd.Wd;
+        Tensor col{KK, NN}, w2d{wd.O, KK}, out2{wd.O, NN};
+        col.fill(0.5f);
+        std::memcpy(w2d.data(), wt.data(), (std::size_t)w2d.numel() * sizeof(float));
+        auto t3 = [&](auto fn) {
+            double best = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                const double t0 = nowMs();
+                for (int it = 0; it < 40; ++it) { fn(); }
+                const double t1 = nowMs();
+                const double ms = (t1 - t0) / 40.0;
+                if (ms < best) { best = ms; }
+            }
+            return best;
+        };
+        const double dMs = t3([&] {
+            RL::simdops::conv3x3s1p1FwdPad(xp.data(), wd.C, wd.H, wd.Wd, wt.data(), wd.O,
+                                           bi.data(), yo.data());
+        });
+        const double gMs = t3([&] {
+            out2.fill(0.0f);
+            RL::linalg::matmulAcc(out2, w2d, col);
+        });
+        const double macs = (double)wd.O * wd.C * 9.0 * wd.H * wd.Wd;
+        std::printf("    %dx%d C%d->O%d: direct %.4f ms (%.1f GF/s)  GEMM %.4f ms (%.1f GF/s)"
+                    "  direct/GEMM=%.2fx\n",
+                    wd.H, wd.Wd, wd.C, wd.O, dMs, macs / (dMs * 1e6), gMs, macs / (gMs * 1e6),
+                    dMs / gMs);
+        CHECK(dMs > 0.0 && gMs > 0.0);
     }
 }
 

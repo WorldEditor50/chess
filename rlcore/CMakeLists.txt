@@ -74,12 +74,17 @@ endif()
 target_include_directories(rlcore PUBLIC src)
 
 if (RLCORE_ENABLE_AVX2 AND MSVC)
-    # 只作用于 rlcore 这个目标 (不污染父工程/其他目标)
-    target_compile_options(rlcore PRIVATE /arch:AVX2)
-    message(STATUS "rlcore: AVX2 内核已启用 (/arch:AVX2); 运行时可用 RLCORE_NO_SIMD=1 退回标量")
+    # ⚠ 这里必须用 add_compile_options(目录级) 而不是 target_compile_options(rlcore):
+    # SIMD 内核全部是**头文件里的 inline 函数**(simd_ops.hpp / conv3x3.h / im2col.h),
+    # 测试与探针这些目标自己就要编译它们。只给库目标加 /arch:AVX2 时, 测试 TU 里
+    # __AVX2__ 未定义 ⇒ 静默退到 SSE2/标量分支。
+    # 实测代价: 卷积 direct 内核在测试里量到 1.1 GF/s (那其实是**标量**路径);
+    # 同一批 GEMM 读数也偏低 (SSE2 4 宽 vs AVX2 8 宽)。
+    add_compile_options(/arch:AVX2)
+    message(STATUS "rlcore: AVX2 内核已启用 (/arch:AVX2, 目录级: 库/测试/探针都生效); 运行时可用 RLCORE_NO_SIMD=1 退回标量")
 elseif (RLCORE_ENABLE_AVX2 AND (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
-    target_compile_options(rlcore PRIVATE -mavx2 -mfma)
-    message(STATUS "rlcore: AVX2 内核已启用 (-mavx2 -mfma)")
+    add_compile_options(-mavx2 -mfma)
+    message(STATUS "rlcore: AVX2 内核已启用 (-mavx2 -mfma, 目录级)")
 else()
     message(STATUS "rlcore: 未启用 AVX2, 全部走标量通道")
 endif()
