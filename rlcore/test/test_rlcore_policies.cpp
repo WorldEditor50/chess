@@ -1,0 +1,562 @@
+/*
+ * ============================================================================
+ *  test_rlcore_policies.cpp - 编译期策略标签 (S4)
+ * ============================================================================
+ *
+ *  闸门 (见 rlcore/docs/c1_c2_evaluate_loss_policies_plan_2026_12.md §3 S4):
+ *    [A] 每个**激活标签**的 f/df 与 `RL::linalg` 现有实现**逐位**对拍
+ *        (参考通道 = 把同一个算子作用在单元素张量上的 linalg 函数, 规则 5 写清来源);
+ *    [B] 门控标签 (softmax / logistic) 的向量版与 linalg 逐位对拍;
+ *    [C] 归约标签 (sum/mean) 与手算 double 对拍;
+ *    [D] 裁剪标签 (per-tensor / global / none) 与 `optim::clipGrads(枚举)` 逐位对拍,
+ *        并验证"per-tensor 之后每个张量范数≈1 / global 之后总范数==阈值";
+ *    [E] 标签版 FeedForward / Transformer 与 `ActKind` 版前向+反向 1e-6 对拍
+ *        (同一个 seed ⇒ 权重逐位相同, 差别只能来自"激活怎么被选中");
+ *    [F] `name()` 字符串稳定 (日志/存盘要靠它认模式)。
+ *
+ *  逐位对拍的判据是**位模式相等**(memcmp), 不是 |Δ|<eps —— 这些标签的数值全部转调
+ *  linalg, 任何末位差异都说明"它没真的用同一个内核"。
+ * ============================================================================
+ */
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "data/tensor.h"
+#include "layers/activation.h"
+#include "layers/policy_layers.h"
+#include "linalg/elementwise.h"
+#include "linalg/softmax.h"
+#include "linalg/unary.h"
+#include "optim/optimizer.h"
+#include "policies/policies.h"
+
+using RL::Shape;
+using RL::Tensor;
+using namespace RL::layers;
+namespace pol = RL::policies;
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond)                                                             \
+    do {                                                                        \
+        if (cond) {                                                             \
+            ++g_pass;                                                           \
+        } else {                                                                \
+            ++g_fail;                                                           \
+            std::printf("  [FAIL] %s:%d  %s\n", __FILE__, __LINE__, #cond);      \
+        }                                                                       \
+    } while (0)
+
+static bool bitEqual(float a, float b)
+{
+    std::uint32_t x = 0, y = 0;
+    std::memcpy(&x, &a, sizeof(x));
+    std::memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+static void fillDeterministic(Tensor &t, unsigned seed, float amp = 0.5f)
+{
+    float *p = t.flat();
+    unsigned s = seed ? seed : 1u;
+    for (int64_t i = 0; i < t.numel(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        p[i] = ((float)((s >> 8) & 0xFFFF) / 65536.0f * 2.0f - 1.0f) * amp;
+    }
+}
+
+/* 一个 f/df 对拍用的输入网格 (含边界与奇点: -0.0f / 0 / 极小 / 大值 / 随机) */
+static std::vector<float> makeGrid()
+{
+    std::vector<float> g{-1e6f, -30.0f, -10.0f, -5.0f, -3.7924f, -1.5f, -1.0f, -0.5f,
+                         -1e-8f, -0.0f, 0.0f, 1e-8f, 0.5f, 1.0f, 1.5f, 3.7924f,
+                         5.0f, 10.0f, 30.0f, 1e6f};
+    unsigned s = 0x51EDu;
+    for (int i = 0; i < 40; ++i) {
+        s = s * 1664525u + 1013904223u;
+        const float u = (float)((s >> 8) & 0xFFFF) / 65536.0f;
+        g.push_back((u * 2.0f - 1.0f) * 8.0f);
+    }
+    return g;
+}
+
+/* 参考通道: 把 linalg 的原地算子作用在一个单元素张量上 (来源: linalg::*To) */
+static float linalgF(float x, bool (*fn)(Tensor &))
+{
+    float v = x;
+    Tensor t = Tensor::fromHost(&v, Shape{1});
+    fn(t);
+    return t.data()[0];
+}
+
+/* 参考通道: linalg 的反向算子 out = v ⊙ g'(op), v = 1 (来源: linalg::*BackwardTo) */
+static float linalgDf(float opValue, void (*fn)(Tensor &, const Tensor &, const Tensor &))
+{
+    Tensor out(Shape{1});
+    out.fill(0.0f);
+    float yv = opValue;
+    float vv = 1.0f;
+    const Tensor y = Tensor::fromHost(&yv, Shape{1});
+    const Tensor v = Tensor::fromHost(&vv, Shape{1});
+    fn(out, y, v);
+    return out.data()[0];
+}
+
+/* 逐位对拍一个 (标签, linalg) 函数对; 失败打印最坏点 */
+static void gateBitwise(const char *tag, const std::vector<float> &xs, float (*tagFn)(float),
+                        float (*refFn)(float))
+{
+    int mismatch = 0;
+    int64_t firstIdx = -1;
+    float firstTag = 0.0f, firstRef = 0.0f;
+    double worstAbs = 0.0;
+    int64_t worstIdx = -1;
+    float worstTag = 0.0f, worstRef = 0.0f;
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+        const float a = tagFn(xs[i]);
+        const float b = refFn(xs[i]);
+        if (!bitEqual(a, b)) {
+            if (firstIdx < 0) {
+                firstIdx = (int64_t)i;
+                firstTag = a;
+                firstRef = b;
+            }
+            ++mismatch;
+        }
+        const double d = std::fabs((double)a - (double)b);
+        if (worstIdx < 0 || d > worstAbs) {
+            worstAbs = d;
+            worstIdx = (int64_t)i;
+            worstTag = a;
+            worstRef = b;
+        }
+    }
+    std::printf("    [%s] %zu 个采样点, 位模式不同 %d 个; 最坏 |Δ| = %.3e (x=%.9g: 标签 %.9g vs "
+                "linalg %.9g)\n",
+                tag, xs.size(), mismatch, worstAbs, (double)xs[(std::size_t)worstIdx],
+                (double)worstTag, (double)worstRef);
+    if (firstIdx >= 0) {
+        std::printf("      首个不一致: x=%.9g 标签 %.9g vs linalg %.9g\n",
+                    (double)xs[(std::size_t)firstIdx], (double)firstTag, (double)firstRef);
+    }
+    CHECK(mismatch == 0);
+}
+
+/* ---------------- [A] 激活标签 f/df 逐位 ---------------- */
+static void testActivationTags()
+{
+    std::printf("\n[A] 激活标签的 f/df 与 RL::linalg 逐位对拍\n");
+    const std::vector<float> xs = makeGrid();
+
+    /* f: 参考 = linalg 的原地算子作用在单元素张量上 */
+    gateBitwise("Gelu::f", xs, &pol::Gelu::f,
+                [](float x) { return linalgF(x, &RL::linalg::geluTo); });
+    gateBitwise("Relu::f", xs, &pol::Relu::f,
+                [](float x) { return linalgF(x, &RL::linalg::reluTo); });
+    gateBitwise("Tanh::f", xs, &pol::Tanh::f,
+                [](float x) { return linalgF(x, &RL::linalg::tanhTo); });
+
+    /* df: 参考 = linalg 的反向算子, v=1, 操作数是该算子的**输出** (gelu 是**输入**) */
+    gateBitwise("Gelu::df", xs, &pol::Gelu::df, [](float x) {
+        return linalgDf(x, &RL::linalg::geluBackwardTo);   /* gelu' 按输入 */
+    });
+    gateBitwise("Relu::df", xs, &pol::Relu::df, [](float x) {
+        return linalgDf(pol::Relu::f(x), &RL::linalg::reluBackwardTo);   /* relu' 按输出 */
+    });
+    gateBitwise("Tanh::df", xs, &pol::Tanh::df, [](float x) {
+        return linalgDf(pol::Tanh::f(x), &RL::linalg::tanhBackwardTo);   /* tanh' 按输出 */
+    });
+
+    /* Identity: f 就是恒等, df 恒 1 (参考 = "什么都不做" / linalg::copyTo 的口径) */
+    {
+        int mismatch = 0;
+        for (std::size_t i = 0; i < xs.size(); ++i) {
+            if (!bitEqual(pol::Identity::f(xs[i]), xs[i])) { ++mismatch; }
+            if (!bitEqual(pol::Identity::df(xs[i]), 1.0f)) { ++mismatch; }
+        }
+        std::printf("    [Identity] %zu 个采样点, f/df 不一致 %d 个\n", xs.size(), mismatch);
+        CHECK(mismatch == 0);
+        /* 张量版: applyTo 是 no-op, backwardTo 等价于 copyTo */
+        Tensor y(Shape{4});
+        fillDeterministic(y, 0x1u);
+        const Tensor before = y.clone();
+        pol::Identity::applyTo(y);
+        bool unchanged = true;
+        for (int64_t i = 0; i < y.numel(); ++i) {
+            if (!bitEqual(y.data()[i], before.data()[i])) { unchanged = false; }
+        }
+        CHECK(unchanged);
+        Tensor dx(Shape{4});
+        dx.fill(0.0f);
+        pol::Identity::backwardTo(dx, before, before, before);
+        bool same = true;
+        for (int64_t i = 0; i < dx.numel(); ++i) {
+            if (!bitEqual(dx.data()[i], before.data()[i])) { same = false; }
+        }
+        CHECK(same);
+    }
+
+    /* 标签名 = 小写算子名 (日志用) */
+    std::printf("    name(): %s / %s / %s / %s\n", pol::Gelu::name(), pol::Relu::name(),
+                pol::Tanh::name(), pol::Identity::name());
+}
+
+/* ---------------- [B] 门控标签 ---------------- */
+static void testGateTags()
+{
+    std::printf("\n[B] 门控标签 (softmax / logistic) 与 linalg 逐位对拍\n");
+    const int64_t n = 6;
+    Tensor z(Shape{(int)n});
+    fillDeterministic(z, 0x2Bu, 2.0f);
+
+    /* softmax: 前向 + 雅可比转置反向 */
+    {
+        Tensor a = z.clone();
+        Tensor b = z.clone();
+        pol::GateSoftmax::applyTo(a);
+        RL::linalg::softmaxTo(b);
+        bool same = true;
+        for (int64_t i = 0; i < n; ++i) {
+            if (!bitEqual(a.data()[i], b.data()[i])) { same = false; }
+        }
+        std::printf("    [GateSoftmax] forward 逐位相同 = %d\n", (int)same);
+        CHECK(same);
+
+        Tensor v(Shape{(int)n});
+        fillDeterministic(v, 0x3Cu, 1.0f);
+        Tensor d1(Shape{(int)n}), d2(Shape{(int)n});
+        d1.fill(0.0f);
+        d2.fill(0.0f);
+        pol::GateSoftmax::backwardTo(d1, a, v);
+        RL::linalg::softmaxJacobianTmulTo(d2, a, v);
+        bool sameB = true;
+        for (int64_t i = 0; i < n; ++i) {
+            if (!bitEqual(d1.data()[i], d2.data()[i])) { sameB = false; }
+        }
+        std::printf("    [GateSoftmax] backward(Jᵀ·v) 逐位相同 = %d\n", (int)sameB);
+        CHECK(sameB);
+        /* 与 maskedSoftmaxBackwardTo 同式 (后者在 π=0 处额外置 0, 结果相同) */
+        Tensor d3(Shape{(int)n});
+        d3.fill(0.0f);
+        RL::linalg::maskedSoftmaxBackwardTo(d3, a, v);
+        bool sameC = true;
+        for (int64_t i = 0; i < n; ++i) {
+            if (!bitEqual(d1.data()[i], d3.data()[i])) { sameC = false; }
+        }
+        CHECK(sameC);
+    }
+
+    /* logistic: f/df 与 linalg 逐位 */
+    {
+        const std::vector<float> xs = makeGrid();
+        gateBitwise("GateLogistic::f", xs, &pol::GateLogistic::f,
+                    [](float x) { return RL::linalg::logisticF(x); });
+        gateBitwise("GateLogistic::df", xs, &pol::GateLogistic::df, [](float x) {
+            return RL::linalg::logisticDeriv(RL::linalg::logisticF(x));
+        });
+
+        Tensor a = z.clone();
+        Tensor b = z.clone();
+        pol::GateLogistic::applyTo(a);
+        RL::linalg::logisticTo(b);
+        bool same = true;
+        for (int64_t i = 0; i < n; ++i) {
+            if (!bitEqual(a.data()[i], b.data()[i])) { same = false; }
+        }
+        CHECK(same);
+
+        Tensor v(Shape{(int)n});
+        fillDeterministic(v, 0x3Cu, 1.0f);
+        Tensor d1(Shape{(int)n}), d2(Shape{(int)n});
+        d1.fill(0.0f);
+        d2.fill(0.0f);
+        pol::GateLogistic::backwardTo(d1, a, v);
+        RL::linalg::logisticBackwardTo(d2, a, v);
+        bool sameB = true;
+        for (int64_t i = 0; i < n; ++i) {
+            if (!bitEqual(d1.data()[i], d2.data()[i])) { sameB = false; }
+        }
+        CHECK(sameB);
+        std::printf("    [GateLogistic] f/df/forward/backward 逐位相同 = %d\n", (int)(same && sameB));
+    }
+    std::printf("    name(): %s / %s\n", pol::GateSoftmax::name(), pol::GateLogistic::name());
+}
+
+/* ---------------- [C] 归约标签 ---------------- */
+static void testReductionTags()
+{
+    std::printf("\n[C] 归约标签 (sum / mean)\n");
+    const double acc = 3.5 + 1.25 + 0.125;
+    const std::int64_t n = 4;
+    const float sum = pol::ReductionSum::reduce(acc, n);
+    const float mean = pol::ReductionMean::reduce(acc, n);
+    std::printf("    double acc=%.9g n=%lld -> sum=%.9g mean=%.9g\n", acc, (long long)n,
+                (double)sum, (double)mean);
+    CHECK(bitEqual(sum, (float)acc));
+    CHECK(bitEqual(mean, (float)(acc / (double)n)));
+    /* n <= 0: mean 返回 0 (不是 NaN) */
+    CHECK(pol::ReductionMean::reduce(acc, 0) == 0.0f);
+    CHECK(pol::ReductionMean::reduce(acc, -3) == 0.0f);
+    CHECK(bitEqual(pol::ReductionSum::reduce(acc, 0), (float)acc));
+    std::printf("    name(): %s / %s\n", pol::ReductionSum::name(), pol::ReductionMean::name());
+}
+
+/* ---------------- [D] 裁剪标签 ---------------- */
+static void testClipTags()
+{
+    std::printf("\n[D] 梯度裁剪标签与 optim::clipGrads(枚举) 逐位对拍\n");
+    /* 三个不同范数的梯度张量 */
+    std::vector<Tensor> store(3);
+    for (int i = 0; i < 3; ++i) {
+        store[(std::size_t)i] = Tensor(Shape{4});
+        fillDeterministic(store[(std::size_t)i], 0x70u + (unsigned)i, (float)(i + 1));
+    }
+    std::vector<Tensor> a = store;   /* 深拷贝 (Tensor 的拷贝是共享 storage! 必须 clone) */
+    std::vector<Tensor> b = store;
+    std::vector<Tensor *> pa, pb;
+    for (int i = 0; i < 3; ++i) {
+        a[(std::size_t)i] = store[(std::size_t)i].clone();
+        b[(std::size_t)i] = store[(std::size_t)i].clone();
+        pa.push_back(&a[(std::size_t)i]);
+        pb.push_back(&b[(std::size_t)i]);
+    }
+
+    struct Case
+    {
+        const char *name;
+        void (*tagApply)(const std::vector<Tensor *> &, float);
+        RL::optim::GradClipMode mode;
+    };
+    const Case cases[3] = {
+        {"ClipNone", &pol::ClipNone::apply, RL::optim::GradClipMode::None},
+        {"ClipPerTensor", &pol::ClipPerTensor::apply, RL::optim::GradClipMode::PerTensorUnitNorm},
+        {"ClipGlobal", &pol::ClipGlobal::apply, RL::optim::GradClipMode::GlobalNorm},
+    };
+    for (int c = 0; c < 3; ++c) {
+        for (int i = 0; i < 3; ++i) {
+            a[(std::size_t)i] = store[(std::size_t)i].clone();
+            b[(std::size_t)i] = store[(std::size_t)i].clone();
+        }
+        cases[c].tagApply(pa, 0.5f);
+        RL::optim::clipGrads(pb, cases[c].mode, 0.5f);
+        bool same = true;
+        for (int i = 0; i < 3; ++i) {
+            for (int64_t k = 0; k < a[(std::size_t)i].numel(); ++k) {
+                if (!bitEqual(a[(std::size_t)i].data()[k], b[(std::size_t)i].data()[k])) {
+                    same = false;
+                }
+            }
+        }
+        /* 模式读数 */
+        double totalSq = 0.0;
+        double n0 = 0.0, n1 = 0.0, n2 = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            double s = 0.0;
+            for (int64_t k = 0; k < a[(std::size_t)i].numel(); ++k) {
+                s += (double)a[(std::size_t)i].data()[k] * (double)a[(std::size_t)i].data()[k];
+            }
+            totalSq += s;
+            if (i == 0) { n0 = std::sqrt(s); }
+            if (i == 1) { n1 = std::sqrt(s); }
+            if (i == 2) { n2 = std::sqrt(s); }
+        }
+        std::printf("    [%s] 与枚举路径逐位相同 = %d; 各张量范数 = %.6f / %.6f / %.6f, 总范数 = "
+                    "%.6f\n",
+                    cases[c].name, (int)same, n0, n1, n2, std::sqrt(totalSq));
+        CHECK(same);
+        if (cases[c].mode == RL::optim::GradClipMode::PerTensorUnitNorm) {
+            CHECK(std::fabs(n0 - 1.0) < 1e-5);
+            CHECK(std::fabs(n1 - 1.0) < 1e-5);
+            CHECK(std::fabs(n2 - 1.0) < 1e-5);
+        }
+        if (cases[c].mode == RL::optim::GradClipMode::GlobalNorm) {
+            CHECK(std::fabs(std::sqrt(totalSq) - 0.5) < 1e-5);
+        }
+    }
+    std::printf("    name(): %s / %s / %s\n", pol::ClipNone::name(), pol::ClipPerTensor::name(),
+                pol::ClipGlobal::name());
+}
+
+/* ---------------- [E] 标签版层 vs ActKind 版 ---------------- */
+static double worstDiff(const char *tag, const Tensor &a, const Tensor &b)
+{
+    if (a.numel() != b.numel()) {
+        std::printf("    [%s] 元素数不同\n", tag);
+        return 1e30;
+    }
+    const float *pa = a.data();
+    const float *pb = b.data();
+    double worst = 0.0;
+    int64_t worstIdx = -1;
+    float worstA = 0.0f, worstB = 0.0f;
+    for (int64_t i = 0; i < a.numel(); ++i) {
+        const double d = std::fabs((double)pa[i] - (double)pb[i]);
+        if (worstIdx < 0 || d > worst) {
+            worst = d;
+            worstIdx = i;
+            worstA = pa[i];
+            worstB = pb[i];
+        }
+    }
+    std::printf("    [%s] max|Δ| = %.3e, 最坏点 i=%lld: 标签版 %.9g vs ActKind 版 %.9g\n", tag,
+                worst, (long long)worstIdx, (double)worstA, (double)worstB);
+    return worst;
+}
+
+template <class Tag>
+static void compareFeedForward(const char *label, ActKind kind)
+{
+    const int rows = 4, dim = 8, hidden = 16;
+    const unsigned seed = 0x1234u;
+    FeedForward ff(dim, hidden, kind, seed);
+    TaggedFeedForward<Tag> tff(dim, hidden, seed);
+
+    std::printf("  -- %s (paramCount: 标签版 %lld / ActKind 版 %lld, 激活名 %s vs %s)\n", label,
+                (long long)tff.paramCount(), (long long)ff.paramCount(), tff.activationName(),
+                ff.activationName());
+    CHECK(tff.paramCount() == ff.paramCount());
+
+    Tensor x(Shape{rows, dim});
+    fillDeterministic(x, 0x9u, 1.0f);
+    Tensor dY(Shape{rows, dim});
+    fillDeterministic(dY, 0xAu, 1.0f);
+
+    const Tensor y1 = tff.forward(x);
+    const Tensor y2 = ff.forward(x);
+    CHECK(worstDiff("FeedForward forward", y1, y2) <= 1e-6);
+
+    const Tensor d1 = tff.backward(dY);
+    const Tensor d2 = ff.backward(dY);
+    CHECK(worstDiff("FeedForward backward dX", d1, d2) <= 1e-6);
+
+    /* 参数梯度逐项 */
+    const std::vector<Tensor *> g1 = tff.grads();
+    const std::vector<Tensor *> g2 = ff.grads();
+    CHECK(g1.size() == g2.size());
+    double worst = 0.0;
+    for (std::size_t i = 0; i < g1.size() && i < g2.size(); ++i) {
+        const std::string tag = "grad[" + std::to_string(i) + "]";
+        const double d = worstDiff(tag.c_str(), *g1[i], *g2[i]);
+        if (d > worst) { worst = d; }
+    }
+    CHECK(worst <= 1e-6);
+}
+
+static void testTaggedLayers()
+{
+    std::printf("\n[E] 标签版 FeedForward / Transformer 与 ActKind 版对拍 (1e-6)\n");
+    compareFeedForward<pol::Gelu>("TaggedFeedForward<Gelu>", ActKind::Gelu);
+    compareFeedForward<pol::Relu>("TaggedFeedForward<Relu>", ActKind::Relu);
+    compareFeedForward<pol::Tanh>("TaggedFeedForward<Tanh>", ActKind::Tanh);
+
+    /* 激活层本身: TaggedActivation<Tag> vs layers::Gelu/Relu/Tanh */
+    {
+        TaggedActivation<pol::Gelu> ta;
+        Gelu ga;
+        Tensor x(Shape{5});
+        fillDeterministic(x, 0xBu, 1.5f);
+        CHECK(worstDiff("TaggedActivation<Gelu> forward", ta.forward(x), ga.forward(x)) <= 1e-6);
+        Tensor dY(Shape{5});
+        fillDeterministic(dY, 0xCu, 1.0f);
+        CHECK(worstDiff("TaggedActivation<Gelu> backward", ta.backward(dY), ga.backward(dY)) <=
+              1e-6);
+        std::printf("    TaggedActivation<Gelu>::name() = %s\n", ta.name());
+    }
+
+    /* Transformer: 只换 FFN 段 (走既有 FFNFactory 钩子), 注意力/LN/残差完全复用 */
+    {
+        const int B = 2, T = 3, dim = 8, heads = 2, ffn = 16;
+        const float eps = 1e-5f;
+        const unsigned seed = 0x400u;
+        Transformer ref(dim, heads, ffn, ActKind::Gelu, true, eps, seed);
+        const std::unique_ptr<iLayer> tag =
+            makeTaggedTransformer<pol::Gelu>(dim, heads, ffn, true, eps, seed);
+        std::printf("    Transformer: paramCount 标签版 %lld / ActKind 版 %lld\n",
+                    (long long)tag->paramCount(), (long long)ref.paramCount());
+        CHECK(tag->paramCount() == ref.paramCount());
+
+        Tensor x(Shape{B, T, dim});
+        fillDeterministic(x, 0xDu, 1.0f);
+        Tensor dY(Shape{B, T, dim});
+        fillDeterministic(dY, 0xEu, 1.0f);
+
+        const Tensor y1 = tag->forward(x);
+        const Tensor y2 = ref.forward(x);
+        CHECK(worstDiff("Transformer forward", y1, y2) <= 1e-6);
+        const Tensor d1 = tag->backward(dY);
+        const Tensor d2 = ref.backward(dY);
+        CHECK(worstDiff("Transformer backward dX", d1, d2) <= 1e-6);
+
+        const std::vector<Tensor *> g1 = tag->params();
+        const std::vector<Tensor *> g2 = ref.params();
+        CHECK(g1.size() == g2.size());
+        const std::vector<Tensor *> &gg1 = tag->grads();
+        const std::vector<Tensor *> &gg2 = ref.grads();
+        CHECK(gg1.size() == gg2.size());
+        double worst = 0.0;
+        for (std::size_t i = 0; i < gg1.size() && i < gg2.size(); ++i) {
+            const std::string t2 = "tfgrad[" + std::to_string(i) + "]";
+            const double d = worstDiff(t2.c_str(), *gg1[i], *gg2[i]);
+            if (d > worst) { worst = d; }
+        }
+        CHECK(worst <= 1e-6);
+    }
+}
+
+/* ---------------- [F] name() 稳定性 ---------------- */
+static void testNames()
+{
+    std::printf("\n[F] name() 字符串稳定 (日志/存盘依赖)\n");
+    struct Row
+    {
+        const char *got;
+        const char *want;
+    };
+    const Row rows[] = {
+        {pol::Gelu::name(), "gelu"},
+        {pol::Relu::name(), "relu"},
+        {pol::Tanh::name(), "tanh"},
+        {pol::Identity::name(), "identity"},
+        {pol::GateSoftmax::name(), "gate-softmax"},
+        {pol::GateLogistic::name(), "gate-logistic"},
+        {pol::ReductionMean::name(), "mean"},
+        {pol::ReductionSum::name(), "sum"},
+        {pol::ClipPerTensor::name(), "per-tensor-unit-norm"},
+        {pol::ClipGlobal::name(), "global-norm"},
+        {pol::ClipNone::name(), "none"},
+    };
+    for (std::size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        std::printf("    %-24s -> %s\n", rows[i].got, rows[i].want);
+        CHECK(std::strcmp(rows[i].got, rows[i].want) == 0);
+    }
+    /* 运行期枚举 <-> 标签 的对应关系也钉住 */
+    CHECK(pol::ClipPerTensor::mode() == RL::optim::GradClipMode::PerTensorUnitNorm);
+    CHECK(pol::ClipGlobal::mode() == RL::optim::GradClipMode::GlobalNorm);
+    CHECK(pol::ClipNone::mode() == RL::optim::GradClipMode::None);
+    /* 两种路径都能编译: ActKind 枚举版 (上面 [E] 已用到) 与标签版并存 */
+    const std::unique_ptr<iActivation> enumAct = makeActivation(ActKind::Tanh);
+    const std::unique_ptr<iActivation> tagAct = makeTaggedActivation<pol::Tanh>();
+    std::printf("    两条激活路径并存: %s / %s\n", enumAct->name(), tagAct->name());
+    CHECK(std::strcmp(enumAct->name(), "Tanh") == 0);
+    CHECK(std::strcmp(tagAct->name(), "tanh") == 0);
+}
+
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("==== RL::policies 编译期标签 [S4] ====\n");
+    testActivationTags();
+    testGateTags();
+    testReductionTags();
+    testClipTags();
+    testTaggedLayers();
+    testNames();
+    std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -222,6 +222,11 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_loss PRIVATE rlcore)
     add_test(NAME rlcore_loss COMMAND test_rlcore_loss)
 
+    # 编译期策略标签 (S4): 激活/门控/归约/裁剪与 linalg、optim 逐位对拍 + 标签版层对拍
+    add_executable(test_rlcore_policies test/test_rlcore_policies.cpp)
+    target_link_libraries(test_rlcore_policies PRIVATE rlcore)
+    add_test(NAME rlcore_policies COMMAND test_rlcore_policies)
+
     # 优化器类化 (C8): 六个算法与 chess 参考逐位对拍 + 裁剪三模式 + 状态语义
     add_executable(test_rlcore_optim test/test_rlcore_optim.cpp)
     target_link_libraries(test_rlcore_optim PRIVATE rlcore)
