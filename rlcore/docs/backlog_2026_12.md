@@ -35,10 +35,13 @@
 
 | # | 项 | 状态 | 说明 |
 |---|---|---|---|
-| C1 | `nn/` 骨干装配 + `evaluate/` 执行计划 | ⬜ | 规则 9 要求装配与执行分离（MetaNN 的 eval_plan）；`rlcore/src/nn/` 目前只有 `nn_net.cpp` 最小实现 |
-| C2 | `loss/`、`policies/` 类化 | ⬜ | loss 仍散在算法侧；编译期策略标签未落地（规则 9 要求变体走 `policies/` 标签而非 `#ifdef`） |
-| C3 | `alg/`（PPO/SAC/DQN/PG）与 `search/` 现代化 | 🟡 | `alg/` 只有迁移来的 `selfplay`；PPO 仍在 `chinesechess/src/rl/ppo.{h,cpp}`（≈4.7k 行）未迁 |
-| C4 | 动作维度注入（`8100` 这类常量） | 🟡 | rlcore 侧已不硬编码；游戏侧仍需接 `ActionSpace`（原 44 处 / 12 文件） |
+| C1 | `nn/` 骨干装配 + `evaluate/` 执行计划 | ✅ | `evaluate::EvalPlan`（引用计数+槽复用，8 层链 peak/naive=**0.2500**、bufferCount=2、复跑 100 次不增长）+ `nn::LayerGraph`/`makeMlp`/`makeTransformerStack`（paramCount 逐项相等、前后向 max\|Δ\|=0、源串反例闸门 4096/1280/64/8100 命中 0）。22+49 项闸门全绿 |
+| C2 | `loss/`、`policies/` 类化 | ✅ | `loss::iLoss` 六个类（值 vs `diag.h` double 参考 ≤9.6e-8、梯度 vs 差分 ≤3.9e-8、稀疏 Σt<1 区分度 1.38e-1）+ `policies/` 11 个编译期标签（与 `linalg`/`optim::clipGrads` 位模式 0 差、标签版层与 `ActKind` 版 max\|Δ\|=0）。50+67 项全绿 |
+| C3 | `alg/`（PPO/SAC/DQN/PG）与 `search/` 现代化 | 🟡 | `alg/` 只有迁移来的 `selfplay`；PPO 仍在 `chinesechess/src/rl/ppo.{h,cpp}`（≈4.7k 行）未迁。**迁入时应直接改用 `loss/` 与 `policies/` 的标签**（不要再抄内联损失） |
+| C4 | 动作维度注入（`8100` 这类常量） | 🟡 | rlcore 新代码已不硬编码（`LayerGraph` 有源串反例闸门）；但 `nn/nn_net.*` 里仍有 `stateDim=1280/actionDim=4096/boardSquares=64`，随 D5/R1 一起处置 |
+| C5 | `layers/` 全面切 `policies/` 标签 | ⬜ | 标签已就绪、标签版层已验证；切换点：`activation.h:31/113/123`、`transformer.h:56/110/134`（`m_act` 需模板化）、`token_moe.h:62`、`transformer_encoder.h:65`、`seq_transformer.h:77`、`moe.h:70/71`+8 处 switch、`optim/optimizer.h:131`。生产侧 `makeActivation` 只有 2 个调用点。**改完必须重跑 GPU 三条对拍闸门** |
+| C6 | `loss` 的归约标签接入（`template<class Reduction> Mse`） | ⬜ | 会动 6 个 loss 头，建议与 C3 同轮做（评估文档 R3） |
+| C7 | `EvalPlan` 偏移打包 / 分支合并建模 | ⬜ | 现在只到槽级复用：双分支图 `peak==naive`；再压峰值需偏移打包或显式建分支/合并（评估文档 R5） |
 
 ## D. 工程接线与遗留破损
 

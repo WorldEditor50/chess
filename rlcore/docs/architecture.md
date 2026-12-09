@@ -44,7 +44,8 @@ rlcore/
 │   └── gpu/                     #   OpenCL 运行期加载: backend/block/mlp/ppo + opencl_dyn ✅ T3
 │                                #   (namespace rlcore::gpu; 象棋侧 rl/gpu/*.hpp 是兼容 shim)
 ├── facilities/                  # 通用工具: traits / type_id / var_type_dict / cont_metafuns
-├── policies/                    # 编译期策略标签 (MetaNN: policies/ + policy_container + 宏批量生成)
+├── policies/                    # 编译期策略标签 ✅ C2 (policies.h: 激活4/门控2/归约2/裁剪3)
+├── evaluate/                    # ★ 执行计划 ✅ C1 (EvalPlan: 引用计数 + 槽复用, 只做布局不管数值)
 ├── layers/                      # ★ 组件类: 每个实现一个类, 与 operation/ 同构
 │   ├── math/                    #   Act 类 (含 f 与 df): Sigmoid/Tanh/Relu/Gelu/Swish/Mish/Selu/Softplus/...
 │   ├── nn/                      #   Linear / LayerNorm / RMSNorm / TanhNorm / Dropout / Softmax-head
@@ -57,7 +58,7 @@ rlcore/
 │   ├── param_initializer/       #   constant / uniform / gaussian / var_scale 初始化器
 │   ├── weight_cont/             #   grad_collector / load_buffer / weight_buffer (存盘与载入)
 │   └── optimizer/               #   ★ Optimizer 类: SGD/SGDM/Adagrad/AdaDelta/RMSProp/Adam/GradClip
-├── loss/                        # ★ Loss 类: MSE / CrossEntropy / BCE / PPOClip / KL / MoE 均衡
+├── loss/                        # ★ Loss 类 ✅ C2: MSE / Huber / CrossEntropy / SoftmaxCE / 熵 / KL
 ├── alg/                         # ★ 算法类: PPO / SAC(AZ) / DQN / PG 家族(DPG·DDPG·DRPG·MPG·ConvPG) / BC
 ├── search/                      # 游戏无关 PUCT 骨架 (已有)
 ├── env/                         # IEnv / IGameEnv (已有)
@@ -221,7 +222,6 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 必须先绑局部变量再取 `begin/end`。MHA 构造器就是这个坑，现已修好并复跑 5 次稳定 24/24。
 
 ### 6.1 设备侧对应物（`backends/gpu/`）
-
 设备直通**不在** `layers/` 里实现（规则 9：GPU/SIMD 只进 `backends/`），而是与层一一对应的
 平行类，由测试逐项对拍：
 
@@ -242,4 +242,31 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 `docs/backlog_2026_12.md` §B（MoE 230 项 / TokenMoE 162 项 / ConvResNet 143 项全绿）。
 共同的性能结论：**目前这些设备路径都比 CPU 慢**（小形状几十到百倍、ConvResNet 生产量级 2.7–2.9 倍），
 所以默认不启用 —— 它们是"数值直通 + 以后的加速落点"，不是已生效的加速。
+
+---
+
+## 7. 装配 / 执行 / 损失 / 策略标签（2026-12 C1+C2 落地）
+
+规则 9 的三条此前是空条款（`evaluate/`、`loss/`、`policies/` 目录都不存在），现已补齐。
+评估与逐阶段读数见 `docs/c1_c2_evaluate_loss_policies_plan_2026_12.md`。
+
+| 新增 | 文件 | 契约 | 读到的数 |
+|---|---|---|---|
+| `evaluate::EvalPlan` | `evaluate/eval_plan.{h,cpp}` | **只做布局与缓冲复用**：登记层→引用计数→归还槽；不持有权重、不做数值 | 8 层线性链 `peak/naive = 1024/4096 = **0.2500**`，`bufferCount=2`，复跑 100 次不增长；计划执行 vs 手工逐层 **max\|Δ\|=0** |
+| `nn::LayerGraph` | `nn/layer_graph.{h,cpp}`、`layers/sequential.h` | **只做装配**：挂层/连边/参数登记/形状推导/生成 EvalPlan；工厂 `makeMlp`/`makeTransformerStack` | `paramCount` 808=808、1152=1152 逐项相等；前后向 max\|Δ\|=0；**反例闸门**（源串扫 4096/1280/64/8100）命中 0 |
+| `loss::iLoss` | `loss/{loss,cross_entropy,softmax_cross_entropy,mse,huber,entropy,kl}.h` | `value` 与 `grad` **分离**；mask/稀疏目标显式支持 | 值 vs `diag.h` 的 double 标量参考 ≤ **9.6e-8**；梯度 vs 中心差分 ≤ **3.9e-8**；稀疏 Σt<1 闸门对 `p·Σt−t` 差 0、对错口径 `p−t` 差 **1.38e-1** |
+| `policies::*` | `policies/policies.h`、`layers/policy_layers.h` | 空类型 + `static f/df` + `constexpr name()`（激活4/门控2/归约2/裁剪3） | 每个标签 60 采样点与 `linalg` **位模式不同 0**；标签版 `FeedForward`/`Transformer` 与 `ActKind` 版 max\|Δ\|=0；裁剪三标签与 `optim::clipGrads` 逐位相同 |
+
+**装配与执行分离的落法**：`LayerGraph` 只回答"有哪些层、参数怎么摊平、吞吐什么形状"，
+`EvalPlan` 只回答"缓冲怎么复用、什么时候能归还"；两者都不做数值，数值仍全在 `layers::iLayer`。
+`EvalPlan` 目前只到**槽级复用**：线性链能压到 0.25×，但"两分支都活到合并步"的图 `peak==naive`
+（要再压得做偏移打包或显式建分支/合并，见评估文档 R5）。
+
+**方法论（新增，写进规则执行口径）**：差分闸门必须在 **double 域扰动、并对 double 参考值函数求差分**。
+在 float 张量上扰动时，log 类损失会因 `(eps/p)²/3` 截断给出 2e-3 假差、eps 再小时 softmax 的
+float 舍入又给出 1.3e-3 假差 —— 两次都是**差分的错**，不是实现的错；换口径后同一批梯度降到 1e-8 量级。
+
+**仍未做（待决策）**：`nn/nn_net.*`、`nn/nn_layers.*` 是老棋 Net 的迁移物（含 `4096/1280/64`
+硬编码与一套重复的 `Linear/MHA`）。处置方式（移入 `nn/legacy/` 标 deprecated / 直接删 / 保留）
+需要拍板，本轮一行未动，见评估文档 §4 R1。
 
