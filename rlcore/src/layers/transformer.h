@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  rlcore/layers/transformer.h - FFN 与 TransformerBlock (pre-LN, 残差)
+ *  rlcore/layers/transformer.h - FFN 与 Transformer (pre-LN, 残差)
  * ============================================================================
  *
  *  结构照搬 chinesechess/src/rl/transformer.hpp（transformer.hpp 头注的公式逐项一致）:
@@ -22,7 +22,7 @@
  *  layers::{Linear,LayerNorm,MultiHeadAttention,激活} 和 linalg::* 里，
  *  本文件不出现任何矩阵循环（架构文档 §3.6 的成员边界）。
  *
- *  因果掩码: `TransformerBlock(dim, heads, ..., causal=true)` 时把注意力设为因果
+ *  因果掩码: `Transformer(dim, heads, ..., causal=true)` 时把注意力设为因果
  *  （scores 上三角置 −1e30 ⇒ softmax 严格 0）。掩码作用于 logits, 反向无需补代码。
  * ============================================================================
  */
@@ -112,18 +112,18 @@ private:
     std::vector<Tensor *> m_gradFlat;
 };
 
-/* ============================ TransformerBlock ============================ */
-class TransformerBlock : public iLayer
+/* ============================ Transformer ============================ */
+class Transformer : public iLayer
 {
 public:
     /*
-     *  ffnHidden = 0 时取 4·dim (chess 的 TransformerBlock 默认 d_ff = 4·d_model)。
+     *  ffnHidden = 0 时取 4·dim (chess 的 Transformer 默认 d_ff = 4·d_model)。
      *  causal 默认 **true**: block 最常见的用法是自回归/序列骨干; 要双向注意力显式传 false。
      *  attnBias: q/k/v 投影是否带 bias。默认 false (与 layers::MultiHeadAttention 一致,
      *  也让既有闸门读数不变); 序列 Transformer (`SeqTransformer`) 按设计文档 §4.1 的口径
      *  传 true —— 那 3×tokDim 个参数正是 91,731 与 91,347 的差。
      */
-    TransformerBlock(int dim, int heads, int ffnHidden = 0, ActKind act = ActKind::Gelu,
+    Transformer(int dim, int heads, int ffnHidden = 0, ActKind act = ActKind::Gelu,
                      bool causal = true, float eps = 1e-5f, unsigned seed = 0u,
                      bool attnBias = false)
         : m_dim(dim), m_heads(heads),
@@ -133,7 +133,7 @@ public:
           m_ln2(dim, eps)
     {
         if (dim <= 0 || heads <= 0 || (dim % heads) != 0) {
-            throw std::invalid_argument("RL::layers::TransformerBlock: dim 必须能被 heads 整除");
+            throw std::invalid_argument("RL::layers::Transformer: dim 必须能被 heads 整除");
         }
         m_attn.setCausal(causal);
         m_modules = { &m_ln1, &m_attn, &m_ffn, &m_ln2 };
@@ -145,7 +145,7 @@ public:
         }
     }
 
-    const char *name() const override { return "TransformerBlock"; }
+    const char *name() const override { return "Transformer"; }
     int64_t paramCount() const override
     {
         return m_ln1.paramCount() + m_attn.paramCount() + m_ffn.paramCount() + m_ln2.paramCount();
@@ -156,9 +156,9 @@ public:
 
     Tensor forward(const Tensor &x) override
     {
-        detail::requireInput(x, 3, "TransformerBlock::forward");
+        detail::requireInput(x, 3, "Transformer::forward");
         if ((int)x.shape()[2] != m_dim) {
-            throw std::invalid_argument("RL::layers::TransformerBlock: 末维与 dim 不符");
+            throw std::invalid_argument("RL::layers::Transformer: 末维与 dim 不符");
         }
         const Tensor xc = x.isContiguous() ? x : x.contiguous();
         m_x = xc;
@@ -174,8 +174,8 @@ public:
 
     Tensor backward(const Tensor &dY) override
     {
-        if (!m_x.valid()) { throw std::logic_error("RL::layers::TransformerBlock::backward: 先 forward"); }
-        detail::requireInput(dY, 3, "TransformerBlock::backward");
+        if (!m_x.valid()) { throw std::logic_error("RL::layers::Transformer::backward: 先 forward"); }
+        detail::requireInput(dY, 3, "Transformer::backward");
         const Tensor dYc = dY.isContiguous() ? dY : dY.contiguous();
         const int rows = (int)(m_x.numel() / (int64_t)m_dim);
 
@@ -208,7 +208,7 @@ private:
     static Tensor addTensors(const Tensor &a, const Tensor &b)
     {
         if (a.numel() != b.numel()) {
-            throw std::invalid_argument("RL::layers::TransformerBlock: 残差两侧元素数不同");
+            throw std::invalid_argument("RL::layers::Transformer: 残差两侧元素数不同");
         }
         Tensor out = a.clone();
         const float *bp = b.data();

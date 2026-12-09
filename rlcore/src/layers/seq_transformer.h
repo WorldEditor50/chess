@@ -16,7 +16,7 @@
  *        │  + pos (T, tokDim, 可学, 可关)            位置嵌入是**加法路由**
  *        ▼
  *      X0 (T, tokDim)
- *        │  Blocks × TransformerBlock(pre-LN, 双向注意力, FFN dff=3·tokDim)
+ *        │  Blocks × Transformer(pre-LN, 双向注意力, FFN dff=3·tokDim)
  *        ▼
  *      XN (T, tokDim)
  *        │  outProj = Linear(tokDim -> featDim)      (T, featDim)
@@ -60,6 +60,7 @@
 #include "layers/layer.h"
 #include "layers/linear.h"
 #include "layers/transformer.h"
+#include "layers/transformer_encoder.h"
 
 namespace RL {
 namespace layers {
@@ -69,7 +70,7 @@ class SeqTransformer : public iLayer
 public:
     /*
      *  dff = 0 ⇒ 3·tokDim（设计文档 D7 的默认口径; 标准 4× 也可以显式传）。
-     *  blocks 层 TransformerBlock 串联; usePos=false 用于不变量测试（关掉位置嵌入后
+     *  blocks 层 Transformer 串联; usePos=false 用于不变量测试（关掉位置嵌入后
      *  整层对 token 置换应当等变）。
      */
     SeqTransformer(int stateDim, int seqLen, int tokDim, int heads, int blocks,
@@ -107,18 +108,15 @@ public:
         m_gPosStore = Tensor{seqLen, tokDim};
         m_gPosStore.fill(0.0f);
 
-        m_blocks.reserve((std::size_t)blocks);
-        for (int b = 0; b < blocks; ++b) {
-            /*
-             *  每个 block: dim=tokDim, heads=heads, ffn=dff, 激活 act,
-             *  **causal=false** —— 棋盘 token 之间没有时间顺序, 注意力必须双向
-             *  (设计文档 §2 的 (T,T) 打分就是双向的)。
-             */
-            m_blocks.emplace_back(new TransformerBlock(
-                tokDim, heads, m_dff, act, /*causal=*/false, eps,
-                seed ? (seed + 1000u * (unsigned)(b + 1)) : (1000u * (unsigned)(b + 1)),
-                /*attnBias=*/true));
-        }
+        /*
+         *  层栈交给 `TransformerEncoder`（usePos=false / finalNorm=false / attnBias=true）:
+         *  位置嵌入与 embed/outProj 仍归本类管，这样参数量与设计文档 §4.1 的
+         *  91,731 保持逐项一致（编码器那边若加了 pos/finalLN 就会变 91,731+）。
+         */
+        m_enc.reset(new TransformerEncoder(tokDim, heads, blocks, m_dff, act,
+                                           /*causal=*/false, /*usePos=*/false,
+                                           /*finalNorm=*/false, eps,
+                                           seed ? seed : 0u, /*attnBias=*/true));
 
         rebuildParamLists();
     }
@@ -138,9 +136,8 @@ public:
 
     int64_t paramCount() const override
     {
-        int64_t total = m_embed.paramCount() + m_pos.numel() + m_outProj.paramCount();
-        for (const auto &b : m_blocks) { total += b->paramCount(); }
-        return total;
+        return m_embed.paramCount() + (int64_t)m_pos.numel() + m_enc->paramCount() +
+               m_outProj.paramCount();
     }
 
     std::vector<Tensor *> params() override { return m_params; }
@@ -149,7 +146,7 @@ public:
     {
         for (Tensor *g : m_grads) { g->fill(0.0f); }
         m_embed.zeroGrad();
-        for (auto &b : m_blocks) { b->zeroGrad(); }
+        m_enc->zeroGrad();
         m_outProj.zeroGrad();
     }
 
@@ -199,13 +196,10 @@ public:
             for (int64_t i = 0; i < m_x0.numel(); ++i) { y[i] += pp[i]; }
         }
 
-        /* 3) Blocks (内部按 (1,T,D) 走, 因为 TransformerBlock 是 (B,T,D) 接口) */
-        Tensor cur = m_x0;
+        /* 3) 层栈交给 TransformerEncoder（内部按 (1,T,D) 走） */
         const Shape btd{1, m_seqLen, m_tokDim};
-        for (auto &b : m_blocks) {
-            const Tensor y = b->forward(cur.view(btd));
-            cur = y.view(Shape{m_seqLen, m_tokDim});
-        }
+        const Tensor encOut = m_enc->forward(m_x0.view(btd));
+        Tensor cur = encOut.view(Shape{m_seqLen, m_tokDim});
         m_cur = cur;
 
         /* 4) 逐 token 输出投影 + scatter: (T, tokDim) -> (stateDim,) */
@@ -246,13 +240,11 @@ public:
             }
         }
 
-        /* 2) outProj -> blocks (逆序) */
+        /* 2) outProj -> 层栈 (TransformerEncoder 内部逆序) */
         Tensor dCur = m_outProj.backward(dYs);          /* (T, tokDim) */
         const Shape btd{1, m_seqLen, m_tokDim};
-        for (int b = m_blocksN - 1; b >= 0; --b) {
-            const Tensor d = m_blocks[(std::size_t)b]->backward(dCur.view(btd));
-            dCur = d.view(Shape{m_seqLen, m_tokDim});
-        }
+        const Tensor dEnc = m_enc->backward(dCur.view(btd));
+        dCur = dEnc.view(Shape{m_seqLen, m_tokDim});
 
         /* 3) 位置嵌入是加法路由: 两条支路拿同一个梯度 (累加) */
         if (m_usePos) {
@@ -295,7 +287,7 @@ private:
         take(m_embed);
         m_params.push_back(&m_pos);
         m_grads.push_back(&m_gPosStore);      /* 位置嵌入的梯度自己管 */
-        for (auto &b : m_blocks) { take(*b); }
+        take(*m_enc);                          /* 层栈的参数/梯度由编码器持有 */
         take(m_outProj);
         if (m_params.size() != m_grads.size()) {
             throw std::logic_error("RL::layers::SeqTransformer: 参数表与梯度表长度不一致");
@@ -326,7 +318,7 @@ private:
 
     Linear m_embed;
     Tensor m_pos;
-    std::vector<std::unique_ptr<TransformerBlock>> m_blocks;
+    std::unique_ptr<TransformerEncoder> m_enc;   /* 层栈 (位置嵌入/embed/outProj 仍归本类) */
     Linear m_outProj;
 
     Tensor m_x;      /* forward 的输入 (stateDim,) */
