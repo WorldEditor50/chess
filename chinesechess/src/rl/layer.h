@@ -7,6 +7,14 @@
 #include "optimize.h"
 #include "activate.h"
 #include "ilayer.h"
+/* [2026-12 D1] 权重行的编解码：v1 的 `Tensor::toString/fromString` 现在在
+   rlcore 的 data/tensor_io.h（`codec::encodeTensorLine` / `decodeTensorLine`），
+   存量权重文件格式与解码失败旗标语义都不变。 */
+#include "data/tensor_io.h"
+/* [2026-12 D1] v1 的 `Tensor::MM::ikkj/kikj/ikjk` 现在就是 rlcore 的
+   linalg::gemvAcc / matmulTnAcc / matmulNtAcc（取头的注释写明"≡ 旧 MM::xxx"，
+   累加语义与 k 升序口径也一致 ⇒ 逐位不变）。 */
+#include "linalg/gemm.h"
 
 namespace RL {
 
@@ -22,15 +30,16 @@ public:
         FcGrad(){}
         FcGrad(std::size_t outputDim, std::size_t inputDim)
         {
-            w = Tensor(outputDim, inputDim);
-            b = Tensor(outputDim, 1);
+            w = Tensor::zeros(Shape({(int)outputDim, (int)inputDim}));
+            b = Tensor::zeros(Shape({(int)outputDim, 1}));
         }
         explicit FcGrad(const FcGrad &r)
-            :w(r.w),b(r.b){}
+            /* ⚠ v1 是深拷贝；新 Tensor 的拷贝只共享 Storage ⇒ 显式 clone() */
+            :w(r.w.clone()),b(r.b.clone()){}
         void zero()
         {
-            w.zero();
-            b.zero();
+            w.fill(0.0f);   /* v1: .zero() */
+            b.fill(0.0f);   /* v1: .zero() */
             return;
         }
     };
@@ -47,16 +56,16 @@ public:
     /* 参数量 = 权重 + 偏置 (iFcLayer 的全部可训练标量) */
     long long paramCount() const override
     {
-        return (long long)w.size() + (long long)b.size();
+        return (long long)w.numel() + (long long)b.numel();
     }
     /* [2026-11 Q3] 优化器状态的规模: RMSProp 用 v, Adam 用 v+m (两者都算, 与开哪个无关) */
     double momentL1() const override
     {
         double s = 0.0;
-        for (std::size_t i = 0; i < v.w.size(); i++) { s += std::fabs((double)v.w[i]); }
-        for (std::size_t i = 0; i < v.b.size(); i++) { s += std::fabs((double)v.b[i]); }
-        for (std::size_t i = 0; i < m.w.size(); i++) { s += std::fabs((double)m.w[i]); }
-        for (std::size_t i = 0; i < m.b.size(); i++) { s += std::fabs((double)m.b[i]); }
+        for (std::size_t i = 0; i < v.w.numel(); i++) { s += std::fabs((double)v.w[i]); }
+        for (std::size_t i = 0; i < v.b.numel(); i++) { s += std::fabs((double)v.b[i]); }
+        for (std::size_t i = 0; i < m.w.numel(); i++) { s += std::fabs((double)m.w[i]); }
+        for (std::size_t i = 0; i < m.b.numel(); i++) { s += std::fabs((double)m.b[i]); }
         return s;
     }
 
@@ -80,10 +89,10 @@ public:
         :inputDim(inputDim_), outputDim(outputDim_), bias(bias_)
     {
         type = iLayer::LAYER_FC;
-        w = Tensor(outputDim, inputDim);
-        b = Tensor(outputDim, 1);
-        o = Tensor(outputDim, 1);
-        e = Tensor(outputDim, 1);
+        w = Tensor::zeros(Shape({(int)outputDim, (int)inputDim}));
+        b = Tensor::zeros(Shape({(int)outputDim, 1}));
+        o = Tensor::zeros(Shape({(int)outputDim, 1}));
+        e = Tensor::zeros(Shape({(int)outputDim, 1}));
         if (withGrad) {
             g = FcGrad(outputDim, inputDim);
             v = FcGrad(outputDim, inputDim);
@@ -102,8 +111,10 @@ public:
        真正的深拷贝仍然走 Net::copyTo()。
     */
     explicit iFcLayer(const iFcLayer &r)
+        /* ⚠ v1 拷贝是深拷贝；新 Tensor 只共享 Storage ⇒ 每个成员 clone()，
+           否则"按值返回一个 Layer"会和原层共用同一份权重缓冲。 */
         :iLayer(r), inputDim(r.inputDim), outputDim(r.outputDim), bias(r.bias),
-         w(r.w), b(r.b), g(r.g), v(r.v), m(r.m){}
+         w(r.w.clone()), b(r.b.clone()), g(r.g), v(r.v), m(r.m){}
     virtual ~iFcLayer(){}
     virtual void initParams() override
     {
@@ -116,10 +127,10 @@ public:
         /* MM::ikkj ACCUMULATES into o; o must be cleared first, otherwise a
            second forward without an intervening backward sums onto the stale
            output (forward() no longer relies on backward() to zero o). */
-        o.zero();
-        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { Tensor::MM::ikkj(o, w, x); }
+        o.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { linalg::gemvAcc(o, w, x); }
         if (bias) {
-            o += b;
+            simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
         }
         return o;
     }
@@ -144,14 +155,14 @@ public:
     virtual bool sparseLogits(const Tensor &x, const std::vector<int> &idx,
                               std::vector<float> &out) const override
     {
-        if (x.shape.size() != 2 || x.shape[1] != 1) {
+        if (x.shape().rank() != 2 || x.shape()[1] != 1) {
             return false;                       /* 只支持单样本列向量 */
         }
-        if ((std::size_t)x.shape[0] != inputDim || x.strideOf(0) != 1) {
+        if ((std::size_t)x.shape()[0] != inputDim || x.stride()[0] != 1) {
             return false;                       /* 输入维数对不上 / 非连续视图 */
         }
-        if (w.shape.size() != 2 || (std::size_t)w.shape[1] != inputDim ||
-            (std::size_t)w.shape[0] != outputDim) {
+        if (w.shape().rank() != 2 || (std::size_t)w.shape()[1] != inputDim ||
+            (std::size_t)w.shape()[0] != outputDim) {
             return false;
         }
         for (std::size_t t = 0; t < idx.size(); t++) {
@@ -168,15 +179,15 @@ public:
         const float *xd = x.data();
         const float *wd = w.data();
         const float *bd = b.data();
-        const std::size_t wRowStride = (std::size_t)w.strideOf(0);
-        const std::size_t wColStride = (std::size_t)w.strideOf(1);
-        const std::size_t xRowStride = (std::size_t)x.strideOf(0);   /* [2026-10 A10] 提到循环外 */
+        const std::size_t wRowStride = (std::size_t)w.stride()[0];
+        const std::size_t wColStride = (std::size_t)w.stride()[1];
+        const std::size_t xRowStride = (std::size_t)x.stride()[0];   /* [2026-10 A10] 提到循环外 */
         const std::size_t kdim = inputDim;
         const bool denseRow = (wColStride == 1) && (xRowStride == 1);
         for (std::size_t t = 0; t < idx.size(); t++) {
             const std::size_t a = (std::size_t)idx[t];
             const float *wrow = wd + a * wRowStride;
-            float s = (bias && a < b.size()) ? bd[a] : 0.0f;
+            float s = (bias && a < b.numel()) ? bd[a] : 0.0f;
             if (denseRow) {
                 for (std::size_t k = 0; k < kdim; k++) {
                     s += wrow[k] * xd[k];
@@ -193,14 +204,14 @@ public:
 
     virtual void backward(const Tensor& x, Tensor &ei) override
     {
-        Tensor::MM::kikj(ei, w, e);
+        linalg::matmulTnAcc(ei, w, e);
         /* gradient*/
-        Tensor::MM::ikjk(g.w, e, x);
+        linalg::matmulNtAcc(g.w, e, x);
         if (bias) {
-            g.b += e;
+            simdops::add(g.b.data(), g.b.data(), e.data(), (std::size_t)g.b.numel());   /* v1: g.b += e */
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o.fill(0.0f);   /* v1: .zero() */
         return;
     }
     virtual void SGD(float lr) override
@@ -265,9 +276,9 @@ public:
     virtual void copyTo(iLayer* layer) override
     {
         iFcLayer *pLayer = static_cast<iFcLayer*>(layer);
-        pLayer->w = w;
+        linalg::copyTo(pLayer->w, w);   /* v1: pLayer->w = w（值拷贝，非别名） */
         if (bias) {
-            pLayer->b = b;
+            linalg::copyTo(pLayer->b, b);
         }
         return;
     }
@@ -311,7 +322,7 @@ public:
         wQ8.clear(); wQ8k = 0; wQ8stride = 0;
         if (!RL::Random::q8Resident()) { return; }
         if (!simdops::q8KernelAvailable()) { return; }
-        if (w.shape.size() != 2) { return; }
+        if (w.shape().rank() != 2) { return; }
         const std::size_t rows = (std::size_t)outputDim;
         const std::size_t k = (std::size_t)inputDim;
         const std::size_t kpad = (k + 31) / 32 * 32;
@@ -342,9 +353,9 @@ public:
     bool forwardQ8Acc(Tensor &o, const Tensor &x)
     {
         if (wQ8.empty() || wQ8k == 0) { return false; }
-        if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
-        if ((std::size_t)x.shape[0] != (std::size_t)inputDim) { return false; }
-        if (o.shape.size() != 2 || o.shape[1] != 1 || o.strideOf(0) != 1) { return false; }
+        if (x.shape().rank() != 2 || x.shape()[1] != 1 || x.stride()[0] != 1) { return false; }
+        if ((std::size_t)x.shape()[0] != (std::size_t)inputDim) { return false; }
+        if (o.shape().rank() != 2 || o.shape()[1] != 1 || o.stride()[0] != 1) { return false; }
         xPad.assign(wQ8k, 0.0f);
         std::memcpy(xPad.data(), x.data(), (std::size_t)inputDim * sizeof(float));
         xQ8.assign(wQ8k, 0);
@@ -359,8 +370,8 @@ public:
     {
         wHalf.clear();
         if (!RL::Random::fp16Resident()) { return; }
-        if (w.shape.size() != 2) { return; }
-        const std::size_t n = w.size();
+        if (w.shape().rank() != 2) { return; }
+        const std::size_t n = w.numel();
         if (n == 0) { return; }
         wHalf.resize(n);
         if (!simdops::toHalf(w.data(), wHalf.data(), n)) { wHalf.clear(); }
@@ -372,18 +383,18 @@ public:
     bool forwardHalfAcc(Tensor &o, const Tensor &x) const
     {
         if (wHalf.empty()) { return false; }
-        if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
-        if ((std::size_t)x.shape[0] != (std::size_t)inputDim) { return false; }
-        if (o.shape.size() != 2 || o.shape[1] != 1 || o.strideOf(0) != 1) { return false; }
+        if (x.shape().rank() != 2 || x.shape()[1] != 1 || x.stride()[0] != 1) { return false; }
+        if ((std::size_t)x.shape()[0] != (std::size_t)inputDim) { return false; }
+        if (o.shape().rank() != 2 || o.shape()[1] != 1 || o.stride()[0] != 1) { return false; }
         return simdops::gemv_half(o.data(), (std::size_t)outputDim, wHalf.data(),
                                   (std::size_t)inputDim, x.data());
     }
     virtual void write(std::ostream &file) override
     {
         /* w */
-        file<<w.toString()<<std::endl;
+        file<<codec::encodeTensorLine(w)<<std::endl;
         /* b */
-        file<<b.toString()<<std::endl;
+        file<<codec::encodeTensorLine(b)<<std::endl;
         return;
     }
 
@@ -392,11 +403,13 @@ public:
         /* w */
         std::string ws;
         std::getline(file, ws);
-        w = Tensor::fromString(ws);
+        /* v1: `w = Tensor::fromString(ws);` —— 解码失败由 codec 的错误旗标记录
+           (Net::load 汇总它会不变) */
+        codec::decodeTensorLine(ws.c_str(), ws.size(), w);
         /* b */
         std::string bs;
         std::getline(file, bs);
-        b = Tensor::fromString(bs);
+        codec::decodeTensorLine(bs.c_str(), bs.size(), b);
         /* [2026-12 R1.10/R1.13] 常驻副本（开关默认关 ⇒ 这一步是空操作） */
         buildQ8();
         buildHalf();
@@ -425,12 +438,12 @@ public:
 
     Tensor& forward(const Tensor& x, bool inference=false) override
     {
-        o.zero();
-        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { Tensor::MM::ikkj(o, w, x); }
+        o.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { linalg::gemvAcc(o, w, x); }
         if (bias) {
-            o += b;
+            simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
         }
-        for (std::size_t i = 0; i < o.size(); i++) {
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Fn::f(o[i]);
         }
         return o;
@@ -438,17 +451,17 @@ public:
 
     void backward(const Tensor& x, Tensor &ei) override
     {
-        for (std::size_t i = 0; i < e.size(); i++) {
+        for (std::size_t i = 0; i < e.numel(); i++) {
             e[i] = Fn::df(o[i]) * e[i];
         }
-        Tensor::MM::kikj(ei, w, e);
+        linalg::matmulTnAcc(ei, w, e);
 
-        Tensor::MM::ikjk(g.w, e, x);
+        linalg::matmulNtAcc(g.w, e, x);
         if (bias) {
-            g.b += e;
+            simdops::add(g.b.data(), g.b.data(), e.data(), (std::size_t)g.b.numel());   /* v1: g.b += e */
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -475,10 +488,10 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        o.zero();
-        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { Tensor::MM::ikkj(o, w, x); }
+        o.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(o, x) && !forwardHalfAcc(o, x)) { linalg::gemvAcc(o, w, x); }
         if (bias) {
-            o += b;
+            simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
         }
         return softmax(o);
     }
@@ -495,16 +508,16 @@ public:
 
     void backward(const Tensor& x, Tensor &ei) override
     {
-        Tensor dy(outputDim, 1);
+        Tensor dy = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
         Softmax::jacobian_transpose_mul(o, e, dy);
-        Tensor::MM::kikj(ei, w, dy);
+        linalg::matmulTnAcc(ei, w, dy);
         /* gradient */
-        Tensor::MM::ikjk(g.w, dy, x);
+        linalg::matmulNtAcc(g.w, dy, x);
         if (bias) {
-            g.b += dy;
+            simdops::add(g.b.data(), g.b.data(), dy.data(), (std::size_t)g.b.numel());  /* v1: g.b += dy */
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -519,7 +532,7 @@ public:
     Layer(){}
     ~Layer(){}
     explicit Layer(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
-        :iFcLayer(inputDim, outputDim, bias_, withGrad_),op(outputDim, 1){}
+        :iFcLayer(inputDim, outputDim, bias_, withGrad_),op(Tensor::zeros(Shape({(int)outputDim, 1}))){}
 
     static std::shared_ptr<Layer> _(std::size_t inputDim,
                                     std::size_t outputDim,
@@ -530,12 +543,12 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        op.zero();
-        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
+        op.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { linalg::gemvAcc(op, w, x); }
         if (bias) {
-            op += b;
+            simdops::add(op.data(), op.data(), b.data(), (std::size_t)op.numel());   /* v1: op += b */
         }
-        for (std::size_t i = 0; i < o.size(); i++) {
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Gelu::f(op[i]);
         }
         return o;
@@ -543,17 +556,17 @@ public:
 
     void backward(const RL::Tensor &x, Tensor &ei) override
     {
-        for (std::size_t i = 0; i < e.size(); i++) {
+        for (std::size_t i = 0; i < e.numel(); i++) {
             e[i] = Gelu::df(op[i]) * e[i];
         }
-        Tensor::MM::kikj(ei, w, e);
+        linalg::matmulTnAcc(ei, w, e);
         /* gradient */
-        Tensor::MM::ikjk(g.w, e, x);
+        linalg::matmulNtAcc(g.w, e, x);
         if (bias) {
-            g.b += e;
+            simdops::add(g.b.data(), g.b.data(), e.data(), (std::size_t)g.b.numel());   /* v1: g.b += e */
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -568,7 +581,7 @@ public:
     Layer(){}
     ~Layer(){}
     explicit Layer(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
-        :iFcLayer(inputDim, outputDim, bias_, withGrad_),op(outputDim, 1){}
+        :iFcLayer(inputDim, outputDim, bias_, withGrad_),op(Tensor::zeros(Shape({(int)outputDim, 1}))){}
 
     static std::shared_ptr<Layer> _(std::size_t inputDim,
                                     std::size_t outputDim,
@@ -579,12 +592,12 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        op.zero();
-        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
+        op.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { linalg::gemvAcc(op, w, x); }
         if (bias) {
-            op += b;
+            simdops::add(op.data(), op.data(), b.data(), (std::size_t)op.numel());   /* v1: op += b */
         }
-        for (std::size_t i = 0; i < o.size(); i++) {
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Swish::f(op[i]);
         }
         return o;
@@ -592,17 +605,17 @@ public:
 
     void backward(const Tensor& x, Tensor &ei) override
     {
-        for (std::size_t i = 0; i < e.size(); i++) {
+        for (std::size_t i = 0; i < e.numel(); i++) {
             e[i] = Swish::df(op[i]) * e[i];
         }
-        Tensor::MM::kikj(ei, w, e);
+        linalg::matmulTnAcc(ei, w, e);
         /* gradient */
-        Tensor::MM::ikjk(g.w, e, x);
+        linalg::matmulNtAcc(g.w, e, x);
         if (bias) {
-            g.b += e;
+            simdops::add(g.b.data(), g.b.data(), e.data(), (std::size_t)g.b.numel());   /* v1: g.b += e */
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -617,7 +630,7 @@ public:
     Layer(){}
     ~Layer(){}
     explicit Layer(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
-        :iFcLayer(inputDim, outputDim, bias_, withGrad_),op(outputDim, 1){}
+        :iFcLayer(inputDim, outputDim, bias_, withGrad_),op(Tensor::zeros(Shape({(int)outputDim, 1}))){}
 
     static std::shared_ptr<Layer> _(std::size_t inputDim,
                                     std::size_t outputDim,
@@ -628,12 +641,12 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        op.zero();
-        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
+        op.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { linalg::gemvAcc(op, w, x); }
         if (bias) {
-            op += b;
+            simdops::add(op.data(), op.data(), b.data(), (std::size_t)op.numel());   /* v1: op += b */
         }
-        for (std::size_t i = 0; i < o.size(); i++) {
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Mish::f(op[i]);
         }
         return o;
@@ -641,17 +654,17 @@ public:
 
     void backward(const Tensor& x, Tensor &ei) override
     {
-        for (std::size_t i = 0; i < e.size(); i++) {
+        for (std::size_t i = 0; i < e.numel(); i++) {
             e[i] = Mish::df(op[i]) * e[i];
         }
-        Tensor::MM::kikj(ei, w, e);
+        linalg::matmulTnAcc(ei, w, e);
         /* gradient */
-        Tensor::MM::ikjk(g.w, e, x);
+        linalg::matmulNtAcc(g.w, e, x);
         if (bias) {
-            g.b += e;
+            simdops::add(g.b.data(), g.b.data(), e.data(), (std::size_t)g.b.numel());   /* v1: g.b += e */
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -671,7 +684,7 @@ public:
     explicit Dropout(std::size_t inputDim, std::size_t outputDim, bool bias_,
                           bool withGrad_, float p_)
         :Layer<Fn>(inputDim, outputDim, bias_, withGrad_),
-          withGrad(withGrad_), p(p_), mask(outputDim, 1){}
+          withGrad(withGrad_), p(p_), mask(Tensor::zeros(Shape({(int)outputDim, 1}))){}
 
     static std::shared_ptr<Dropout> _(std::size_t inputDim,
                                       std::size_t outputDim,
@@ -698,10 +711,11 @@ public:
         Layer<Fn>::forward(x);
         if (withGrad == true) {
             std::bernoulli_distribution bernoulli(p);
-            for (std::size_t i = 0; i < Layer<Fn>::o.size(); i++) {
+            for (std::size_t i = 0; i < Layer<Fn>::o.numel(); i++) {
                 mask[i] = bernoulli(Random::engine) / (1 - p);
             }
-            Layer<Fn>::o *= mask;
+            simdops::mul(Layer<Fn>::o.data(), Layer<Fn>::o.data(),
+                         mask.data(), (std::size_t)Layer<Fn>::o.numel());   /* v1: Layer<Fn>::o *= mask */
         }
         return Layer<Fn>::o;
     }
@@ -709,7 +723,8 @@ public:
     void backward(const Tensor &x, Tensor& ei) override
     {
         if (withGrad == true) {
-            Layer<Fn>::e *= mask;
+            simdops::mul(Layer<Fn>::e.data(), Layer<Fn>::e.data(),
+                         mask.data(), (std::size_t)Layer<Fn>::e.numel());   /* v1: Layer<Fn>::e *= mask */
         }
         Layer<Fn>::backward(ei);
         return;
@@ -737,7 +752,7 @@ public:
     explicit LayerNorm(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
         :iFcLayer(inputDim, outputDim, bias_, withGrad_), gamma(1)
     {
-        op = Tensor(outputDim, 1);
+        op = Tensor::zeros(Shape({(int)outputDim, 1}));
     }
 
     static std::shared_ptr<LayerNorm> _(std::size_t inputDim,
@@ -749,17 +764,17 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        op.zero();
-        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
-        u = op.mean();
-        float sigma = op.variance(u);
+        op.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { linalg::gemvAcc(op, w, x); }
+        u = linalg::mean(op);
+        float sigma = simdops::variance(op.data(), u, (std::size_t)op.numel());   /* v1: op.variance(u) */
         gamma = 1.0/std::sqrt(sigma + 1e-9);
         if (bias) {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f((op[i] - u)*gamma + b[i]);
             }
         } else {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f((op[i] - u)*gamma);
             }
         }
@@ -771,24 +786,24 @@ public:
         /* Forward: o = Fn(gamma·(op - u) + b)
            backward: dy = gamma · (I - 1/n·1·1^T) · (Fn'(o) · e)
         */
-        Tensor dy(outputDim, 1);
-        for (std::size_t i = 0; i < e.size(); i++) {
+        Tensor dy = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < e.numel(); i++) {
             dy[i] = Fn::df(o[i]) * e[i];          // activation derivative => dz
         }
-        float u = dy.mean();
-        for (std::size_t i = 0; i < e.size(); i++) {
+        float u = linalg::mean(dy);
+        for (std::size_t i = 0; i < e.numel(); i++) {
             e[i] = gamma * (dy[i] - u);     // LN centering => dL/dop
         }
-        Tensor::MM::kikj(ei, w, dy);
+        linalg::matmulTnAcc(ei, w, dy);
 
         /* gradient() independently computes activation derivative */
         if (bias) {
-            g.b += dy;                     // dL/db = Fn'(o)·e (NOT LN-centered)
+            simdops::add(g.b.data(), g.b.data(), dy.data(), (std::size_t)g.b.numel());  /* v1: g.b += dy */                     // dL/db = Fn'(o)·e (NOT LN-centered)
         }
         /* Recompute LN-centered dy for weight gradient */
-        Tensor::MM::ikjk(g.w, e, x);
-        e.zero();
-        op.zero();
+        linalg::matmulNtAcc(g.w, e, x);
+        e.fill(0.0f);   /* v1: .zero() */
+        op.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -807,8 +822,8 @@ public:
     explicit LayerNorm(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
         :iFcLayer(inputDim, outputDim, bias_, withGrad_), gamma(1)
     {
-        x_ = Tensor(inputDim, 1);
-        op = Tensor(outputDim, 1);
+        x_ = Tensor::zeros(Shape({(int)inputDim, 1}));
+        op = Tensor::zeros(Shape({(int)outputDim, 1}));
     }
 
     static std::shared_ptr<LayerNorm> _(std::size_t inputDim,
@@ -820,20 +835,20 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        u = x.mean();
-        float sigma = x.variance(u);
+        u = linalg::mean(x);
+        float sigma = simdops::variance(x.data(), u, (std::size_t)x.numel());   /* v1: x.variance(u) */
         gamma = 1.0/std::sqrt(sigma + 1e-9);
-        for (std::size_t i = 0; i < x.size(); i++) {
+        for (std::size_t i = 0; i < x.numel(); i++) {
             x_[i] = (x[i] - u)*gamma;
         }
-        op.zero();
-        if (!forwardQ8Acc(op, x_) && !forwardHalfAcc(op, x_)) { Tensor::MM::ikkj(op, w, x_); }
+        op.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(op, x_) && !forwardHalfAcc(op, x_)) { linalg::gemvAcc(op, w, x_); }
         if (bias) {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f(op[i] + b[i]);
             }
         } else {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f(op[i]);
             }
         }
@@ -843,8 +858,8 @@ public:
     void backward(const Tensor& x, Tensor &ei) override
     {
         /* Forward is: x -> zscore -> w·x_ + b -> Fn::f */
-        Tensor dy(outputDim, 1);
-        for (std::size_t i = 0; i < e.size(); i++) {
+        Tensor dy = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < e.numel(); i++) {
             dy[i] = Fn::df(o[i]) * e[i];           // dy = Fn'(o)·e
         }
         /* Propagate through w: dL/dx_ = w^T · dy
@@ -852,7 +867,7 @@ public:
              * `MM::kikj(z, w, dy)` 的 z 必须是 **(inputDim, 1)** (z = wᵀ·dy, w 是
                (outputDim, inputDim)); 按 outputDim 分配 ⇒ 输入梯度**只写了前
                outputDim 个坐标**, 剩下的留在旧值/零上 (梯度被静默截断)。
-             * 下面那句 `for (i < ei.size())` 按 **inputDim** 读 `dL[i]` ⇒ 当
+             * 下面那句 `for (i < ei.numel())` 按 **inputDim** 读 `dL[i]` ⇒ 当
                inputDim > outputDim 时是**越界读** (读到的"dL"是缓冲区外的字节),
                再写进 ei —— 整个 DPG agent 的输入梯度都是这么算出来的。
              而且均值那一步本来就应该在**输入向量**上做 (x_ 是 z-score 之后的输入,
@@ -862,21 +877,21 @@ public:
              见 dpg.cpp:43)。Release 下 `NDEBUG` 把断言关掉, 所以它**静默跑了很久**:
              证据 = `test_pretrain` 在加守卫后当场 abort。
            对 inputDim == outputDim 的既有用法 (ddpg.cpp:11/15) 这是一次**逐位不变**的改动。 */
-        Tensor dL(inputDim, 1);
-        Tensor::MM::kikj(dL, w, dy);
+        Tensor dL = Tensor::zeros(Shape({(int)inputDim, 1}));    /* v1 构造是零填充 */
+        linalg::matmulTnAcc(dL, w, dy);
         /* Propagate through zscore: dL/dx = gamma · (I - 1/n·1·1^T) · dq */
-        float u = dL.mean();
-        for (std::size_t i = 0; i < ei.size(); i++) {
+        float u = linalg::mean(dL);
+        for (std::size_t i = 0; i < ei.numel(); i++) {
             ei[i] = gamma * (dL[i] - u);
         }
 
         /* gradient() uses x_ (z-scored input) but recomputes dy independently */
-        Tensor::MM::ikjk(g.w, dy, x_);
+        linalg::matmulNtAcc(g.w, dy, x_);
         if (bias) {
-            g.b += dy;
+            simdops::add(g.b.data(), g.b.data(), dy.data(), (std::size_t)g.b.numel());  /* v1: g.b += dy */
         }
-        e.zero();
-        op.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        op.fill(0.0f);   /* v1: .zero() */
         return;
     }
 };
@@ -895,8 +910,8 @@ public:
     explicit LayerNorm(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
         :iFcLayer(inputDim, outputDim, bias_, withGrad_), gamma(1)
     {
-        o1 = Tensor(outputDim, 1);
-        o2 = Tensor(outputDim, 1);
+        o1 = Tensor::zeros(Shape({(int)outputDim, 1}));
+        o2 = Tensor::zeros(Shape({(int)outputDim, 1}));
     }
 
     static std::shared_ptr<LayerNorm> _(std::size_t inputDim,
@@ -908,21 +923,21 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        o1.zero();
-        if (!forwardQ8Acc(o1, x) && !forwardHalfAcc(o1, x)) { Tensor::MM::ikkj(o1, w, x); }
+        o1.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(o1, x) && !forwardHalfAcc(o1, x)) { linalg::gemvAcc(o1, w, x); }
         if (bias) {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o2[i] = Fn::f(o1[i] + b[i]);
             }
         } else {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o2[i] = Fn::f(o1[i]);
             }
         }
-        u = o2.mean();
-        float sigma = o2.variance(u);
+        u = linalg::mean(o2);
+        float sigma = simdops::variance(o2.data(), u, (std::size_t)o2.numel());   /* v1: o2.variance(u) */
         gamma = 1.0/std::sqrt(sigma + 1e-9);
-        for (std::size_t i = 0; i < o.size(); i++) {
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = (o2[i] - u)*gamma;
         }
         return o;
@@ -931,22 +946,22 @@ public:
     void backward(const Tensor& x, Tensor &ei) override
     {
         /* Forward: o1 = w·x + b → o2 = Fn(o1) → o = gamma·(o2 - u) */
-        Tensor dy(outputDim, 1);
-        float u = e.mean();
-        for (std::size_t i = 0; i < e.size(); i++) {
+        Tensor dy = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
+        float u = linalg::mean(e);
+        for (std::size_t i = 0; i < e.numel(); i++) {
             dy[i] = gamma * (e[i] - u) * Fn::df(o2[i]);           // activation derivative
         }
-        Tensor::MM::kikj(ei, w, dy);                  // linear backward
+        linalg::matmulTnAcc(ei, w, dy);                  // linear backward
 
-        Tensor::MM::ikjk(g.w, dy, x);
+        linalg::matmulNtAcc(g.w, dy, x);
         if (bias) {
-            for (std::size_t i = 0; i < e.size(); i++) {
+            for (std::size_t i = 0; i < e.numel(); i++) {
                 g.b[i] += Fn::df(o2[i]) * dy[i];      // dL/db = Fn'(o2)·e (pre-LN)
             }
         }
 
-        e.zero();
-        o1.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o1.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -965,7 +980,7 @@ public:
     explicit RMSNorm(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
         :iFcLayer(inputDim, outputDim, bias_, withGrad_), gamma(1)
     {
-        op = Tensor(outputDim, 1);
+        op = Tensor::zeros(Shape({(int)outputDim, 1}));
     }
 
     static std::shared_ptr<RMSNorm> _(std::size_t inputDim,
@@ -977,16 +992,16 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        op.zero();
-        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { Tensor::MM::ikkj(op, w, x); }
-        float sigma = op.variance(0);
+        op.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(op, x) && !forwardHalfAcc(op, x)) { linalg::gemvAcc(op, w, x); }
+        float sigma = simdops::variance(op.data(), 0.0f, (std::size_t)op.numel());   /* v1: op.variance(0) */
         gamma = 1.0/std::sqrt(sigma + 1e-9);
         if (bias) {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f(gamma*op[i] + b[i]);
             }
         } else {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f(gamma*op[i]);
             }
         }
@@ -996,21 +1011,21 @@ public:
     void backward(const RL::Tensor &x, Tensor &ei) override
     {
         /* Forward: o = Fn(gamma·op + b) */
-        Tensor dy(outputDim, 1);
-        for (std::size_t i = 0; i < e.size(); i++) {
+        Tensor dy = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < e.numel(); i++) {
             dy[i] = gamma * Fn::df(o[i]) * e[i];     // dy = gamma · Fn'(o) · e
         }
-        Tensor::MM::kikj(ei, w, dy);
+        linalg::matmulTnAcc(ei, w, dy);
 
         if (bias) {
-            for (std::size_t i = 0; i < e.size(); i++) {
+            for (std::size_t i = 0; i < e.numel(); i++) {
                 g.b[i] += Fn::df(o[i]) * e[i];      // dL/db = Fn'(o)·e (not gamma-scaled)
             }
         }
         /* Recompute gamma-scaled dy for weight gradient */
-        Tensor::MM::ikjk(g.w, dy, x);
-        e.zero();
-        op.zero();
+        linalg::matmulNtAcc(g.w, dy, x);
+        e.fill(0.0f);   /* v1: .zero() */
+        op.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
@@ -1029,8 +1044,8 @@ public:
     explicit TanhNorm(std::size_t inputDim, std::size_t outputDim, bool bias_, bool withGrad_)
         :iFcLayer(inputDim, outputDim, bias_, withGrad_)
     {
-        o1 = Tensor(outputDim, 1);
-        o2 = Tensor(outputDim, 1);
+        o1 = Tensor::zeros(Shape({(int)outputDim, 1}));
+        o2 = Tensor::zeros(Shape({(int)outputDim, 1}));
         r = 1.0 - 1.0/float(outputDim);
     }
 
@@ -1044,16 +1059,19 @@ public:
 
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        o1.zero();
-        if (!forwardQ8Acc(o1, x) && !forwardHalfAcc(o1, x)) { Tensor::MM::ikkj(o1, w, x); }
-        o1 *= r;
-        o2 = RL::tanh(o1);
+        o1.fill(0.0f);   /* v1: .zero() */
+        if (!forwardQ8Acc(o1, x) && !forwardHalfAcc(o1, x)) { linalg::gemvAcc(o1, w, x); }
+        simdops::mul(o1.data(), o1.data(), r, (std::size_t)o1.numel());   /* v1: o1 *= r */
+        /* v1: `o2 = RL::tanh(o1)` —— 就地版先把 o1 自身变成 tanh(o1)，再返回它的
+           **深拷贝**。新 Tensor 的赋值只共享 Storage，所以这里把两步显式写开。 */
+        RL::tanh(o1);
+        o2 = o1.clone();
         if (bias) {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f(o2[i] + b[i]);
             }
         } else {
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 o[i] = Fn::f(o2[i]);
             }
         }
@@ -1072,15 +1090,15 @@ public:
 
             Save original e (dL/do) for bias gradient computation.
         */
-        Tensor dL(outputDim, 1);
-        Tensor dy(outputDim, 1);
-        for (std::size_t i = 0; i < e.size(); i++) {
+        Tensor dL = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
+        Tensor dy = Tensor::zeros(Shape({(int)outputDim, 1}));   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < e.numel(); i++) {
             float d1 = Fn::df(o[i]) * e[i];       // Fn'(o) · e
             float d2 = o2[i];
             dL[i] = r * (1 - d2 * d2) * d1;         // tanh'(o2) · r · d1 = dL/do1
             dy[i] = d1;
         }
-        Tensor::MM::kikj(ei, w, dL);
+        linalg::matmulTnAcc(ei, w, dL);
 
         /*
          * e[i] = dL/do1 = r * tanh'(o2[i]) * Fn'(o[i]) * dL/do
@@ -1089,12 +1107,12 @@ public:
          *   g.b[i] += Fn::df(o[i]) * e0[i]
          * where e0 = dL/do (original gradient before backward modified it).
          */
-        Tensor::MM::ikjk(g.w, dL, x);
+        linalg::matmulNtAcc(g.w, dL, x);
         if (bias) {
-            g.b += dy;
+            simdops::add(g.b.data(), g.b.data(), dy.data(), (std::size_t)g.b.numel());  /* v1: g.b += dy */
         }
-        e.zero();
-        o1.zero();
+        e.fill(0.0f);   /* v1: .zero() */
+        o1.fill(0.0f);   /* v1: .zero() */
         return;
     }
 
