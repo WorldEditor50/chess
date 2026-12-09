@@ -257,7 +257,18 @@ public:
             }
         }
         m_batchTokens += rows;
-        if (!m_xSum.valid()) { m_xSum = Tensor{m_dim}; }
+        /* ⚠ `Tensor{...}` **不**初始化填充（Storage 只分配，不置 0）。xSum 是**累加**
+         * 语义，所以首次分配必须清零 —— 否则第一次 forward 就把本批输入加到一块
+         * 未初始化的堆内存上，addAuxGradient 的 xBar = xSum/T 带着垃圾进 gWg。
+         * 实测（2026-12 T3）: 该路径的 aux grad Wg 会随机变成 1e+15 量级，
+         * test_rlcore_gpu_token_moe 因此约 1/6 概率失败（3/20），失败点固定是
+         * "aux 后 grad Wg"（错在 CPU 参考侧）。回归闸门:
+         * test_rlcore_tokenmoe.cpp 的 [4b]（先造一个实例污染同尺寸堆块再比独立参考）。
+         * 兄弟类 layers::Moe 从一开始就是 `m_xSum = Tensor{dim}; m_xSum.fill(0.0f);`。 */
+        if (!m_xSum.valid()) {
+            m_xSum = Tensor{m_dim};
+            m_xSum.fill(0.0f);
+        }
         {
             float *xs = m_xSum.data();
             for (int t = 0; t < rows; ++t) {

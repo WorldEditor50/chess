@@ -247,6 +247,170 @@ static void testBalancing()
     CHECK(moe.batchTokenCount() == 0);        /* addAuxGradient 之后批统计清零 */
 }
 
+/* ================= [4b] aux 梯度的独立参考 + 未初始化缓冲回归闸门 =================
+ *
+ *  为什么单列一组: `test_rlcore_gpu_token_moe` 的 aux 闸门拿**另一个实现**
+ *  （CPU TokenMoEFFN ↔ 设备 DeviceTokenMoe）当参考，两个实现一起错时会一起"通过"。
+ *  2026-12 的 T3 正是这样: 该测试约 1/6 概率失败（3/20），失败点固定在
+ *  "aux 后 grad Wg"，而**错的是 CPU 参考侧**（读数 参考=8.89e+30 / 2.22e+05）。
+ *  根因: `forward()` 里首次分配 `m_xSum` 时没有清零，直接 `+=` 累加进**未初始化**
+ *  的堆内存；`addAuxGradient` 再用它算 xBar = xSum/T，于是 gWg += dz·xBarᵀ 带垃圾。
+ *  本组闸门做两件事:
+ *    1. 用**独立 double 标量路径**重算 aux 梯度（softmax/top-k/xBar 全部独立写一遍，
+ *       不读任何缓存缓冲）——规则 4 要求参考实现是独立路径；
+ *    2. **确定性地复现**未初始化读: 先造一个同配置实例并 forward（把它的 m_xSum
+ *       写成非 0）, 销毁后立刻造新实例 —— 下一次同尺寸分配极可能拿到这块脏内存。
+ *       (修复前该闸门读数: 实现=1.98e+15 vs 参考=-3.76e-04。)
+ */
+static void testAuxGradIndependentRef()
+{
+    std::printf("[4b] aux 梯度 ↔ 独立 double 参考（含未初始化缓冲回归闸门）\n");
+    const int D = 8, dff = 12, E = 4, K = 2, T = 6;
+    const float coef = 0.01f;
+
+    /* --- 复现装置: 让同尺寸的堆块"脏"起来 --- */
+    for (int i = 0; i < 8; ++i) {
+        Tensor poison{RL::Shape{D}};
+        poison.fill(1e30f);
+    }
+    {
+        TokenMoEFFN scratch(D, dff, E, K, ActKind::Gelu, 7u);
+        Tensor xp{T, D};
+        for (int64_t i = 0; i < xp.numel(); ++i) { xp.data()[i] = 3.5f; }
+        (void)scratch.forward(xp);     /* 它的 m_xSum 现在是 6·3.5 = 21.0 (非 0) */
+    }
+
+    TokenMoEFFN moe(D, dff, E, K, ActKind::Gelu, 7u);
+    Tensor x{T, D};
+    for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+    moe.zeroGrad();
+    (void)moe.forward(x);
+    moe.addAuxGradient(coef);
+
+    /* --- 独立参考 (double 标量路径; 不读 m_gate / m_xSum / m_usage) --- */
+    const float *Wg = moe.params()[0]->data();   /* (E,D) */
+    const float *bg = moe.params()[1]->data();   /* (E) */
+    std::vector<double> xBar((std::size_t)D, 0.0);
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < D; ++d) {
+            xBar[(std::size_t)d] += (double)x.data()[(std::size_t)t * D + d];
+        }
+    }
+    for (int d = 0; d < D; ++d) { xBar[(std::size_t)d] /= (double)T; }
+
+    std::vector<double> pBar((std::size_t)E, 0.0);
+    std::vector<long long> usage((std::size_t)E, 0);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> g((std::size_t)E, 0.0);
+        double mx = -1e300;
+        for (int i = 0; i < E; ++i) {
+            double z = (double)bg[i];
+            for (int d = 0; d < D; ++d) {
+                z += (double)x.data()[(std::size_t)t * D + d] * (double)Wg[(std::size_t)i * D + d];
+            }
+            g[(std::size_t)i] = z;
+            if (z > mx) { mx = z; }
+        }
+        double sum = 0.0;
+        for (int i = 0; i < E; ++i) {
+            g[(std::size_t)i] = std::exp(g[(std::size_t)i] - mx);
+            sum += g[(std::size_t)i];
+        }
+        for (int i = 0; i < E; ++i) {
+            g[(std::size_t)i] /= sum;
+            pBar[(std::size_t)i] += g[(std::size_t)i] / (double)T;
+        }
+        std::vector<char> taken((std::size_t)E, 0);   /* top-k: 严格 > ⇒ 并列取小下标 */
+        for (int k = 0; k < K; ++k) {
+            int best = -1;
+            double bv = 0.0;
+            for (int i = 0; i < E; ++i) {
+                if (taken[(std::size_t)i]) { continue; }
+                if (best < 0 || g[(std::size_t)i] > bv) { bv = g[(std::size_t)i]; best = i; }
+            }
+            taken[(std::size_t)best] = 1;
+            usage[(std::size_t)best]++;
+        }
+    }
+    const double total = (double)T * (double)K;
+    std::vector<double> dz((std::size_t)E, 0.0);
+    double dot = 0.0;
+    for (int i = 0; i < E; ++i) {
+        const double dP = (double)coef * (double)E * ((double)usage[(std::size_t)i] / total);
+        dz[(std::size_t)i] = dP;
+        dot += dP * pBar[(std::size_t)i];
+    }
+    for (int i = 0; i < E; ++i) {
+        dz[(std::size_t)i] = pBar[(std::size_t)i] * (dz[(std::size_t)i] - dot);
+    }
+
+    /* --- 对拍 (打印最坏点的下标 + 两侧的值 + 判据 + 比值) --- */
+    const Tensor &gWg = *moe.grads()[0];
+    const Tensor &gbg = *moe.grads()[1];
+    const double atol = 1e-6, rtol = 1e-4;
+    double worst = -1.0;
+    int wr = 0, wc = 0;
+    float wg = 0.0f, wref = 0.0f;
+    double wcrit = 0.0;
+    for (int i = 0; i < E; ++i) {
+        for (int d = 0; d < D; ++d) {
+            const double ref = dz[(std::size_t)i] * xBar[(std::size_t)d];
+            const double got = (double)gWg.data()[(std::size_t)i * D + d];
+            const double diff = std::fabs(got - ref);
+            const double crit = atol + rtol * std::max(std::fabs(got), std::fabs(ref));
+            const double ratio = crit > 0.0 ? diff / crit : diff;
+            if (ratio > worst) {
+                worst = ratio;
+                wr = i;
+                wc = d;
+                wg = (float)got;
+                wref = (float)ref;
+                wcrit = crit;
+            }
+        }
+    }
+    const bool wgOk = worst <= 1.0;
+    std::printf("  [%s] aux grad Wg（独立参考） worst@(%d,%d): 实现=%.9g 参考=%.9g |D|=%.3g "
+                "判据=%.3g 比值=%.2f\n",
+                wgOk ? " OK " : "FAIL", wr, wc, (double)wg, (double)wref,
+                std::fabs((double)wg - (double)wref), wcrit, worst);
+    if (wgOk) { ++g_pass; } else { ++g_fail; }
+
+    double worstB = -1.0;
+    int wbi = 0;
+    float wbg = 0.0f, wbref = 0.0f;
+    double wbcrit = 0.0;
+    for (int i = 0; i < E; ++i) {
+        const double got = (double)gbg.data()[i];
+        const double ref = dz[(std::size_t)i];
+        const double diff = std::fabs(got - ref);
+        const double crit = atol + rtol * std::max(std::fabs(got), std::fabs(ref));
+        const double ratio = crit > 0.0 ? diff / crit : diff;
+        if (ratio > worstB) {
+            worstB = ratio;
+            wbi = i;
+            wbg = (float)got;
+            wbref = (float)ref;
+            wbcrit = crit;
+        }
+    }
+    const bool bgOk = worstB <= 1.0;
+    std::printf("  [%s] aux grad bg（独立参考） worst@%d: 实现=%.9g 参考=%.9g |D|=%.3g "
+                "判据=%.3g 比值=%.2f\n",
+                bgOk ? " OK " : "FAIL", wbi, (double)wbg, (double)wbref,
+                std::fabs((double)wbg - (double)wbref), wbcrit, worstB);
+    if (bgOk) { ++g_pass; } else { ++g_fail; }
+
+    std::printf("  读数: xBar(参考) = [");
+    for (int d = 0; d < D; ++d) {
+        std::printf("%.6g%s", xBar[(std::size_t)d], (d + 1 == D) ? "]\n" : " ");
+    }
+    std::printf("  读数: dz(参考)   = [");
+    for (int i = 0; i < E; ++i) { std::printf("%.6g%s", dz[(std::size_t)i], (i + 1 == E) ? "]\n" : " "); }
+    CHECK(wgOk);
+    CHECK(bgOk);
+}
+
 /* ================= [5] 接入完整编码器 ================= */
 static void testEncoderIntegration()
 {
@@ -331,6 +495,7 @@ int main()
     testParamsAndRouting();
     testFdGate();
     testBalancing();
+    testAuxGradIndependentRef();
     testEncoderIntegration();
     testErrors();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
