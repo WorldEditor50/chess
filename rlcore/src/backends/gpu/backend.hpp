@@ -313,15 +313,43 @@ bool vec_add(const GpuAct& src, GpuAct& dst);          /* dst += src（残差连
    口径与 `RL::linalg` 的 gemm_nn/nt/tn 一致：
      mm_nt: C(M,N) += scale·A(M,K)·B(N,K)ᵀ   （Q·Kᵀ、dAo·Vᵀ、dS·K）
      mm_nn: C(M,N) += scale·A(M,K)·B(K,N)    （P·V）
-     mm_tn: C(M,N) += scale·A(K,M)ᵀ·B(K,N)   （Pᵀ·dAo、dSᵀ·Q）
+     mm_tn: C(M,N) += scale·A(K,M)ᵀ·B(K,N)   （Pᵀ·dAo、dSᵀ·Q） */
+
+enum class MmKind
+{
+    Nt = 0,   /* C = A·Bᵀ */
+    Nn = 1,   /* C = A·B  */
+    Tn = 2    /* C = Aᵀ·B */
+};
+
+/* 底层入口：**显式给 M/N/K**（逐头 attention 用偏移切头块时必须显式给 K，
+   因为 a.cols() 是整个拼接缓冲的宽度 D，不是 d_k）。语义仍是 C += scale·op(A,B)。 */
+bool mm_device(MmKind kind, const GpuAct& a, const GpuAct& b, GpuAct& c, int M, int N, int K,
+               float scale = 1.0f, std::size_t aoff = 0, std::size_t boff = 0,
+               std::size_t coff = 0);
+
+/* 便捷版：K 由操作数形状推出（只在"整块"参与运算时可用，传偏移请改用 `mm_device`）。
    ⚠ 设备的 fp32 顺序累加可能被 FMA 融合 ⇒ 对拍用 1e-6 相对容差，不是逐位相等。 */
-bool mm_nt_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f);
-bool mm_nn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f);
-bool mm_tn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f);
+bool mm_nt_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f,
+                  std::size_t aoff = 0, std::size_t boff = 0, std::size_t coff = 0);
+bool mm_nn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f,
+                  std::size_t aoff = 0, std::size_t boff = 0, std::size_t coff = 0);
+bool mm_tn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f,
+                  std::size_t aoff = 0, std::size_t boff = 0, std::size_t coff = 0);
 
 /* 因果掩码：c(r,c) = −1e30 for c > r（与 `layers::MHA::setCausal` 同口径）。
    在 scores 的 GEMM **之后**、行 softmax **之前**调用。 */
 bool mask_causal_device(GpuAct& c);
+
+/* 融合内核：`s = softmax(scale·Q_h·K_hᵀ [+ 因果掩码])`，**一次启动**。
+   q/k 是拼接的 (T,D) 缓冲，头 h 的块在列 [qoff, qoff+dk) / [koff, koff+dk)；
+   s 是 (T,T)，**调用前必须清零**（打分是累加语义），出口处里面是概率 p。
+   与"mm_nt + mask + softmax_rows"三连相比：每个头少 2 次内核启动
+   （本机实测单次启动 ~10–19 µs，所以这一步直接决定 attention 的耗时）。
+   ⚠ 与 `softmax_rows_act` 是同一公式（max 减除、exp、归一），不是新的软化口径。 */
+bool attn_scores_softmax_device(const GpuAct& q, const GpuAct& k, GpuAct& s, std::size_t dk,
+                                float scale, bool causal, std::size_t qoff = 0,
+                                std::size_t koff = 0);
 
 }  // namespace gpu
 }  // namespace RL

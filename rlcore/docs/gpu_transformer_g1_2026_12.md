@@ -107,5 +107,69 @@ Wq[0]: 差分=-0.101423 设备=-0.101175 CPU=-0.101175
 
 ```powershell
 cmd /c 'call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && "C:\Qt\Tools\CMake_64\bin\cmake.exe" --build rlcore\build --target test_rlcore_gputransformer'
-rlcore\build\test_rlcore_gputransformer.exe     # 30 项全绿；GPU 不可用时整测跳过
+rlcore\build\test_rlcore_gputransformer.exe     # 38 项全绿；GPU 不可用时整测跳过
 ```
+
+---
+
+## 7. G1b：遗留三项的处理与读数（2026-12 续）
+
+### 7.1 遗留 2（设备侧优化器）——已完成
+
+`trainStepDevice(x, dOut, lr, rho, eps, decay, clip)`：设备常驻 fwd+bwd → **6 个权重在设备侧
+RMSProp 更新**（v 缓冲常驻显存，冷启动 v0=0，公式同 `rl/optimize.h` 的 RMSProp）。
+配套 `forwardTo/backwardTo`（0 次主机往返入口）与 `downloadWeights`（核算用）。
+
+一步后权重 vs 主机独立 RMSProp，六项全绿：最坏 |Δ|=3.7e-09（判据 1.2e-07，比值 0.03）。
+
+**计量口径教训（新，务必照做）**：不能用 CPU 梯度当 RMSProp 的参考 ——
+`1/(sqrt(v)+eps)` 在 |g| ≪ eps 时使更新量 ≈ lr·g/eps **与 g 成正比**，
+于是设备/CPU 梯度那 1e-6 量级的差会被放大成 1e-6 的**权重**差（`Wk` 就这样假红过一次）。
+拆成两个闸门：①「设备优化器公式」用**设备自己的梯度**做参考；②「梯度本身」由 `grad *` 闸门管。
+
+### 7.2 遗留 1（消掉往返 / 减少内核启动）——往返不是瓶颈，启动次数才是
+
+[读数] 单次内核启动代价（同一轮，200 次重复）：`vec_add` 10.2 µs | `mm_nt` 18.7 µs |
+`copy_cols` 10.8 µs — 一步 fwd+bwd 有 40–90 次启动，与 2.5 ms 量级完全对得上。
+
+| 入口 | 改造前 | 改造后 |
+|---|---|---|
+| A 主机入口 fwd+bwd（2 上传 + 2 回读） | 2571.1 µs | **1821.5 µs（−29%）** |
+| B 设备常驻 fwdTo+bwdTo（0 往返） | 2498.2 µs | **1759.2 µs** |
+| C trainStepDevice（B + 6 次 RMSProp） | 2615.2 µs | **1855.7 µs** |
+
+- **B/A = 0.97**：把 2 次上传 + 2 次回读（96–1024 个 float）全删掉，只省 **3%** ⇒ 往返从来不是瓶颈。
+- 真正的收益来自**减少启动次数**（改造手段见 7.3）：前向 904→638 µs（−29%）、
+  反向 1692→1145 µs（−32%）；D64/T16 配置 前向 939→627 µs、反向 1666→1204 µs。
+- 与 CPU 的比值同步改善：小形状 前向 38.97×→**27.96×**、反向 52.07×→**35.33×**；
+  大形状 前向 10.43×→**7.42×**、反向 17.67×→**13.50×**。
+- 交叉校验：按"每头前向少 5 次、反向少 4 次启动"×H=4 ⇒ 少 36 次启动 × ~11 µs ≈ 400 µs，
+  与实测的 −380 µs 吻合（不是读代码推的，是两条独立读数对上的）。
+
+### 7.3 遗留 3（逐头缓冲 vs 逐头重算）——两个都不采用，改用"偏移 + 融合内核"
+
+原方案二选一都要付代价：逐头缓冲要 H× 中间显存 + 一倍代码；逐头重算要每头多 6 次启动。
+本轮把两件事一起做掉：
+
+1. **元素偏移**：`rl_mm_nt/nn/tn` 增加 `AOFF/BOFF/COFF`（元素偏移，含行块 =
+   行偏移×行跨距），配合底层入口 `mm_device(MmKind, a, b, c, M, N, K, scale, aoff, boff, coff)`
+   （显式给 M/N/K，因为切头块时 `a.cols()` 是整个拼接缓冲的 D 而不是 d_k）。
+   ⇒ 逐头的 `copy_cols` 全部消失（前向 3 拷 + 1 拼、反向 1 拷 + 2 拼）。
+2. **融合内核** `rl_attn_sm`：`s = softmax(scale·Q_h·K_hᵀ [+ 因果掩码])` 一次启动完成
+   （每行一个 workgroup、max 减除后归一，与 `softmax_rows_act` 同一公式）。
+   ⇒ 每头前向从 7 次启动降到 **2 次**（融合 attention + `P·V` 累加进 `ao`），
+   反向从 9 次降到 **5 次**（重算 p 1 次 + dP + dV + softmax 反向 + dQ/dK 2 次）。
+
+**决定**：保留**单缓冲 + 每头一次 1-launch 重算**（不做逐头缓冲）。
+依据：H=4 时逐头缓冲只能再省 4 次启动 ≈ 44 µs ≈ 步时的 2.4%，却要多 H× 显存与一倍分支；
+H 增大时重算是线性的、显存是常数，更适合以后加长序列。
+
+### 7.4 仍然存在的边界（下一轮）
+
+1. LN 的 γ/β 与三个 bias 仍是**主机标量**，`trainStepDevice` 只更新 6 个权重矩阵
+   —— 要让整层全设备化，需要把这 4 类小向量也做成设备缓冲（各内核已逐列广播，改起来不难）。
+2. 单次启动 ~10–19 µs 本机偏高（含每次 `SetKernelArg` + 入队）；若要继续压，
+   下一步是把「LN+GEMM+GeLU」或整条 fwd 链做成**一个大内核/命令缓冲**，
+   而不是继续在 Python 侧拼小算子。
+3. `GpuMatrix::set()` 每步重传权重：训练循环里应只 `set` 一次，之后靠 `rmsprop_update`（已在设备侧）。
+

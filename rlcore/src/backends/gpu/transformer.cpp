@@ -185,19 +185,17 @@ bool DeviceTransformer::forwardCore()
     REQ(s.k.zero()); REQ(s.wk.gemm_batch_acc(s.h1, s.k));
     REQ(s.v.zero()); REQ(s.wv.gemm_batch_acc(s.h1, s.v));
 
-    /* --- 逐头 attention（token 级：scores 是 T×T） --- */
+    /* --- 逐头 attention（token 级：scores 是 T×T）---
+       用**元素偏移**直接指 q/k/v/o 的头块 + 融合内核（打分+掩码+行 softmax 一次启动），
+       所以每头只有 2 次内核启动（融合 attention + P·V 累加进 ao），没有 copy_cols。 */
+    REQ(s.ao.zero());
     for (std::size_t h = 0; h < H; ++h) {
         const std::size_t off = h * DK;
-        REQ(copy_cols_device(s.q, s.qh, off, 0, DK));
-        REQ(copy_cols_device(s.k, s.kh, off, 0, DK));
-        REQ(copy_cols_device(s.v, s.vh, off, 0, DK));
-        REQ(s.sh.zero());
-        REQ(mm_nt_device(s.qh, s.kh, s.sh, s.scale));
-        if (s.causal) { REQ(mask_causal_device(s.sh)); }
-        REQ(softmax_rows_act(s.sh, s.ph));
-        REQ(s.aoh.zero());
-        REQ(mm_nn_device(s.ph, s.vh, s.aoh, 1.0f));
-        REQ(copy_cols_device(s.aoh, s.ao, 0, off, DK));
+        REQ(s.ph.zero());
+        REQ(attn_scores_softmax_device(s.q, s.k, s.ph, DK, s.scale, s.causal, off, off));
+        REQ(mm_device(MmKind::Nn, s.ph, s.v, s.ao, (int)s.seq, (int)DK, (int)s.seq, 1.0f, 0, off,
+                      off));
+        if (h == H - 1) { REQ(copy_cols_device(s.ph, s.sh, 0, 0, s.seq)); }   /* 留最后一个头的 p 便于调试 */
     }
     REQ(s.o1.zero());
     REQ(s.wo.gemm_batch_acc(s.ao, s.o1));
@@ -286,36 +284,28 @@ bool DeviceTransformer::backwardCore()
     REQ(s.wo.gemm_batch_x_acc(s.dy1, s.dao));
 
     /* --- 逐头 attention 反向 ---
-       ⚠ qh/kh/vh/sh/ph 是**逐头复用**的临时缓冲，前向结束时它们只保留最后一个头的值，
-       所以反向必须**逐头重算一遍前向**（拷切片 → scores → 掩码 → softmax），
-       否则每个头都会用错头的 q/k/v/p（本轮实测的正是这个错：Wv/Wq/Wk 全红、Wo 全绿）。 */
+       前向的 p 只留了最后一个头的（单缓冲），所以反向**逐头重算一次融合内核**
+       （打分+掩码+softmax 一次启动；反正它同时得算 scores，比逐头缓冲更省显存）。
+       其余操作全部用元素偏移直接读写 q/k/v/dao/dq/dk 的头块，无 copy_cols。 */
     REQ(s.dq.zero()); REQ(s.dk_b.zero()); REQ(s.dv.zero());
     for (std::size_t h = 0; h < H; ++h) {
         const std::size_t off = h * DK;
-        REQ(copy_cols_device(s.q, s.qh, off, 0, DK));
-        REQ(copy_cols_device(s.k, s.kh, off, 0, DK));
-        REQ(copy_cols_device(s.v, s.vh, off, 0, DK));
-        REQ(s.sh.zero());
-        REQ(mm_nt_device(s.qh, s.kh, s.sh, s.scale));
-        if (s.causal) { REQ(mask_causal_device(s.sh)); }
-        REQ(softmax_rows_act(s.sh, s.ph));
-        REQ(copy_cols_device(s.dao, s.dAoh, off, 0, DK));
-        /* dP = dAo·Vᵀ ; dV = Pᵀ·dAo */
+        REQ(s.ph.zero());
+        REQ(attn_scores_softmax_device(s.q, s.k, s.ph, DK, s.scale, s.causal, off, off));
+        /* dP = dAo·Vᵀ ; dV = Pᵀ·dAo（都按头块偏移读写，K 显式给 dk/T） */
         REQ(s.dp.zero());
-        REQ(mm_nt_device(s.dAoh, s.vh, s.dp, 1.0f));
-        REQ(s.dvh.zero());
-        REQ(mm_tn_device(s.ph, s.dAoh, s.dvh, 1.0f));
-        REQ(copy_cols_device(s.dvh, s.dv, 0, off, DK));
+        REQ(mm_device(MmKind::Nt, s.dao, s.v, s.dp, (int)s.seq, (int)s.seq, (int)DK, 1.0f, off,
+                      off, 0));
+        REQ(mm_device(MmKind::Tn, s.ph, s.dao, s.dv, (int)s.seq, (int)DK, (int)s.seq, 1.0f, 0,
+                      off, off));
         /* dS = softmax 的雅可比转置；dQ = dS·K·scale ; dK = dSᵀ·Q·scale
            ⚠ dS 是 (T,T)、K 是 (T,dk)：dQ 是 **mm_nn**（不是 nt）。 */
         REQ(s.dsh.zero());
         REQ(softmax_rows_bwd_act(s.ph, s.dp, s.dsh));
-        REQ(s.dqh.zero());
-        REQ(mm_nn_device(s.dsh, s.kh, s.dqh, s.scale));
-        REQ(s.dkh.zero());
-        REQ(mm_tn_device(s.dsh, s.qh, s.dkh, s.scale));
-        REQ(copy_cols_device(s.dqh, s.dq, 0, off, DK));
-        REQ(copy_cols_device(s.dkh, s.dk_b, 0, off, DK));
+        REQ(mm_device(MmKind::Nn, s.dsh, s.k, s.dq, (int)s.seq, (int)DK, (int)s.seq, s.scale, 0,
+                      off, off));
+        REQ(mm_device(MmKind::Tn, s.dsh, s.q, s.dk_b, (int)s.seq, (int)DK, (int)s.seq, s.scale, 0,
+                      off, off));
     }
     REQ(s.wq.gemm_batch_t_acc(s.dq, s.h1));
     REQ(s.wk.gemm_batch_t_acc(s.dk_b, s.h1));

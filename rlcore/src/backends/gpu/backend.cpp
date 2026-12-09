@@ -1111,46 +1111,54 @@ __kernel void rl_vec_add(__global float* DST, __global const float* SRC, const i
    ⚠ fp32 顺序累加，与 CPU `matmulAcc` 的 k 升序累加**同序**但可能被 FMA 融合，
    所以对拍用 1e-6 相对容差（不是逐位相等）。 */
 
-/* C(M,N) += SCALE·A(M,K)·B(N,K)ᵀ   （Q·Kᵀ、dAo·Vᵀ、dS·K） */
+/* C(M,N) += SCALE·A(M,K)·B(N,K)ᵀ   （Q·Kᵀ、dAo·Vᵀ、dS·K）
+   AOFF/BOFF/COFF 是**元素偏移**：让调用方直接指向拼接缓冲里的"头块"（列偏移）
+   或行块（行偏移 ×行跨距），于是逐头 attention 完全不需要 copy_cols。 */
 __kernel void rl_mm_nt(__global float* C, __global const float* A, __global const float* B,
                        const int M, const int N, const int K,
-                       const int ASTR, const int BSTR, const int CSTR, const float SCALE)
+                       const int ASTR, const int BSTR, const int CSTR, const float SCALE,
+                       const int AOFF, const int BOFF, const int COFF)
 {
     const int m = (int)get_global_id(0);
     const int n = (int)get_global_id(1);
     if (m >= M || n >= N) return;
-    __global const float* a = A + (size_t)m * ASTR;
-    __global const float* b = B + (size_t)n * BSTR;
+    __global const float* a = A + AOFF + (size_t)m * ASTR;
+    __global const float* b = B + BOFF + (size_t)n * BSTR;
     float acc = 0.0f;
     for (int k = 0; k < K; ++k) { acc += a[k] * b[k]; }
-    C[(size_t)m * CSTR + n] += SCALE * acc;
+    C[COFF + (size_t)m * CSTR + n] += SCALE * acc;
 }
 
 /* C(M,N) += SCALE·A(M,K)·B(K,N)   （P·V） */
 __kernel void rl_mm_nn(__global float* C, __global const float* A, __global const float* B,
                        const int M, const int N, const int K,
-                       const int ASTR, const int BSTR, const int CSTR, const float SCALE)
+                       const int ASTR, const int BSTR, const int CSTR, const float SCALE,
+                       const int AOFF, const int BOFF, const int COFF)
 {
     const int m = (int)get_global_id(0);
     const int n = (int)get_global_id(1);
     if (m >= M || n >= N) return;
-    __global const float* a = A + (size_t)m * ASTR;
+    __global const float* a = A + AOFF + (size_t)m * ASTR;
+    __global const float* b = B + BOFF;
     float acc = 0.0f;
-    for (int k = 0; k < K; ++k) { acc += a[k] * B[(size_t)k * BSTR + n]; }
-    C[(size_t)m * CSTR + n] += SCALE * acc;
+    for (int k = 0; k < K; ++k) { acc += a[k] * b[(size_t)k * BSTR + n]; }
+    C[COFF + (size_t)m * CSTR + n] += SCALE * acc;
 }
 
 /* C(M,N) += SCALE·A(K,M)ᵀ·B(K,N)   （Pᵀ·dAo、dSᵀ·Q） */
 __kernel void rl_mm_tn(__global float* C, __global const float* A, __global const float* B,
                        const int M, const int N, const int K,
-                       const int ASTR, const int BSTR, const int CSTR, const float SCALE)
+                       const int ASTR, const int BSTR, const int CSTR, const float SCALE,
+                       const int AOFF, const int BOFF, const int COFF)
 {
     const int m = (int)get_global_id(0);
     const int n = (int)get_global_id(1);
     if (m >= M || n >= N) return;
+    const __global float* a0 = A + AOFF + m;
+    const __global float* b0 = B + BOFF + n;
     float acc = 0.0f;
-    for (int k = 0; k < K; ++k) { acc += A[(size_t)k * ASTR + m] * B[(size_t)k * BSTR + n]; }
-    C[(size_t)m * CSTR + n] += SCALE * acc;
+    for (int k = 0; k < K; ++k) { acc += a0[(size_t)k * ASTR] * b0[(size_t)k * BSTR]; }
+    C[COFF + (size_t)m * CSTR + n] += SCALE * acc;
 }
 
 /* 因果掩码：C(r,c) = −1e30 for c > r（与 `layers::MHA` 的 `setCausal` 同口径，
@@ -1161,6 +1169,60 @@ __kernel void rl_mask_causal(__global float* C, const int M, const int N, const 
     const int n = (int)get_global_id(1);
     if (m >= M || n >= N) return;
     if (n > m) { C[(size_t)m * CSTR + n] = -1e30f; }
+}
+
+/* 融合内核：scores = SCALE·Q_h·K_hᵀ →（可选）因果掩码 → **行 softmax**，一次启动。
+   每行一个 workgroup（local size 64），Q/K 是拼接的 (T,D) 缓冲，头 h 的块在列
+   [OFF, OFF+DK)。S 必须**先清零**（打分是累加语义，与 mm_nt 一致），
+   出口处 S 里放的就是概率 p（因此前向/反向都不需要单独的打分缓冲与 softmax 调用）。
+   与分开做三件事相比：每个头少 2 次内核启动。 */
+__kernel void rl_attn_sm(__global float* S, __global const float* Q, __global const float* K,
+                         const int T, const int DK, const int QSTR, const int KSTR,
+                         const int SSTR, const int QOFF, const int KOFF,
+                         const float SCALE, const int CAUSAL)
+{
+    const int r = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int L = get_local_size(0);
+    __local float red[64];
+    __global const float* qrow = Q + QOFF + (size_t)r * QSTR;
+    __global float* srow = S + (size_t)r * SSTR;
+    for (int n = lid; n < T; n += L) {
+        __global const float* krow = K + KOFF + (size_t)n * KSTR;
+        float acc = 0.0f;
+        for (int d = 0; d < DK; ++d) { acc += qrow[d] * krow[d]; }
+        srow[n] += SCALE * acc;
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (CAUSAL) {
+        for (int n = lid; n < T; n += L) {
+            if (n > r) { srow[n] = -1e30f; }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    }
+    float mx = -1e30f;
+    for (int n = lid; n < T; n += L) { mx = fmax(mx, srow[n]); }
+    red[lid] = mx;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int q = L / 2; q > 0; q >>= 1) {
+        if (lid < q) { red[lid] = fmax(red[lid], red[lid + q]); }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float m = red[0];
+    float s = 0.0f;
+    for (int n = lid; n < T; n += L) {
+        const float e = exp(srow[n] - m);
+        srow[n] = e;
+        s += e;
+    }
+    red[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int q = L / 2; q > 0; q >>= 1) {
+        if (lid < q) { red[lid] += red[lid + q]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float inv = 1.0f / red[0];
+    for (int n = lid; n < T; n += L) { srow[n] *= inv; }
 }
 )CLC";
 
@@ -1233,6 +1295,7 @@ struct Ctx
     cl_kernel k_mm_nn = nullptr;
     cl_kernel k_mm_tn = nullptr;
     cl_kernel k_mask_causal = nullptr;
+    cl_kernel k_attn_sm = nullptr;
     cl_mem scratch = nullptr;          /* 复用小缓冲（softmax 的行统计/点积等） */
     std::size_t scratch_cap = 0;
     /* RMSProp 的逐张量范数归约：部分和缓冲 + 最终范数²（1 个 float） */
@@ -1393,6 +1456,7 @@ bool init_ctx(Ctx& c)
     c.k_mm_nn = a.CreateKernel(c.program, "rl_mm_nn", &err);
     c.k_mm_tn = a.CreateKernel(c.program, "rl_mm_tn", &err);
     c.k_mask_causal = a.CreateKernel(c.program, "rl_mask_causal", &err);
+    c.k_attn_sm = a.CreateKernel(c.program, "rl_attn_sm", &err);
     if (c.k_gemv == nullptr || c.k_gemm == nullptr || c.k_gemmt == nullptr ||
         c.k_gemmx == nullptr || c.k_rmsprop == nullptr || c.k_tanh == nullptr ||
         c.k_tanhg == nullptr || c.k_smax_stats == nullptr || c.k_smax_apply == nullptr ||
@@ -1411,7 +1475,7 @@ bool init_ctx(Ctx& c)
         c.k_ln_stats == nullptr || c.k_ln_bwd == nullptr || c.k_ln_wgrad == nullptr ||
         c.k_gelu_fwd == nullptr || c.k_gelu_bwd == nullptr || c.k_vec_add == nullptr ||
         c.k_mm_nt == nullptr || c.k_mm_nn == nullptr || c.k_mm_tn == nullptr ||
-        c.k_mask_causal == nullptr ||
+        c.k_mask_causal == nullptr || c.k_attn_sm == nullptr ||
         c.k_small_matvec_t == nullptr || c.k_copy_cols == nullptr ||
         c.k_tn_grad == nullptr || c.k_col_sum == nullptr || err != CL_SUCCESS) {
         c.error = "创建 OpenCL 内核失败";
@@ -3461,13 +3525,15 @@ bool vec_add(const GpuAct& src, GpuAct& dst)
 namespace
 {
 bool mm_launch(cl_kernel k, const GpuAct& a, const GpuAct& b, GpuAct& c,
-               int M, int N, int K, float scale)
+               int M, int N, int K, float scale, std::size_t aoff, std::size_t boff,
+               std::size_t coff)
 {
     Ctx& ctx_ = ctx();
     if (!ctx_.ok) { return false; }
     Api& api_ = api();
     const int ASTR = (int)a.cols_pad(), BSTR = (int)b.cols_pad(), CSTR = (int)c.cols_pad();
     const float SC = scale;
+    const int AO = (int)aoff, BO = (int)boff, CO = (int)coff;
     cl_mem cb = (cl_mem)c.native_handle(), ab = (cl_mem)a.native_handle(), bb = (cl_mem)b.native_handle();
     api_.SetKernelArg(k, 0, sizeof(cl_mem), &cb);
     api_.SetKernelArg(k, 1, sizeof(cl_mem), &ab);
@@ -3479,30 +3545,87 @@ bool mm_launch(cl_kernel k, const GpuAct& a, const GpuAct& b, GpuAct& c,
     api_.SetKernelArg(k, 7, sizeof(int), &BSTR);
     api_.SetKernelArg(k, 8, sizeof(int), &CSTR);
     api_.SetKernelArg(k, 9, sizeof(float), &SC);
+    api_.SetKernelArg(k, 10, sizeof(int), &AO);
+    api_.SetKernelArg(k, 11, sizeof(int), &BO);
+    api_.SetKernelArg(k, 12, sizeof(int), &CO);
     std::size_t g[2] = {(std::size_t)M, (std::size_t)N};
     return api_.EnqueueNDRangeKernel(ctx_.queue, k, 2, nullptr, g, nullptr, 0, nullptr, nullptr) == CL_SUCCESS;
 }
 }  // namespace
 
-bool mm_nt_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale)
+bool mm_device(MmKind kind, const GpuAct& a, const GpuAct& b, GpuAct& c, int M, int N, int K,
+               float scale, std::size_t aoff, std::size_t boff, std::size_t coff)
+{
+    if (!a.valid() || !b.valid() || !c.valid()) { return false; }
+    if (M <= 0 || N <= 0 || K <= 0) { return false; }
+    cl_kernel k = nullptr;
+    switch (kind) {
+    case MmKind::Nt: k = ctx().k_mm_nt; break;
+    case MmKind::Nn: k = ctx().k_mm_nn; break;
+    case MmKind::Tn: k = ctx().k_mm_tn; break;
+    default: return false;
+    }
+    return mm_launch(k, a, b, c, M, N, K, scale, aoff, boff, coff);
+}
+
+bool mm_nt_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale, std::size_t aoff,
+                  std::size_t boff, std::size_t coff)
 {
     if (!a.valid() || !b.valid() || !c.valid()) { return false; }
     if (a.cols() != b.cols() || c.rows() != a.rows() || c.cols() != b.rows()) { return false; }
-    return mm_launch(ctx().k_mm_nt, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.cols(), scale);
+    return mm_launch(ctx().k_mm_nt, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.cols(), scale,
+                     aoff, boff, coff);
 }
 
-bool mm_nn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale)
+bool mm_nn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale, std::size_t aoff,
+                  std::size_t boff, std::size_t coff)
 {
     if (!a.valid() || !b.valid() || !c.valid()) { return false; }
     if (a.cols() != b.rows() || c.rows() != a.rows() || c.cols() != b.cols()) { return false; }
-    return mm_launch(ctx().k_mm_nn, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.cols(), scale);
+    return mm_launch(ctx().k_mm_nn, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.cols(), scale,
+                     aoff, boff, coff);
 }
 
-bool mm_tn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale)
+bool mm_tn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale, std::size_t aoff,
+                  std::size_t boff, std::size_t coff)
 {
     if (!a.valid() || !b.valid() || !c.valid()) { return false; }
     if (a.rows() != b.rows() || c.rows() != a.cols() || c.cols() != b.cols()) { return false; }
-    return mm_launch(ctx().k_mm_tn, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.rows(), scale);
+    return mm_launch(ctx().k_mm_tn, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.rows(), scale,
+                     aoff, boff, coff);
+}
+
+bool attn_scores_softmax_device(const GpuAct& q, const GpuAct& k, GpuAct& s, std::size_t dk,
+                                float scale, bool causal, std::size_t qoff, std::size_t koff)
+{
+    if (!q.valid() || !k.valid() || !s.valid()) { return false; }
+    if (q.rows() != s.rows() || k.rows() != s.rows() || s.cols() < s.rows()) { return false; }
+    if (qoff + dk > q.cols() || koff + dk > k.cols()) { return false; }
+    Ctx& ctx_ = ctx();
+    if (!ctx_.ok) { return false; }
+    Api& api_ = api();
+    const int T = (int)s.rows();
+    const int DK = (int)dk;
+    const int QSTR = (int)q.cols_pad(), KSTR = (int)k.cols_pad(), SSTR = (int)s.cols_pad();
+    const int QO = (int)qoff, KO = (int)koff, CAU = causal ? 1 : 0;
+    const float SC = scale;
+    cl_mem sb = (cl_mem)s.native_handle(), qb = (cl_mem)q.native_handle(),
+           kb = (cl_mem)k.native_handle();
+    api_.SetKernelArg(ctx_.k_attn_sm, 0, sizeof(cl_mem), &sb);
+    api_.SetKernelArg(ctx_.k_attn_sm, 1, sizeof(cl_mem), &qb);
+    api_.SetKernelArg(ctx_.k_attn_sm, 2, sizeof(cl_mem), &kb);
+    api_.SetKernelArg(ctx_.k_attn_sm, 3, sizeof(int), &T);
+    api_.SetKernelArg(ctx_.k_attn_sm, 4, sizeof(int), &DK);
+    api_.SetKernelArg(ctx_.k_attn_sm, 5, sizeof(int), &QSTR);
+    api_.SetKernelArg(ctx_.k_attn_sm, 6, sizeof(int), &KSTR);
+    api_.SetKernelArg(ctx_.k_attn_sm, 7, sizeof(int), &SSTR);
+    api_.SetKernelArg(ctx_.k_attn_sm, 8, sizeof(int), &QO);
+    api_.SetKernelArg(ctx_.k_attn_sm, 9, sizeof(int), &KO);
+    api_.SetKernelArg(ctx_.k_attn_sm, 10, sizeof(float), &SC);
+    api_.SetKernelArg(ctx_.k_attn_sm, 11, sizeof(int), &CAU);
+    std::size_t g = (std::size_t)T * 64, l = 64;
+    return api_.EnqueueNDRangeKernel(ctx_.queue, ctx_.k_attn_sm, 1, nullptr, &g, &l, 0, nullptr,
+                                     nullptr) == CL_SUCCESS;
 }
 
 bool mask_causal_device(GpuAct& c)
