@@ -164,7 +164,7 @@ struct ClipPerTensor { ... }; struct ClipGlobal { ... }; struct ClipNone { ... }
 
 | # | 风险/决策 | 建议 |
 |---|---|---|
-| R1 | `nn::Linear/MHA` 与 `layers::Linear/MHA` 重复实现 | **需要你拍板**：①把 `nn/nn_*` 整体移到 `nn/legacy/` 并标 `[[deprecated]]`（推荐，零风险）；②直接删除（要先确认没有调用点）③保留现状 |
+| R1 | `nn::Linear/MHA` 与 `layers::Linear/MHA` 重复实现 | ✅ **已执行方案①**（用户拍板）：`nn_net.{h,cpp}`、`nn_layers.{h,cpp}` 已 `git mv` 到 `nn/legacy/`，类/入口均标 `[[deprecated("nn/legacy: 用 … 取代")]]`；`nn_tensor/nn_simd` **留在 `nn/`**（`optim/clamp.h` 要 `nn::Rng`、`test_rlcore_sampling` 也在用）。读数：构建 0 error、**C4996 警告数 0**（见下）、`ctest 29/29`、编码闸门 738 文件 OK |
 | R2 | `nn_net.h` 里的 4096/1280/64 硬编码 | 随 R1 一起处置；新的 `LayerGraph` 不含任何游戏常量（S2 有反例闸门） |
 | R3 | `loss/` 与 `ppo.h` 内联损失的重复 | 先做**类**与对拍，**不动** `ppo.h`（D/C3 迁移时再切换），避免同轮改两处 |
 | R4 | `policies/` 与现有枚举并存会不会又变成"两套" | 枚举只留作运行时入口，新代码只走标签；`architecture.md` 写死这条 |

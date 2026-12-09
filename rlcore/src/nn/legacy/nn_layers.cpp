@@ -11,7 +11,7 @@
  */
 #include "nn_layers.h"
 
-#include "nn_simd.h"
+#include "../nn_simd.h"
 
 #include <algorithm>
 #include <cfloat>

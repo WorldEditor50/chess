@@ -20,6 +20,16 @@
  *    MLP          : 1284 -> 256 -> 256 -> 头 (最快, 基线)
  *    Transformer  : 64 个方格当 token, 4 层自注意力 (d=64, 8 头)
  *    MoE          : 同 Transformer, 但 FFN 换成 8 专家 top-2 路由
+ *
+ *  ============================================================================
+ *  ⚠ [2026-12] 本文件已移入 `nn/legacy/` 并**标记 deprecated**（规则 9 的清理）：
+ *     它把"建网 + 前向编排 + promo 头 + 采样 + MoE aux + 存盘"混在一个类里，且
+ *     `NetConfig` 里带着中国象棋的常量（stateDim=1280 / actionDim=4096 /
+ *     boardSquares=64），这违反规则 9 的两条（装配与执行分离、rlcore 不许硬编码
+ *     动作/棋盘维度）。新代码请用 `nn::LayerGraph` + `evaluate::EvalPlan` + `layers/`。
+ *     保留原因：`search/mcts.h`、`alg/selfplay.h` 与两个测试仍在用，等 C3（PPO 迁入
+ *     `alg/`）完成后即可删除。见 `docs/c1_c2_evaluate_loss_policies_plan_2026_12.md` §4 R1。
+ *  ============================================================================
  */
 
 #include <cstdint>
@@ -28,7 +38,20 @@
 #include <vector>
 
 /* 动作空间大小由调用方通过 NetConfig.actionDim 指定 —— 公共层不假设 4096 或 8100。 */
-#include "nn_tensor.h"
+#include "../nn_tensor.h"
+
+/* 弃用标记：两个 legacy 头各自都能拿到它（nn_net.h 不一定 include nn_layers.h）。
+   ⚠ MSVC 下本头同时关掉 C4996：老棋 Net 的已知使用者（search/mcts.h、alg/selfplay.h、
+   两个测试）会在整个 TU 里大量触发它，把真正的新告警淹掉。新代码不要 include 本头。 */
+#ifndef RL_NN_LEGACY_DEPRECATED
+#define RL_NN_LEGACY_DEPRECATED(msg) [[deprecated(msg)]]
+#endif
+#if defined(_MSC_VER)
+#pragma warning(disable : 4996)
+#endif
+
+#define RL_NN_LEGACY_DEPRECATED_MSG \
+    "nn/legacy: 用 nn::LayerGraph + evaluate::EvalPlan + layers/ 取代"
 
 namespace RL { namespace nn {
 
@@ -36,7 +59,7 @@ namespace RL { namespace nn {
 constexpr int kDefaultActionDim = 4096;
 
 /* 输入: 由 nn_encode.h 的 encodePosition() 产出 */
-struct NetOut
+struct RL_NN_LEGACY_DEPRECATED(RL_NN_LEGACY_DEPRECATED_MSG) NetOut
 {
     Tensor policy;      /* (4096) logits (未过 softmax; 调用方加 mask 再 softmax) */
     float value = 0.0f; /* (-1,1) 当前走子方视角 */
@@ -46,7 +69,7 @@ struct NetOut
 
 enum class Backbone { MLP, Transformer, MoE };
 
-struct NetConfig
+struct RL_NN_LEGACY_DEPRECATED(RL_NN_LEGACY_DEPRECATED_MSG) NetConfig
 {
     Backbone backbone = Backbone::MLP;
     int stateDim = 1280;
@@ -74,7 +97,7 @@ struct NetConfig
 
 std::string backboneName(Backbone b);
 
-class INet
+class RL_NN_LEGACY_DEPRECATED(RL_NN_LEGACY_DEPRECATED_MSG) INet
 {
 public:
     virtual ~INet() = default;
@@ -124,6 +147,7 @@ public:
     virtual std::vector<float> lastGateMeanProbs() const { return {}; }
 };
 
+RL_NN_LEGACY_DEPRECATED(RL_NN_LEGACY_DEPRECATED_MSG)
 std::unique_ptr<INet> makeNet(const NetConfig &cfg, Rng &rng);
 
 /* --- 策略层工具: 掩码 + softmax / 采样 / argmax --- */

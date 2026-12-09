@@ -28,7 +28,8 @@
 #include <vector>
 
 #include "env/ienv.h"
-#include "nn/nn_net.h"
+/* ⚠ 老棋 Net 已移入 nn/legacy（标记 deprecated）；C3 把 PPO 迁进 alg/ 时一起替换 */
+#include "nn/legacy/nn_net.h"
 /* 搜索骨架 (PUCT / Evaluator / terminalValueFor) 在 search/mcts.h 里;
  * 本文件只做"自对弈 + 训练循环", 但沿用了它作为训练器的默认叶子估值器。 */
 #include "search/mcts.h"

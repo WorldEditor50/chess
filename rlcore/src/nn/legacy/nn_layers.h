@@ -18,15 +18,33 @@
  *    LayerNorm      x:(rows,dim) 按行归一;
  *    MHA            x:(seq,dim) -> (seq,dim); 8 组参数 (qW,qB,kW,kB,vW,vB,oW,oB)
  *    FeedForward    x:(seq,dim) -> (seq,dim); 4 组参数 (w1,b1,w2,b2)
+ *
+ *  ============================================================================
+ *  ⚠ [2026-12] 本文件已移入 `nn/legacy/` 并**标记 deprecated**（规则 9 的清理）：
+ *     它与 `layers::{Linear,LayerNorm,MultiHeadAttention,FeedForward}` 是**重复实现**
+ *     （一个实现两个类）。新代码请用 `layers/` + `nn::LayerGraph`，不要 include 本文件。
+ *     保留原因：`search/mcts.h`、`alg/selfplay.h` 与两个测试仍在用，等 C3（PPO 迁入
+ *     `alg/`）完成后即可删除。见 `docs/c1_c2_evaluate_loss_policies_plan_2026_12.md` §4 R1。
+ *  ============================================================================
  */
 
 #include <vector>
 
-#include "nn_tensor.h"
+#include "../nn_tensor.h"
+
+/* 弃用标记：MSVC/Clang 都能用标准属性；在 USE 处报警（这才是弃用的目的）。
+   MSVC 下同时关掉本 TU 的 C4996：已知使用者（mcts/selfplay/两个测试）会大量触发，
+   会把真正的新告警淹掉。新代码不要 include 本头。 */
+#ifndef RL_NN_LEGACY_DEPRECATED
+#define RL_NN_LEGACY_DEPRECATED(msg) [[deprecated(msg)]]
+#endif
+#if defined(_MSC_VER)
+#pragma warning(disable : 4996)
+#endif
 
 namespace RL { namespace nn {
 
-struct Linear
+struct RL_NN_LEGACY_DEPRECATED("nn/legacy: 用 layers::Linear 取代") Linear
 {
     Tensor w;   /* (out, in) */
     Tensor b;   /* (out) */
@@ -43,7 +61,7 @@ struct Linear
     void readFrom(const float *&src);
 };
 
-struct LayerNorm
+struct RL_NN_LEGACY_DEPRECATED("nn/legacy: 用 layers::LayerNorm 取代") LayerNorm
 {
     Tensor gamma;
     Tensor beta;
@@ -60,7 +78,7 @@ struct LayerNorm
     void readFrom(const float *&src);
 };
 
-struct MultiHeadAttention
+struct RL_NN_LEGACY_DEPRECATED("nn/legacy: 用 layers::MultiHeadAttention 取代") MultiHeadAttention
 {
     int dim = 0;
     int heads = 0;
@@ -79,7 +97,7 @@ struct MultiHeadAttention
     void readFrom(const float *&src);
 };
 
-struct FeedForward
+struct RL_NN_LEGACY_DEPRECATED("nn/legacy: 用 layers::FeedForward 取代") FeedForward
 {
     Linear fc1, fc2;
 

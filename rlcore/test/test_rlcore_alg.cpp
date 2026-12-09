@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "alg/selfplay.h"
-#include "nn/nn_net.h"
+#include "nn/legacy/nn_net.h"   /* 老棋 Net（deprecated）；C3 迁 PPO 后替换 */
 
 static int g_pass = 0;
 static int g_fail = 0;

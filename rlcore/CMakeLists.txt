@@ -48,8 +48,9 @@ option(RLCORE_ENABLE_OPENCL "编译 OpenCL 设备后端 (运行期加载; 无需
 add_library(rlcore STATIC
     src/nn/nn_tensor.cpp
     src/nn/nn_simd.cpp
-    src/nn/nn_layers.cpp
-    src/nn/nn_net.cpp
+    # 老棋 Net 的迁移物：已移入 nn/legacy 并标 deprecated（规则 9 清理，见 docs §4 R1）
+    src/nn/legacy/nn_layers.cpp
+    src/nn/legacy/nn_net.cpp
     src/nn/layer_graph.cpp
     src/data/tensor.cpp
     src/evaluate/eval_plan.cpp
