@@ -50,6 +50,7 @@ add_library(rlcore STATIC
     src/nn/nn_simd.cpp
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
+    src/nn/layer_graph.cpp
     src/data/tensor.cpp
     src/evaluate/eval_plan.cpp
     src/data_copy/device_buffer.cpp
@@ -210,6 +211,11 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_evaluate test/test_rlcore_evaluate.cpp)
     target_link_libraries(test_rlcore_evaluate PRIVATE rlcore)
     add_test(NAME rlcore_evaluate COMMAND test_rlcore_evaluate)
+
+    # 装配 (S2): LayerGraph 的 paramCount/形状推导/执行计划 + 反例闸门(无游戏常量)
+    add_executable(test_rlcore_layer_graph test/test_rlcore_layer_graph.cpp)
+    target_link_libraries(test_rlcore_layer_graph PRIVATE rlcore)
+    add_test(NAME rlcore_layer_graph COMMAND test_rlcore_layer_graph)
 
     # 优化器类化 (C8): 六个算法与 chess 参考逐位对拍 + 裁剪三模式 + 状态语义
     add_executable(test_rlcore_optim test/test_rlcore_optim.cpp)
