@@ -51,6 +51,7 @@ add_library(rlcore STATIC
     src/nn/nn_layers.cpp
     src/nn/nn_net.cpp
     src/data/tensor.cpp
+    src/evaluate/eval_plan.cpp
     src/data_copy/device_buffer.cpp
     src/search/mcts.cpp
     src/alg/selfplay.cpp
@@ -204,6 +205,11 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_tokenmoe test/test_rlcore_tokenmoe.cpp)
     target_link_libraries(test_rlcore_tokenmoe PRIVATE rlcore)
     add_test(NAME rlcore_tokenmoe COMMAND test_rlcore_tokenmoe)
+
+    # 执行计划 (S1): 线性链 8 层的 peakBytes/naiveBytes、槽复用足迹、复跑不增长
+    add_executable(test_rlcore_evaluate test/test_rlcore_evaluate.cpp)
+    target_link_libraries(test_rlcore_evaluate PRIVATE rlcore)
+    add_test(NAME rlcore_evaluate COMMAND test_rlcore_evaluate)
 
     # 优化器类化 (C8): 六个算法与 chess 参考逐位对拍 + 裁剪三模式 + 状态语义
     add_executable(test_rlcore_optim test/test_rlcore_optim.cpp)
