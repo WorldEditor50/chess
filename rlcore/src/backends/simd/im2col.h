@@ -112,6 +112,36 @@ inline void col2im2d(const float *dcol, int C, int H, int W,
     }
 }
 
+/*
+ *  im2col 的"行版": 输出 (S, K)，S = Ho*Wo 个 patch，每行一个 patch 的收缩维。
+ *  GPU 后端的内核是 `rl_gemm_batch`（Y[s,m] += Σ_k X[s,k]·W[m,k]），它要的正是
+ *  这个方向 —— 所以 GPU 路径不能复用上面的 (K, S) 布局。
+ */
+inline void im2col2dRows(const float *x, int C, int H, int W,
+                         int kh, int kw, int stride, int pad, int Ho, int Wo,
+                         float *col)
+{
+    const int K = C * kh * kw;
+    const int S = Ho * Wo;
+    for (int pos = 0; pos < S; ++pos) {
+        const int ho = pos / Wo, wo = pos % Wo;
+        float *row = col + (std::size_t)pos * (std::size_t)K;
+        int kk = 0;
+        for (int c = 0; c < C; ++c) {
+            const float *plane = x + (std::size_t)c * (std::size_t)(H * W);
+            for (int u = 0; u < kh; ++u) {
+                const int r = ho * stride + u - pad;
+                for (int v = 0; v < kw; ++v) {
+                    const int colIdx = wo * stride + v - pad;
+                    row[kk++] = (r < 0 || r >= H || colIdx < 0 || colIdx >= W)
+                                    ? 0.0f
+                                    : plane[(std::size_t)r * W + colIdx];
+                }
+            }
+        }
+    }
+}
+
 }  // namespace simdops
 }  // namespace RL
 

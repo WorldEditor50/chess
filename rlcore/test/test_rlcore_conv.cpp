@@ -558,6 +558,78 @@ static void testTiming()
     }
 }
 
+/* ================= [F] G1: GPU 前向（im2col + rl_gemm_batch） ================= */
+static void testGpuForward()
+{
+    std::printf("[F] G1: GPU 前向 vs CPU im2col（同轮，规则 3）\n");
+    if (!Conv2d::gpuAvailable()) {
+        std::printf("  设备不可用 ⇒ 跳过（GPU 路径必须能在没有 GPU 的机器上静默回退）\n");
+        CHECK(!Conv2d::gpuAvailable());
+        return;
+    }
+    struct C { int Cin, Cout, K, H, W, p, batch; const char *what; };
+    const C cases[] = {
+        { 23, 32, 3, 10, 9, 1, 1, "conv1 23->32 3x3 p1 @10x9 (batch 1)" },
+        { 32, 32, 3, 10, 9, 1, 1, "block 32->32 3x3 p1 @10x9 (batch 1)" },
+        { 32, 32, 3, 10, 9, 1, 16, "block 32->32 3x3 p1 (batch 16)" },
+        { 32, 32, 3, 10, 9, 1, 64, "block 32->32 3x3 p1 (batch 64)" },
+    };
+    std::printf("  %-38s %9s %9s %8s %10s\n", "形状", "CPU ms", "GPU ms", "CPU/GPU", "结果一致");
+    for (const C &c : cases) {
+        Conv2d cpu(c.Cin, c.Cout, c.K, c.K, true, 41u, 1, c.p);
+        Conv2d gpu(c.Cin, c.Cout, c.K, c.K, true, 41u, 1, c.p);
+        gpu.setGpu(true);
+        Tensor x{c.batch, c.Cin, c.H, c.W};
+        for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+
+        const Tensor yc = cpu.forward(x);
+        const Tensor yg = gpu.forward(x);
+        const bool used = gpu.gpuUsedLast();
+        CHECK(used);
+        if (!used) { continue; }
+        /* 一致性: GPU 内核的累加顺序与 CPU 分块内核不同 ⇒ 容差 */
+        double worst = 0.0;
+        for (int64_t i = 0; i < yc.numel(); ++i) {
+            const double a = yc.data()[i], b = yg.data()[i];
+            const double scale = std::fabs(a) > std::fabs(b) ? std::fabs(a) : std::fabs(b);
+            const double err = std::fabs(a - b) / (1e-4 + 1e-4 * scale);
+            if (err > worst) { worst = err; }
+        }
+        CHECK(worst <= 1.0);
+
+        const int iters = 20;
+        auto run = [&](iLayer &layer) {
+            double best = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                const double t0 = nowMs();
+                for (int it = 0; it < iters; ++it) { (void)layer.forward(x); }
+                const double t1 = nowMs();
+                const double ms = (t1 - t0) / (double)iters;
+                if (ms < best) { best = ms; }
+            }
+            return best;
+        };
+        const double cMs = run(cpu), gMs = run(gpu);
+        std::printf("  %-38s %9.4f %9.4f %7.2fx %10s (err=%.2e tol)\n", c.what, cMs, gMs,
+                    cMs / gMs, worst <= 1.0 ? "是" : "否", worst);
+    }
+
+    /* 传输出入的量级 (解释读数用): patches + 权重 + 输出 */
+    std::printf("  -- 单次调用的 PCIe 往返量级 (4.0 GB/s 实测) --\n");
+    struct B { int Cin, Cout, K, H, W, batch; const char *what; };
+    const B bs[] = {
+        { 23, 32, 3, 10, 9, 1, "conv1 batch 1" },
+        { 32, 32, 3, 10, 9, 64, "block batch 64" },
+    };
+    for (const B &b : bs) {
+        const int S = b.batch * b.H * b.W;
+        const int KK = b.Cin * 9;
+        const double bytes = (double)S * KK * 4 + (double)b.Cout * KK * 4 + (double)S * b.Cout * 4;
+        std::printf("    %-16s patches %dx%d + 权重 %dx%d + 输出 %dx%d = %.1f KB ≈ %.3f ms (仅传输)\n",
+                    b.what, S, KK, b.Cout, KK, S, b.Cout, bytes / 1024.0, bytes / 4.0e9 * 1e3);
+    }
+}
+
 /* ================= [E] 错误路径 + 1-D/2-D 一致 ================= */
 static void testErrors()
 {
@@ -721,6 +793,7 @@ int main()
     testIm2colVsNaive();
     testFdGates();
     testTiming();
+    testGpuForward();
     testErrors();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -63,7 +63,7 @@
 | **C2** ✅ | im2col + `matmulAcc` 接进 `Conv2d/Conv1d`；`setNaive(bool)` 做同轮 A/B | ① `[B]` 与朴素路径容差对拍（atol 1e-5 / rel 1e-4）：y 最坏 **0.00e+00 tol**，dX 7.91e-03、dW 6.20e-03、db 4.86e-03 tol；② `[C]` 两条路径各过 FD 闸门（朴素 dX 4.67e-02 / im2col dX 4.31e-02 tol，dW 抽样 4.16e-03 / 2.37e-03 tol）；③ `[D]` 同轮 A/B 见下表 |
 | **C3** ⚠ | 3×3 s1 p1 专用 direct kernel（免 im2col，AVX2） | **做完了，但结论是"不划算"**：direct 15–17 GF/s，im2col 的 GEMM 段 28–38 GF/s ⇒ 生产形状上前向慢 1.57–1.58×、宽特征图慢 1.89–2.15×。默认**关闭**（`setDirect3x3(false)`），保留以实现+同轮 A/B 证据。详见 §3.2 |
 | **C4** ⚠ | Winograd F(2×2,3×3) | **做完了，但同样不划算**：生产形状上前向比 im2col 慢 2.55–3.4×（`fwd+bwd` 慢 2.1–2.7×）。默认**关闭**（`setWinograd(false)`）。正确性已用三条独立闸门钉住（见 §3.4） |
-| **G1**（可选） | GPU：im2col + `rl_gemm_batch` 编排 | 端到端 vs CPU 同轮对比；**必须先量** PCIe 往返（4.0 GB/s ⇒ batch 64 的 im2col 6.6 MB ≈ 3.3 ms 单程往返，而 CPU 全流程 7.48 ms） |
+| **G1** ⚠ | GPU：im2col + `rl_gemm_batch` 编排 | **做完了（正确性通过），但实测比 CPU 慢 1.9–3.9×**：batch 1 慢 ~3.9×，batch 64 慢 ~1.9×。默认**关闭**（`setGpu(false)`）。读数与原因见 §3.6 |
 
 ### 3.1 C1/C2 实测（`test_rlcore_conv [D]`，同一轮内，层级端到端含分配）
 
@@ -154,6 +154,45 @@ Winograd 只在"特征图大（tile 数足够填满 6×16 tile）+ 通道多"时
 | **im2col + GEMM** | **0.0446 ms** | **1×** | **15.1×** | ✅ |
 | direct 3×3 | 0.0704 ms | 1.58× 慢 | 9.6× | ❌（`setDirect3x3`） |
 | Winograd F(2,3) | 0.1137 ms | 2.55× 慢 | 5.9× | ❌（`setWinograd`） |
+| GPU（im2col + `rl_gemm_batch`） | 0.1950 ms | 4.4× 慢 | 3.5× | ❌（`setGpu`） |
+
+### 3.6 G1：GPU 前向（im2col + 现有 `rl_gemm_batch`）—— 又是"能跑，但更慢"
+
+实现：`backends/gpu/conv.h`（`convIm2colForward` / 可复用的 `ConvGemmCache`）+
+`layers/conv.h` 的 `setGpu(bool)` 编排。**没有写新的 GPU 内核**：卷积 im2col 之后就是
+`y[patch][o] = Σ_k patch[patch][k]·W[o][k]`，正是后端已有的 `rl_gemm_batch`
+（`Y[s,m] += Σ_k X[s,k]·W[m,k]`）。唯一适配是布局 —— 新增
+`simdops::im2col2dRows` 生成 (S, K)（行 = patch），与 CPU 侧 GEMM 用的 (K, S) 相反。
+
+正确性（`test_rlcore_conv [F]`，与 CPU im2col 逐元素对拍，容差 1e-4+1e-4·|·|）：
+四组形状全部"结果一致"，最坏 err 4.55e-03–8.32e-03 tol。设备不可用时
+`gpuUsedLast()==false` 且**静默回退 CPU**（测试在无 GPU 机器上跳过而不失败）。
+
+性能（同轮，规则 3；RTX 4060 + OpenCL 3.0）：
+
+| 形状 | CPU im2col | GPU | CPU/GPU |
+|---|---:|---:|---:|
+| conv1 23→32 3×3 p1 @10×9 (batch 1) | 0.0441 ms | 0.2000 ms | **4.5× 慢** |
+| block 32→32 3×3 p1 @10×9 (batch 1) | 0.0585 ms | 0.2316 ms | 4.0× 慢 |
+| block (batch 16) | 1.0286 ms | 1.9536 ms | 1.9× 慢 |
+| block (batch 64) | 3.7696 ms | 7.1527 ms | 1.9× 慢 |
+
+PCIe 量级（按 4.0 GB/s 实测）：batch 1 = 109.9 KB ≈ 0.028 ms；batch 64 = 7 236 KB ≈ 1.852 ms。
+
+**为什么 GPU 反而慢**（两条都能量出来）：
+1. **固定开销**：batch 1 只传 110 KB（0.028 ms），实测整次 0.195 ms ⇒ 其余 ~0.17 ms 是
+   设备侧启动/同步的固定成本。把 `GpuMatrix` 换成跨调用复用的 `ConvGemmCache`（只省
+   分配、权重仍每次上传）后 0.200 → 0.195 ms，说明分配不是主因。
+2. **形状太瘦**：`rl_gemm_batch` 的输出行数 = O = 32，而它是给 FC 层设计的
+   （M = hidden，512 起、samples 很大）。batch 64 时 kernel 本身 7.23 ms 里传输只占
+   1.85 ms，剩下的 5.38 ms 对应 53 M MAC ⇒ 9.8 GF/s，而 CPU AVX2 是 14 GF/s。
+
+⇒ **结论：逐个 conv 走 GPU 不划算**。GPU 在这类网络里唯一可能划算的形态是
+"整网驻留设备"（一次上传、多层复用、权重常驻），那是 P1/PPO 的 GPU 通路要做的事，
+不是单层卷积能解决的。所以本条路径默认关、读数留档，等整网设备侧方案再说。
+
+**顺带确认的一件事**：`rl_gemm_batch` 是**累加**语义（`+=`），所以 GPU 路径的出参必须先
+清零 —— 这一条与 CPU 的 `matmulAcc` 同口径，写进注释了。
 
 ### 3.3 一个更重要的发现：测试/探针目标此前**没有 /arch:AVX2**
 

@@ -39,6 +39,7 @@
 #include <string>
 #include <vector>
 
+#include "backends/gpu/conv.h"
 #include "backends/simd/conv3x3.h"
 #include "backends/simd/im2col.h"
 #include "backends/simd/winograd3x3.h"
@@ -184,6 +185,16 @@ public:
      */
     void setWinograd(bool on) { m_winograd = on; }
     bool winogradEnabled() const { return m_winograd; }
+    /*
+     *  G1: GPU 前向（im2col + 后端现有的 rl_gemm_batch）。默认关。
+     *  ⚠ 只有**前向**走 GPU；反向仍走 CPU 的 im2col 路径（GPU 反向要另接
+     *  `gemm_batch_t` / `gemm_batch_x`，见 docs/conv_simd_gpu_plan_2026_12.md §3.6）。
+     *  设备不可用时 forward 会静默回退 CPU（`gpuUsedLast()` 记录实际走了哪条）。
+     */
+    void setGpu(bool on) { m_gpu = on; }
+    bool gpuEnabled() const { return m_gpu; }
+    bool gpuUsedLast() const { return m_gpuUsedLast; }
+    static bool gpuAvailable() { return RL::gpu::convDeviceAvailable(); }
     int stride() const { return m_stride; }
     int padding() const { return m_pad; }
     /* 本条实例实际会走哪条快速路径（诊断/测试用） */
@@ -236,6 +247,10 @@ public:
                                            yp + (std::size_t)n * (std::size_t)m_cout * Ho * Wo);
             }
             return y;
+        }
+        /* --- G1: GPU 前向（im2col 行版 + 后端 rl_gemm_batch）；失败回退 CPU --- */
+        if (m_gpu && !m_naive) {
+            if (forwardGpu(m_x.data(), N, yp)) { return y; }
         }
         /* --- im2col + GEMM --- */
         const int K = C * m_kh * m_kw;
@@ -369,6 +384,48 @@ private:
             m_xpad = Tensor{C, hwPad};
             m_dxpad = Tensor{C, hwPad};
         }
+    }
+
+    /* ---------------- G1: GPU 前向 ---------------- */
+    bool forwardGpu(const float *xsrc, int N, float *yp)
+    {
+        const int C = m_cin, O = m_cout;
+        const int Ho = m_Ho, Wo = m_Wo;
+        const int K = C * m_kh * m_kw;
+        const int posPer = Ho * Wo;
+        const int S = N * posPer;
+        m_gpuUsedLast = false;
+        if (!RL::gpu::convDeviceAvailable()) { return false; }
+        /* patches (S, K) 行主序 + out (S, O) */
+        if (!m_gPatches.valid() || (std::size_t)m_gPatches.numel() != (std::size_t)S * K) {
+            m_gPatches = Tensor{(int)((std::size_t)S * K)};
+        }
+        if (!m_gOut.valid() || (std::size_t)m_gOut.numel() != (std::size_t)S * O) {
+            m_gOut = Tensor{(int)((std::size_t)S * O)};
+        }
+        for (int n = 0; n < N; ++n) {
+            RL::simdops::im2col2dRows(xsrc + (std::size_t)n * C * m_H * m_Wd, C, m_H, m_Wd,
+                                      m_kh, m_kw, m_stride, m_pad, Ho, Wo,
+                                      m_gPatches.data() + (std::size_t)n * posPer * K);
+        }
+        if (!m_gpuCache.forward(m_gPatches.data(), S, K, w2d().data(), O, m_gOut.data())) {
+            return false;
+        }        /* (S,O) -> y[N][O][pos]：逐样本把 o 维与 pos 维换回来 + 加 bias */
+        const float *bp = m_bias ? m_b.data() : nullptr;
+        const float *op = m_gOut.data();
+        for (int n = 0; n < N; ++n) {
+            float *yn = yp + (std::size_t)n * O * posPer;
+            const float *on = op + (std::size_t)n * posPer * O;
+            for (int o = 0; o < O; ++o) {
+                const float bo = bp ? bp[o] : 0.0f;
+                float *dst = yn + (std::size_t)o * posPer;
+                for (int t = 0; t < posPer; ++t) {
+                    dst[t] = on[(std::size_t)t * O + o] + bo;
+                }
+            }
+        }
+        m_gpuUsedLast = true;
+        return true;
     }
 
     /* ---------------- Winograd F(2x2,3x3) 的编排（内核在 backends/simd/winograd3x3.h） ----------------
@@ -593,6 +650,8 @@ private:
     bool m_naive = false;
     bool m_direct3x3 = false;    /* C3 实测在 GEMM 面前不划算, 默认关 (见 setDirect3x3) */
     bool m_winograd = false;     /* C4: 先量后决, 默认关 (见 setWinograd) */
+    bool m_gpu = false;          /* G1: GPU 前向, 默认关 (见 setGpu) */
+    bool m_gpuUsedLast = false;  /* 最近一次 forward 是否真的走了 GPU */
     int m_N = 0, m_H = 0, m_Wd = 0, m_Ho = 0, m_Wo = 0;
     Tensor m_W, m_b;
     Tensor m_x;
@@ -601,6 +660,9 @@ private:
     Tensor m_xpad, m_dxpad;      /* 3x3 direct / Winograd 用: (C, (H+2)*(W+2)) */
     /* Winograd scratch: V/dV (16*C*T)、U/dU (16*O*C)、M/dM (16*O*T) */
     Tensor m_wV, m_wdV, m_wU, m_wdU, m_wM, m_wdM;
+    /* G1 GPU 前向 scratch: patches (S,K) 与 out (S,O)，外加可复用的 GEMM 句柄 */
+    Tensor m_gPatches, m_gOut;
+    RL::gpu::ConvGemmCache m_gpuCache;
     std::vector<Tensor *> m_params;
     std::vector<Tensor> m_gradStore;
     std::vector<Tensor *> m_grads;
