@@ -75,6 +75,10 @@ void RL::Random::setSeed(unsigned s)
 void RL::zscore(Tensor &x)
 {
     /* sigma */
+    /* TODO(D1): 口径变化 —— v1 的 Tensor::mean() 走 simdops::sum（float 顺序累加），
+       linalg::mean 用 double 累加再转 float ⇒ 末位可能差 1 ulp。影响面: zscore /
+       covariance / Zeta 的均值读数（诊断与归一化分母）。要逐位不变就改回
+       `simdops::sum(x.data(), (std::size_t)x.numel()) / (float)x.numel()`。 */
     float u = linalg::mean(x);
     float sigma = std::sqrt(RL::variance(x, u) + 1e-9);
     for (std::size_t i = 0 ; i < x.numel(); i++) {
