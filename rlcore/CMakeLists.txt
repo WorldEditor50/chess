@@ -62,6 +62,7 @@ if (RLCORE_ENABLE_OPENCL)
         src/backends/gpu/block.cpp
         src/backends/gpu/transformer.cpp
         src/backends/gpu/moe.cpp
+        src/backends/gpu/token_moe.cpp
         src/backends/gpu/mlp.cpp
         src/backends/gpu/ppo.cpp
     )
@@ -221,5 +222,10 @@ if (RLCORE_BUILD_TESTS)
         add_executable(test_rlcore_gpu_moe test/test_rlcore_gpu_moe.cpp)
         target_link_libraries(test_rlcore_gpu_moe PRIVATE rlcore)
         add_test(NAME rlcore_gpu_moe COMMAND test_rlcore_gpu_moe)
+
+        # B2: gpu::DeviceTokenMoe ↔ layers::TokenMoEFFN（每 token 路由 + 按专家分组 GEMM）
+        add_executable(test_rlcore_gpu_token_moe test/test_rlcore_gpu_token_moe.cpp)
+        target_link_libraries(test_rlcore_gpu_token_moe PRIVATE rlcore)
+        add_test(NAME rlcore_gpu_token_moe COMMAND test_rlcore_gpu_token_moe)
     endif()
 endif()
