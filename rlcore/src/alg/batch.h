@@ -10,6 +10,9 @@
  *    * 观测: `states()` (B, inDim)、`nextStates()` (B, inDim)（后者给 A2 的
  *      bootstrapping）；
  *    * 合法掩码: `masks()` (B, actionDim)，严格 0.0f / 1.0f；
+ *    * **下一个局面的合法掩码**: `nextMasks()` (B, actionDim)，严格 0.0f / 1.0f ——
+ *      A2 的 TD 目标里 `max_a' Q(s',a')` 只能在它上面取（样本没给 `nextLegal` 时
+ *      按该行的 `masks()` 填，条数记进 `BatchStats::nextMaskless`）；
  *    * 目标: `targets()` (B, actionDim)，把样本的**稀疏目标**摊成稠密行；
  *    * 行为读数: action / logp / value / reward / nextValue / done / truncated
  *      （向量，按行同序）；
@@ -84,6 +87,8 @@ struct BatchStats
     int64_t noState = 0;      /* 其中: 没有状态 */
     int64_t legalTotal = 0;   /* 进批样本的合法动作总数 (覆盖率诊断) */
     int64_t maskless = 0;     /* 其中没有给掩码的样本数 (按"全合法"处理) */
+    /* ---- A2: "下一个局面"的合法集 (TD 目标的 max_a' 只在它上面取) ---- */
+    int64_t nextMaskless = 0; /* 其中没有给 nextLegal 的样本数 (按该行的 legal 填) */
     /* ---- 终止语义的读数 (A2: 见 alg/td.h。三个计数加起来 = samples) ---- */
     int64_t terminal = 0;      /* 真终局: done 且非截断 ⇒ 目标 = r */
     int64_t truncated = 0;     /* 截断/超时 ⇒ 必须 bootstrap (目标 = r + γ·V(s')) */
@@ -127,6 +132,7 @@ public:
         m_states = Tensor::zeros(Shape{0, (int)inDim});
         m_nextStates = Tensor::zeros(Shape{0, (int)inDim});
         m_masks = Tensor::zeros(Shape{0, (int)actionDim});
+        m_nextMasks = Tensor::zeros(Shape{0, (int)actionDim});
         m_targets = Tensor::zeros(Shape{0, (int)actionDim});
         if (capacity > 0) { reserve(capacity); }
     }
@@ -154,6 +160,7 @@ public:
         m_states = detail::resizedRows(m_states, m_size, cap, m_inDim);
         m_nextStates = detail::resizedRows(m_nextStates, m_size, cap, m_inDim);
         m_masks = detail::resizedRows(m_masks, m_size, cap, m_actionDim);
+        m_nextMasks = detail::resizedRows(m_nextMasks, m_size, cap, m_actionDim);
         m_targets = detail::resizedRows(m_targets, m_size, cap, m_actionDim);
         /* 行为读数用 reserve（不是 resize）: 它们的大小必须**恰好等于 size()** ——
            读出比样本多一截的向量，就会在下游变成"多算了几条样本"。 */
@@ -206,6 +213,12 @@ public:
                 " != actionDim " + std::to_string(m_actionDim) +
                 " (合法性拿错了分母位置 = 静默学坏)");
         }
+        if (s.hasNextMask() && (int64_t)s.nextLegal.bits() != m_actionDim) {
+            throw std::invalid_argument(
+                "RL::alg::Batch::add: 样本的 nextLegal 宽 " +
+                std::to_string(s.nextLegal.bits()) + " != actionDim " +
+                std::to_string(m_actionDim) + " (TD 目标的 max 会取错位置)");
+        }
         if (!s.hasTarget()) {
             ++m_stats.rejected;
             ++m_stats.noTarget;
@@ -245,6 +258,21 @@ public:
             maskRow.fill(1.0f);
             legalCount = m_actionDim;
             maskless = true;
+        }
+
+        /*
+         *  ---- 2b. 下一个局面的合法掩码 (A2: TD 目标的 max_a' 只在它上面取) ----
+         *  没给 nextLegal 时按**该行的 legal** 填 (不是全 1): "s 与 s' 的合法集只差一步"
+         *  是比"全合法"更接近真值的近似, 且条数记进 `BatchStats::nextMaskless` ——
+         *  这是看得见的口径, 不是静默兜底。要精确就逐条给 nextLegal。
+         */
+        Tensor nextMaskRow = m_nextMasks.slice(0, row, row + 1);
+        bool nextMaskless = false;
+        if (s.hasNextMask()) {
+            s.nextLegal.toMask(nextMaskRow);
+        } else {
+            RL::linalg::copyTo(nextMaskRow, maskRow);
+            nextMaskless = true;
         }
 
         /* ---- 3. 稀疏目标摊开 (掩码之外与越界的项丢掉) ---- */
@@ -300,6 +328,7 @@ public:
 
         m_stats.legalTotal += legalCount;
         if (maskless) { ++m_stats.maskless; }
+        if (nextMaskless) { ++m_stats.nextMaskless; }
         ++m_size;
         return (int64_t)row;
     }
@@ -319,6 +348,35 @@ public:
     Tensor nextStates() const { return m_nextStates.slice(0, 0, (int)m_size); }  /* (B,inDim) */
     Tensor masks() const { return m_masks.slice(0, 0, (int)m_size); }            /* (B,A) */
     Tensor targets() const { return m_targets.slice(0, 0, (int)m_size); }        /* (B,A) */
+    /* "下一个局面"的合法掩码 (B,A) 0/1 —— A2: TD 目标的 max_a' 只在它上面取 */
+    Tensor nextMasks() const { return m_nextMasks.slice(0, 0, (int)m_size); }
+
+    /*
+     *  覆盖写一行的 `nextValue`（A2 起 `alg/td.h::makeTdTarget` 的 bootstrap 项）。
+     *  为什么需要写入口: `nextValue` 是**采样那一刻**的行为策略估计, 而 1-step 目标里
+     *  的 V(s') 必须由**目标网络在当前权重下**给出 —— 两者不是一个量。`alg/dqn.h`
+     *  的 update 因此用自己的目标网络重算一遍再写回来 (规则 6: 覆盖写, 不 append)。
+     *  终止/截断的判定仍然只在 `alg/td.h`, 这里只换数据。
+     */
+    void setNextValue(int64_t row, float v)
+    {
+        if (row < 0 || row >= m_size) {
+            throw std::out_of_range("RL::alg::Batch::setNextValue: 行下标 " +
+                                    std::to_string(row) + " 越界 (批大小 " +
+                                    std::to_string(m_size) + ")");
+        }
+        m_nextValue[(std::size_t)row] = v;
+    }
+    /* 整列覆盖写; 长度必须**恰好**等于 size() (短了就是"静默漏掉几行") */
+    void setNextValues(const std::vector<float> &v)
+    {
+        if ((int64_t)v.size() != m_size) {
+            throw std::invalid_argument("RL::alg::Batch::setNextValues: 元素数 " +
+                                        std::to_string(v.size()) + " != 批大小 " +
+                                        std::to_string(m_size));
+        }
+        for (int64_t r = 0; r < m_size; ++r) { m_nextValue[(std::size_t)r] = v[(std::size_t)r]; }
+    }
 
     /* ---------------- 行为读数 (按行同序) ---------------- */
     const std::vector<int> &actions() const noexcept { return m_action; }
@@ -360,6 +418,7 @@ private:
     Tensor m_states;
     Tensor m_nextStates;
     Tensor m_masks;
+    Tensor m_nextMasks;
     Tensor m_targets;
 
     std::vector<int> m_action;

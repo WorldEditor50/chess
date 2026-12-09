@@ -256,6 +256,18 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_td PRIVATE rlcore)
     add_test(NAME rlcore_td COMMAND test_rlcore_td)
 
+    # 算法复刻 A2 (C3): Dqn / DoubleDqn (在线网络 + 目标网络 + Polyak + ε-greedy)。
+    # 闸门: 1-step TD 目标 vs 独立标量参考 (terminal/truncated/缺 s' 三种行逐位) /
+    #      Polyak 三档 (τ=1 逐位相同, τ=0 不变, τ=0.5 = 0.5·(t+o)) /
+    #      Double DQN 与 DQN 的目标必须不同且 a* = 在线网络的掩码 argmax /
+    #      ε-greedy golden + 覆盖只落在合法列 / 梯度中心差分 (double 域) /
+    #      深拷贝 (目标张量与前向输出不共用 storage) / paramCount vs 手工装配 /
+    #      响亮失败 / 反例(新文件无游戏常量)。
+    # 纯头文件实现 ⇒ 不需要往 rlcore 的源列表里加 TU（同 layers/ 与 loss/ 的形态）。
+    add_executable(test_rlcore_dqn test/test_rlcore_dqn.cpp)
+    target_link_libraries(test_rlcore_dqn PRIVATE rlcore)
+    add_test(NAME rlcore_dqn COMMAND test_rlcore_dqn)
+
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)

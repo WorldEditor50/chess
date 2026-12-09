@@ -23,6 +23,9 @@
  *      `truncated` 优先级高于 `done`（两个都写时按 truncated 处理，并在
  *      `BatchStats::doneAndTruncated` 里计数 —— 冲突必须看得见）；
  *    * `legal` —— 该局面的**完整**合法动作集（softmax 的分母，见下面第 1 条）；
+ *    * `nextLegal` —— **下一个局面**的完整合法动作集（A2 起参与计算: TD 目标里的
+ *      `max_a' Q(s',a')` 只在它上面取）。它与 `legal` 是两套：棋类里 s 与 s' 的
+ *      合法集几乎总不同，混用会让 TD 目标取自"走不出去的着法"（见下面第 3 条）；
  *    * `targetIdx` / `targetProb` —— 可选**稀疏目标**（老师分布/搜索访问分布）。
  *      空表示"用 action 当单点目标"（BC 的常态）。
  *
@@ -87,6 +90,42 @@ inline Tensor clonedObservation(const Tensor &t, const char *what)
     return t.clone();   /* clone() 总是拷一份 (顺带把非连续视图压成连续) */
 }
 
+/*
+ *  合法集赋值 (两组 setLegal / setNextLegal 共用一份实现)。
+ *  ⚠ 消息前缀用调用方给的名字 —— 既有两个 setLegal 的报错串**逐字不变**
+ *  (`RL::alg::Sample::setLegalFromMask: ...`), 加 nextLegal 不改变既有可观察行为。
+ */
+inline void fillMaskFromTensor(facilities::MaskBits &dst, const Tensor &mask, const char *what)
+{
+    if (!mask.valid()) {
+        throw std::logic_error(std::string("RL::alg::Sample::") + what + ": 空张量");
+    }
+    if (!mask.isContiguous()) {
+        throw std::invalid_argument(std::string("RL::alg::Sample::") + what + ": 掩码必须连续");
+    }
+    dst.reset((int)mask.numel());
+    dst.fromMask(mask);
+}
+
+inline void fillMaskFromIndices(facilities::MaskBits &dst, const std::vector<int> &idx,
+                                int actionDim, const char *what)
+{
+    if (actionDim < 0) {
+        throw std::invalid_argument(std::string("RL::alg::Sample::") + what +
+                                    ": actionDim 不能为负");
+    }
+    dst.reset(actionDim);
+    for (std::size_t k = 0; k < idx.size(); ++k) {
+        const int a = idx[k];
+        if (a < 0 || a >= actionDim) {
+            throw std::out_of_range(std::string("RL::alg::Sample::") + what + ": 下标 " +
+                                    std::to_string(a) + " 越界 (actionDim " +
+                                    std::to_string(actionDim) + ")");
+        }
+        dst.set(a, true);
+    }
+}
+
 }  // namespace detail
 
 /*
@@ -113,6 +152,20 @@ struct Sample
 
     /* ---- 该局面的完整合法集 (softmax 的分母) ---- */
     facilities::MaskBits legal;
+
+    /*
+     *  **下一个局面**的完整合法集 (A2 的 bootstrapping 要用)。
+     *  ⚠ 为什么不复用 `legal`: `legal` 是**当前局面** s 的动作分母 —— `act()` 用它,
+     *  BC 用它当 softmax 的分母; 而 TD 目标里的 `max_a' Q(s',a')` 只能在 **s'** 的
+     *  合法集上取。棋类里两者的合法集几乎总不相同, 拿 s 的掩码去限制 s' 的 argmax
+     *  会让目标取自一个**走不出去的着法** —— chinesechess/src/rl/dqn.cpp 的
+     *  2026-12 P0-2 记的就是这条 (128 槽位哈希在标准开局只覆盖 38 个, TD 目标取自
+     *  "走不出去的着法"的估值, 不崩、不报错, 只是 Q 朝空气收敛)。
+     *  没给 (bits() == 0) 时 `alg/batch.h` 会按该行的 `legal` 填, 并把条数记进
+     *  `BatchStats::nextMaskless` —— "按当前局面的合法集近似"是看得见的口径,
+     *  不是静默兜底。
+     */
+    facilities::MaskBits nextLegal;
 
     /* ---- 可选稀疏目标 (老师分布) ---- */
     std::vector<int> targetIdx;
@@ -159,29 +212,21 @@ struct Sample
     /* 从稠密掩码 (mask[a] > 0.5f 记合法) 建位图; 长度必须等于 actionDim */
     void setLegalFromMask(const Tensor &mask)
     {
-        if (!mask.valid()) { throw std::logic_error("RL::alg::Sample::setLegalFromMask: 空张量"); }
-        if (!mask.isContiguous()) {
-            throw std::invalid_argument("RL::alg::Sample::setLegalFromMask: 掩码必须连续");
-        }
-        legal.reset((int)mask.numel());
-        legal.fromMask(mask);
+        detail::fillMaskFromTensor(legal, mask, "setLegalFromMask");
     }
     /* 从合法下标表建位图 (actionDim 由调用方注入 —— 本文件不知道任何动作维度) */
     void setLegalIndices(const std::vector<int> &idx, int actionDim)
     {
-        if (actionDim < 0) {
-            throw std::invalid_argument("RL::alg::Sample::setLegalIndices: actionDim 不能为负");
-        }
-        legal.reset(actionDim);
-        for (std::size_t k = 0; k < idx.size(); ++k) {
-            const int a = idx[k];
-            if (a < 0 || a >= actionDim) {
-                throw std::out_of_range("RL::alg::Sample::setLegalIndices: 下标 " +
-                                        std::to_string(a) + " 越界 (actionDim " +
-                                        std::to_string(actionDim) + ")");
-            }
-            legal.set(a, true);
-        }
+        detail::fillMaskFromIndices(legal, idx, actionDim, "setLegalIndices");
+    }
+    /* 下一个局面的合法集 (同上两条语义; A2 的 TD 目标专用) */
+    void setNextLegalFromMask(const Tensor &mask)
+    {
+        detail::fillMaskFromTensor(nextLegal, mask, "setNextLegalFromMask");
+    }
+    void setNextLegalIndices(const std::vector<int> &idx, int actionDim)
+    {
+        detail::fillMaskFromIndices(nextLegal, idx, actionDim, "setNextLegalIndices");
     }
 
     /* ---------------- 读 ---------------- */
@@ -192,6 +237,9 @@ struct Sample
     /* 给了合法掩码 (bits > 0)；没给 = "全合法" */
     bool hasMask() const { return legal.bits() > 0; }
     int legalCount() const { return legal.count(); }
+    /* 给了"下一个局面"的合法掩码 (A2: bootstrap 的 max 口径); 没给 = 由 Batch 按 legal 填 */
+    bool hasNextMask() const { return nextLegal.bits() > 0; }
+    int nextLegalCount() const { return nextLegal.count(); }
     /* 有目标来源: 稀疏目标非空, 或 action 合法 */
     bool hasTarget() const { return !targetIdx.empty() || action >= 0; }
     /* 目标概率之和 (诊断: "老师分布归一了没有"; 不进计算) */
@@ -251,6 +299,7 @@ struct Sample
         done = false;
         truncated = false;
         legal.reset(0);
+        nextLegal.reset(0);
         targetIdx.clear();
         targetProb.clear();
         posHash = 0ULL;
@@ -270,6 +319,7 @@ private:
         done = o.done;
         truncated = o.truncated;
         legal = o.legal;
+        nextLegal = o.nextLegal;
         targetIdx = o.targetIdx;
         targetProb = o.targetProb;
         posHash = o.posHash;
