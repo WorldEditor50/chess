@@ -75,15 +75,15 @@ void RL::ConvPG::reinforce(std::vector<Step>& x, float learningRate)
        where π(a|s) = out[k] is the current policy probability of action a.
     */
     float r = 0;
-    Tensor discountedReward(x.size(), 1);
+    Tensor discountedReward = Tensor::zeros(Shape({(int)x.size(), 1}));   /* v1 构造是零填充 */
     for (int i = x.size() - 1; i >= 0; i--) {
         r = gamma * r + x[i].reward;
         discountedReward[i] = r;
     }
-    float u = discountedReward.mean();
+    float u = linalg::mean(discountedReward);
     for (std::size_t t = 0; t < x.size(); t++) {
         const Tensor &prob = x[t].action;
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
         alpha.g[k] += (RL::entropy(prob[k]) - entropy0)*alpha[k];
         x[t].action[k] = prob[k]*(discountedReward[t] - u);
         Tensor &out = policyNet.forward(x[t].state);
@@ -139,15 +139,16 @@ void RL::ConvPG::reinforce1(std::vector<Step>& x, float learningRate)
        by Net::RMSProp's clipGrad normalization, so it does not change the update
        here; it only matters under an optimizer called with clipGrad = false. */
     Tensor advantage(n, 1);
-    float u = discountedReward.mean();
-    float sd = std::sqrt(discountedReward.variance(u));
+    float u = linalg::mean(discountedReward);
+    float sd = std::sqrt(simdops::variance(discountedReward.data(), u,
+                                           (std::size_t)discountedReward.numel()));  /* v1: .variance(u) */
     float scale = (sd > 1.0f) ? sd : 1.0f;
     for (std::size_t t = 0; t < n; t++) {
         advantage[t] = (discountedReward[t] - u)/scale;
     }
 
     for (std::size_t t = 0; t < n; t++) {
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
         Tensor &out = policyNet.forward(x[t].state);
 
         /* Temperature (alpha) gradient. The SAC dual objective is

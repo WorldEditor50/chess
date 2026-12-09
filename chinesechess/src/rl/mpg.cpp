@@ -87,18 +87,18 @@ void MPG::reinforce(std::vector<Step>& x, float learningRate)
 
     /* Compute discounted returns */
     float r = 0;
-    Tensor discountedReward(x.size(), 1);
+    Tensor discountedReward = Tensor::zeros(Shape({(int)x.size(), 1}));   /* v1 构造是零填充 */
     for (int i = (int)x.size() - 1; i >= 0; i--) {
         r = gamma * r + x[i].reward;
         discountedReward[i] = r;
     }
-    float u = discountedReward.mean();
+    float u = linalg::mean(discountedReward);
 
     /* Reset Mamba for forward pass through the trajectory (training mode) */
     mamba->reset();
     for (std::size_t t = 0; t < x.size(); t++) {
         const Tensor &prob = x[t].action;
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
         float H = RL::entropy(prob[k]);
         alpha.g[k] += H0 - H;
         x[t].action[k] = prob[k]*(discountedReward[t] - u);
@@ -153,9 +153,10 @@ void MPG::reinforce1(std::vector<Step>& x, float learningRate)
     /* Mean baseline plus a rescale by the return's standard deviation. As in
        DPG::reinforce1, Net::RMSProp's clipGrad normalization divides this global
        factor out again, so it does not change the update here. */
-    Tensor advantage(n, 1);
-    float u = discountedReward.mean();
-    float sd = std::sqrt(discountedReward.variance(u));
+    Tensor advantage = Tensor::zeros(Shape({(int)n, 1}));   /* v1 构造是零填充 */
+    float u = linalg::mean(discountedReward);
+    float sd = std::sqrt(simdops::variance(discountedReward.data(), u,
+                                           (std::size_t)discountedReward.numel()));  /* v1: .variance(u) */
     float scale = (sd > 1.0f) ? sd : 1.0f;
     for (std::size_t t = 0; t < n; t++) {
         advantage[t] = (discountedReward[t] - u)/scale;
@@ -164,7 +165,7 @@ void MPG::reinforce1(std::vector<Step>& x, float learningRate)
     /* Replay the trajectory from a clean state so BPTT matches it exactly */
     mamba->reset();
     for (std::size_t t = 0; t < n; t++) {
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
         Tensor &out = policyNet.forward(x[t].state, false);
 
         /* Temperature gradient: dJ/dα = H(π) − H_target (see ConvPG::reinforce1) */

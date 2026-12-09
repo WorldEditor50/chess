@@ -79,14 +79,14 @@ RL::Tensor &RL::ConvDQN::action(const Tensor &state)
 void RL::ConvDQN::experienceReplay(const Transition& x)
 {
     /* — Step 1: compute next-state Q values for TD-target — */
-    int i = x.action.argmax();
+    int i = (int)linalg::argmax(x.action);
     int k = 0;
     float tdTarget = x.reward;
 
     if (!x.done) {
         /* use QMainNet to SELECT optimal next action (argmax) */
         Tensor& nextMainOut = QMainNet.forward(x.nextState);
-        k = nextMainOut.argmax();
+        k = (int)linalg::argmax(nextMainOut);
         /* use QTargetNet to EVALUATE next-state Q-value */
         Tensor& nextTargetOut = QTargetNet.forward(x.nextState);
         tdTarget = x.reward + gamma * nextTargetOut[k];
@@ -94,7 +94,7 @@ void RL::ConvDQN::experienceReplay(const Transition& x)
 
     /* — Step 2: forward current state (restores correct activations) — */
     Tensor out = QMainNet.forward(x.state);
-    Tensor qTarget = out;
+    Tensor qTarget = out.clone();   /* ⚠ v1 是深拷贝；不 clone 就会改写 out 本身 */
     qTarget[i] = tdTarget;
 
     /* — Step 3: train QMainNet using TD-loss — */

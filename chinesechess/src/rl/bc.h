@@ -70,7 +70,7 @@ struct BCSample {
     /* 结构自检: 缺任何一部分这条样本都用不了 (调用方应当当场丢弃并计数) */
     bool valid() const
     {
-        return !state.empty() && !legalIdx.empty() && !targetIdx.empty()
+        return state.valid() && !legalIdx.empty() && !targetIdx.empty()   /* v1: !state.empty() */
                && targetIdx.size() == targetProb.size();
     }
 

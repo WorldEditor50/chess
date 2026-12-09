@@ -71,15 +71,15 @@ void RL::QLSTM::experienceReplaySeq(int startIdx, int seqLen)
 
         /* Forward through QMainNet (train mode: cache states for LSTM) */
         Tensor out = QMainNet.forward(x.state, false);
-        int i = x.action.argmax();
+        int i = (int)linalg::argmax(x.action);
 
         /* Compute Q-target */
-        Tensor qTarget = out;
+        Tensor qTarget = out.clone();   /* ⚠ v1 是深拷贝；不 clone 就会改写 out 本身 */
         if (x.done) {
             qTarget[i] = x.reward;
         } else {
             /* Double DQN: action from QMainNet, value from QTargetNet */
-            int k_opt = QMainNet.forward(x.nextState, true).argmax();
+            int k_opt = (int)linalg::argmax(QMainNet.forward(x.nextState, true));
             Tensor &v = QTargetNet.forward(x.nextState, true);
             qTarget[i] = x.reward + gamma * v[k_opt];
         }

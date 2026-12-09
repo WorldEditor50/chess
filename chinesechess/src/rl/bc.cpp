@@ -19,10 +19,8 @@
 bool RL::denseMaskAndTarget(int actionDim, const RL::BCSample &s,
                             Tensor &mask, Tensor &target)
 {
-    mask = Tensor((std::size_t)actionDim, 1);
-    target = Tensor((std::size_t)actionDim, 1);
-    mask.zero();
-    target.zero();
+    mask = Tensor::zeros(Shape({(int)actionDim, 1}));   /* v1 构造是零填充 */
+    target = Tensor::zeros(Shape({(int)actionDim, 1}));
 
     /* 掩码 = 完整合法集 (softmax 的分母) */
     for (std::size_t k = 0; k < s.legalIdx.size(); k++) {
@@ -75,9 +73,9 @@ bool RL::targetCoveredByLegal(const std::vector<int> &legalIdx,
 void RL::maskedCeLogitGrad(const Tensor &pi, const Tensor &mask, const Tensor &target,
                            Tensor &dz)
 {
-    const std::size_t n = pi.size();
-    if (dz.size() != n || dz.shape.size() != 2) {
-        dz = Tensor(n, 1);
+    const std::size_t n = (std::size_t)pi.numel();
+    if ((std::size_t)dz.numel() != n || dz.shape().rank() != 2) {
+        dz = Tensor::zeros(Shape({(int)n, 1}));
     }
     for (std::size_t a = 0; a < n; a++) {
         /*
@@ -88,11 +86,11 @@ void RL::maskedCeLogitGrad(const Tensor &pi, const Tensor &mask, const Tensor &t
            掩码**比 π 短**时, 越界的列按非法处理 (见 bc.h 的契约): 宁可少更新几列,
            也不要把"没覆盖到"当成"合法"喂进策略。
         */
-        if (a >= mask.size() || mask[a] <= 0.5f) {
+        if (a >= (std::size_t)mask.numel() || mask[a] <= 0.5f) {
             dz[a] = 0.0f;
             continue;
         }
-        const float t = (a < target.size()) ? target[a] : 0.0f;
+        const float t = (a < (std::size_t)target.numel()) ? target[a] : 0.0f;
         dz[a] = pi[a] - t;
     }
 }
@@ -100,8 +98,8 @@ void RL::maskedCeLogitGrad(const Tensor &pi, const Tensor &mask, const Tensor &t
 double RL::maskedCrossEntropy(const Tensor &pi, const Tensor &target)
 {
     double ce = 0.0;
-    const std::size_t n = pi.size();
-    for (std::size_t a = 0; a < n && a < target.size(); a++) {
+    const std::size_t n = (std::size_t)pi.numel();
+    for (std::size_t a = 0; a < n && a < (std::size_t)target.numel(); a++) {
         const float t = target[a];
         if (t > 0.0f) {
             ce -= (double)t * std::log((double)pi[a] + 1e-8);
@@ -114,8 +112,8 @@ bool RL::argmaxOnLegal(const Tensor &pi, const Tensor &mask, int &best)
 {
     best = -1;
     float bestP = -1.0f;
-    for (std::size_t a = 0; a < pi.size(); a++) {
-        if (a < mask.size() && mask[a] <= 0.5f) {
+    for (std::size_t a = 0; a < (std::size_t)pi.numel(); a++) {
+        if (a < (std::size_t)mask.numel() && mask[a] <= 0.5f) {
             continue;
         }
         if (pi[a] > bestP) {

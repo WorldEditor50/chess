@@ -65,7 +65,7 @@ void RL::DDPG::experienceReplay(const Transition& x)
      * ================================================ */
     {
         /* action actually taken in the transition */
-        std::size_t actionTaken = x.action.argmax();
+        std::size_t actionTaken = (std::size_t)linalg::argmax(x.action);
 
         /* current Q(s) for all actions */
         const Tensor& qCurrent = criticP.forward(x.state);
@@ -77,7 +77,7 @@ void RL::DDPG::experienceReplay(const Transition& x)
         } else {
             /* target policy selects best action on next state */
             const Tensor& nextPolicy = actorQ.forward(x.nextState);
-            int bestNextAction = nextPolicy.argmax();
+            int bestNextAction = (int)linalg::argmax(nextPolicy);
             /* target critic evaluates that action */
             const Tensor& nextQ = criticQ.forward(x.nextState);
             tdTarget = x.reward + gamma * nextQ[bestNextAction];

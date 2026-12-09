@@ -60,11 +60,11 @@ void RL::DRPG::reinforce(std::vector<Step>& x, float learningRate)
         r = gamma * r + x[i].reward;
         discountedReward[i] = r;
     }
-    float u = discountedReward.mean();
+    float u = linalg::mean(discountedReward);
     lstm->reset();
     for (std::size_t t = 0; t < x.size(); t++) {
         const Tensor &prob = x[t].action;
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
         float H = RL::entropy(prob[k]);
         alpha.g[k] += H0 - H;
         x[t].action[k] = prob[k]*(discountedReward[t] - u);
@@ -116,9 +116,10 @@ void RL::DRPG::reinforce1(std::vector<Step>& x, float learningRate)
        amplified). As in DPG::reinforce1, this global factor is divided out again
        by Net::RMSProp's clipGrad normalization, so it does not change the update
        here; it only matters under an optimizer called with clipGrad = false. */
-    Tensor advantage(n, 1);
-    float u = discountedReward.mean();
-    float sd = std::sqrt(discountedReward.variance(u));
+    Tensor advantage = Tensor::zeros(Shape({(int)n, 1}));   /* v1 构造是零填充 */
+    float u = linalg::mean(discountedReward);
+    float sd = std::sqrt(simdops::variance(discountedReward.data(), u,
+                                           (std::size_t)discountedReward.numel()));  /* v1: .variance(u) */
     float scale = (sd > 1.0f) ? sd : 1.0f;
     for (std::size_t t = 0; t < n; t++) {
         advantage[t] = (discountedReward[t] - u)/scale;
@@ -127,7 +128,7 @@ void RL::DRPG::reinforce1(std::vector<Step>& x, float learningRate)
     /* Replay the trajectory from a clean LSTM state so BPTT matches it exactly */
     lstm->reset();
     for (std::size_t t = 0; t < n; t++) {
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
 
         /* --- Forward pass to get current policy distribution --- */
         Tensor &out = policyNet.forward(x[t].state, false);
@@ -146,7 +147,7 @@ void RL::DRPG::reinforce1(std::vector<Step>& x, float learningRate)
         /* --- Standard REINFORCE policy gradient (ascent via negated dLoss) --- */
         float probK = out[k] < 1e-6f ? 1e-6f : out[k];   /* guard 1/π blow-up */
         Tensor dLoss(actionDim, 1);
-        dLoss.zero();
+        dLoss.fill(0.0f);   /* v1: dLoss.zero() */
         dLoss[k] = -advantage[t]/probK;
 
         policyNet.backward(x[t].state, dLoss);
