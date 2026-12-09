@@ -41,6 +41,7 @@
 
 #include "backends/simd/conv3x3.h"
 #include "backends/simd/im2col.h"
+#include "backends/simd/winograd3x3.h"
 #include "data/tensor.h"
 #include "layers/layer.h"
 #include "linalg/gemm.h"
@@ -177,12 +178,23 @@ public:
      */
     void setDirect3x3(bool on) { m_direct3x3 = on; }
     bool direct3x3Enabled() const { return m_direct3x3; }
+    /*
+     *  Winograd F(2x2,3x3) 开关（C4）。默认关 —— 先量后决，读数见
+     *  docs/conv_simd_gpu_plan_2026_12.md §3.4。
+     */
+    void setWinograd(bool on) { m_winograd = on; }
+    bool winogradEnabled() const { return m_winograd; }
     int stride() const { return m_stride; }
     int padding() const { return m_pad; }
     /* 本条实例实际会走哪条快速路径（诊断/测试用） */
+    bool usesWinograd() const
+    {
+        return !m_naive && m_winograd && m_kh == 3 && m_kw == 3 && m_stride == 1 && m_pad == 1;
+    }
     bool usesDirect3x3() const
     {
-        return !m_naive && m_direct3x3 && m_kh == 3 && m_kw == 3 && m_stride == 1 && m_pad == 1;
+        return !m_naive && !usesWinograd() && m_direct3x3 && m_kh == 3 && m_kw == 3 &&
+               m_stride == 1 && m_pad == 1;
     }
 
     Tensor forward(const Tensor &x) override
@@ -206,6 +218,11 @@ public:
                                          m_W.data(), m_cout, m_kh, m_kw, m_stride, m_pad, Ho, Wo,
                                          bp, yp + (std::size_t)n * outPer);
             }
+            return y;
+        }
+        /* --- Winograd F(2x2,3x3) --- */
+        if (usesWinograd()) {
+            forwardWino(m_x.data(), N, yp);
             return y;
         }
         /* --- 3x3 / s1 / p1 的 direct 内核（免 im2col 搬运） --- */
@@ -266,6 +283,11 @@ public:
                                           dyc.data() + (std::size_t)n * outPer,
                                           dX.data() + (std::size_t)n * inPer, gw, gb);
             }
+            return dX;
+        }
+        /* --- Winograd 反向 --- */
+        if (usesWinograd()) {
+            backwardWino(dyc.data(), N, dX.data());
             return dX;
         }
         /* --- 3x3 / s1 / p1 的 direct 内核 --- */
@@ -349,16 +371,236 @@ private:
         }
     }
 
+    /* ---------------- Winograd F(2x2,3x3) 的编排（内核在 backends/simd/winograd3x3.h） ----------------
+     *  内存布局（都在成员 scratch 里，按形状惰性分配）:
+     *     V : [16][C][T]      U : [16][O][C]      M : [16][O][T]
+     *  T = tilesH*tilesW，tilesH = ceil(H/2), tilesW = ceil(W/2)。
+     *  每个变换位置 p 都是一次连续的 (O,C)·(C,T) 矩阵乘 ⇒ 直接复用 linalg::matmul*。
+     */
+    void ensureWinoBuffers(int C, int O, int T)
+    {
+        const std::size_t vn = (std::size_t)16 * C * T;
+        const std::size_t un = (std::size_t)16 * O * C;
+        const std::size_t mn = (std::size_t)16 * O * T;
+        if (!m_wV.valid() || (std::size_t)m_wV.numel() != vn) { m_wV = Tensor{(int)vn}; }
+        if (!m_wdV.valid() || (std::size_t)m_wdV.numel() != vn) { m_wdV = Tensor{(int)vn}; }
+        if (!m_wU.valid() || (std::size_t)m_wU.numel() != un) { m_wU = Tensor{(int)un}; }
+        if (!m_wM.valid() || (std::size_t)m_wM.numel() != mn) { m_wM = Tensor{(int)mn}; }
+        if (!m_wdM.valid() || (std::size_t)m_wdM.numel() != mn) { m_wdM = Tensor{(int)mn}; }
+        if (!m_wdU.valid() || (std::size_t)m_wdU.numel() != un) { m_wdU = Tensor{(int)un}; }
+        const int hwPad = (m_H + 2) * (m_Wd + 2);
+        ensurePadBuffers(C, hwPad);
+    }
+
+    /* V = Bᵀ d B（逐 tile / 逐通道）
+     * ⚠ 4x4 窗口可能越出填充图（H/W 是奇数时最后一排 tile 会盖到 2*tiles+3 > Hp）:
+     * 越界部分按**零**处理（等价于更大一圈的零填充），绝不能直接读/写，
+     * 那是堆越界（第一版就是这样崩的）。 */
+    void winoTransformInput(const float *xsrc, int C, int T)
+    {
+        const int Hp = m_H + 2, Wp = m_Wd + 2;
+        const int tilesH = (m_H + 1) / 2, tilesW = (m_Wd + 1) / 2;
+        simdops::pad3x3(xsrc, C, m_H, m_Wd, m_xpad.data());
+        float d[16], v[16];
+        for (int c = 0; c < C; ++c) {
+            const float *pc = m_xpad.data() + (std::size_t)c * Hp * Wp;
+            for (int ti = 0; ti < tilesH; ++ti) {
+                for (int tj = 0; tj < tilesW; ++tj) {
+                    for (int r = 0; r < 4; ++r) {
+                        const int rr = ti * 2 + r;
+                        if (rr >= Hp) {
+                            for (int k = 0; k < 4; ++k) { d[r * 4 + k] = 0.0f; }
+                            continue;
+                        }
+                        const float *rowp = pc + (std::size_t)rr * Wp;
+                        for (int k = 0; k < 4; ++k) {
+                            const int cc = tj * 2 + k;
+                            d[r * 4 + k] = (cc < Wp) ? rowp[cc] : 0.0f;
+                        }
+                    }
+                    simdops::winoInputTransform(d, v);
+                    const int tile = ti * tilesW + tj;
+                    for (int p = 0; p < 16; ++p) {
+                        m_wV.data()[((std::size_t)p * C + c) * T + tile] = v[p];
+                    }
+                }
+            }
+        }
+    }
+
+    void winoTransformFilter(int C, int O)
+    {
+        float g[9], u[16];
+        for (int o = 0; o < O; ++o) {
+            for (int c = 0; c < C; ++c) {
+                const float *gp = m_W.data() + ((std::size_t)o * C + c) * 9;
+                for (int t = 0; t < 9; ++t) { g[t] = gp[t]; }
+                simdops::winoFilterTransform(g, u);
+                for (int p = 0; p < 16; ++p) {
+                    m_wU.data()[((std::size_t)p * O + o) * C + c] = u[p];
+                }
+            }
+        }
+    }
+
+    void forwardWino(const float *xsrc, int N, float *yp)
+    {
+        const int C = m_cin, O = m_cout;
+        const int Ho = m_Ho, Wo = m_Wo;
+        const int tilesH = (m_H + 1) / 2, tilesW = (m_Wd + 1) / 2;
+        const int T = tilesH * tilesW;
+        ensureWinoBuffers(C, O, T);
+        winoTransformFilter(C, O);
+        const float *bp = m_bias ? m_b.data() : nullptr;
+        for (int n = 0; n < N; ++n) {
+            winoTransformInput(xsrc + (std::size_t)n * C * m_H * m_Wd, C, T);
+            /* 16 次 (O,C)·(C,T) 矩阵乘 */
+            for (int p = 0; p < 16; ++p) {
+                /* 出参切片必须是**非 const** 的 Tensor (需要 fill / 作为矩阵乘目标) */
+                Tensor mp = m_wM.view(Shape{16, O, T}).slice(0, p, p + 1).view(Shape{O, T});
+                mp.fill(0.0f);
+                const Tensor up = m_wU.view(Shape{16, O, C}).slice(0, p, p + 1).view(Shape{O, C});
+                const Tensor vp = m_wV.view(Shape{16, C, T}).slice(0, p, p + 1).view(Shape{C, T});
+                linalg::matmulAcc(mp, up, vp);
+            }
+            /* 输出变换 + 加 bias + 写回（tile 可能越界 ⇒ 只写有效输出） */
+            float m[16], y[4];
+            float *yn = yp + (std::size_t)n * O * Ho * Wo;
+            for (int o = 0; o < O; ++o) {
+                const float bo = bp ? bp[o] : 0.0f;
+                for (int ti = 0; ti < tilesH; ++ti) {
+                    for (int tj = 0; tj < tilesW; ++tj) {
+                        const int tile = ti * tilesW + tj;
+                        for (int p = 0; p < 16; ++p) {
+                            m[p] = m_wM.data()[((std::size_t)p * O + o) * T + tile];
+                        }
+                        simdops::winoOutputTransform(m, y);
+                        for (int r = 0; r < 2; ++r) {
+                            const int oh = ti * 2 + r;
+                            if (oh >= Ho) { continue; }
+                            for (int cc = 0; cc < 2; ++cc) {
+                                const int ow = tj * 2 + cc;
+                                if (ow >= Wo) { continue; }
+                                yn[((std::size_t)o * Ho + oh) * Wo + ow] = y[r * 2 + cc] + bo;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void backwardWino(const float *dysrc, int N, float *dxs)
+    {
+        const int C = m_cin, O = m_cout;
+        const int Ho = m_Ho, Wo = m_Wo, Hp = m_H + 2, Wp = m_Wd + 2;
+        const int tilesH = (m_H + 1) / 2, tilesW = (m_Wd + 1) / 2;
+        const int T = tilesH * tilesW;
+        ensureWinoBuffers(C, O, T);
+        winoTransformFilter(C, O);
+        float *gb = m_bias ? m_grads[1]->data() : nullptr;
+        float g[9], dg[9];
+        for (int n = 0; n < N; ++n) {
+            const float *xn = m_x.data() + (std::size_t)n * C * m_H * m_Wd;
+            const float *dyn = dysrc + (std::size_t)n * O * Ho * Wo;
+            simdops::pad3x3(xn, C, m_H, m_Wd, m_xpad.data());
+            /* V（反向要重算: 前向的 scratch 已被覆盖） */
+            winoTransformInput(xn, C, T);
+            /* dM = A dY Aᵀ；同时累加 db */
+            float y4[4], m4[16];
+            m_wdM.fill(0.0f);
+            for (int o = 0; o < O; ++o) {
+                for (int ti = 0; ti < tilesH; ++ti) {
+                    for (int tj = 0; tj < tilesW; ++tj) {
+                        const int tile = ti * tilesW + tj;
+                        for (int r = 0; r < 2; ++r) {
+                            const int oh = ti * 2 + r;
+                            for (int cc = 0; cc < 2; ++cc) {
+                                const int ow = tj * 2 + cc;
+                                float v = 0.0f;
+                                if (oh < Ho && ow < Wo) {
+                                    v = dyn[((std::size_t)o * Ho + oh) * Wo + ow];
+                                    if (gb) { gb[o] += v; }
+                                }
+                                y4[r * 2 + cc] = v;
+                            }
+                        }
+                        simdops::winoOutputTransformT(y4, m4);
+                        for (int p = 0; p < 16; ++p) {
+                            m_wdM.data()[((std::size_t)p * O + o) * T + tile] = m4[p];
+                        }
+                    }
+                }
+            }
+            /* dU[p] += dM[p] · V[p]ᵀ ; dV[p] = U[p]ᵀ · dM[p] */
+            m_wdU.fill(0.0f);
+            for (int p = 0; p < 16; ++p) {
+                const Tensor dmp = m_wdM.view(Shape{16, O, T}).slice(0, p, p + 1).view(Shape{O, T});
+                const Tensor vp = m_wV.view(Shape{16, C, T}).slice(0, p, p + 1).view(Shape{C, T});
+                Tensor dup = m_wdU.view(Shape{16, O, C}).slice(0, p, p + 1).view(Shape{O, C});
+                linalg::matmulNtAcc(dup, dmp, vp);
+            }
+            /* dV[p] = U[p]ᵀ · dM[p]（每位置一次 (C,O)·(O,T) 的转置矩阵乘） */
+            for (int p = 0; p < 16; ++p) {
+                const Tensor dmp = m_wdM.view(Shape{16, O, T}).slice(0, p, p + 1).view(Shape{O, T});
+                const Tensor up = m_wU.view(Shape{16, O, C}).slice(0, p, p + 1).view(Shape{O, C});
+                Tensor dvp = m_wdV.view(Shape{16, C, T}).slice(0, p, p + 1).view(Shape{C, T});
+                dvp.fill(0.0f);
+                linalg::matmulTnAcc(dvp, up, dmp);
+            }
+            /* dX = B dV Bᵀ 逐 tile 反变换 + 散回 */
+            m_dxpad.fill(0.0f);
+            float dVp[16], dx4[16];
+            for (int ti = 0; ti < tilesH; ++ti) {
+                for (int tj = 0; tj < tilesW; ++tj) {
+                    const int tile = ti * tilesW + tj;
+                    for (int c = 0; c < C; ++c) {
+                        for (int p = 0; p < 16; ++p) {
+                            dVp[p] = m_wdV.data()[((std::size_t)p * C + c) * T + tile];
+                        }
+                        simdops::winoInputTransformT(dVp, dx4);
+                        float *pc = m_dxpad.data() + (std::size_t)c * Hp * Wp;
+                        for (int r = 0; r < 4; ++r) {
+                            const int rr = ti * 2 + r;
+                            if (rr >= Hp) { continue; }        /* 越界不写 (见 winoTransformInput 的说明) */
+                            float *rowp = pc + (std::size_t)rr * Wp;
+                            for (int k = 0; k < 4; ++k) {
+                                const int cc = tj * 2 + k;
+                                if (cc < Wp) { rowp[cc] += dx4[r * 4 + k]; }
+                            }
+                        }
+                    }
+                }
+            }
+            simdops::unpad3x3(m_dxpad.data(), C, m_H, m_Wd, dxs + (std::size_t)n * C * m_H * m_Wd);
+            /* dW: dg = Gᵀ dU G（跨样本累加） */
+            for (int o = 0; o < O; ++o) {
+                for (int c = 0; c < C; ++c) {
+                    float u[16];
+                    for (int p = 0; p < 16; ++p) {
+                        u[p] = m_wdU.data()[((std::size_t)p * O + o) * C + c];
+                    }
+                    simdops::winoFilterTransformT(u, dg);
+                    float *gp = m_grads[0]->data() + ((std::size_t)o * C + c) * 9;
+                    for (int t = 0; t < 9; ++t) { gp[t] += dg[t]; }
+                }
+            }
+        }
+    }
+
     int m_cin, m_cout, m_kh, m_kw, m_stride, m_pad;
     bool m_bias;
     bool m_naive = false;
     bool m_direct3x3 = false;    /* C3 实测在 GEMM 面前不划算, 默认关 (见 setDirect3x3) */
+    bool m_winograd = false;     /* C4: 先量后决, 默认关 (见 setWinograd) */
     int m_N = 0, m_H = 0, m_Wd = 0, m_Ho = 0, m_Wo = 0;
     Tensor m_W, m_b;
     Tensor m_x;
     Shape m_xshape;
     Tensor m_col, m_dcol, m_out;
-    Tensor m_xpad, m_dxpad;      /* 3x3 direct 内核用: (C, (H+2)*(W+2)) */
+    Tensor m_xpad, m_dxpad;      /* 3x3 direct / Winograd 用: (C, (H+2)*(W+2)) */
+    /* Winograd scratch: V/dV (16*C*T)、U/dU (16*O*C)、M/dM (16*O*T) */
+    Tensor m_wV, m_wdV, m_wU, m_wdU, m_wM, m_wdM;
     std::vector<Tensor *> m_params;
     std::vector<Tensor> m_gradStore;
     std::vector<Tensor *> m_grads;

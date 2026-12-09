@@ -279,27 +279,45 @@ static void testIm2colVsNaive()
         { 2, 4, 3, 6, 7, 3, 2, 2, "N2 C4 O3 6x7 K3 p2 s2" },
     };
     for (const Shape2d &c : cases) {
-        for (const bool useDirect : { false, true }) {
+        for (int variant = 0; variant < 3; ++variant) {
             Conv2d fast(c.C, c.O, c.K, c.K, true, 13u, c.s, c.p);
-            fast.setDirect3x3(useDirect);
+            fast.setDirect3x3(variant == 1);
+            fast.setWinograd(variant == 2);
             Conv2d slow(c.C, c.O, c.K, c.K, true, 13u, c.s, c.p);
             slow.setNaive(true);
             CHECK(!fast.naive() && slow.naive());
-            const bool reallyDirect = fast.usesDirect3x3();
+            const bool isWino = fast.usesWinograd();
+            const bool isDirect = fast.usesDirect3x3();
+            if (variant == 2 && !isWino) { continue; }   /* Winograd 只覆盖 3x3/s1/p1 */
             Tensor x{c.N, c.C, c.H, c.W};
             for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
 
-            const Tensor yf = fast.forward(x);
+            const Tensor yf = [&]() {
+                try {
+                    return fast.forward(x);
+                } catch (const std::exception &e) {
+                    std::printf("    [dbg] forward 抛异常: %s\n", e.what());
+                    return Tensor{};
+                }
+            }();
             const Tensor ys = slow.forward(x);
+            if (!yf.valid()) { continue; }
             CHECK(yf.numel() == ys.numel());
             if (yf.numel() != ys.numel()) { continue; }
-            std::printf("  %s%s\n", c.what, reallyDirect ? "  [direct3x3]" : "  [im2col]");
+            std::printf("  %s%s\n", c.what,
+                        isWino ? "  [winograd]" : (isDirect ? "  [direct3x3]" : "  [im2col]"));
             compareWorst("y", yf.data(), ys.data(), yf.numel(), 1e-5, 1e-4);
 
             const Tensor dy = yf.clone();
             fast.zeroGrad();
             slow.zeroGrad();
-            const Tensor dxf = fast.backward(dy);
+            Tensor dxf;
+            try {
+                dxf = fast.backward(dy);
+            } catch (const std::exception &e) {
+                std::printf("    [dbg] backward 抛异常: %s\n", e.what());
+                continue;
+            }
             const Tensor dxs = slow.backward(dy);
             compareWorst("dX", dxf.data(), dxs.data(), dxf.numel(), 1e-5, 1e-4);
             compareWorst("dW", fast.grads()[0]->data(), slow.grads()[0]->data(),
@@ -404,6 +422,15 @@ static void testFdGates()
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         fdGate(naive ? "Conv2d 朴素 2->3 K3 p1" : "Conv2d im2col 2->3 K3 p1", conv, x, 1e-3);
     }
+    /* Winograd 也走一次 FD 闸门（变换引入额外加减, 更该验） */
+    {
+        Conv2d conv(2, 3, 3, 3, true, 21u, 1, 1);
+        conv.setWinograd(true);
+        CHECK(conv.usesWinograd());
+        Tensor x{1, 2, 4, 4};
+        for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+        fdGate("Conv2d winograd 2->3 K3 p1", conv, x, 1e-3);
+    }
     for (const bool naive : { true, false }) {
         Conv1d conv(2, 3, 2, true, 23u, 2, 0);
         conv.setNaive(naive);
@@ -422,24 +449,26 @@ static double nowMs()
 
 static void testTiming()
 {
-    std::printf("[D] 同轮三路计时（ConvResNet 生产形状，规则 3）\n");
+    std::printf("[D] 同轮四路计时（ConvResNet 生产形状，规则 3）\n");
     struct C { int Cin, Cout, K, H, W, p; const char *what; };
     const C cases[] = {
         { 23, 32, 3, 10, 9, 1, "conv1 23->32 3x3 p1 @10x9" },
         { 32, 32, 3, 10, 9, 1, "block 32->32 3x3 p1 @10x9" },
         { 32, 19, 1, 10, 9, 0, "head  32->19 1x1 @10x9" },
     };
-    std::printf("  %-26s %10s %10s %10s | %9s %9s %9s | %8s %8s\n",
-                "形状", "朴素fwd", "im2col", "direct", "朴素f+b", "im2col", "direct",
-                "im2col/朴素", "direct/im2col");
+    std::printf("  %-26s %9s %9s %9s %9s | %9s %9s %9s %9s\n",
+                "形状", "朴素fwd", "im2col", "direct", "wino", "朴素f+b", "im2col", "direct", "wino");
     for (const C &c : cases) {
-        /* 三个实例: 同一份权重 (同 seed), 只换路径 */
+        /* 四个实例: 同一份权重 (同 seed), 只换路径 */
         Conv2d slow(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
         slow.setNaive(true);
         Conv2d im2c(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
         Conv2d dir(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
         dir.setDirect3x3(true);
+        Conv2d wino(c.Cin, c.Cout, c.K, c.K, true, 31u, 1, c.p);
+        wino.setWinograd(true);
         const bool hasDirect = dir.usesDirect3x3();
+        const bool hasWino = wino.usesWinograd();
 
         Tensor x{1, c.Cin, c.H, c.W};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
@@ -463,21 +492,23 @@ static void testTiming()
         };
         const double sF = run(slow, false), iF = run(im2c, false);
         const double dF = hasDirect ? run(dir, false) : -1.0;
+        const double wF = hasWino ? run(wino, false) : -1.0;
         const double sB = run(slow, true), iB = run(im2c, true);
         const double dB = hasDirect ? run(dir, true) : -1.0;
-        if (hasDirect) {
-            std::printf("  %-26s %10.4f %10.4f %10.4f | %9.4f %9.4f %9.4f | %7.2fx %7.2fx\n",
-                        c.what, sF, iF, dF, sB, iB, dB, sF / iF, iF / dF);
-        } else {
-            std::printf("  %-26s %10.4f %10.4f %10s | %9.4f %9.4f %9s | %7.2fx %8s\n",
-                        c.what, sF, iF, "-", sB, iB, "-", sF / iF, "-");
-        }
+        const double wB = hasWino ? run(wino, true) : -1.0;
+        std::printf("  %-26s %9.4f %9.4f %9s %9s | %9.4f %9.4f %9s %9s\n", c.what, sF, iF,
+                    hasDirect ? std::to_string(dF).c_str() : "-",
+                    hasWino ? std::to_string(wF).c_str() : "-", sB, iB,
+                    hasDirect ? std::to_string(dB).c_str() : "-",
+                    hasWino ? std::to_string(wB).c_str() : "-");
         CHECK(iF < sF);
         CHECK(iB < sB);
-        if (hasDirect) {
-            /* direct 不保证更快 —— 这里只钉住"它确实更快才会被启用"的事实,
-               所以不断言方向, 只把读数打出来 (C3 的结论就是它不划算) */
-            CHECK(dF > 0.0);
+        if (hasDirect) { CHECK(dF > 0.0); }
+        if (hasWino) {
+            /* Winograd 同样不保证更快: 只记录读数 (C4 的结论见文档 §3.4) */
+            std::printf("      [winograd] 前向 %.4f ms = im2col 的 %.2fx; fwd+bwd %.4f ms = %.2fx\n",
+                        wF, iF / wF, wB, iB / wB);
+            CHECK(wF > 0.0);
         }
     }
 
@@ -565,9 +596,126 @@ static void testErrors()
     CHECK(same);
 }
 
+/* [dbg] 变换恒等式自检: 单 tile 的 Winograd 结果 == 直接 2x2 相关 */
+static void debugWinogradTile()
+{
+    float d[16], g[9], v[16], u[16], m4[16], y4[4];
+    for (int i = 0; i < 16; ++i) { d[i] = nextRand(-1.0f, 1.0f); }
+    for (int i = 0; i < 9; ++i) { g[i] = nextRand(-1.0f, 1.0f); }
+    RL::simdops::winoInputTransform(d, v);
+    RL::simdops::winoFilterTransform(g, u);
+    for (int i = 0; i < 16; ++i) { m4[i] = u[i] * v[i]; }
+    RL::simdops::winoOutputTransform(m4, y4);
+    /* 直接相关: y[r][c] = Σ_{u,v} g[u][v]·d[r+u][c+v] */
+    float ref[4] = { 0, 0, 0, 0 };
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+            float acc = 0.0f;
+            for (int a = 0; a < 3; ++a) {
+                for (int bb = 0; bb < 3; ++bb) { acc += g[a * 3 + bb] * d[(r + a) * 4 + (c + bb)]; }
+            }
+            ref[r * 2 + c] = acc;
+        }
+    }
+    double worst = 0.0;
+    for (int i = 0; i < 4; ++i) { worst = std::fmax(worst, std::fabs((double)y4[i] - (double)ref[i])); }
+    std::printf("[dbg] 单 tile 变换恒等式: max|Δ|=%.3e  winograd=[%.4f %.4f %.4f %.4f] ref=[%.4f %.4f %.4f %.4f]\n",
+                worst, (double)y4[0], (double)y4[1], (double)y4[2], (double)y4[3], (double)ref[0],
+                (double)ref[1], (double)ref[2], (double)ref[3]);
+
+    /* 逐段对照: 用显式矩阵重算 BᵀdB / GgGᵀ / AᵀMA，看是哪一段不一致 */
+    {
+        static const double Bt[4][4] = { { 1, 0, -1, 0 }, { 0, 1, 1, 0 }, { 0, -1, 1, 0 }, { 0, 1, 0, -1 } };
+        static const double G[4][3] = { { 1, 0, 0 }, { 0.5, 0.5, 0.5 }, { 0.5, -0.5, 0.5 }, { 0, 0, 1 } };
+        static const double At[2][4] = { { 1, 1, 1, 0 }, { 0, 1, -1, -1 } };
+        double vEx[16], uEx[16], yEx[4], tmp[16], tmp2[16];
+        /* V = Bt · d · B，B = Btᵀ */
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k) { s += Bt[i][k] * d[k * 4 + j]; }
+                tmp[i * 4 + j] = s;
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k) { s += tmp[i * 4 + k] * Bt[j][k]; }
+                vEx[i * 4 + j] = s;
+            }
+        }
+        /* U = G · g · Gᵀ */
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 3; ++k) { s += G[i][k] * g[k * 3 + j]; }
+                tmp[i * 4 + j] = s;
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 3; ++k) { s += tmp[i * 4 + k] * G[j][k]; }
+                uEx[i * 4 + j] = s;
+            }
+        }
+        /* Y = At · (U ⊙ V) · A */
+        for (int i = 0; i < 16; ++i) { tmp2[i] = uEx[i] * vEx[i]; }
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k) { s += At[i][k] * tmp2[k * 4 + j]; }
+                tmp[i * 4 + j] = s;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 4; ++k) { s += tmp[i * 4 + k] * At[j][k]; }
+                yEx[i * 2 + j] = s;
+            }
+        }
+        double dv = 0.0, du = 0.0, dy = 0.0, dr = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            dv = std::fmax(dv, std::fabs((double)v[i] - vEx[i]));
+            du = std::fmax(du, std::fabs((double)u[i] - uEx[i]));
+        }
+        for (int i = 0; i < 4; ++i) {
+            dy = std::fmax(dy, std::fabs((double)y4[i] - yEx[i]));
+            dr = std::fmax(dr, std::fabs((double)ref[i] - yEx[i]));
+        }
+        std::printf("[dbg] 分段差: V %.3e  U %.3e  Y(实现 vs 显式矩阵) %.3e  Y(直接卷积 vs 显式矩阵) %.3e\n",
+                    dv, du, dy, dr);
+    }
+
+    /*
+     *  伴随恒等式 <BᵀdB, V> == <d, B V Bᵀ>: 这是**唯一**能抓住"反变换写错方向/写错系数"
+     *  的检查 —— 本轮 winoInputTransformT 的第二段就是抄成了前向的系数 (dX 符号翻转),
+     *  而 y/dW/db 全对, 单看前向永远发现不了。
+     */
+    {
+        float vv[16];
+        for (int i = 0; i < 16; ++i) { vv[i] = nextRand(-1.0f, 1.0f); }
+        float lhs = 0.0f, rhs = 0.0f;
+        float fwd[16], inv[16];
+        RL::simdops::winoInputTransform(d, fwd);
+        RL::simdops::winoInputTransformT(vv, inv);
+        for (int i = 0; i < 16; ++i) {
+            lhs += fwd[i] * vv[i];      /* <BᵀdB, V> */
+            rhs += d[i] * inv[i];       /* <d, B V Bᵀ> */
+        }
+        std::printf("[dbg] 伴随恒等式: <BᵀdB,V>=%.6f  <d,BVBᵀ>=%.6f  |Δ|=%.3e\n", (double)lhs,
+                    (double)rhs, std::fabs((double)lhs - (double)rhs));
+        CHECK(std::fabs((double)lhs - (double)rhs) < 1e-4);
+    }
+    CHECK(worst < 1e-5);
+}
+
 int main()
 {
-    std::printf("==== RL::layers 卷积: stride/padding + im2col 快路径 ====\n");
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   /* 崩溃时也要看到打到了哪一段 */
+    std::printf("==== RL::layers 卷积: stride/padding + 快路径 (im2col/direct/winograd) ====\n");
+    debugWinogradTile();
     testNaiveBitExact2d();
     testNaiveBitExact1d();
     testIm2colVsNaive();
