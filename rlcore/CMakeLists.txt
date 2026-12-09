@@ -195,4 +195,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_convresnet test/test_rlcore_convresnet.cpp)
     target_link_libraries(test_rlcore_convresnet PRIVATE rlcore)
     add_test(NAME rlcore_convresnet COMMAND test_rlcore_convresnet)
+
+    # Token 级 MoE FFN (C7): 路由不变量 + FD 闸门 + 负载均衡 + 编码器集成
+    add_executable(test_rlcore_tokenmoe test/test_rlcore_tokenmoe.cpp)
+    target_link_libraries(test_rlcore_tokenmoe PRIVATE rlcore)
+    add_test(NAME rlcore_tokenmoe COMMAND test_rlcore_tokenmoe)
 endif()

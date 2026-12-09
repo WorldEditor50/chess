@@ -29,6 +29,7 @@
 #ifndef RLCORE_LAYERS_TRANSFORMER_H
 #define RLCORE_LAYERS_TRANSFORMER_H
 
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -113,6 +114,13 @@ private:
 };
 
 /* ============================ Transformer ============================ */
+/*
+ *  FFN 可插拔: `ffnFactory` 为 nullptr 时用共享 `FeedForward`（默认）；
+ *  传工厂就能把 FFN 段换成 `TokenMoEFFN`（token 级 MoE，见 layers/token_moe.h）
+ *  —— "换 FFN"因此是唯一变量（token_moe_design.md §2 的纪律）。
+ */
+using FFNFactory = std::function<std::unique_ptr<iLayer>(int dim, int hidden)>;
+
 class Transformer : public iLayer
 {
 public:
@@ -125,18 +133,24 @@ public:
      */
     Transformer(int dim, int heads, int ffnHidden = 0, ActKind act = ActKind::Gelu,
                      bool causal = true, float eps = 1e-5f, unsigned seed = 0u,
-                     bool attnBias = false)
+                     bool attnBias = false, FFNFactory ffnFactory = nullptr)
         : m_dim(dim), m_heads(heads),
           m_ln1(dim, eps),
           m_attn(dim, heads, attnBias),
-          m_ffn(dim, ffnHidden > 0 ? ffnHidden : 4 * dim, act, seed ? seed + 1u : 1u),
           m_ln2(dim, eps)
     {
         if (dim <= 0 || heads <= 0 || (dim % heads) != 0) {
             throw std::invalid_argument("RL::layers::Transformer: dim 必须能被 heads 整除");
         }
+        const int ffnHiddenEff = ffnHidden > 0 ? ffnHidden : 4 * dim;
+        if (ffnFactory) {
+            m_ffn = ffnFactory(dim, ffnHiddenEff);
+            if (!m_ffn) { throw std::invalid_argument("RL::layers::Transformer: ffnFactory 返回空指针"); }
+        } else {
+            m_ffn.reset(new FeedForward(dim, ffnHiddenEff, act, seed ? seed + 1u : 1u));
+        }
         m_attn.setCausal(causal);
-        m_modules = { &m_ln1, &m_attn, &m_ffn, &m_ln2 };
+        m_modules = { &m_ln1, &m_attn, m_ffn.get(), &m_ln2 };
         for (iLayer *m : m_modules) {
             const std::vector<Tensor *> ps = m->params();
             for (Tensor *p : ps) { m_paramFlat.push_back(p); }
@@ -148,7 +162,7 @@ public:
     const char *name() const override { return "Transformer"; }
     int64_t paramCount() const override
     {
-        return m_ln1.paramCount() + m_attn.paramCount() + m_ffn.paramCount() + m_ln2.paramCount();
+        return m_ln1.paramCount() + m_attn.paramCount() + m_ffn->paramCount() + m_ln2.paramCount();
     }
 
     void setCausal(bool on) { m_attn.setCausal(on); m_causal = on; }
@@ -168,7 +182,7 @@ public:
         m_h2 = m_ln2.forward(m_x1);
         /* FFN 在 (B*T, D) 上做 (Linear 是 2 维的) */
         const int rows = (int)(m_x1.numel() / (int64_t)m_dim);
-        const Tensor f = m_ffn.forward(m_h2.view(Shape{rows, m_dim}));
+        const Tensor f = m_ffn->forward(m_h2.view(Shape{rows, m_dim}));
         return addTensors(m_x1, f.view(m_x1.shape()));
     }
 
@@ -180,7 +194,7 @@ public:
         const int rows = (int)(m_x.numel() / (int64_t)m_dim);
 
         /* FFN 路径: dY -> ffn -> ln2 ; 结果与 dY 相加得到 dL/dx1 */
-        const Tensor dF = m_ffn.backward(dYc.view(Shape{rows, m_dim}));
+        const Tensor dF = m_ffn->backward(dYc.view(Shape{rows, m_dim}));
         const Tensor dX1FromFfn = m_ln2.backward(dF.view(m_x1.shape()));
         const Tensor dX1 = addTensors(dYc, dX1FromFfn);
 
@@ -199,7 +213,7 @@ public:
 
     LayerNorm &ln1() { return m_ln1; }
     MultiHeadAttention &attention() { return m_attn; }
-    FeedForward &ffn() { return m_ffn; }
+    iLayer &ffn() { return *m_ffn; }
     LayerNorm &ln2() { return m_ln2; }
     int dim() const { return m_dim; }
     int heads() const { return m_heads; }
@@ -220,7 +234,7 @@ private:
     int m_dim, m_heads;
     LayerNorm m_ln1;
     MultiHeadAttention m_attn;
-    FeedForward m_ffn;
+    std::unique_ptr<iLayer> m_ffn;
     LayerNorm m_ln2;
     bool m_causal = true;
 

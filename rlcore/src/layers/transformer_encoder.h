@@ -47,6 +47,7 @@
 #include "layers/activation.h"
 #include "layers/layernorm.h"
 #include "layers/layer.h"
+#include "layers/token_moe.h"
 #include "layers/transformer.h"
 
 namespace RL {
@@ -63,20 +64,44 @@ public:
     TransformerEncoder(int dim, int heads, int layers, int ffnHidden = 0,
                        ActKind act = ActKind::Gelu, bool causal = false, bool usePos = true,
                        bool finalNorm = true, float eps = 1e-5f, unsigned seed = 0u,
-                       bool attnBias = false)
+                       bool attnBias = false, int tokenMoEExperts = 0, int tokenMoETopK = 0)
         : m_dim(dim), m_heads(heads), m_layers(layers),
           m_ffn(ffnHidden > 0 ? ffnHidden : 4 * dim),
-          m_causal(causal), m_usePos(usePos), m_finalNorm(finalNorm)
+          m_causal(causal), m_usePos(usePos), m_finalNorm(finalNorm),
+          m_moeExperts(tokenMoEExperts), m_moeTopK(tokenMoETopK > 0 ? tokenMoETopK : 1)
     {
         if (dim <= 0 || heads <= 0 || (dim % heads) != 0) {
             throw std::invalid_argument("RL::layers::TransformerEncoder: dim 必须能被 heads 整除");
         }
         if (layers <= 0) { throw std::invalid_argument("RL::layers::TransformerEncoder: layers 必须为正"); }
+        if (m_moeExperts < 0) {
+            throw std::invalid_argument("RL::layers::TransformerEncoder: tokenMoEExperts 不能为负");
+        }
         const unsigned s0 = seed ? seed : 0x7A5F3C21u;
+        /*
+         *  token 级 MoE: 每层的 FFN 段换成 `TokenMoEFFN`（top-k 稀疏路由）。
+         *  这是"换 FFN"的唯一变量（token_moe_design.md §2），注意力/残差/LN 全不动。
+         */
+        FFNFactory factory = nullptr;
+        if (m_moeExperts > 0) {
+            factory = [this, act](int d, int hidden) -> std::unique_ptr<iLayer> {
+                return std::unique_ptr<iLayer>(new TokenMoEFFN(d, hidden, m_moeExperts,
+                                                               m_moeTopK, act,
+                                                               m_moeSeed));
+            };
+        }
         m_stack.reserve((std::size_t)layers);
         for (int i = 0; i < layers; ++i) {
             m_stack.emplace_back(new Transformer(
-                dim, heads, m_ffn, act, causal, eps, s0 + 1009u * (unsigned)(i + 1), attnBias));
+                dim, heads, m_ffn, act, causal, eps, s0 + 1009u * (unsigned)(i + 1), attnBias,
+                factory));
+            if (m_moeExperts > 0) {
+                TokenMoEFFN *moe = dynamic_cast<TokenMoEFFN *>(&m_stack.back()->ffn());
+                if (moe == nullptr) {
+                    throw std::logic_error("RL::layers::TransformerEncoder: tokenMoE 工厂没有产出 TokenMoEFFN");
+                }
+                m_tokenMoes.push_back(moe);
+            }
         }
         if (m_finalNorm) { m_lnFinal.reset(new LayerNorm(dim, eps)); }
         buildParamLists();
@@ -121,6 +146,43 @@ public:
     }
 
     Transformer &layer(int i) { return *m_stack[(std::size_t)i]; }
+
+    /* ---------------- token 级 MoE 的转发（未启用时全部空操作） ---------------- */
+    int tokenMoECount() const { return (int)m_tokenMoes.size(); }
+    int tokenMoEExperts() const { return m_moeExperts; }
+    int tokenMoETopK() const { return m_moeTopK; }
+    TokenMoEFFN *tokenMoE(int i) { return m_tokenMoes[(std::size_t)i]; }
+    /* 每个 token 级 MoE 层的专家使用直方图（坍缩诊断，规则 7: 计数而不是读代码推断） */
+    void tokenMoEUsage(std::vector<std::vector<long long>> &out) const
+    {
+        out.clear();
+        out.reserve(m_tokenMoes.size());
+        for (TokenMoEFFN *m : m_tokenMoes) {
+            std::vector<long long> u;
+            m->usageSnapshot(u);
+            out.push_back(u);
+        }
+    }
+    void tokenMoESetLossFreeBias(bool on, float rate)
+    {
+        for (TokenMoEFFN *m : m_tokenMoes) { m->setLossFreeBias(on, rate); }
+    }
+    void tokenMoEUpdateBias()
+    {
+        for (TokenMoEFFN *m : m_tokenMoes) { m->updateLossFreeBias(); }
+    }
+    void tokenMoEAddAux(float coef)
+    {
+        for (TokenMoEFFN *m : m_tokenMoes) { m->addAuxGradient(coef); }
+    }
+    void tokenMoEResetBatchStats()
+    {
+        for (TokenMoEFFN *m : m_tokenMoes) { m->resetBatchStats(); }
+    }
+    void tokenMoEResetUsage()
+    {
+        for (TokenMoEFFN *m : m_tokenMoes) { m->resetUsage(); }
+    }
 
     /* ---------------- 前向 ---------------- */
     Tensor forward(const Tensor &x) override
@@ -245,10 +307,13 @@ private:
 
     int m_dim = 0, m_heads = 0, m_layers = 0, m_ffn = 0;
     bool m_causal = false, m_usePos = true, m_finalNorm = true;
+    int m_moeExperts = 0, m_moeTopK = 1;
+    unsigned m_moeSeed = 0x70C4E5u;
     int m_T = 0, m_B = 0, m_posLen = 0;
     bool m_was2d = true;
 
     std::vector<std::unique_ptr<Transformer>> m_stack;
+    std::vector<TokenMoEFFN *> m_tokenMoes;   /* 非拥有: 指向某层的 FFN 段 */
     std::unique_ptr<LayerNorm> m_lnFinal;
     Tensor m_pos;              /* (T,D) 可学位置嵌入 */
     Tensor m_posGradStore;

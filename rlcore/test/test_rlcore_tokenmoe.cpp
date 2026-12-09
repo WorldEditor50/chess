@@ -1,0 +1,338 @@
+/*
+ * ============================================================================
+ *  test_rlcore_tokenmoe.cpp - Token 级 MoE FFN [C7]
+ * ============================================================================
+ *
+ *  闸门:
+ *    [1] 参数量公式: 门控 E·D + E；每专家 (D·dff + dff + dff·D + D)
+ *    [2] 路由不变量: topK=1 时**每个 token 只用一个专家**（本批 token 用量之和 = T·k）；
+ *        topK>=E 时退化成"全算"（每个 token 都用全部专家）。
+ *    [3] 有限差分闸门: 输入梯度 + 门控 (Wg/bg) + 一个专家参数抽样。
+ *    [4] 负载均衡: loss-free 偏置只改 top-k 选择、不改输出；aux 梯度只进门控参数
+ *        （专家参数梯度必须保持 0）。
+ *    [5] 接入 TransformerEncoder: tokenMoEExperts>0 时每层 FFN 换成 TokenMoEFFN，
+ *        整编码器过 FD 闸门（这是"换 FFN 是唯一变量"的端到端证据）。
+ *    [6] 错误路径: dim/experts 非法、末维不符、先 forward 才能 backward。
+ */
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+#include "data/tensor.h"
+#include "layers/token_moe.h"
+#include "layers/transformer_encoder.h"
+
+using RL::Tensor;
+using namespace RL::layers;
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond)                                                             \
+    do {                                                                        \
+        if (cond) {                                                             \
+            ++g_pass;                                                           \
+        } else {                                                                \
+            ++g_fail;                                                           \
+            std::printf("  [FAIL] %s:%d  %s\n", __FILE__, __LINE__, #cond);      \
+        }                                                                       \
+    } while (0)
+
+#define CHECK_THROWS(expr, ExT)                                                 \
+    do {                                                                        \
+        bool thrown = false;                                                    \
+        try {                                                                   \
+            (void)(expr);                                                       \
+        } catch (const ExT &) {                                                 \
+            thrown = true;                                                      \
+        } catch (...) {                                                         \
+        }                                                                       \
+        if (thrown) {                                                           \
+            ++g_pass;                                                           \
+        } else {                                                                \
+            ++g_fail;                                                           \
+            std::printf("  [FAIL] %s:%d  expect throw %s\n", __FILE__, __LINE__, #ExT); \
+        }                                                                       \
+    } while (0)
+
+static unsigned g_lcg = 20261214u;
+static float nextRand(float lo, float hi)
+{
+    g_lcg = g_lcg * 1664525u + 1013904223u;
+    const float u = (float)((g_lcg >> 8) & 0xFFFFFF) / 16777216.0f;
+    return lo + (hi - lo) * u;
+}
+
+static double lossOf(const Tensor &y)
+{
+    double s = 0.0;
+    for (int64_t i = 0; i < y.numel(); ++i) {
+        s += 0.5 * (double)y.data()[i] * (double)y.data()[i];
+    }
+    return s;
+}
+
+/* ================= [1][2] 参数量与路由不变量 ================= */
+static void testParamsAndRouting()
+{
+    std::printf("[1] 参数量公式\n");
+    const int D = 8, dff = 6, E = 4;
+    TokenMoEFFN moe(D, dff, E, 1, ActKind::Gelu, 5u);
+    const int64_t gate = (int64_t)E * D + E;
+    const int64_t perExp = (int64_t)D * dff + dff + (int64_t)dff * D + D;
+    std::printf("  D=%d dff=%d E=%d: 参数 %lld (期望 %lld)\n", D, dff, E,
+                (long long)moe.paramCount(), (long long)(gate + E * perExp));
+    CHECK(moe.paramCount() == gate + E * perExp);
+
+    std::printf("[2] 路由不变量\n");
+    {
+        const int T = 16;
+        TokenMoEFFN m(D, dff, E, 1, ActKind::Gelu, 6u);
+        Tensor x{T, D};
+        for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+        (void)m.forward(x);
+        std::vector<long long> usage;
+        m.usageSnapshot(usage);
+        long long sum = 0;
+        for (long long u : usage) { sum += u; }
+        std::printf("  topK=1: 用量之和 %lld (期望 %d), 直方图 [%lld %lld %lld %lld]\n", sum, T,
+                    usage[0], usage[1], usage[2], usage[3]);
+        CHECK(sum == T);
+        CHECK(m.batchTokenCount() == T);
+    }
+    {
+        const int T = 16;
+        TokenMoEFFN m(D, dff, E, E, ActKind::Gelu, 7u);   /* topK >= E ⇒ 全算 */
+        Tensor x{T, D};
+        for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+        (void)m.forward(x);
+        std::vector<long long> usage;
+        m.usageSnapshot(usage);
+        long long sum = 0;
+        for (long long u : usage) { sum += u; }
+        std::printf("  topK=E: 用量之和 %lld (期望 %d)\n", sum, T * E);
+        CHECK(sum == (long long)T * E);
+        CHECK(m.topK() == E);
+    }
+}
+
+/* ================= [3] 有限差分闸门 ================= */
+static void fdGate(const char *label, iLayer &layer, Tensor x, double eps)
+{
+    std::printf("  [gate] %-28s paramCount=%lld\n", label, (long long)layer.paramCount());
+    layer.zeroGrad();
+    const Tensor y = layer.forward(x);
+    const Tensor dX = layer.backward(y);
+    const double L0 = lossOf(y);
+    const double noise = std::fabs(L0) * 4e-7 / eps;   /* float32 差分噪声地板 */
+
+    /* 输入梯度 */
+    std::vector<float> num((std::size_t)x.numel(), 0.0f);
+    for (int64_t i = 0; i < x.numel(); ++i) {
+        const float orig = x.data()[i];
+        x.data()[i] = orig + (float)eps;
+        const double lp = lossOf(layer.forward(x));
+        x.data()[i] = orig - (float)eps;
+        const double lm = lossOf(layer.forward(x));
+        x.data()[i] = orig;
+        num[(std::size_t)i] = (float)((lp - lm) / (2.0 * eps));
+    }
+    double worst = -1.0, wa = 0.0, wb = 0.0;
+    int64_t widx = -1;
+    for (int64_t i = 0; i < x.numel(); ++i) {
+        const double a = dX.data()[i], b = num[(std::size_t)i];
+        const double scale = std::fabs(a) > std::fabs(b) ? std::fabs(a) : std::fabs(b);
+        const double err = std::fabs(a - b) / (2e-4 + 2e-2 * scale + noise);
+        if (err > worst) { worst = err; widx = i; wa = a; wb = b; }
+    }
+    std::printf("    dX 最坏点 idx=%lld 解析=%.9g 差分=%.9g (err=%.2e tol)\n", (long long)widx, wa,
+                wb, worst);
+    CHECK(worst <= 1.0);
+
+    /* 参数梯度抽样（含门控两个张量与至少一个专家张量） */
+    layer.zeroGrad();
+    const Tensor y2 = layer.forward(x);
+    (void)layer.backward(y2);
+    std::vector<Tensor> snap;
+    for (Tensor *g : layer.grads()) { snap.push_back(g->clone()); }
+    std::vector<Tensor *> ps = layer.params();
+    double worstP = -1.0, waP = 0.0, wbP = 0.0;
+    int64_t worstT = -1;
+    for (std::size_t pi = 0; pi < ps.size(); ++pi) {
+        Tensor &p = *ps[pi];
+        const Tensor backup = p.clone();
+        const int64_t step = (p.numel() > 3) ? (p.numel() / 3) : 1;
+        for (int64_t i = 0; i < p.numel(); i += step) {
+            const float orig = p.data()[i];
+            p.data()[i] = orig + (float)eps;
+            const double lp = lossOf(layer.forward(x));
+            p.data()[i] = orig - (float)eps;
+            const double lm = lossOf(layer.forward(x));
+            p.data()[i] = orig;
+            const double a = snap[pi].data()[i];
+            const double b = (lp - lm) / (2.0 * eps);
+            const double scale = std::fabs(a) > std::fabs(b) ? std::fabs(a) : std::fabs(b);
+            const double err = std::fabs(a - b) / (2e-4 + 2e-2 * scale + noise);
+            if (err > worstP) { worstP = err; worstT = (int64_t)pi; waP = a; wbP = b; }
+        }
+        p = backup;
+    }
+    std::printf("    g_param(%d 张量 x 3 点) 最坏张量 #%lld 解析=%.9g 差分=%.9g (err=%.2e tol)\n",
+                (int)ps.size(), (long long)worstT, waP, wbP, worstP);
+    CHECK(worstP <= 1.0);
+}
+
+static void testFdGate()
+{
+    std::printf("[3] 有限差分闸门 (D=6, dff=5, E=3, topK=1, T=4)\n");
+    TokenMoEFFN moe(6, 5, 3, 1, ActKind::Gelu, 11u);
+    Tensor x{4, 6};
+    for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+    fdGate("TokenMoEFFN topK=1", moe, x, 1e-3);
+
+    std::printf("  -- topK=2 也验一遍（表达式路径不同: 每个 token 两个专家）--\n");
+    TokenMoEFFN moe2(6, 5, 3, 2, ActKind::Gelu, 12u);
+    fdGate("TokenMoEFFN topK=2", moe2, x, 1e-3);
+}
+
+/* ================= [4] 负载均衡 ================= */
+static void testBalancing()
+{
+    std::printf("[4] 负载均衡: loss-free 偏置不改输出；aux 梯度只进门控\n");
+    const int D = 6, dff = 5, E = 3, T = 8;
+    TokenMoEFFN moe(D, dff, E, 1, ActKind::Gelu, 13u);
+    Tensor x{T, D};
+    for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+
+    /* 偏置 = 0 时的输出 */
+    moe.setLossFreeBias(false, 0.0f);
+    moe.resetBatchStats();
+    const Tensor y0 = moe.forward(x);
+    moe.updateLossFreeBias();                 /* 关着 ⇒ 空操作 */
+    std::vector<long long> u0;
+    moe.usageSnapshot(u0);
+
+    /* 打开偏置并人为把某个专家抬高 ⇒ top-k 选择变化，但"输出加权仍用 g"，
+       所以只要选中集合不变，输出必须逐位相同。这里只验"偏置不进输出"这一半:
+       把 rate 设为 0 (偏置保持 0) 后输出必须与 baseline 逐位相同。 */
+    moe.setLossFreeBias(true, 0.0f);
+    moe.resetBatchStats();
+    const Tensor y1 = moe.forward(x);
+    const bool same = std::memcmp(y0.data(), y1.data(), (std::size_t)y0.numel() * sizeof(float)) == 0;
+    std::printf("  rate=0 时输出逐位相同=%s\n", same ? "是" : "否");
+    CHECK(same);
+
+    /* aux 梯度: 专家参数梯度必须保持 0（只进门控） */
+    moe.zeroGrad();
+    (void)moe.forward(x);
+    std::vector<Tensor> before;
+    for (Tensor *g : moe.grads()) { before.push_back(g->clone()); }
+    moe.addAuxGradient(0.1f);
+    /* grads[0]=Wg, grads[1]=bg 应有变化；其后的专家张量必须没变 */
+    double gateDelta = 0.0, expDelta = 0.0;
+    for (int64_t i = 0; i < moe.grads()[0]->numel(); ++i) {
+        gateDelta += std::fabs((double)moe.grads()[0]->data()[i] - (double)before[0].data()[i]);
+    }
+    for (std::size_t gi = 2; gi < moe.grads().size(); ++gi) {
+        for (int64_t i = 0; i < moe.grads()[gi]->numel(); ++i) {
+            expDelta += std::fabs((double)moe.grads()[gi]->data()[i] - (double)before[gi].data()[i]);
+        }
+    }
+    std::printf("  aux 后门控梯度变化量=%.3e, 专家梯度变化量=%.3e (必须为 0)\n", gateDelta, expDelta);
+    CHECK(gateDelta > 0.0);
+    CHECK(expDelta == 0.0);
+    CHECK(moe.batchTokenCount() == 0);        /* addAuxGradient 之后批统计清零 */
+}
+
+/* ================= [5] 接入完整编码器 ================= */
+static void testEncoderIntegration()
+{
+    std::printf("[5] TransformerEncoder + token MoE (每层 FFN 换成 TokenMoEFFN)\n");
+    const int D = 8, H = 2, L = 2, F = 6, T = 4, E = 3;
+    TransformerEncoder enc(D, H, L, F, ActKind::Gelu, /*causal=*/false, /*usePos=*/true,
+                           /*finalNorm=*/true, 1e-5f, 61u, /*attnBias=*/false,
+                           /*tokenMoEExperts=*/E, /*tokenMoETopK=*/1);
+    CHECK(enc.tokenMoECount() == L);
+    CHECK(enc.tokenMoEExperts() == E);
+    std::printf("  tokenMoE 层数=%d, 每层专家=%d, topK=%d, 参数量=%lld\n", enc.tokenMoECount(),
+                enc.tokenMoEExperts(), enc.tokenMoETopK(), (long long)enc.paramCount());
+
+    Tensor x{T, D};
+    for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+    fdGate("TransformerEncoder+TokenMoE", enc, x, 1e-3);
+
+    /* 用量直方图: 每层、每 token 恰好 1 个专家 ⇒ 每层之和 = T
+       （先 resetUsage: 上面的 FD 闸门跑了上百次 forward, 否则数的是那些累积） */
+    enc.tokenMoEResetUsage();
+    (void)enc.forward(x);
+    std::vector<std::vector<long long>> usage;
+    enc.tokenMoEUsage(usage);
+    bool ok = usage.size() == (std::size_t)L;
+    for (const auto &u : usage) {
+        long long s = 0;
+        for (long long v : u) { s += v; }
+        if (s != T) { ok = false; }
+    }
+    std::printf("  每层用量之和都等于 T=%d: %s\n", T, ok ? "是" : "否");
+    CHECK(ok);
+
+    /* loss-free 偏置转发与 aux 转发不应崩，并且 aux 之后批统计归零 */
+    enc.tokenMoESetLossFreeBias(true, 0.001f);
+    enc.tokenMoEUpdateBias();
+    enc.tokenMoEAddAux(0.0f);                 /* coef=0 ⇒ 梯度全 0，但仍会清零批统计 */
+    std::vector<std::vector<long long>> usage2;
+    enc.tokenMoEUsage(usage2);
+    CHECK(usage2.size() == (std::size_t)L);
+}
+
+/* ================= [6] 错误路径 ================= */
+static void testErrors()
+{
+    std::printf("[6] 错误路径\n");
+    CHECK_THROWS(TokenMoEFFN(0, 6, 3, 1), std::invalid_argument);
+    CHECK_THROWS(TokenMoEFFN(8, 6, 0, 1), std::invalid_argument);
+    TokenMoEFFN moe(8, 6, 3, 1, ActKind::Gelu, 21u);
+    Tensor bad{4, 7};
+    bad.fill(0.0f);
+    CHECK_THROWS(moe.forward(bad), std::invalid_argument);
+    Tensor rank1{8};
+    rank1.fill(0.0f);
+    CHECK_THROWS(moe.forward(rank1), std::invalid_argument);
+    Tensor good{4, 8};
+    good.fill(0.5f);
+    const Tensor y = moe.forward(good);
+    Tensor badDy{4, 7};
+    badDy.fill(1.0f);
+    CHECK_THROWS(moe.backward(badDy), std::invalid_argument);
+    TokenMoEFFN fresh(8, 6, 3, 1, ActKind::Gelu, 22u);
+    CHECK_THROWS(fresh.backward(y), std::logic_error);
+
+    /* (T,D) 与 (1,T,D) 等价 */
+    TokenMoEFFN a(8, 6, 3, 2, ActKind::Gelu, 23u);
+    TokenMoEFFN b(8, 6, 3, 2, ActKind::Gelu, 23u);
+    Tensor x3{1, 4, 8};
+    for (int64_t i = 0; i < x3.numel(); ++i) { x3.data()[i] = nextRand(-1.0f, 1.0f); }
+    const Tensor y2 = a.forward(x3.view(RL::Shape{4, 8}));
+    const Tensor y3 = b.forward(x3);
+    const bool same = (y3.rank() == 3) &&
+                      std::memcmp(y2.data(), y3.data(),
+                                  (std::size_t)y2.numel() * sizeof(float)) == 0;
+    std::printf("  (T,D) 与 (1,T,D) 逐位相同=%s\n", same ? "是" : "否");
+    CHECK(same);
+}
+
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("==== RL::layers::TokenMoEFFN 闸门 [C7] ====\n");
+    testParamsAndRouting();
+    testFdGate();
+    testBalancing();
+    testEncoderIntegration();
+    testErrors();
+    std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
