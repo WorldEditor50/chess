@@ -11,7 +11,24 @@
  *      bootstrapping）；
  *    * 合法掩码: `masks()` (B, actionDim)，严格 0.0f / 1.0f；
  *    * 目标: `targets()` (B, actionDim)，把样本的**稀疏目标**摊成稠密行；
- *    * 行为读数: action / logp / value / reward / nextValue / done（向量，按行同序）。
+ *    * 行为读数: action / logp / value / reward / nextValue / done / truncated
+ *      （向量，按行同序）；
+ *    * 折扣: `gamma()`（**构造参数注入**，默认 0.99 —— 不在任何算法里硬编码）；
+ *      A2 起的一步目标走 `alg/td.h` 的 `makeTdTarget`，DQN/DDPG/SAC 共用同一套语义。
+ *
+ *  ----------------------------------------------------------------------------
+ *  ⚠ 终止语义（A2 的前置项，口径定在 `alg/td.h`）
+ *  ----------------------------------------------------------------------------
+ *  只有 `done` 一个标志**不够**，它把两件不同的事混成了一件:
+ *    * **真终局** (terminal) —— 分出胜负/algo 明确终止 ⇒ 目标 = r，不 bootstrap；
+ *    * **截断** (truncated) —— 到步数上限/外部中断 ⇒ 局面没输没赢，**必须**
+ *      bootstrap，目标 = r + γ·V(s')。把它当终局就是把"到点"教成"价值 0"。
+ *  本类只负责**如实记录与分类计数**（`BatchStats` 的 terminal / truncated /
+ *  continuing 三项加起来 == samples），目标公式在 `alg/td.h` 一处算完。
+ *  另外两条边界: `done && truncated` 同时为真按 truncated 处理并计入
+ *  `doneAndTruncated`；想 bootstrap 却没有 `nextState` 的行**一律按 terminal**
+ *  （拿 0 当 V(s') 会把目标算成 r + 0，看起来"正常"、其实是静默错），计入
+ *  `truncatedNoNext`。
  *
  *  ----------------------------------------------------------------------------
  *  ⚠ 掩码与稀疏目标的口径（与 chinesechess/src/rl/bc.cpp 的 denseMaskAndTarget 对齐）
@@ -67,6 +84,12 @@ struct BatchStats
     int64_t noState = 0;      /* 其中: 没有状态 */
     int64_t legalTotal = 0;   /* 进批样本的合法动作总数 (覆盖率诊断) */
     int64_t maskless = 0;     /* 其中没有给掩码的样本数 (按"全合法"处理) */
+    /* ---- 终止语义的读数 (A2: 见 alg/td.h。三个计数加起来 = samples) ---- */
+    int64_t terminal = 0;      /* 真终局: done 且非截断 ⇒ 目标 = r */
+    int64_t truncated = 0;     /* 截断/超时 ⇒ 必须 bootstrap (目标 = r + γ·V(s')) */
+    int64_t continuing = 0;    /* 既非终局也非截断 ⇒ 正常一步转移, 同样 bootstrap */
+    int64_t truncatedNoNext = 0; /* 截断但没给 nextState ⇒ 只能当 terminal (见 td.h 的 forced) */
+    int64_t doneAndTruncated = 0;/* done 与 truncated 同时为真 ⇒ 冲突, 按 truncated 处理 */
 };
 
 /* 行扩容: 新建 zeros((newRows,width)) 再把前 oldRows 行拷过去 (视图对拷, 走 linalg) */
@@ -88,9 +111,11 @@ inline Tensor resizedRows(const Tensor &src, int64_t oldRows, int64_t newRows, i
 class Batch
 {
 public:
-    /* capacity = 0 表示按需增长（第一次 8 行，之后翻倍） */
-    Batch(int64_t inDim, int64_t actionDim, int64_t capacity = 0)
-        : m_inDim(inDim), m_actionDim(actionDim)
+    /* capacity = 0 表示按需增长（第一次 8 行，之后翻倍）
+     * gamma   = 折扣因子（**构造参数注入**, 不在任何算法里硬编码；
+     *           A2 的 1-step TD 目标 = r + γ·V(s')，见 alg/td.h） */
+    Batch(int64_t inDim, int64_t actionDim, int64_t capacity = 0, float gamma = 0.99f)
+        : m_inDim(inDim), m_actionDim(actionDim), m_gamma(gamma)
     {
         if (inDim <= 0 || actionDim <= 0) {
             throw std::invalid_argument("RL::alg::Batch: inDim / actionDim 必须为正");
@@ -98,6 +123,7 @@ public:
         if (capacity < 0) {
             throw std::invalid_argument("RL::alg::Batch: capacity 不能为负");
         }
+        requireGamma(gamma);
         m_states = Tensor::zeros(Shape{0, (int)inDim});
         m_nextStates = Tensor::zeros(Shape{0, (int)inDim});
         m_masks = Tensor::zeros(Shape{0, (int)actionDim});
@@ -110,6 +136,14 @@ public:
     int64_t size() const noexcept { return m_size; }
     int64_t capacity() const noexcept { return m_cap; }
     bool empty() const noexcept { return m_size == 0; }
+
+    /* 折扣因子（0 = 只看一步, 1 = 不折扣）。校验在 [0,1] */
+    float gamma() const noexcept { return m_gamma; }
+    void setGamma(float g)
+    {
+        requireGamma(g);
+        m_gamma = g;
+    }
 
     /* 预分配行数（不改变 size） */
     void reserve(int64_t rows)
@@ -129,6 +163,7 @@ public:
         m_reward.reserve((std::size_t)cap);
         m_nextValue.reserve((std::size_t)cap);
         m_done.reserve((std::size_t)cap);
+        m_truncated.reserve((std::size_t)cap);
         m_hasNextState.reserve((std::size_t)cap);
         m_cap = cap;
     }
@@ -146,6 +181,7 @@ public:
         m_reward.clear();
         m_nextValue.clear();
         m_done.clear();
+        m_truncated.clear();
         m_hasNextState.clear();
         m_stats = BatchStats();
     }
@@ -247,8 +283,21 @@ public:
         m_reward.push_back(s.reward);
         m_nextValue.push_back(s.nextValue);
         m_done.push_back(s.done ? 1u : 0u);
+        m_truncated.push_back(s.truncated ? 1u : 0u);
         m_hasNextState.push_back(hasNext);
         ++m_stats.samples;
+
+        /* ---- 5. 终止语义的分类计数 (口径见 alg/td.h; 三个分类加起来 == samples) ---- */
+        if (s.done && s.truncated) { ++m_stats.doneAndTruncated; }   /* 冲突: 按 truncated 处理 */
+        if (s.truncated) {
+            ++m_stats.truncated;
+            if (!hasNext) { ++m_stats.truncatedNoNext; }              /* 想 bootstrap 却没有 s' */
+        } else if (s.done) {
+            ++m_stats.terminal;
+        } else {
+            ++m_stats.continuing;
+        }
+
         m_stats.legalTotal += legalCount;
         if (maskless) { ++m_stats.maskless; }
         ++m_size;
@@ -278,11 +327,21 @@ public:
     const std::vector<float> &rewards() const noexcept { return m_reward; }
     const std::vector<float> &nextValues() const noexcept { return m_nextValue; }
     const std::vector<unsigned char> &dones() const noexcept { return m_done; }
+    const std::vector<unsigned char> &truncateds() const noexcept { return m_truncated; }
     const std::vector<unsigned char> &hasNextStates() const noexcept { return m_hasNextState; }
 
     const BatchStats &stats() const noexcept { return m_stats; }
 
 private:
+    static void requireGamma(float g)
+    {
+        /* NaN 也要挡住: `!(g >= 0 && g <= 1)` 对 NaN 为真 */
+        if (!(g >= 0.0f && g <= 1.0f)) {
+            throw std::invalid_argument("RL::alg::Batch: gamma 必须在 [0,1], 传进来的是 " +
+                                        std::to_string(g));
+        }
+    }
+
     void requireNumel(const Tensor &t, const char *what) const
     {
         if (t.numel() != m_inDim) {
@@ -296,6 +355,7 @@ private:
     int64_t m_actionDim = 0;
     int64_t m_size = 0;
     int64_t m_cap = 0;
+    float m_gamma = 0.99f;
 
     Tensor m_states;
     Tensor m_nextStates;
@@ -308,6 +368,7 @@ private:
     std::vector<float> m_reward;
     std::vector<float> m_nextValue;
     std::vector<unsigned char> m_done;
+    std::vector<unsigned char> m_truncated;
     std::vector<unsigned char> m_hasNextState;
 
     BatchStats m_stats;

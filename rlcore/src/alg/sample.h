@@ -12,7 +12,16 @@
  *    * `action` —— 实际执行的动作下标（也是 BC 的单点目标来源）；
  *    * `logp` / `value` —— 采样时的行为策略对数概率与价值估计（PPO 的 ratio、
  *      GAE 的 V 都用它，**不是**"再算一遍"——那是静默漂移的来源）；
- *    * `reward` / `nextValue` / `done` —— 一步转移（A2 起才参与计算）；
+ *    * `reward` / `nextValue` / `done` / `truncated` —— 一步转移（A2 起才参与计算）。
+ *      ⚠ `done` 与 `truncated` 是**两件事**（详见 `alg/td.h` 与 batch.h 的诊断计数）:
+ *        - `done = true` 且 `truncated = false` —— **真终局**（terminal）: 不 bootstrap,
+ *          1-step 目标 = r；
+ *        - `truncated = true` —— **截断/超时**（时间上限、外部中断）: 局面并没有"输赢
+ *          已定"，**必须** bootstrap，目标 = r + γ·V(s')。把它当终局就是把"到点截止"
+ *          教成"价值为 0"，这是 RL 里最经典的静默错之一；
+ *        - 两者都为 false —— 正常一步转移，同样要 bootstrap。
+ *      `truncated` 优先级高于 `done`（两个都写时按 truncated 处理，并在
+ *      `BatchStats::doneAndTruncated` 里计数 —— 冲突必须看得见）；
  *    * `legal` —— 该局面的**完整**合法动作集（softmax 的分母，见下面第 1 条）；
  *    * `targetIdx` / `targetProb` —— 可选**稀疏目标**（老师分布/搜索访问分布）。
  *      空表示"用 action 当单点目标"（BC 的常态）。
@@ -99,7 +108,8 @@ struct Sample
     /* ---- 一步转移 (A2 起参与计算) ---- */
     float reward = 0.0f;    /* r */
     float nextValue = 0.0f; /* 采样时 V(s') */
-    bool done = false;      /* 是否终局 (终局时 nextState 可以不填, 目标不含 bootstrap) */
+    bool done = false;      /* 真终局 (终局时 nextState 可以不填, 目标不含 bootstrap) */
+    bool truncated = false; /* 截断/超时: 局"结束"但没输赢 ⇒ **必须** bootstrap (见文件头) */
 
     /* ---- 该局面的完整合法集 (softmax 的分母) ---- */
     facilities::MaskBits legal;
@@ -177,6 +187,8 @@ struct Sample
     /* ---------------- 读 ---------------- */
     /* 结构自检: 缺状态就用不了 (目标的部分由 Batch::add 再查一次) */
     bool valid() const { return state.valid() && state.numel() > 0; }
+    /* 真终局: done 且不是截断 ⇒ 1-step 目标 = r, 不 bootstrap */
+    bool isTerminal() const { return done && !truncated; }
     /* 给了合法掩码 (bits > 0)；没给 = "全合法" */
     bool hasMask() const { return legal.bits() > 0; }
     int legalCount() const { return legal.count(); }
@@ -237,6 +249,7 @@ struct Sample
         reward = 0.0f;
         nextValue = 0.0f;
         done = false;
+        truncated = false;
         legal.reset(0);
         targetIdx.clear();
         targetProb.clear();
@@ -255,6 +268,7 @@ private:
         reward = o.reward;
         nextValue = o.nextValue;
         done = o.done;
+        truncated = o.truncated;
         legal = o.legal;
         targetIdx = o.targetIdx;
         targetProb = o.targetProb;

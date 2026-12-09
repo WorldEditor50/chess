@@ -248,6 +248,14 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_bc PRIVATE rlcore)
     add_test(NAME rlcore_bc COMMAND test_rlcore_bc)
 
+    # T2: Batch 的 gamma 注入 + terminal/truncated 语义 + alg/td.h 的一步目标。
+    # 闸门: 与**独立标量参考实现**逐位比 (terminal 严格 = r / truncated = r+γ·V(s')) +
+    #      缺 nextState 强制 terminal (不能让 r+γ·0 伪装成正常) + γ=0/1 边界 +
+    #      反例(折扣字面量不许出现在 alg/td.h) + 出参覆盖写。
+    add_executable(test_rlcore_td test/test_rlcore_td.cpp)
+    target_link_libraries(test_rlcore_td PRIVATE rlcore)
+    add_test(NAME rlcore_td COMMAND test_rlcore_td)
+
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)
