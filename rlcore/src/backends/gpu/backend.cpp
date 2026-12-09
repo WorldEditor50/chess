@@ -1,4 +1,4 @@
-﻿#include "backend.hpp"
+#include "backend.hpp"
 #include "opencl_dyn.hpp"
 
 #include <algorithm>
@@ -929,7 +929,7 @@ __kernel void rl_put_indexed(__global float* OUT, const int OSTR,
    o = gamma ⊙ (x-mu)/sig + beta。一个 workgroup 处理一行，顺带把 mu/sig 写出去（反向要用）。 */
 __kernel void rl_ln_fwd(__global float* OUT, __global const float* X, __global const float* GAMMA,
                         __global const float* BETA, __global float* MU, __global float* SIG,
-                        const int MSTRIDE, const int COLS, const int STRIDE)
+                        const int MSTRIDE, const int COLS, const int STRIDE, const float EPS)
 {
     const int lid = get_local_id(0);
     const int L = get_local_size(0);
@@ -957,7 +957,7 @@ __kernel void rl_ln_fwd(__global float* OUT, __global const float* X, __global c
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     const float var = red[0] / (float)COLS;
-    const float sig = sqrt(var + 1e-9f);
+    const float sig = sqrt(var + EPS);
     if (lid == 0) {
         MU[(size_t)r * MSTRIDE] = mu;
         SIG[(size_t)r * MSTRIDE] = sig;
@@ -1102,6 +1102,66 @@ __kernel void rl_vec_add(__global float* DST, __global const float* SRC, const i
     if (i >= N) return;
     DST[i] += SRC[i];
 }
+)CLC" R"CLC(
+/* ===== 通用 GEMM：GpuAct × GpuAct（token 级 attention 直通 `layers::Transformer`）=====
+   A/B/C 都是 GpuAct 的补齐布局（行跨距 = cols_pad，补齐列内容未定义）。
+   累加语义 C += SCALE·op(A,B)；只按**逻辑列** K 累加，所以 A/B 的补齐列不参与，
+   C 的补齐列也不写（调用方保持为 0）。
+   一个 workitem 一个输出点：T×T / T×dk 这类小矩阵够用；大矩阵走 GpuMatrix 的分块版本。
+   ⚠ fp32 顺序累加，与 CPU `matmulAcc` 的 k 升序累加**同序**但可能被 FMA 融合，
+   所以对拍用 1e-6 相对容差（不是逐位相等）。 */
+
+/* C(M,N) += SCALE·A(M,K)·B(N,K)ᵀ   （Q·Kᵀ、dAo·Vᵀ、dS·K） */
+__kernel void rl_mm_nt(__global float* C, __global const float* A, __global const float* B,
+                       const int M, const int N, const int K,
+                       const int ASTR, const int BSTR, const int CSTR, const float SCALE)
+{
+    const int m = (int)get_global_id(0);
+    const int n = (int)get_global_id(1);
+    if (m >= M || n >= N) return;
+    __global const float* a = A + (size_t)m * ASTR;
+    __global const float* b = B + (size_t)n * BSTR;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) { acc += a[k] * b[k]; }
+    C[(size_t)m * CSTR + n] += SCALE * acc;
+}
+
+/* C(M,N) += SCALE·A(M,K)·B(K,N)   （P·V） */
+__kernel void rl_mm_nn(__global float* C, __global const float* A, __global const float* B,
+                       const int M, const int N, const int K,
+                       const int ASTR, const int BSTR, const int CSTR, const float SCALE)
+{
+    const int m = (int)get_global_id(0);
+    const int n = (int)get_global_id(1);
+    if (m >= M || n >= N) return;
+    __global const float* a = A + (size_t)m * ASTR;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) { acc += a[k] * B[(size_t)k * BSTR + n]; }
+    C[(size_t)m * CSTR + n] += SCALE * acc;
+}
+
+/* C(M,N) += SCALE·A(K,M)ᵀ·B(K,N)   （Pᵀ·dAo、dSᵀ·Q） */
+__kernel void rl_mm_tn(__global float* C, __global const float* A, __global const float* B,
+                       const int M, const int N, const int K,
+                       const int ASTR, const int BSTR, const int CSTR, const float SCALE)
+{
+    const int m = (int)get_global_id(0);
+    const int n = (int)get_global_id(1);
+    if (m >= M || n >= N) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) { acc += A[(size_t)k * ASTR + m] * B[(size_t)k * BSTR + n]; }
+    C[(size_t)m * CSTR + n] += SCALE * acc;
+}
+
+/* 因果掩码：C(r,c) = −1e30 for c > r（与 `layers::MHA` 的 `setCausal` 同口径，
+   软化后这些位置严格为 0，所以反向不需要额外处理） */
+__kernel void rl_mask_causal(__global float* C, const int M, const int N, const int CSTR)
+{
+    const int m = (int)get_global_id(0);
+    const int n = (int)get_global_id(1);
+    if (m >= M || n >= N) return;
+    if (n > m) { C[(size_t)m * CSTR + n] = -1e30f; }
+}
 )CLC";
 
 struct Ctx
@@ -1169,6 +1229,10 @@ struct Ctx
     cl_kernel k_gelu_fwd = nullptr;
     cl_kernel k_gelu_bwd = nullptr;
     cl_kernel k_vec_add = nullptr;
+    cl_kernel k_mm_nt = nullptr;
+    cl_kernel k_mm_nn = nullptr;
+    cl_kernel k_mm_tn = nullptr;
+    cl_kernel k_mask_causal = nullptr;
     cl_mem scratch = nullptr;          /* 复用小缓冲（softmax 的行统计/点积等） */
     std::size_t scratch_cap = 0;
     /* RMSProp 的逐张量范数归约：部分和缓冲 + 最终范数²（1 个 float） */
@@ -1325,6 +1389,10 @@ bool init_ctx(Ctx& c)
     c.k_gelu_fwd = a.CreateKernel(c.program, "rl_gelu_fwd", &err);
     c.k_gelu_bwd = a.CreateKernel(c.program, "rl_gelu_bwd", &err);
     c.k_vec_add = a.CreateKernel(c.program, "rl_vec_add", &err);
+    c.k_mm_nt = a.CreateKernel(c.program, "rl_mm_nt", &err);
+    c.k_mm_nn = a.CreateKernel(c.program, "rl_mm_nn", &err);
+    c.k_mm_tn = a.CreateKernel(c.program, "rl_mm_tn", &err);
+    c.k_mask_causal = a.CreateKernel(c.program, "rl_mask_causal", &err);
     if (c.k_gemv == nullptr || c.k_gemm == nullptr || c.k_gemmt == nullptr ||
         c.k_gemmx == nullptr || c.k_rmsprop == nullptr || c.k_tanh == nullptr ||
         c.k_tanhg == nullptr || c.k_smax_stats == nullptr || c.k_smax_apply == nullptr ||
@@ -1342,6 +1410,8 @@ bool init_ctx(Ctx& c)
         c.k_sub == nullptr || c.k_zero == nullptr || c.k_put_indexed == nullptr || c.k_ln_fwd == nullptr ||
         c.k_ln_stats == nullptr || c.k_ln_bwd == nullptr || c.k_ln_wgrad == nullptr ||
         c.k_gelu_fwd == nullptr || c.k_gelu_bwd == nullptr || c.k_vec_add == nullptr ||
+        c.k_mm_nt == nullptr || c.k_mm_nn == nullptr || c.k_mm_tn == nullptr ||
+        c.k_mask_causal == nullptr ||
         c.k_small_matvec_t == nullptr || c.k_copy_cols == nullptr ||
         c.k_tn_grad == nullptr || c.k_col_sum == nullptr || err != CL_SUCCESS) {
         c.error = "创建 OpenCL 内核失败";
@@ -3211,7 +3281,7 @@ bool put_indexed(GpuAct& out, const GpuAct& idx, const GpuAct& vals, std::size_t
 /* ===================== LayerNorm / GeLU / 逐元素相加 ===================== */
 
 bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, GpuAct& y,
-                       GpuAct& mu, GpuAct& sig)
+                       GpuAct& mu, GpuAct& sig, float eps)
 {
     if (!x.valid() || !y.valid() || !mu.valid() || !sig.valid() || gamma == nullptr || beta == nullptr) {
         return false;
@@ -3246,6 +3316,8 @@ bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, G
     a.SetKernelArg(c.k_ln_fwd, 6, sizeof(int), &MSTRIDE);
     a.SetKernelArg(c.k_ln_fwd, 7, sizeof(int), &COLS);
     a.SetKernelArg(c.k_ln_fwd, 8, sizeof(int), &STRIDE);
+    const float EPS = eps;
+    a.SetKernelArg(c.k_ln_fwd, 9, sizeof(float), &EPS);
     std::size_t g = x.rows() * 64, l = 64;
     err = a.EnqueueNDRangeKernel(c.queue, c.k_ln_fwd, 1, nullptr, &g, &l, 0, nullptr, nullptr);
     a.ReleaseMemObject(gb);
@@ -3381,6 +3453,73 @@ bool vec_add(const GpuAct& src, GpuAct& dst)
     a.SetKernelArg(c.k_vec_add, 2, sizeof(int), &N);
     std::size_t g = roundup((std::size_t)N, 64), l = 64;
     return a.EnqueueNDRangeKernel(c.queue, c.k_vec_add, 1, nullptr, &g, &l, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+
+/* ---- 通用 GEMM（GpuAct × GpuAct）：C += scale·op(A,B) ----
+   三者的校验口径：C 的逻辑形状决定 M/N，K 由操作数的剩余维度推出；
+   C 的补齐列不写（保持调用方给的 0），所以不会把补齐区污染成非零。 */
+namespace
+{
+bool mm_launch(cl_kernel k, const GpuAct& a, const GpuAct& b, GpuAct& c,
+               int M, int N, int K, float scale)
+{
+    Ctx& ctx_ = ctx();
+    if (!ctx_.ok) { return false; }
+    Api& api_ = api();
+    const int ASTR = (int)a.cols_pad(), BSTR = (int)b.cols_pad(), CSTR = (int)c.cols_pad();
+    const float SC = scale;
+    cl_mem cb = (cl_mem)c.native_handle(), ab = (cl_mem)a.native_handle(), bb = (cl_mem)b.native_handle();
+    api_.SetKernelArg(k, 0, sizeof(cl_mem), &cb);
+    api_.SetKernelArg(k, 1, sizeof(cl_mem), &ab);
+    api_.SetKernelArg(k, 2, sizeof(cl_mem), &bb);
+    api_.SetKernelArg(k, 3, sizeof(int), &M);
+    api_.SetKernelArg(k, 4, sizeof(int), &N);
+    api_.SetKernelArg(k, 5, sizeof(int), &K);
+    api_.SetKernelArg(k, 6, sizeof(int), &ASTR);
+    api_.SetKernelArg(k, 7, sizeof(int), &BSTR);
+    api_.SetKernelArg(k, 8, sizeof(int), &CSTR);
+    api_.SetKernelArg(k, 9, sizeof(float), &SC);
+    std::size_t g[2] = {(std::size_t)M, (std::size_t)N};
+    return api_.EnqueueNDRangeKernel(ctx_.queue, k, 2, nullptr, g, nullptr, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+}  // namespace
+
+bool mm_nt_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale)
+{
+    if (!a.valid() || !b.valid() || !c.valid()) { return false; }
+    if (a.cols() != b.cols() || c.rows() != a.rows() || c.cols() != b.rows()) { return false; }
+    return mm_launch(ctx().k_mm_nt, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.cols(), scale);
+}
+
+bool mm_nn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale)
+{
+    if (!a.valid() || !b.valid() || !c.valid()) { return false; }
+    if (a.cols() != b.rows() || c.rows() != a.rows() || c.cols() != b.cols()) { return false; }
+    return mm_launch(ctx().k_mm_nn, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.cols(), scale);
+}
+
+bool mm_tn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale)
+{
+    if (!a.valid() || !b.valid() || !c.valid()) { return false; }
+    if (a.rows() != b.rows() || c.rows() != a.cols() || c.cols() != b.cols()) { return false; }
+    return mm_launch(ctx().k_mm_tn, a, b, c, (int)c.rows(), (int)c.cols(), (int)a.rows(), scale);
+}
+
+bool mask_causal_device(GpuAct& c)
+{
+    if (!c.valid()) { return false; }
+    Ctx& ctx_ = ctx();
+    if (!ctx_.ok) { return false; }
+    Api& api_ = api();
+    const int M = (int)c.rows(), N = (int)c.cols(), CSTR = (int)c.cols_pad();
+    cl_mem cb = (cl_mem)c.native_handle();
+    api_.SetKernelArg(ctx_.k_mask_causal, 0, sizeof(cl_mem), &cb);
+    api_.SetKernelArg(ctx_.k_mask_causal, 1, sizeof(int), &M);
+    api_.SetKernelArg(ctx_.k_mask_causal, 2, sizeof(int), &N);
+    api_.SetKernelArg(ctx_.k_mask_causal, 3, sizeof(int), &CSTR);
+    std::size_t g[2] = {(std::size_t)M, (std::size_t)N};
+    return api_.EnqueueNDRangeKernel(ctx_.queue, ctx_.k_mask_causal, 2, nullptr, g, nullptr, 0,
+                                     nullptr, nullptr) == CL_SUCCESS;
 }
 
 }  // namespace gpu

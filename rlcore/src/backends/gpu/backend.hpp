@@ -1,4 +1,4 @@
-﻿#ifndef RL_GPU_BACKEND_HPP
+#ifndef RL_GPU_BACKEND_HPP
 #define RL_GPU_BACKEND_HPP
 /*
    ============================================================
@@ -294,15 +294,34 @@ bool put_indexed(GpuAct& out, const GpuAct& idx, const GpuAct& vals, std::size_t
 
    GeLU 反向 ⚠ 与生产 `Layer<Gelu>::backward` 一致：`Layer<Gelu>` 是**特化类**，它缓存
    pre-activation（`op`）并求 `Gelu::df(op)` —— 所以 `gelu_backward` 的第一个参数是
-   **gelu 的输入**（W·x+b），不是 gelu 的输出。 */
+   **gelu 的输入**（W·x+b），不是 gelu 的输出。
+
+   `eps`: sig = sqrt(var + eps)。默认 1e-9 是老棋工程 `TransformerBlock` 的内联口径
+   （rlcore/src/layers/layernorm.h 的新栈用 1e-5）—— 要和 `layers::LayerNorm` 对拍就显式传。 */
 bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, GpuAct& y,
-                       GpuAct& mu, GpuAct& sig);
+                       GpuAct& mu, GpuAct& sig, float eps = 1e-9f);
 bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma,
                         const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
                         GpuAct& gGammaAcc, GpuAct& gBetaAcc);
 bool gelu_forward(const GpuAct& x, GpuAct& y);
 bool gelu_backward(const GpuAct& xPre, const GpuAct& g, GpuAct& dx);
 bool vec_add(const GpuAct& src, GpuAct& dst);          /* dst += src（残差连接） */
+
+/* ---- 通用 GEMM：GpuAct × GpuAct（**累加**语义，调用方先 zero() 目标）----
+   给"token 级 attention"（`layers::Transformer`）用的直通算子：矩阵形状随 seq_len 变，
+   不能走 `GpuMatrix`（那个是给权重用的、形状固定）。三个变体只差操作数是否转置，
+   口径与 `RL::linalg` 的 gemm_nn/nt/tn 一致：
+     mm_nt: C(M,N) += scale·A(M,K)·B(N,K)ᵀ   （Q·Kᵀ、dAo·Vᵀ、dS·K）
+     mm_nn: C(M,N) += scale·A(M,K)·B(K,N)    （P·V）
+     mm_tn: C(M,N) += scale·A(K,M)ᵀ·B(K,N)   （Pᵀ·dAo、dSᵀ·Q）
+   ⚠ 设备的 fp32 顺序累加可能被 FMA 融合 ⇒ 对拍用 1e-6 相对容差，不是逐位相等。 */
+bool mm_nt_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f);
+bool mm_nn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f);
+bool mm_tn_device(const GpuAct& a, const GpuAct& b, GpuAct& c, float scale = 1.0f);
+
+/* 因果掩码：c(r,c) = −1e30 for c > r（与 `layers::MHA::setCausal` 同口径）。
+   在 scores 的 GEMM **之后**、行 softmax **之前**调用。 */
+bool mask_causal_device(GpuAct& c);
 
 }  // namespace gpu
 }  // namespace RL

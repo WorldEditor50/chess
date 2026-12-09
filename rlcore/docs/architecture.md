@@ -220,3 +220,19 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 迭代器（UB，MSVC 下表现为 `0xC0000409` fastfail，且**与构建有关、时而复发**）；
 必须先绑局部变量再取 `begin/end`。MHA 构造器就是这个坑，现已修好并复跑 5 次稳定 24/24。
 
+### 6.1 设备侧对应物（`backends/gpu/`）
+
+设备直通**不在** `layers/` 里实现（规则 9：GPU/SIMD 只进 `backends/`），而是与层一一对应的
+平行类，由测试逐项对拍：
+
+| 设备类 | 对齐的层 | 输入几何 | 权重顺序 |
+|---|---|---|---|
+| `gpu::DeviceTB` / `gpu::DeviceMoE` | 老棋 `TransformerBlock` / `SparseMoE` | 每样本一条 d_model 向量 | `TbTensor`/`TbVector` 枚举 |
+| `gpu::DeviceTransformer`（2026-12 新增） | `layers::Transformer`（attnBias=false） | **(T,D)** 逐 token | 13 项 = `params()` 顺序 |
+
+`DeviceTransformer` 用的是本轮新增的三个**形状弹性**设备 GEMM
+（`mm_nt/mm_nn/mm_tn_device`）+ `mask_causal_device`，因为 attention 的操作数是
+`GpuAct`（T×T / T×d_k），不能走 `GpuMatrix`（那是固定形状的权重）。
+对拍与计时读数见 `docs/gpu_transformer_g1_2026_12.md`：**30/30 项全绿**，
+但小形状下设备端含往返比 CPU 慢 11–41 倍 ⇒ 默认不启用。
+

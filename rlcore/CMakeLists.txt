@@ -60,6 +60,7 @@ if (RLCORE_ENABLE_OPENCL)
     target_sources(rlcore PRIVATE
         src/backends/gpu/backend.cpp
         src/backends/gpu/block.cpp
+        src/backends/gpu/transformer.cpp
         src/backends/gpu/mlp.cpp
         src/backends/gpu/ppo.cpp
     )
@@ -205,4 +206,9 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_optim test/test_rlcore_optim.cpp)
     target_link_libraries(test_rlcore_optim PRIVATE rlcore)
     add_test(NAME rlcore_optim COMMAND test_rlcore_optim)
+
+    # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
+    add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
+    target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)
+    add_test(NAME rlcore_gputransformer COMMAND test_rlcore_gputransformer)
 endif()
