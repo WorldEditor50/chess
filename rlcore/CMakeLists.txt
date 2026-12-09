@@ -63,6 +63,7 @@ if (RLCORE_ENABLE_OPENCL)
         src/backends/gpu/transformer.cpp
         src/backends/gpu/moe.cpp
         src/backends/gpu/token_moe.cpp
+        src/backends/gpu/conv_resnet.cpp
         src/backends/gpu/mlp.cpp
         src/backends/gpu/ppo.cpp
     )
@@ -227,5 +228,11 @@ if (RLCORE_BUILD_TESTS)
         add_executable(test_rlcore_gpu_token_moe test/test_rlcore_gpu_token_moe.cpp)
         target_link_libraries(test_rlcore_gpu_token_moe PRIVATE rlcore)
         add_test(NAME rlcore_gpu_token_moe COMMAND test_rlcore_gpu_token_moe)
+
+        # B3: gpu::DeviceConvResNet ↔ layers::ConvResNet（im2col 留主机 + 设备 GEMM/tanh；
+        #     不要求性能，conv.h 的 G1 读数已证明这条路比 CPU 慢）
+        add_executable(test_rlcore_gpu_conv_resnet test/test_rlcore_gpu_conv_resnet.cpp)
+        target_link_libraries(test_rlcore_gpu_conv_resnet PRIVATE rlcore)
+        add_test(NAME rlcore_gpu_conv_resnet COMMAND test_rlcore_gpu_conv_resnet)
     endif()
 endif()
