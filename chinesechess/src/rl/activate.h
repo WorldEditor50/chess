@@ -2,6 +2,10 @@
 #define ACTIVATE_H
 #include <cmath>
 #include "tensor.hpp"
+/* [2026-12 D1] simd 内核/v1 的 op= 实现现在在 rlcore：`simdops::` = 逐元素就地内核；
+   `linalg::` = 归约自由函数（v1 的 Tensor::max/mean/argmax 等成员）。 */
+#include "simd_ops.hpp"
+#include "linalg/reduce.h"
 
 namespace RL {
 
@@ -111,11 +115,13 @@ struct Softmax {
     */
     inline static Tensor fVec(const Tensor &x)
     {
-        Tensor y = x;
-        const std::size_t n = y.size();
+        /* ⚠ v1 这里是**深拷贝**（值语义）；新 Tensor 的拷贝只共享 Storage，
+           下面的就地改写会反写输入 x ⇒ 必须显式 clone()（开销与 v1 相同）。 */
+        Tensor y = x.clone();
+        const std::size_t n = y.numel();
         if (n == 0) { return y; }
         float *p = y.data();
-        const float maxValue = x.max();
+        const float maxValue = linalg::maxValue(x);
         simdops::sub(p, p, maxValue, n);         /* 原地 */
         simdops::exp(p, p, n);                   /* 向量化 Cephes exp */
         const float s = simdops::sum(p, n);
@@ -125,26 +131,28 @@ struct Softmax {
     inline static Tensor f(const Tensor &x)
     {
         if (simdops::softmaxVec()) { return fVec(x); }
-        Tensor y = x;
+        /* ⚠ v1 这里是**深拷贝**（值语义）；新 Tensor 的拷贝只共享 Storage，
+           下面的就地改写会反写输入 x ⇒ 必须显式 clone()（开销与 v1 相同）。 */
+        Tensor y = x.clone();
         float s = 0;
-        float maxValue = x.max();
-        y -= maxValue;
-        for (std::size_t i = 0; i < y.size(); i++) {
+        float maxValue = linalg::maxValue(x);
+        simdops::sub(y.data(), y.data(), maxValue, (std::size_t)y.numel());  /* v1: y -= maxValue */
+        for (std::size_t i = 0; i < y.numel(); i++) {
             y[i] = std::exp(y[i]);
             s += y[i];
         }
-        y /= s;
+        simdops::div(y.data(), y.data(), s, (std::size_t)y.numel());         /* v1: y /= s */
         return y;
     }
     inline static Tensor jacobian(const Tensor &y)
     {
-        Tensor J(y.size(), y.size());
-        for (std::size_t i = 0; i < y.size(); i++) {
-            for (std::size_t j = 0; j < y.size(); j++) {
+        Tensor J = Tensor::zeros(Shape({(int)y.numel(), (int)y.numel()}));   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < y.numel(); i++) {
+            for (std::size_t j = 0; j < y.numel(); j++) {
                 if (i == j) {
-                    J(i, j) = y[i]*(1 - y[j]);
+                    J.at(i, j) = y[i]*(1 - y[j]);
                 } else {
-                    J(i, j) = -y[i]*y[j];
+                    J.at(i, j) = -y[i]*y[j];
                 }
             }
         }
@@ -178,11 +186,11 @@ struct Softmax {
     {
         /* dot = Σ_k y[k] · v[k]  (single scalar over all elements) */
         float dot = 0;
-        for (std::size_t k = 0; k < y.size(); k++) {
+        for (std::size_t k = 0; k < y.numel(); k++) {
             dot += y[k] * v[k];
         }
         /* out[i] = y[i] · (v[i] - dot) */
-        for (std::size_t i = 0; i < y.size(); i++) {
+        for (std::size_t i = 0; i < y.numel(); i++) {
             out[i] = y[i] * (v[i] - dot);
         }
         return;
@@ -196,11 +204,11 @@ struct Zeta {
             u = 1/n∑x
             sigma = 1/n ∑(x - u)*(x - u)
         */
-        float u = x.mean();
-        float sigma = x.variance(u);
+        float u = linalg::mean(x);
+        float sigma = simdops::variance(x.data(), u, (std::size_t)x.numel());   /* v1: x.variance(u) */
         gamma = 1.0/std::sqrt(sigma);
-        Tensor x_(x.shape);
-        for (std::size_t i = 0; i < x.size(); i++) {
+        Tensor x_ = Tensor::zeros(x.shape());   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < x.numel(); i++) {
             x_[i] = (x[i] - u)*gamma;
         }
         return x_;
@@ -208,9 +216,9 @@ struct Zeta {
 
     inline static Tensor jacobian(Tensor &x)
     {
-        Tensor J(x.size(), x.size());
-        for (std::size_t i = 0; i < x.size(); i++) {
-            for (std::size_t j = 0; j < x.size(); j++) {
+        Tensor J = Tensor::zeros(Shape({(int)x.numel(), (int)x.numel()}));   /* v1 构造是零填充 */
+        for (std::size_t i = 0; i < x.numel(); i++) {
+            for (std::size_t j = 0; j < x.numel(); j++) {
                 if (i == j) {
 
                 } else {

@@ -75,9 +75,9 @@ void RL::Random::setSeed(unsigned s)
 void RL::zscore(Tensor &x)
 {
     /* sigma */
-    float u = x.mean();
-    float sigma = std::sqrt(x.variance(u) + 1e-9);
-    for (std::size_t i = 0 ; i < x.size(); i++) {
+    float u = linalg::mean(x);
+    float sigma = std::sqrt(RL::variance(x, u) + 1e-9);
+    for (std::size_t i = 0 ; i < x.numel(); i++) {
         x[i] = (x[i] - u)/sigma;
     }
     return;
@@ -87,7 +87,7 @@ void RL::normalize(Tensor &x)
 {
     float minValue = x[0];
     float maxValue = x[0];
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         if (minValue > x[i]) {
             minValue = x[i];
         }
@@ -95,7 +95,7 @@ void RL::normalize(Tensor &x)
             maxValue = x[i];
         }
     }
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = (x[i] - minValue) / (maxValue - minValue);
     }
     return;
@@ -105,18 +105,18 @@ float RL::variance(const Tensor &x, float u)
 {
     float sigma = 0;
     /* sigma */
-    for (std::size_t i = 0 ; i < x.size(); i++) {
+    for (std::size_t i = 0 ; i < x.numel(); i++) {
         sigma += (x[i] - u) * (x[i] - u);
     }
-    return sigma / float(x.size());
+    return sigma / float(x.numel());
 }
 
 float RL::covariance(const Tensor &x1, const Tensor &x2)
 {
-    float u = x1.mean();
-    float v = x2.mean();
+    float u = linalg::mean(x1);
+    float v = linalg::mean(x2);
     float covar = 0;
-    for (std::size_t i = 0; i < x1.size(); i++) {
+    for (std::size_t i = 0; i < x1.numel(); i++) {
          covar += (x1[i] - u) * (x2[i] - v);
     }
     return covar;
@@ -136,19 +136,19 @@ float RL::clip(float x, float lo, float hi)
 float RL::hmean(const RL::Tensor &x)
 {
     float s = 0;
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         s += 1/x[i];
     }
-    return float(x.size())/s;
+    return float(x.numel())/s;
 }
 
 float RL::gmean(const RL::Tensor &x)
 {
     float s = 1;
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         s *= x[i];
     }
-    return std::pow(s, 1.0/x.size());
+    return std::pow(s, 1.0/x.numel());
 }
 
 float RL::gaussian(float x, float u, float sigma)

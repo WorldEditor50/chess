@@ -8,6 +8,11 @@
 #include <cmath>
 #include <cstddef>
 #include "tensor.hpp"
+/* [2026-12 D1] simd 内核与批量算子现在都在 rlcore：
+   本文件用 `simdops::`（逐元素就地内核，与 v1 的 op= 是同一组实现）与
+   `linalg::`（归约自由函数，v1 的 max/argmax/mean 等成员）。 */
+#include "simd_ops.hpp"
+#include "linalg/reduce.h"
 
 namespace RL {
 
@@ -135,13 +140,14 @@ struct Random {
     inline static void setFp16Resident(bool on) { fp16ResidentRef() = on; }
     inline static int categorical(const Tensor& p)
     {
-        std::discrete_distribution<int> distribution(p.begin(), p.end());
+        /* v1: `p.begin(), p.end()`；新 API 没有成员迭代器 ⇒ 用 data()+numel() 裸指针区间 */
+        std::discrete_distribution<int> distribution(p.data(), p.data() + p.numel());
         return distribution(Random::generator);
     }
     inline static void uniform(Tensor &x, float x1, float x2)
     {
         std::uniform_real_distribution<float> distribution(x1, x2);
-        for (std::size_t i = 0; i < x.size(); i++) {
+        for (std::size_t i = 0; i < x.numel(); i++) {
             x[i] = distribution(Random::engine);
         }
         return;
@@ -149,7 +155,7 @@ struct Random {
     inline static void bernoulli(Tensor &x, float p)
     {
         std::bernoulli_distribution distribution(p);
-        for (std::size_t i = 0; i <x.size(); i++) {
+        for (std::size_t i = 0; i <x.numel(); i++) {
             x[i] = distribution(Random::engine) / (1 - p);
         }
         return;
@@ -157,7 +163,7 @@ struct Random {
     inline static void normal(Tensor &x, float u, float sigma)
     {
         std::normal_distribution<float> distribution(u, sigma);
-        for (std::size_t i = 0; i <x.size(); i++) {
+        for (std::size_t i = 0; i <x.numel(); i++) {
             x[i] = distribution(Random::generator);
         }
         return;
@@ -252,7 +258,7 @@ namespace Norm {
     inline float l1(const Tensor &x1, const Tensor& x2)
     {
         float s = 0;
-        for (std::size_t i = 0; i < x1.size(); i++) {
+        for (std::size_t i = 0; i < x1.numel(); i++) {
             float d = std::abs(x1[i] - x2[i]);
             s += d;
         }
@@ -261,7 +267,7 @@ namespace Norm {
     inline float l2(const Tensor &x1, const Tensor& x2)
     {
         float s = 0;
-        for (std::size_t i = 0; i < x1.size(); i++) {
+        for (std::size_t i = 0; i < x1.numel(); i++) {
             float d = x1[i] - x2[i];
             s += d*d;
         }
@@ -270,7 +276,7 @@ namespace Norm {
     inline float lp(const Tensor &x1, const Tensor& x2, float p)
     {
         float s = 0;
-        for (std::size_t i = 0; i < x1.size(); i++) {
+        for (std::size_t i = 0; i < x1.numel(); i++) {
             float d = x1[i] - x2[i];
             s += std::pow(d, p);
         }
@@ -279,7 +285,7 @@ namespace Norm {
     inline float l8(const Tensor &x1, const Tensor& x2)
     {
         float s = x1[0] - x2[0];
-        for (std::size_t i = 1; i < x1.size(); i++) {
+        for (std::size_t i = 1; i < x1.numel(); i++) {
             float d = x1[i] - x2[i];
             if (d > s) {
                 s = d;
@@ -294,7 +300,7 @@ inline float sigmoid(float x)
 }
 inline Tensor& sqrt(Tensor& x)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::sqrt(x[i]);
     }
     return x;
@@ -302,7 +308,7 @@ inline Tensor& sqrt(Tensor& x)
 
 inline Tensor& exp(Tensor& x)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::exp(x[i]);
     }
     return x;
@@ -310,7 +316,7 @@ inline Tensor& exp(Tensor& x)
 
 inline Tensor& log(Tensor& x)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::log(x[i]);
     }
     return x;
@@ -318,7 +324,7 @@ inline Tensor& log(Tensor& x)
 
 inline Tensor& tanh(Tensor& x)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::tanh(x[i]);
     }
     return x;
@@ -326,7 +332,7 @@ inline Tensor& tanh(Tensor& x)
 
 inline Tensor& sin(Tensor& x)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::sin(x[i]);
     }
     return x;
@@ -334,7 +340,7 @@ inline Tensor& sin(Tensor& x)
 
 inline Tensor& cos(Tensor& x)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::cos(x[i]);
     }
     return x;
@@ -360,10 +366,10 @@ inline Tensor& cos(Tensor& x)
 
 inline Tensor upTriangle(int rows, int cols)
 {
-    Tensor x(rows, cols);
+    Tensor x = Tensor::zeros(Shape({rows, cols}));   /* v1 构造是零填充，只写上半三角 */
     for (int i = 0; i < rows; i++) {
         for (int j = i + 1; j < cols; j++) {
-            x(i, j) = 1;
+            x.at(i, j) = 1;
         }
     }
     return x;
@@ -371,10 +377,10 @@ inline Tensor upTriangle(int rows, int cols)
 
 inline Tensor lowTriangle(int rows, int cols)
 {
-    Tensor x(rows, cols);
+    Tensor x = Tensor::zeros(Shape({rows, cols}));   /* v1 构造是零填充，只写下半三角 */
     for (int i = 0; i < rows; i++) {
         for (int j = 0; j < i; j++) {
-            x(i, j) = 1;
+            x.at(i, j) = 1;
         }
     }
     return x;
@@ -392,7 +398,7 @@ inline Tensor lowTriangle(int rows, int cols)
 */
 inline void lerp(Tensor &x, const Tensor &xi, float r)
 {
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = (1 - r) * x[i] + r * xi[i];
     }
     return;
@@ -400,8 +406,8 @@ inline void lerp(Tensor &x, const Tensor &xi, float r)
 
 inline Tensor onehot(const Tensor &xi)
 {
-    Tensor xo(xi.shape);
-    int k = xi.argmax();
+    Tensor xo = Tensor::zeros(xi.shape());   /* v1 构造是零填充（只写一个 one-hot 位） */
+    int k = (int)linalg::argmax(xi);
     xo[k] = 1;
     return xo;
 }
@@ -441,27 +447,27 @@ inline float JS(float p, float q)
 inline float M3(const Tensor &x, float u)
 {
     float s = 0;
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         float d = x[i] - u;
         s += d*d*d;
     }
-    return s/float(x.size());
+    return s/float(x.numel());
 }
 
 inline float M4(const Tensor &x, float u)
 {
     float s = 0;
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         float d = x[i] - u;
         s += d*d*d*d;
     }
-    return s/float(x.size());
+    return s/float(x.numel());
 }
 
 inline void clamp(Tensor &x, float x1, float x2)
 {
     std::uniform_real_distribution<float> uniform(x1, x2);
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         float xi = x[i];
         x[i] = xi < x1 ? x1 : xi;
         x[i] = xi > x2 ? x2 : xi;
@@ -473,7 +479,7 @@ template<typename T>
 inline void uniformRand(T &x, float x1, float x2)
 {
     std::uniform_real_distribution<float> uniform(x1, x2);
-    for (std::size_t i = 0; i < x.size(); i++) {
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = uniform(Random::engine);
     }
     return;
@@ -485,9 +491,9 @@ inline Tensor& eGreedy(Tensor& x, float exploringRate, bool hard)
     float p = uniformReal(Random::engine);
     if (p < exploringRate) {
         if (hard) {
-            x.zero();
+            x.fill(0.0f);   /* v1: x.zero() */
         }
-        std::uniform_int_distribution<int> uniform(0, x.size() - 1);
+        std::uniform_int_distribution<int> uniform(0, x.numel() - 1);
         int index = uniform(Random::engine);
         x[index] = 1;
     }
@@ -496,13 +502,13 @@ inline Tensor& eGreedy(Tensor& x, float exploringRate, bool hard)
 
 inline Tensor& noise(Tensor& x)
 {
-    Tensor epsilon(x.shape);
+    Tensor epsilon = Tensor::zeros(x.shape());   /* v1 构造是零填充 */
     Random::uniform(epsilon, 0, 2);
-    x += epsilon;
-    float m = x.max();
+    simdops::add(x.data(), x.data(), epsilon.data(), (std::size_t)x.numel());  /* v1: x += epsilon */
+    float m = linalg::maxValue(x);
     /* Guard the normalization: dividing by a zero max produced inf/NaN. */
     if (std::fabs(m) > 1e-12f) {
-        x /= m;
+        simdops::div(x.data(), x.data(), m, (std::size_t)x.numel());              /* v1: x /= m */
     }
     return x;
 }
@@ -512,12 +518,12 @@ inline Tensor& noise(Tensor& x, float exploringRate)
     std::uniform_real_distribution<float> uniform(0, 1);
     float p = uniform(Random::engine);
     if (p < exploringRate) {
-        Tensor epsilon(x.shape);
+        Tensor epsilon = Tensor::zeros(x.shape());   /* v1 构造是零填充 */
         Random::uniform(epsilon, 0, 2);
-        x += epsilon;
-        float m = x.max();
+        simdops::add(x.data(), x.data(), epsilon.data(), (std::size_t)x.numel());  /* v1: x += epsilon */
+        float m = linalg::maxValue(x);
         if (std::fabs(m) > 1e-12f) {
-            x /= m;
+        simdops::div(x.data(), x.data(), m, (std::size_t)x.numel());          /* v1: x /= m */
         }
     }
     return x;
@@ -530,10 +536,10 @@ inline Tensor& softmax(Tensor &x)
        打开 `simdops::softmaxVec()`（env `CHESS_SOFTMAX_VEC=1`）时把标量
        `std::exp` 循环换成 8 宽 Cephes exp —— **会改舍入**，所以默认关。 */
     if (simdops::softmaxVec()) {
-        const std::size_t n = x.size();
+        const std::size_t n = x.numel();
         if (n == 0) { return x; }
         float *p = x.data();
-        const float maxValue = x.max();
+        const float maxValue = linalg::maxValue(x);
         simdops::sub(p, p, maxValue, n);
         simdops::exp(p, p, n);
         const float s = simdops::sum(p, n);
@@ -541,38 +547,40 @@ inline Tensor& softmax(Tensor &x)
         return x;
     }
     float s = 0;
-    float maxValue = x.max();
-    x -= maxValue;
-    for (std::size_t i = 0; i < x.size(); i++) {
+    float maxValue = linalg::maxValue(x);
+    simdops::sub(x.data(), x.data(), maxValue, (std::size_t)x.numel());         /* v1: x -= maxValue */
+    for (std::size_t i = 0; i < x.numel(); i++) {
         x[i] = std::exp(x[i]);
         s += x[i];
     }
-    x /= s;
+    simdops::div(x.data(), x.data(), s, (std::size_t)x.numel());               /* v1: x /= s */
     return x;
 }
 
 inline Tensor& gumbelSoftmax(Tensor &x, float tau)
 {
-    Tensor epsilon(x.shape);
+    Tensor epsilon = Tensor::zeros(x.shape());   /* v1 构造是零填充 */
     Random::uniform(epsilon, 0, 1);
-    for (std::size_t i = 0; i < epsilon.size(); i++) {
+    for (std::size_t i = 0; i < epsilon.numel(); i++) {
         epsilon[i] = -std::log(-std::log(epsilon[i] + 1e-7) + 1e-7);
     }
-    x += epsilon;
-    x /= tau;
-    x = softmax(x);
+    simdops::add(x.data(), x.data(), epsilon.data(), (std::size_t)x.numel());  /* v1: x += epsilon */
+    simdops::div(x.data(), x.data(), tau, (std::size_t)x.numel());             /* v1: x /= tau */
+    softmax(x);   /* v1: x = softmax(x) —— 就地版返回 *this，赋值是自我拷贝，删掉 */
+
     return x;
 }
 
 inline Tensor& gumbelSoftmax(Tensor &x, const Tensor& tau)
 {
-    Tensor epsilon(x.shape);
+    Tensor epsilon = Tensor::zeros(x.shape());   /* v1 构造是零填充 */
     Random::uniform(epsilon, 0, 1);
-    for (std::size_t i = 0; i < epsilon.size(); i++) {
+    for (std::size_t i = 0; i < epsilon.numel(); i++) {
         epsilon[i] = -std::log(-std::log(epsilon[i] + 1e-7) + 1e-7);
     }
-    x += epsilon;
-    x /= tau;
+    simdops::add(x.data(), x.data(), epsilon.data(), (std::size_t)x.numel());  /* v1: x += epsilon */
+    /* v1: x /= tau —— 这个重载的 tau 是**张量**，走逐元素的 div（逐位同 v1 的 operator/(T)） */
+    simdops::div(x.data(), x.data(), tau.data(), (std::size_t)x.numel());
     softmax(x);
     return x;
 }

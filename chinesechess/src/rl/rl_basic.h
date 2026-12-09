@@ -36,7 +36,10 @@ public:
                         const Tensor& s_,
                         float r,
                         bool d)
-        :state(s), action(a), nextState(s_), reward(r), done(d){}
+        /* ⚠ v1 的 Tensor 拷贝构造是**深拷贝**，新 `RL::Tensor` 的拷贝只共享 Storage。
+           回放缓冲里存的就是这些 Transition：不 clone 的话，调用方复用一块输入缓冲
+           就会让**整条轨迹指向同一份数据**（静默、无报错）。 */
+        :state(s.clone()), action(a.clone()), nextState(s_.clone()), reward(r), done(d){}
 };
 
 class Step
@@ -59,7 +62,7 @@ public:
 public:
     Step() : reward(0.0f), potential(0.0f) {}
     Step(const Tensor& s, const Tensor& a, float r)
-        :state(s), action(a), reward(r), potential(0.0f) {}
+        :state(s.clone()), action(a.clone()), reward(r), potential(0.0f) {}
 };
 
 }
