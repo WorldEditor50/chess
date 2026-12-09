@@ -228,11 +228,18 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 | 设备类 | 对齐的层 | 输入几何 | 权重顺序 |
 |---|---|---|---|
 | `gpu::DeviceTB` / `gpu::DeviceMoE` | 老棋 `TransformerBlock` / `SparseMoE` | 每样本一条 d_model 向量 | `TbTensor`/`TbVector` 枚举 |
-| `gpu::DeviceTransformer`（2026-12 新增） | `layers::Transformer`（attnBias=false） | **(T,D)** 逐 token | 13 项 = `params()` 顺序 |
+| `gpu::DeviceTransformer`（2026-12） | `layers::Transformer`（attnBias=false） | **(T,D)** 逐 token | 13 项 = `params()` 顺序 |
+| `gpu::DeviceMoe`（2026-12） | `layers::Moe`（top-k + aux + loss-free bias） | 每样本一条 d_model 向量 | 门控 wg/bg + 每专家 (up/down) |
+| `gpu::DeviceTokenMoe`（2026-12） | `layers::TokenMoEFFN` | **(T,D)**，每 token 各自路由 | 门控 wg/bg + 每专家 (up/down) |
+| `gpu::DeviceConvResNet`（2026-12） | `layers::ConvResNet` | (N,C,H,W) 坐标平面 + 卷积块 + 头 | conv1 + 每块 (W,b) + head |
 
 `DeviceTransformer` 用的是本轮新增的三个**形状弹性**设备 GEMM
-（`mm_nt/mm_nn/mm_tn_device`）+ `mask_causal_device`，因为 attention 的操作数是
-`GpuAct`（T×T / T×d_k），不能走 `GpuMatrix`（那是固定形状的权重）。
-对拍与计时读数见 `docs/gpu_transformer_g1_2026_12.md`：**30/30 项全绿**，
-但小形状下设备端含往返比 CPU 慢 11–41 倍 ⇒ 默认不启用。
+（`mm_nt/mm_nn/mm_tn_device` + 底层 `mm_device(MmKind,…,M,N,K,…,aoff,boff,coff)`，
+偏移可直接切"头块"）+ 融合内核 `attn_scores_softmax_device`（打分+掩码+行 softmax 一次启动）。
+`DeviceMoe/DeviceTokenMoe` 的 top-k 用**算子组合**（`moe_topk_device` + `MoETopKScratch`），
+没有新增内核。对拍与计时读数见
+`docs/gpu_transformer_g1_2026_12.md`（Transformer：38/38 全绿）与
+`docs/backlog_2026_12.md` §B（MoE 230 项 / TokenMoE 162 项 / ConvResNet 143 项全绿）。
+共同的性能结论：**目前这些设备路径都比 CPU 慢**（小形状几十到百倍、ConvResNet 生产量级 2.7–2.9 倍），
+所以默认不启用 —— 它们是"数值直通 + 以后的加速落点"，不是已生效的加速。
 

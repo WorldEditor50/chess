@@ -15,12 +15,21 @@
 
 ## B. 设备后端仍缺的对应物
 
-| # | 层（CPU 侧已有） | 设备侧现状 | 状态 |
-|---|---|---|---|
-| B1 | `layers::Moe`（top-k 门控 + aux 负载损失 + loss-free bias） | `gpu::DeviceMoE` 是**老棋 top-1 口径**，未对齐新栈 | ⬜ |
-| B2 | `layers::TokenMoEFFN`（每 token 各自路由） | 无设备版（路由内核 `rl_moe_*` 有，但只支持 top-1 且未封装） | ⬜ |
-| B3 | `layers::ConvResNet` | 无设备版；`backends/gpu/conv.h` 的 im2col+GEMM 路径实测比 CPU **慢 4.5×/1.9×**，默认关闭 | ⬜ |
-| B4 | `layers::TransformerEncoder` / `layers::SeqTransformer` | 无设备版；可用 `gpu::DeviceTransformer` 的栈拼出来（位置嵌入/多层/最终 LN） | ⬜ |
+| # | 层（CPU 侧） | 设备侧 | 状态 | 读数 |
+|---|---|---|---|---|
+| B1 | `layers::Moe`（top-k 门控 + aux 负载损失 + loss-free bias） | `gpu::DeviceMoe`（`backends/gpu/moe.{hpp,cpp}`） | ✅ | 230 项闸门全绿；最坏比值 0.00–0.02（1e-8 级）；计时 124×/162×（单样本层，无收益） |
+| B2 | `layers::TokenMoEFFN`（每 token 各自路由） | `gpu::DeviceTokenMoe`（`token_moe.{hpp,cpp}`） | ✅ | 162 项全绿；topK=1/2/4 ≤0.01；计时 130×/106×（小）/ 37×/25×（大） |
+| B3 | `layers::ConvResNet` | `gpu::DeviceConvResNet`（`conv_resnet.{hpp,cpp}`） | ✅ | 143 项全绿；生产量级 ≤0.21（1e-7 级）；计时 2.9×/2.7×（比 CPU 慢，如实记录） |
+| B4 | `layers::TransformerEncoder` / `layers::SeqTransformer` | 无设备版；可用 `gpu::DeviceTransformer` 的栈拼（位置嵌入/多层/最终 LN）+ `DeviceTokenMoe` 做 FFN | ⬜ | —— |
+
+> B1–B3 的设备侧 top-k 全部用**现有内核组合**（`moe_topk_device` + `MoETopKScratch`），
+> 没有新增 OpenCL 内核。三层的"必须同步"点：B1 回读 K 个下标 + K 个门控值，
+> B2 回读每槽 E 个样本数；其余路由/聚合都在显存里。
+>
+> 未实现/边界（做 B4 前需要知道）：B1 的 `GateActivation::Logistic` 与 `GateStructure::Mlp`
+> 门控（build 明确返回 false），B2 激活固定 GeLU；B1/B2 梯度是**覆盖**语义（可传
+> `accumulate=true`）；topK≥E 时设备按门控降序、CPU 按下标升序（集合相同、累加顺序不同）。
+> 门控 bg、各偏置、loss-free 偏置与其梯度仍在主机（与 A1 同一个边界）。
 
 ## C. 框架级待办
 
