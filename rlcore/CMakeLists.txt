@@ -61,6 +61,7 @@ if (RLCORE_ENABLE_OPENCL)
         src/backends/gpu/backend.cpp
         src/backends/gpu/block.cpp
         src/backends/gpu/transformer.cpp
+        src/backends/gpu/moe.cpp
         src/backends/gpu/mlp.cpp
         src/backends/gpu/ppo.cpp
     )
@@ -211,4 +212,14 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)
     add_test(NAME rlcore_gputransformer COMMAND test_rlcore_gputransformer)
+
+    # 设备侧 MoE / TokenMoE / ConvResNet (B1/B2/B3): 与 CPU 层逐项对拍。
+    # ⚠ 这三个目标要用 backends/gpu 里的实现 ⇒ 必须在 RLCORE_ENABLE_OPENCL 之下注册，
+    #   否则（关掉 OpenCL 时）会链接不到符号。
+    if (RLCORE_ENABLE_OPENCL)
+        # B1: gpu::DeviceMoe ↔ layers::Moe（per-sample 门控 + top-k + aux + loss-free bias）
+        add_executable(test_rlcore_gpu_moe test/test_rlcore_gpu_moe.cpp)
+        target_link_libraries(test_rlcore_gpu_moe PRIVATE rlcore)
+        add_test(NAME rlcore_gpu_moe COMMAND test_rlcore_gpu_moe)
+    endif()
 endif()

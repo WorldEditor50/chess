@@ -3342,6 +3342,59 @@ bool put_indexed(GpuAct& out, const GpuAct& idx, const GpuAct& vals, std::size_t
     return a.EnqueueNDRangeKernel(c.queue, c.k_put_indexed, 1, nullptr, &g, &l, 0, nullptr, nullptr) == CL_SUCCESS;
 }
 
+/* ===================== top-k 选择（现有内核的组合） ===================== */
+
+/* 常量行 bes 的初始化：先清零（GpuAct 新建时也是零），再用 add_bias 把同一个标量加到
+   每一行的第 0 列 —— 于是 ones/big 每行都是同一个值，不需要新的广播内核。 */
+bool MoETopKScratch::resize(std::size_t rows, std::size_t experts)
+{
+    if (rows == 0 || experts == 0) { return false; }
+    const bool ok = score.resize(rows, experts) && mask.resize(rows, experts) &&
+                    ohe.resize(rows, experts) && idx1.resize(rows, 1) &&
+                    val1.resize(rows, 1) && dot.resize(rows, 1) && ones.resize(rows, 1) &&
+                    big.resize(rows, 1);
+    if (!ok) { return false; }
+    const float one = 1.0f;
+    if (!ones.zero() || !add_bias(ones, &one)) { return false; }
+    const float huge = 1e30f;
+    return big.zero() && add_bias(big, &huge);
+}
+
+/* 逐槽 argmax + 掩码 = top-k（口径见 backend.hpp 的注释块）。 */
+bool moe_topk_device(const GpuAct& gate, const float* selectBias, std::size_t topK,
+                     GpuAct& idxOut, GpuAct& valOut, MoETopKScratch& s)
+{
+    if (!gate.valid() || !idxOut.valid() || !valOut.valid()) { return false; }
+    const std::size_t S = gate.rows(), E = gate.cols();
+    if (S == 0 || E == 0 || topK == 0 || topK > E) { return false; }
+    if (idxOut.rows() != S || idxOut.cols() < topK || valOut.rows() != S ||
+        valOut.cols() < topK) {
+        return false;
+    }
+    if (!s.score.valid() || s.score.rows() != S || s.score.cols() != E) { return false; }
+    if (!s.mask.valid() || !s.ohe.valid() || !s.idx1.valid() || !s.dot.valid() ||
+        !s.ones.valid() || !s.big.valid() || !s.val1.valid()) {
+        return false;
+    }
+    /* score 的初值 = gate（+ loss-free 偏置）；sub_device 是"出参可别名入参"的逐元素核 */
+    if (!copy_cols_device(gate, s.score, 0, 0, E)) { return false; }
+    if (selectBias != nullptr && !add_bias(s.score, selectBias)) { return false; }
+    for (std::size_t k = 0; k < topK; ++k) {
+        if (!moe_route(s.score, s.idx1, s.val1, E)) { return false; }
+        if (!copy_cols_device(s.idx1, idxOut, 0, k, 1)) { return false; }
+        /* val 取**门控概率**：one-hot(idx) 与 gate 的行点积（route 的 VAL 含偏置，不能用） */
+        if (!s.ohe.zero() || !put_indexed(s.ohe, s.idx1, s.ones, E)) { return false; }
+        if (!row_dot(gate, s.ohe, s.dot)) { return false; }
+        if (!copy_cols_device(s.dot, valOut, 0, k, 1)) { return false; }
+        if (k + 1 < topK) {
+            /* 掩码：score −= 1e30·1[idx] ⇒ 已选列变成 −1e30，下一槽不会再被选中 */
+            if (!s.mask.zero() || !put_indexed(s.mask, s.idx1, s.big, E)) { return false; }
+            if (!sub_device(s.score, s.mask, s.score)) { return false; }
+        }
+    }
+    return true;
+}
+
 /* ===================== LayerNorm / GeLU / 逐元素相加 ===================== */
 
 bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, GpuAct& y,

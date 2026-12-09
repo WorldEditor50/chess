@@ -285,6 +285,32 @@ bool scale_rows(const GpuAct& x, const GpuAct& rowScale, GpuAct& y);
 bool row_dot(const GpuAct& a, const GpuAct& b, GpuAct& out);
 bool put_indexed(GpuAct& out, const GpuAct& idx, const GpuAct& vals, std::size_t experts);
 
+/* ---- 设备侧 top-k 选择（**现有内核的组合**，没有新增内核）----
+   `moe_route` 只做 top-1（argmax）。top-k 用"选一次 → 把已选列掩成大负数 → 再选"
+   的循环实现，与 `layers::Moe::selectTopK` / `layers::TokenMoEFFN::selectTopK` 同口径：
+     * 严格 `>`（并列取**小下标**）；
+     * 第 k 实用 `gate[s] + selectBias`（loss-free 偏置）比较，但**输出的 val 是 gate 本身**
+       （偏置只进选择、不进加权 —— 与 CPU 层一致）。
+   每槽的内核序列（k 槽、S 行、E 列）:
+     route → idx/val（route 的 val 带偏置，所以不用它）
+     copy_cols(idx → idxOut 第 k 列)
+     ohe = put_indexed(0, idx, 1)；val = row_dot(gate, ohe) → copy_cols 到 valOut 第 k 列
+     mask = put_indexed(0, idx, 1e30)；score = sub(score, mask)   （最后一槽不做）
+   ⚠ 口径边界（route 内核的既有语义，不是本函数引入的）：`moe_route` 的 argmax 初值是
+     **−1.0f**，所以要求 `gate + selectBias` 每一项都 > −1。门控是 softmax 概率（∈[0,1]），
+     loss-free 偏置量级 ≪ 1，实际路径满足；若将来偏置能到 −1 以下，必须换内核而不是靠
+     本函数调参。
+   scratch 由调用方持有（`MoETopKScratch::resize` 一次，之后每次前向复用）:
+     score/mask/ohe (S,E)、idx1/val1/dot (S,1)、ones(S,1)=1、big(S,1)=1e30。
+   idxOut/valOut 都是 (S,k)（cols ≥ topK，多余列不动）。 */
+struct MoETopKScratch
+{
+    GpuAct score, mask, ohe, idx1, val1, dot, ones, big;
+    bool resize(std::size_t rows, std::size_t experts);
+};
+bool moe_topk_device(const GpuAct& gate, const float* selectBias, std::size_t topK,
+                     GpuAct& idxOut, GpuAct& valOut, MoETopKScratch& scratch);
+
 /* ---- LayerNorm / GeLU / 逐元素相加（拼 TransformerBlock 用）----
    LayerNorm 与 `rl/transformer.hpp` 里 `TransformerBlock::forward` 的内联实现同口径：
    mu = Σx/N；var = Σ(x−mu)²/N（**有偏**）；sig = sqrt(var + 1e-9)；
