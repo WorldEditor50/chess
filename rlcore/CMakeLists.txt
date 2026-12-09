@@ -217,6 +217,11 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_layer_graph PRIVATE rlcore)
     add_test(NAME rlcore_layer_graph COMMAND test_rlcore_layer_graph)
 
+    # 损失类 (S3): value 与 diag.h 的 double 标量参考对拍 + 梯度中心差分 + 稀疏/掩码语义
+    add_executable(test_rlcore_loss test/test_rlcore_loss.cpp)
+    target_link_libraries(test_rlcore_loss PRIVATE rlcore)
+    add_test(NAME rlcore_loss COMMAND test_rlcore_loss)
+
     # 优化器类化 (C8): 六个算法与 chess 参考逐位对拍 + 裁剪三模式 + 状态语义
     add_executable(test_rlcore_optim test/test_rlcore_optim.cpp)
     target_link_libraries(test_rlcore_optim PRIVATE rlcore)
