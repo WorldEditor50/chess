@@ -27,6 +27,8 @@
 #include <cstddef>
 #include <memory>
 
+#include "backend.hpp"   /* GpuAct / GpuMatrix（设备常驻入口要用） */
+
 namespace RL {
 namespace gpu {
 
@@ -84,11 +86,30 @@ public:
     bool backward(const float *dOut, float *dX);
     bool downloadGrads(const HostGrads &g);
 
+    /* ---- 设备常驻入口（P1 训练形态：激活全程留在显存，**没有主机往返**）----
+       x / dOut / out / dX 都是调用方的 GpuAct（形状 (T,D)，cols/cols_pad 与本层一致）。
+       ⚠ 与 `forward`/`backward` 的差别只有"不 download/upload"，数值路径完全相同。 */
+    bool forwardTo(const GpuAct &x, GpuAct &out);
+    bool backwardTo(const GpuAct &dOut, GpuAct &dX);
+
+    /* 把设备上的**权重**读回主机（训练步之后核算用；dW 用 downloadGrads）。 */
+    bool downloadWeights(HostParams &p);
+
+    /* 一步训练：设备常驻 fwd + bwd → 六个权重在**设备侧**做 RMSProp 更新，全程不碰主机。
+       公式与 `rl/optimize.h` 的 RMSProp 同口径（见 backend.hpp::GpuMatrix::rmsprop_update）：
+         v = rho·v + (1−rho)·g²;  w −= lr·g/(sqrt(v)+eps)    （decay≠0 时 w 先 ×(1−decay)）
+       `clip=true` 时按**逐张量单位范数**先裁剪 g（与 `optim::RmsProp` 的 clipGrad 同口径）。
+       v 缓冲常驻设备，冷启动 v0=0。 */
+    bool trainStepDevice(const GpuAct &x, const GpuAct &dOut, float lr, float rho, float eps,
+                         float decay = 0.0f, bool clip = false);
+
     /* 参数/梯度个数的自检读数（= layers::Transformer 同配置的 paramCount 分项） */
     std::size_t paramCount() const;
     const char *last_error() const;
 
 private:
+    bool forwardCore();    /* 纯设备链（x/dOut 已就位，不 upload/download） */
+    bool backwardCore();
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

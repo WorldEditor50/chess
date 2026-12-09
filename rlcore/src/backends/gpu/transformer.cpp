@@ -27,6 +27,7 @@ struct DeviceTransformer::Impl
     GpuAct dOut, dy1Ln, dy1, df, dfpre, dh1, dh2, dao, dAoh, dp, dsh, dqh, dkh, dvh;
     GpuAct dq, dk_b, dv, dx;
     GpuAct gg1, gb1, gg2, gb2;     /* LN 的 γ/β 梯度累加 */
+    GpuAct scratchOut, scratchDx;  /* trainStepDevice 的设备侧出参（不回主机） */
 
     /* 权重（设备常驻） */
     GpuMatrix wq, wk, wv, wo, wup, wdown;
@@ -104,7 +105,8 @@ bool DeviceTransformer::build(const Spec &spec)
         s.dao.resize(T, D) && s.dAoh.resize(T, DK) && s.dp.resize(T, T) &&
         s.dsh.resize(T, T) && s.dqh.resize(T, DK) && s.dkh.resize(T, DK) && s.dvh.resize(T, DK) &&
         s.dq.resize(T, D) && s.dk_b.resize(T, D) && s.dv.resize(T, D) && s.dx.resize(T, D) &&
-        s.gg1.resize(1, D) && s.gb1.resize(1, D) && s.gg2.resize(1, D) && s.gb2.resize(1, D);
+        s.gg1.resize(1, D) && s.gb1.resize(1, D) && s.gg2.resize(1, D) && s.gb2.resize(1, D) &&
+        s.scratchOut.resize(T, D) && s.scratchDx.resize(T, D);
     if (!okAlloc) { return s.fail("设备缓冲分配失败"); }
 
     s.ln1g.assign(D, 0.0f); s.ln1b.assign(D, 0.0f);
@@ -151,10 +153,32 @@ bool DeviceTransformer::forward(const float *xHost, float *outHost)
     Impl &s = *m_impl;
     if (!s.built) { return s.fail("forward 之前要先 build"); }
     if (xHost == nullptr || outHost == nullptr) { return s.fail("forward 的空指针参数"); }
+    REQ(s.x.upload(xHost));
+    REQ(forwardCore());
+    REQ(s.out.download(outHost));
+    return true;
+}
+
+bool DeviceTransformer::forwardTo(const GpuAct &xDev, GpuAct &outDev)
+{
+    Impl &s = *m_impl;
+    if (!s.built) { return s.fail("forwardTo 之前要先 build"); }
+    if (!xDev.valid() || !outDev.valid() || xDev.rows() != s.seq || xDev.cols() != s.dim ||
+        outDev.rows() != s.seq || outDev.cols() != s.dim) {
+        return s.fail("forwardTo：x/out 必须是 (T,D) 的 GpuAct");
+    }
+    REQ(copy_cols_device(xDev, s.x, 0, 0, s.dim));
+    REQ(forwardCore());
+    REQ(copy_cols_device(s.out, outDev, 0, 0, s.dim));
+    return true;
+}
+
+bool DeviceTransformer::forwardCore()
+{
+    Impl &s = *m_impl;
     const std::size_t H = s.heads, DK = s.dk, D = s.dim;
 
     /* --- LN1 → q/k/v --- */
-    REQ(s.x.upload(xHost));
     REQ(s.h1.zero());
     REQ(layernorm_forward(s.x, s.ln1g.data(), s.ln1b.data(), s.h1, s.mu1, s.sig1, s.eps));
     REQ(s.q.zero()); REQ(s.wq.gemm_batch_acc(s.h1, s.q));
@@ -180,7 +204,7 @@ bool DeviceTransformer::forward(const float *xHost, float *outHost)
     if (!s.bo.empty()) { REQ(add_bias(s.o1, s.bo.data())); }
 
     /* --- 残差 1：y1 = x + o1 --- */
-    REQ(s.y1.upload(xHost));
+    REQ(copy_cols_device(s.x, s.y1, 0, 0, D));
     REQ(vec_add(s.o1, s.y1));
 
     /* --- LN2 → FFN(GeLU) --- */
@@ -196,11 +220,9 @@ bool DeviceTransformer::forward(const float *xHost, float *outHost)
     if (!s.bdown.empty()) { REQ(add_bias(s.f2, s.bdown.data())); }
 
     /* --- 残差 2：out = y1 + f2 = x + o1 + f2 --- */
-    REQ(s.out.upload(xHost));
+    REQ(copy_cols_device(s.x, s.out, 0, 0, D));
     REQ(vec_add(s.o1, s.out));
     REQ(vec_add(s.f2, s.out));
-    REQ(s.out.download(outHost));
-    (void)D;
     return true;
 }
 
@@ -209,9 +231,29 @@ bool DeviceTransformer::backward(const float *dOutHost, float *dXHost)
     Impl &s = *m_impl;
     if (!s.built) { return s.fail("backward 之前要先 build"); }
     if (dOutHost == nullptr) { return s.fail("backward 的空指针参数"); }
-    const std::size_t H = s.heads, DK = s.dk;
-
     REQ(s.dOut.upload(dOutHost));
+    REQ(backwardCore());
+    if (dXHost != nullptr) { REQ(s.dx.download(dXHost)); }
+    return true;
+}
+
+bool DeviceTransformer::backwardTo(const GpuAct &dOutDev, GpuAct &dXDev)
+{
+    Impl &s = *m_impl;
+    if (!s.built) { return s.fail("backwardTo 之前要先 build"); }
+    if (!dOutDev.valid() || dOutDev.rows() != s.seq || dOutDev.cols() != s.dim) {
+        return s.fail("backwardTo：dOut 必须是 (T,D) 的 GpuAct");
+    }
+    REQ(copy_cols_device(dOutDev, s.dOut, 0, 0, s.dim));
+    REQ(backwardCore());
+    if (dXDev.valid()) { REQ(copy_cols_device(s.dx, dXDev, 0, 0, s.dim)); }
+    return true;
+}
+
+bool DeviceTransformer::backwardCore()
+{
+    Impl &s = *m_impl;
+    const std::size_t H = s.heads, DK = s.dk;
 
     /* --- FFN 反向 --- */
     REQ(s.wdown.gemm_batch_t_acc(s.dOut, s.f));
@@ -233,7 +275,7 @@ bool DeviceTransformer::backward(const float *dOutHost, float *dXHost)
     REQ(layernorm_backward(s.dh2, s.y1, s.ln2g.data(), s.mu2, s.sig2, s.dy1Ln, s.gg2, s.gb2));
 
     /* --- 残差 1 的上游：dy1 = dOut + d(LN2 输入) --- */
-    REQ(s.dy1.upload(dOutHost));
+    REQ(copy_cols_device(s.dOut, s.dy1, 0, 0, s.dim));
     REQ(vec_add(s.dy1Ln, s.dy1));
 
     /* --- 注意力输出投影反向 --- */
@@ -291,7 +333,58 @@ bool DeviceTransformer::backward(const float *dOutHost, float *dXHost)
     REQ(s.dx.zero());
     REQ(layernorm_backward(s.dh1, s.x, s.ln1g.data(), s.mu1, s.sig1, s.dx, s.gg1, s.gb1));
     REQ(vec_add(s.dy1, s.dx));
-    if (dXHost != nullptr) { REQ(s.dx.download(dXHost)); }
+    return true;
+}
+
+bool DeviceTransformer::downloadWeights(HostParams &p)
+{
+    Impl &s = *m_impl;
+    if (!s.built) { return s.fail("downloadWeights 之前要先 build"); }
+    const std::size_t D = s.dim, F = s.ffn;
+    auto copyOut = [](const std::vector<float> &src, const float *&slot) {
+        /* 只回读"调用方给了缓冲"的项；HostParams 是 const 指针，这里通过
+           const_cast 写回用户自己的数组（与 HostGrads 的用法对称）。 */
+        if (slot == nullptr) { return; }
+        std::copy(src.begin(), src.end(), const_cast<float *>(slot));
+    };
+    /* 权重矩阵：GpuMatrix::read_weights 回读逻辑 [rows][cols] */
+    auto matOut = [&s](GpuMatrix &m, const float *slot, std::size_t rows, std::size_t cols) {
+        if (slot == nullptr) { return true; }
+        s.wbuf.assign(rows * cols, 0.0f);
+        if (!m.read_weights(s.wbuf.data())) { return false; }
+        std::copy(s.wbuf.begin(), s.wbuf.begin() + (long)(rows * cols),
+                  const_cast<float *>(slot));
+        return true;
+    };
+    if (!matOut(s.wq, p.wq, D, D)) { return s.fail("读 Wq 失败"); }
+    if (!matOut(s.wk, p.wk, D, D)) { return s.fail("读 Wk 失败"); }
+    if (!matOut(s.wv, p.wv, D, D)) { return s.fail("读 Wv 失败"); }
+    if (!matOut(s.wo, p.wo, D, D)) { return s.fail("读 Wo 失败"); }
+    if (!matOut(s.wup, p.wUp, F, D)) { return s.fail("读 up.W 失败"); }
+    if (!matOut(s.wdown, p.wDown, D, F)) { return s.fail("读 down.W 失败"); }
+    copyOut(s.ln1g, p.ln1Gamma); copyOut(s.ln1b, p.ln1Beta);
+    copyOut(s.ln2g, p.ln2Gamma); copyOut(s.ln2b, p.ln2Beta);
+    copyOut(s.bo, p.bo); copyOut(s.bup, p.bUp); copyOut(s.bdown, p.bDown);
+    return true;
+}
+
+bool DeviceTransformer::trainStepDevice(const GpuAct &x, const GpuAct &dOut, float lr, float rho,
+                                        float eps, float decay, bool clip)
+{
+    Impl &s = *m_impl;
+    if (!s.built) { return s.fail("trainStepDevice 之前要先 build"); }
+    /* 全程设备端：激活与梯度都不回主机 */
+    REQ(forwardTo(x, s.scratchOut));
+    REQ(backwardTo(dOut, s.scratchDx));
+    /* 梯度缓冲由 gemm_batch_t_acc 的覆盖语义写好；这里在设备上直接更新权重 */
+    if (!s.wq.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("Wq 更新失败"); }
+    if (!s.wk.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("Wk 更新失败"); }
+    if (!s.wv.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("Wv 更新失败"); }
+    if (!s.wo.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("Wo 更新失败"); }
+    if (!s.wup.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("up.W 更新失败"); }
+    if (!s.wdown.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) {
+        return s.fail("down.W 更新失败");
+    }
     return true;
 }
 

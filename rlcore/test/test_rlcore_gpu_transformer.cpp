@@ -402,6 +402,208 @@ static void runParity(const Cfg &cfg, bool causal)
     }
 }
 
+/* ============================================================
+    设备侧训练步（遗留 2）+ 设备常驻入口（遗留 1）
+    - 三个入口的差值就是"每步 upload/download"与"设备侧优化器"的净收益：
+        A: forward()+backward()          2 次上传 + 2 次回读
+        B: forwardTo()+backwardTo()      0 次往返（激活全程留显存）
+        C: trainStepDevice()             B + 六个权重在设备侧 RMSProp 更新
+    - 正确性：一步之后把权重读回，与**主机独立算的 RMSProp**（冷启动 v=0）对拍。
+      注意本层只有 6 个权重矩阵在设备侧更新；LN 的 γ/β 与各 bias 仍是主机标量
+      （这是已知边界，见 docs/gpu_transformer_g1_2026_12.md §5）。
+   ============================================================ */
+static void runTrainStep(const Cfg &cfg, float lr, float rho, float eps, int iters)
+{
+    std::printf("\n==== 设备侧训练步 D=%d H=%d F=%d T=%d (lr=%.3g rho=%.2f eps=%.1g) ====\n",
+                cfg.D, cfg.H, cfg.F, cfg.T, (double)lr, (double)rho, (double)eps);
+
+    /* 先量"单次内核启动的代价"：三次重复调用同一算子的平均耗时。B/A≈0.98 说明
+       瓶颈不是 96 个 float 的往返，而是**内核启动次数**，这个读数把它钉死。 */
+    {
+        using Clock = std::chrono::steady_clock;
+        RL::gpu::GpuAct a1, a2, a3, a4;
+        const std::size_t T = (std::size_t)cfg.T, D = (std::size_t)cfg.D, DK = D / (std::size_t)cfg.H;
+        a1.resize(T, D); a2.resize(T, D); a3.resize(T, T); a4.resize(T, D);
+        std::vector<float> tmp(T * D, 0.5f);
+        a1.upload(tmp.data()); a2.upload(tmp.data()); a3.zero(); a4.zero();
+        RL::gpu::GpuAct qh, kh;
+        qh.resize(T, DK); kh.resize(T, DK);
+        qh.upload(std::vector<float>(T * DK, 0.25f).data());
+        kh.upload(std::vector<float>(T * DK, 0.25f).data());
+        const int N = 200;
+        auto t0 = Clock::now();
+        for (int i = 0; i < N; ++i) { RL::gpu::vec_add(a1, a2); }
+        auto t1 = Clock::now();
+        for (int i = 0; i < N; ++i) { RL::gpu::mm_nt_device(qh, kh, a3, 0.5f); }
+        auto t2 = Clock::now();
+        for (int i = 0; i < N; ++i) { RL::gpu::copy_cols_device(a1, a4, 0, 0, D); }
+        auto t3 = Clock::now();
+        a2.download(tmp.data());   /* 保证最后一次也算完 */
+        const double usVec = std::chrono::duration<double, std::micro>(t1 - t0).count() / N;
+        const double usMm = std::chrono::duration<double, std::micro>(t2 - t1).count() / N;
+        const double usCp = std::chrono::duration<double, std::micro>(t3 - t2).count() / N;
+        std::printf("  [读数] 单次启动代价: vec_add %.1f us | mm_nt %.1f us | copy_cols %.1f us\n",
+                    usVec, usMm, usCp);
+    }
+    RL::layers::Transformer cpu(cfg.D, cfg.H, cfg.F, RL::layers::ActKind::Gelu, false, 1e-5f, 7u,
+                                false);
+    std::vector<Tensor *> ps = cpu.params();
+    std::vector<std::vector<float>> v;
+    bindParams(ps, v);
+
+    const std::size_t n = (std::size_t)cfg.T * cfg.D;
+    std::vector<float> xh(n), dyh(n);
+    fillRandom(xh, 1234u, -1.0f, 1.0f);
+    fillRandom(dyh, 999u, -0.5f, 0.5f);
+    Tensor x(Shape{1, cfg.T, cfg.D});
+    Tensor dy(Shape{1, cfg.T, cfg.D});
+    std::memcpy(x.flat(), xh.data(), sizeof(float) * n);
+    std::memcpy(dy.flat(), dyh.data(), sizeof(float) * n);
+
+    /* CPU 参考：一次前向+反向拿到解析梯度，再按 RMSProp 冷启动公式独立更新 */
+    cpu.forward(x);
+    cpu.backward(dy);
+    std::vector<std::vector<float>> g;
+    bindParams(cpu.grads(), g);
+
+    RL::gpu::DeviceTransformer dev;
+    if (!dev.available()) {
+        std::printf("  [SKIP] 设备不可用\n");
+        return;
+    }
+    RL::gpu::DeviceTransformer::Spec spec;
+    spec.dim = (std::size_t)cfg.D;
+    spec.heads = (std::size_t)cfg.H;
+    spec.ffnHidden = (std::size_t)cfg.F;
+    spec.seqLen = (std::size_t)cfg.T;
+    spec.eps = 1e-5f;
+    spec.causal = false;
+    if (!dev.build(spec)) {
+        std::printf("  build 失败: %s\n", dev.last_error());
+        return;
+    }
+    RL::gpu::DeviceTransformer::HostParams hp;
+    hp.ln1Gamma = v[0].data(); hp.ln1Beta = v[1].data();
+    hp.wq = v[2].data(); hp.wk = v[3].data(); hp.wv = v[4].data();
+    hp.wo = v[5].data(); hp.bo = v[6].data();
+    hp.wUp = v[7].data(); hp.bUp = v[8].data();
+    hp.wDown = v[9].data(); hp.bDown = v[10].data();
+    hp.ln2Gamma = v[11].data(); hp.ln2Beta = v[12].data();
+    if (!dev.setParams(hp)) {
+        std::printf("  setParams 失败: %s\n", dev.last_error());
+        return;
+    }
+
+    /* 设备端输入缓冲（一次上传，之后计时循环里不再往返） */
+    RL::gpu::GpuAct xd, dod, outd, dxd;
+    xd.resize((std::size_t)cfg.T, (std::size_t)cfg.D);
+    dod.resize((std::size_t)cfg.T, (std::size_t)cfg.D);
+    outd.resize((std::size_t)cfg.T, (std::size_t)cfg.D);
+    dxd.resize((std::size_t)cfg.T, (std::size_t)cfg.D);
+    xd.upload(xh.data());
+    dod.upload(dyh.data());
+
+    /* --- 正确性：一步设备训练 vs 主机独立 RMSProp --- */
+    if (!dev.trainStepDevice(xd, dod, lr, rho, eps, 0.0f, false)) {
+        std::printf("  trainStepDevice 失败: %s\n", dev.last_error());
+        check(false, "trainStepDevice");
+        return;
+    }
+    check(true, "trainStepDevice 调用");
+    std::vector<std::vector<float>> w1 = v;   /* 设备更新后的权重读回这里 */
+    RL::gpu::DeviceTransformer::HostParams hpw;
+    hpw.ln1Gamma = w1[0].data(); hpw.ln1Beta = w1[1].data();
+    hpw.wq = w1[2].data(); hpw.wk = w1[3].data(); hpw.wv = w1[4].data();
+    hpw.wo = w1[5].data(); hpw.bo = w1[6].data();
+    hpw.wUp = w1[7].data(); hpw.bUp = w1[8].data();
+    hpw.wDown = w1[9].data(); hpw.bDown = w1[10].data();
+    hpw.ln2Gamma = w1[11].data(); hpw.ln2Beta = w1[12].data();
+    if (!dev.downloadWeights(hpw)) {
+        std::printf("  downloadWeights 失败: %s\n", dev.last_error());
+        check(false, "downloadWeights");
+        return;
+    }
+    check(true, "downloadWeights");
+
+    /* 主机参考：**用设备自己的梯度**做 RMSProp（v=(1−rho)·g²，冷启动 v0=0）
+       ⚠ 不能用 CPU 梯度当参考：RMSProp 里有 1/(sqrt(v)+eps)，当 |g| ≪ eps 时
+       更新量 ≈ lr·g/eps **与 g 成正比**，于是 CPU/设备梯度那 1e-5 量级的相对差
+       会被放大到 1e-6 的权重差（本轮 Wk 就这样假红过一次）。
+       分成两个闸门：①本闸门验"设备优化器公式"；②`grad *` 闸门验"梯度本身"。 */
+    std::vector<std::vector<float>> dgr(13);
+    dgr[0].assign(v[0].size(), 0.0f); dgr[1].assign(v[1].size(), 0.0f);
+    dgr[2].assign(v[2].size(), 0.0f); dgr[3].assign(v[3].size(), 0.0f);
+    dgr[4].assign(v[4].size(), 0.0f); dgr[5].assign(v[5].size(), 0.0f);
+    dgr[6].assign(v[6].size(), 0.0f); dgr[7].assign(v[7].size(), 0.0f);
+    dgr[8].assign(v[8].size(), 0.0f); dgr[9].assign(v[9].size(), 0.0f);
+    dgr[10].assign(v[10].size(), 0.0f); dgr[11].assign(v[11].size(), 0.0f);
+    dgr[12].assign(v[12].size(), 0.0f);
+    RL::gpu::DeviceTransformer::HostGrads hgd;
+    hgd.ln1Gamma = dgr[0].data(); hgd.ln1Beta = dgr[1].data();
+    hgd.wq = dgr[2].data(); hgd.wk = dgr[3].data(); hgd.wv = dgr[4].data();
+    hgd.wo = dgr[5].data(); hgd.bo = dgr[6].data();
+    hgd.wUp = dgr[7].data(); hgd.bUp = dgr[8].data();
+    hgd.wDown = dgr[9].data(); hgd.bDown = dgr[10].data();
+    hgd.ln2Gamma = dgr[11].data(); hgd.ln2Beta = dgr[12].data();
+    if (!dev.downloadGrads(hgd)) {
+        std::printf("  训练步后读梯度失败: %s\n", dev.last_error());
+        check(false, "训练步后 downloadGrads");
+        return;
+    }
+    int idx[6] = {2, 3, 4, 5, 7, 9};   /* Wq Wk Wv Wo up.W down.W */
+    const char *nm[6] = {"Wq", "Wk", "Wv", "Wo", "up.W", "down.W"};
+    for (int k = 0; k < 6; ++k) {
+        std::vector<float> refW = v[(std::size_t)idx[k]];
+        const std::vector<float> &gr = dgr[(std::size_t)idx[k]];
+        for (std::size_t i = 0; i < refW.size(); ++i) {
+            const double gg = (double)gr[i];
+            const double vv = (1.0 - (double)rho) * gg * gg;
+            refW[i] = (float)((double)refW[i] - (double)lr * gg / (std::sqrt(vv) + (double)eps));
+        }
+        std::string label = std::string("一步后 ") + nm[k];
+        cmpVec(label.c_str(), w1[(std::size_t)idx[k]], refW, 1e-7f, 1e-5f);
+    }
+    /* 附带读数：设备梯度与 CPU 梯度的相对差（说明①与②的分工） */
+    {
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < dgr[2].size(); ++i) {
+            num = std::max(num, std::fabs((double)dgr[2][i] - (double)g[2][i]));
+            den = std::max(den, std::fabs((double)g[2][i]));
+        }
+        std::printf("  [读数] dWq 设备/CPU 最大绝对差 %.3g（参考量级 %.3g）\n", num, den);
+    }
+
+    /* --- 三个入口的耗时（同一轮；预热 3 次） --- */
+    std::vector<float> oh(n), dh(n);
+    for (int i = 0; i < 3; ++i) {
+        dev.forward(xh.data(), oh.data());
+        dev.backward(dyh.data(), dh.data());
+        dev.forwardTo(xd, outd);
+        dev.backwardTo(dod, dxd);
+        dev.trainStepDevice(xd, dod, lr, rho, eps, 0.0f, false);
+    }
+    using Clock = std::chrono::steady_clock;
+    double tA = 1e9, tB = 1e9, tC = 1e9;
+    for (int it = 0; it < iters; ++it) {
+        auto t0 = Clock::now();
+        dev.forward(xh.data(), oh.data());
+        dev.backward(dyh.data(), dh.data());
+        auto t1 = Clock::now();
+        dev.forwardTo(xd, outd);
+        dev.backwardTo(dod, dxd);
+        auto t2 = Clock::now();
+        dev.trainStepDevice(xd, dod, lr, rho, eps, 0.0f, false);
+        auto t3 = Clock::now();
+        tA = std::min(tA, std::chrono::duration<double, std::micro>(t1 - t0).count());
+        tB = std::min(tB, std::chrono::duration<double, std::micro>(t2 - t1).count());
+        tC = std::min(tC, std::chrono::duration<double, std::micro>(t3 - t2).count());
+    }
+    std::printf("  A 主机入口 fwd+bwd（含 2 上传 + 2 回读）: %8.1f us\n", tA);
+    std::printf("  B 设备常驻 fwdTo+bwdTo（0 往返）        : %8.1f us  (B/A = %.2f)\n", tB, tB / tA);
+    std::printf("  C trainStepDevice（B + 6 个设备侧 RMSProp）: %8.1f us  (C/B = %.2f)\n", tC,
+                tC / tB);
+}
+
 /* 同一轮内的端到端计时（规则 3：只报同轮比值，附绝对读数） */
 static void runTiming(const Cfg &cfg, int iters)
 {
@@ -493,6 +695,7 @@ int main()
     try {
         runMicroGates();
         runParity(small, false);
+        runTrainStep(small, 0.01f, 0.9f, 1e-6f, 20);
         runTiming(small, 30);
     } catch (const std::exception &e) {
         std::printf("[异常] %s\n", e.what());
