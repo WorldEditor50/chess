@@ -160,6 +160,13 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_masked PRIVATE rlcore)
     add_test(NAME rlcore_masked COMMAND test_rlcore_masked)
 
+    # T1: 选择算子 (linalg/select.h): 掩码受限 argmax + 按行 gather。
+    # 闸门: 与**手写标量三循环参考**逐项/逐位相同 (全掩行/单列/并列/NaN/非连续视图) +
+    #      负下标行口径 (置 0 并继续 + 出参计数) + 空/形状不符/越界/别名的响亮失败。
+    add_executable(test_rlcore_select test/test_rlcore_select.cpp)
+    target_link_libraries(test_rlcore_select PRIVATE rlcore)
+    add_test(NAME rlcore_select COMMAND test_rlcore_select)
+
     # 探针 (不进 ctest): "按值返回 Tensor" 与 "出参" 的开销差
     add_executable(probe_rlcore_layer_cost test/probe_layer_return_cost.cpp)
     target_link_libraries(probe_rlcore_layer_cost PRIVATE rlcore)
