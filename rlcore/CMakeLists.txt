@@ -152,6 +152,10 @@ if (RLCORE_BUILD_TESTS)
     add_executable(probe_rlcore_layer_cost test/probe_layer_return_cost.cpp)
     target_link_libraries(probe_rlcore_layer_cost PRIVATE rlcore)
 
+    # 探针: 卷积 现状(朴素) vs im2col+GEMM
+    add_executable(probe_rlcore_conv_cost test/probe_conv_cost.cpp)
+    target_link_libraries(probe_rlcore_conv_cost PRIVATE rlcore)
+
     # P-A2: 动作合法掩码位图, 闸门是"与 chess 的 maskToBits/bitsToMask 逐位相同"
     add_executable(test_rlcore_maskbits test/test_rlcore_maskbits.cpp)
     target_link_libraries(test_rlcore_maskbits PRIVATE rlcore)
