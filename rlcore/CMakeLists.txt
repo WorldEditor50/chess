@@ -233,6 +233,14 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_optim PRIVATE rlcore)
     add_test(NAME rlcore_optim COMMAND test_rlcore_optim)
 
+    # 算法复刻 A1 (C3): iAlgorithm 契约 + 样本/批(深拷贝/掩码/稀疏目标) + 行为克隆 BC。
+    # 闸门: 中心差分(double 域) / act() golden / paramCount vs 手工装配 / UpdateStats vs
+    # 独立参考 / 样本深拷贝 / 反例(alg/*.h 无游戏常量) / 响亮失败。
+    # 纯头文件实现 ⇒ 不需要往 rlcore 的源列表里加 TU（同 layers/ 与 loss/ 的形态）。
+    add_executable(test_rlcore_bc test/test_rlcore_bc.cpp)
+    target_link_libraries(test_rlcore_bc PRIVATE rlcore)
+    add_test(NAME rlcore_bc COMMAND test_rlcore_bc)
+
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)
