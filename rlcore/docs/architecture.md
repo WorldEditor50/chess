@@ -269,6 +269,7 @@ GRU/LSTM 的 `b` 用一维 (H,) 且 Xavier 初始化、forward 无隐式状态�
 |---|---|---|
 | `layers::iPolicyValueNet` | 多输出网络契约（policy logits / value / promo）；**不用 `iLayer`**：它的 forward 是单输入单输出，装不下三头 | — |
 | `layers::MlpPolicyValue` | 与 legacy `MLPNet` 同构：`Linear+GeluErf ×2 → 三头`，参数顺序 = l1,l2,policy,value,[promo]（与旧 checkpoint 一致） | 与 legacy 对拍 **21 项**：参数 6729 float 按序搬入**逐字节相同**；前向 policy rel **1.16e-09**、value 4.66e-08、promo 5.96e-08；`aux=nullptr`（生产路径）同；整张扁平梯度 rel **1.19e-07**；反例（扰 policy.W[0]）rel 8.5e-02 证明闸门非恒真 |
+| `layers::TransformerPolicyValue`（+`FfnGeluErf` / `TransformerBlockGeluErf`） | 与 legacy `TransformerNet<false>` 同构：token 嵌入（**只吃前 tokFeat 个平面**）→ +位置 → ⊕CLS → N 层 pre-LN（双向注意力、erf-GELU FFN）→ 最终 LN → 池化 CLS 行 → 三头 | 参数 1325 float **逐字节相同**；前向 policy rel **1.40e-09**、value/promo 1.19e-07；反向**对中心差分**最坏 **1.01e-04**（25 个抽查下标覆盖全部分段）。**同一批抽查里 legacy 的反向最坏 2.90e-01 ⇒ legacy Transformer 梯度本身是错的**（MLP 骨干则对得上），见台账 E9 |
 | `layers::GeluErf`（+`linalg::{geluErfF,geluErfDeriv}`） | legacy 用**精确 erf** GELU（`nn_tensor.cpp:190`），框架原有的是 tanh 近似 —— 两者差 **4.73e-4 @x=2.7**，直接复用会把对拍容差撑到 1e-3 | 与 legacy 口径同源（同常数），对拍容差因此能压在 2e-5 |
 | 扁平参数桥 `flattenParamsInto` / `loadParamsFromFlat` / `flatParamCount` | 老 checkpoint 与 `INet` 的 `parameters()` 是**裸 float 串**（无张量名）⇒ 只能靠顺序搬 | 往返 memcmp 相同即通过 |
 

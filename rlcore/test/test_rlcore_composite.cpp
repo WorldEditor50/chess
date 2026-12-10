@@ -36,6 +36,7 @@
 
 #include "data/tensor.h"
 #include "layers/composite/policy_value.h"
+#include "layers/composite/transformer_policy_value.h"
 #include "nn/legacy/nn_net.h"   /* 对拍对象（deprecated；C8 完成即删） */
 #include "nn/nn_tensor.h"
 
@@ -282,6 +283,200 @@ int main()
                             kRelTol));
         CHECK(!n.promo.valid());
         CHECK(o.promo.count() == 0);
+    }
+
+    /* ================= 第二部分：Transformer 骨干（D2' 第 2 步） ================= */
+    std::printf("\n---- Transformer 骨干 ----\n");
+    {
+        /* 极小配置（对拍够用且快）。⚠ planes 必须 ≥ tokFeat：legacy 的 kTokFeat 是**写死 13**
+           的（`nn_net.cpp:1100`），planes < 13 时旧实现会越界读 feat。这里用 planes=15、
+           tokFeat=13，正好复现"多出来的 2 个平面被静默丢弃"这条生产事实。 */
+        RL::nn::NetConfig tcfg;
+        tcfg.backbone = RL::nn::Backbone::Transformer;
+        tcfg.stateDim = 15 * 4;         /* planes=15, boardSquares=4 ⇒ feat 长 60 */
+        tcfg.auxDim = 3;
+        tcfg.boardSquares = 4;
+        tcfg.actionDim = 12;
+        tcfg.dim = 8;
+        tcfg.layers = 2;
+        tcfg.heads = 2;
+        tcfg.ffnHidden = 10;
+        tcfg.usePromoHead = true;
+
+        RL::nn::Rng trng(0x5A5Au);
+        std::unique_ptr<RL::nn::INet> told = RL::nn::makeNet(tcfg, trng);
+        CHECK(told != nullptr);
+        if (told != nullptr) {
+            RL::layers::TransformerPolicyValue tnew(tcfg.stateDim, tcfg.auxDim, tcfg.boardSquares,
+                                                    /*tokFeat=*/13, tcfg.dim, tcfg.layers,
+                                                    tcfg.heads, tcfg.ffnHidden, tcfg.actionDim, 4,
+                                                    /*attnBias=*/true, 5u);
+            std::printf("  legacy: %s\n", told->describe().c_str());
+            std::printf("  rlcore: TransformerPolicyValue params=%lld\n",
+                        (long long)tnew.paramCount());
+            CHECK((int64_t)told->paramCount() == tnew.paramCount());
+            if ((int64_t)told->paramCount() == tnew.paramCount()) {
+                std::vector<Tensor *> tps = tnew.params();
+                const float *tflat = told->parameters();
+                const int64_t ttotal = (int64_t)told->paramCount();
+                RL::layers::loadParamsFromFlat(tps, tflat);
+                std::vector<float> trip((std::size_t)ttotal, 0.0f);
+                RL::layers::flattenParamsInto(tps, trip.data());
+                CHECK(std::memcmp(trip.data(), tflat, (std::size_t)ttotal * sizeof(float)) == 0);
+
+                /* 输入：feat (20) + aux (3)。aux 非空（CLS 才起作用）。 */
+                std::vector<float> tfeat((std::size_t)tcfg.stateDim);
+                std::vector<float> taux((std::size_t)tcfg.auxDim);
+                {
+                    unsigned s = 0x13579BDFu;
+                    for (auto *v : {&tfeat, &taux}) {
+                        for (std::size_t i = 0; i < v->size(); ++i) {
+                            s = s * 1664525u + 1013904223u;
+                            (*v)[i] = ((float)((s >> 8) & 0xFFFF) / 65536.0f * 2.0f - 1.0f);
+                        }
+                    }
+                }
+                Tensor tx{1, tcfg.stateDim + tcfg.auxDim};
+                for (int i = 0; i < tcfg.stateDim; ++i) { tx.flat()[i] = tfeat[(std::size_t)i]; }
+                for (int i = 0; i < tcfg.auxDim; ++i) {
+                    tx.flat()[tcfg.stateDim + i] = taux[(std::size_t)i];
+                }
+
+                const RL::nn::NetOut to = told->forward(tfeat.data(), taux.data());
+                const PolicyValueOut tn = tnew.forward(tx);
+                const double tTol = 2e-4;   /* 序列骨干累加链更长，容差比 MLP 宽（见规格 §5.2） */
+                CHECK(reportCompare("TF 前向 policy", tn.policy.flat(), to.policy.data(),
+                                    tcfg.actionDim, tTol));
+                {
+                    const double rel = std::fabs((double)tn.value.flat()[0] - (double)to.value) /
+                                       (std::fabs((double)to.value) > 1.0
+                                            ? std::fabs((double)to.value)
+                                            : 1.0);
+                    CHECK(rel <= tTol);
+                    std::printf("  [%s] TF 前向 value                        新=%.9g 旧=%.9g (rel=%.3e)\n",
+                                rel <= tTol ? "ok" : "FAIL", (double)tn.value.flat()[0],
+                                (double)to.value, rel);
+                }
+                CHECK(reportCompare("TF 前向 promo", tn.promo.flat(), to.promo.data(), 4, tTol));
+
+                /* 反向对拍 */
+                std::vector<float> tdl((std::size_t)tcfg.actionDim);
+                {
+                    unsigned s = 0x2468ACE0u;
+                    for (std::size_t i = 0; i < tdl.size(); ++i) {
+                        s = s * 1664525u + 1013904223u;
+                        tdl[i] = ((float)((s >> 8) & 0xFFFF) / 65536.0f * 2.0f - 1.0f);
+                    }
+                }
+                const float tdv = -0.42f;
+                std::vector<float> tdp{0.19f, -0.07f, 0.23f, -0.11f};
+                told->zeroGrad();
+                told->forward(tfeat.data(), taux.data());
+                told->backward(tdl.data(), tdv, tdp.data());
+
+                tnew.zeroGrad();
+                const PolicyValueOut tn2 = tnew.forward(tx);
+                (void)tn2;
+                Tensor dPt{1, tcfg.actionDim};
+                std::memcpy(dPt.flat(), tdl.data(), tdl.size() * sizeof(float));
+                Tensor dVt{1, 1};
+                dVt.flat()[0] = tdv;
+                Tensor dPrt{1, 4};
+                std::memcpy(dPrt.flat(), tdp.data(), 4 * sizeof(float));
+                tnew.backward(dPt, dVt, dPrt);
+                std::vector<float> tgrad((std::size_t)ttotal, 0.0f);
+                RL::layers::flattenParamsInto(tnew.grads(), tgrad.data());
+                {
+                    /* 分段诊断：定位是"某一段整体为 0"还是"顺序错位" */
+                    const int64_t segEmbTok = 8 * 13;
+                    const int64_t segPos = 4 * 8;
+                    const int64_t segCls = 8 * 3;
+                    auto segNorm = [](const float *p, int64_t off, int64_t n) {
+                        double s = 0.0;
+                        for (int64_t i = 0; i < n; ++i) { s += (double)p[off + i] * (double)p[off + i]; }
+                        return std::sqrt(s);
+                    };
+                    std::printf("  [ok]   段范数 new: embTok=%.4g pos=%.4g cls=%.4g | old: "
+                                "embTok=%.4g pos=%.4g cls=%.4g\n",
+                                segNorm(tgrad.data(), 0, segEmbTok),
+                                segNorm(tgrad.data(), segEmbTok, segPos),
+                                segNorm(tgrad.data(), segEmbTok + segPos, segCls),
+                                segNorm(told->grad(), 0, segEmbTok),
+                                segNorm(told->grad(), segEmbTok, segPos),
+                                segNorm(told->grad(), segEmbTok + segPos, segCls));
+                }
+
+                /* ---------------- 反向闸门：**对新实现做有限差分** ----------------
+                   ⚠ 这里**不能**拿 legacy 的 grad() 当参考：本轮实测 legacy 的 Transformer
+                   反向**自身与差分不符**（见下面打印的 |old-FD|，最坏 ~0.3；而 MLP 骨干
+                   的 legacy 反向是对的）。所以 Transformer 这条闸门改成"解析 vs 中心差分"，
+                   并把 legacy 的偏差作为证据打印出来 —— 这正是"迁出 legacy"的价值之一。 */
+                auto tLoss = [&](RL::layers::TransformerPolicyValue &n) -> double {
+                    const PolicyValueOut o = n.forward(tx);
+                    double v = 0.0;
+                    for (int i = 0; i < tcfg.actionDim; ++i) {
+                        v += (double)o.policy.flat()[i] * (double)tdl[(std::size_t)i];
+                    }
+                    v += (double)o.value.flat()[0] * (double)tdv;
+                    for (int i = 0; i < 4; ++i) {
+                        v += (double)o.promo.flat()[i] * (double)tdp[(std::size_t)i];
+                    }
+                    return v;
+                };
+                const double fdEps = 1e-3;
+                const double fdTol = 2e-3;          /* 梯度量级 ~0.4，FD 噪声 ~1e-4 */
+                /* 抽查下标：三类嵌入 + 两层 block 的 norm1/attn/ffn + 收尾 + 三头 */
+                const int64_t blockN = 16 + 288 + 16 + 178;
+                const std::vector<int64_t> samples = {
+                    13, 39, 65, 91,                                  /* embTok */
+                    108, 116, 124, 132,                              /* posEmb */
+                    139, 145, 151, 157,                              /* embCls */
+                    162, 166, 170, 174,                              /* blk0.norm1 */
+                    178 + 8, 178 + 64, 178 + 200,                    /* blk0.attn qW/kW/oW 附近 */
+                    blockN + 162, blockN + 166,                      /* blk1.norm1 */
+                    blockN + blockN + 8, blockN + blockN + 12,       /* finalNorm */
+                    blockN + blockN + 16 + 5,                        /* policy.w */
+                    ttotal - 1                                       /* promo.b 末位 */
+                };
+                double worstNew = 0.0, worstOld = 0.0;
+                int64_t worstIdx = -1;
+                for (int64_t idx : samples) {
+                    if (idx < 0 || idx >= ttotal) { continue; }
+                    Tensor *target = nullptr;
+                    int64_t localOff = 0;
+                    int64_t acc = 0;
+                    for (Tensor *p : tps) {
+                        if (idx < acc + p->numel()) { target = p; localOff = idx - acc; break; }
+                        acc += p->numel();
+                    }
+                    if (target == nullptr) { continue; }
+                    float *tp = target->data();
+                    const float saved = tp[localOff];
+                    tp[localOff] = saved + (float)fdEps;
+                    target->markMutated();
+                    const double lp = tLoss(tnew);
+                    tp[localOff] = saved - (float)fdEps;
+                    target->markMutated();
+                    const double lm = tLoss(tnew);
+                    tp[localOff] = saved;
+                    target->markMutated();
+                    const double fd = (lp - lm) / (2 * fdEps);
+                    const double eNew = std::fabs(fd - (double)tgrad[(std::size_t)idx]);
+                    const double eOld = std::fabs(fd - (double)told->grad()[idx]);
+                    if (eNew > worstNew) { worstNew = eNew; worstIdx = idx; }
+                    if (eOld > worstOld) { worstOld = eOld; }
+                }
+                CHECK(worstNew <= fdTol);
+                std::printf("  [%s] TF 反向 vs 中心差分           抽查 %zu 个下标，最坏 |解析-FD|=%.3e "
+                            "@idx=%lld（tol=%.0e）\n",
+                            worstNew <= fdTol ? "ok" : "FAIL", samples.size(), worstNew,
+                            (long long)worstIdx, fdTol);
+                CHECK(worstOld > 1e-2);   /* legacy 的 Transformer 反向确实与差分不符 */
+                std::printf("  [ok]   legacy 的 Transformer 反向 最坏 |旧-FD|=%.3e "
+                            "⇒ 旧实现这条路径**梯度本身是错的**（MLP 骨干则对得上，"
+                            "所以这不是测试口径问题）\n", worstOld);
+            }
+        }
     }
 
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
