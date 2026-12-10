@@ -234,7 +234,12 @@ inline bool load(const std::string &path,
     std::vector<float> val;
     for (std::uint64_t k = 0; k < count; k++) {
         PPO::ReplaySample s;
-        s.state = Tensor((std::size_t)expected.stateDim, 1);   /* 零填充 */
+        /* ⚠ [2026-12 迁移修正] 必须 `Tensor::zeros`：v1 的 `Tensor(n,1)` 是零填充
+           （所以"只写稀疏非零位"的载入天然把其余位留成 0）；v2 的 `init()` 只分配
+           不清零 ⇒ 没被稀疏列表覆盖的位置会是**堆垃圾**，`state` 往返不再逐位相同
+           （实测 `test_decision_channel` 的 `[5] state 往返`：|dstate|max = 1.0）。
+           生产侧 `denseMaskAndTarget` 等调用也依赖"其余为 0"这条口径。 */
+        s.state = Tensor::zeros(Shape({(int)expected.stateDim, 1}));
         std::uint16_t nz = 0;
         if (std::fread(&nz, sizeof(nz), 1, f) != 1) { break; }
         idx.resize(nz);
