@@ -100,6 +100,22 @@
 
 
 
+## G. 梯度校验（rlcore 全量跑一遍 + 推广到 chinesechess）
+
+> 用户口径："rlcore 跑一遍测试，验证梯度是否正确，然后推广到 chinesechess。"
+> 做法分三段：①跑全量并收集既有 FD 闸门读数；②把差分纪律固化成公共工具并自检；
+> ③用这个工具去量 chinesechess **不依赖棋盘/Qt/net.hpp** 的那部分代码（不受 D1 阻塞）。
+
+| # | 项 | 状态 | 读数 / 说明 |
+|---|---|---|---|
+| G1 | rlcore 全量 FD 闸门盘点 | ✅ | `ctest` **44/44**（连跑 3 轮）；42 个套件里 **19 个**含中心差分闸门，覆盖 `layers`（Linear 输入/参数 1.31e-03 tol）、`conv`（dX 3.72e-02 tol）、`convresnet`（g_param 2.94e-01 tol）、`moe`/`tokenmoe`（g_param 7.44e-03 tol）、`transformer`/`seqtransformer`（37 张量 ×3 点，最坏 3.11e-01 tol）、`recurrent`（GRU 1.21e-03 / LSTM 7.65e-04 tol，**全部张量**）、`ssm_mamba`（1.61e-07 / 3.71e-06 tol）、`loss`（CE/KL/熵 ≤3.9e-08）、`composite`（三骨干 4.7e-04–9.2e-04）、alg 家族（`bc` 2.57e-08、`dqn` 1.54e-07、PPO 策略梯度 3.14e-04）、GPU 四条（含噪声地板判据，比值 0.00–0.21） |
+| G2 | `facilities/grad_check.h`（公共工具） | ✅ | 两处**实测踩过的坑**写进实现：①分母用**量化后的真实步长**（名义 2e-6 vs 实际 2.0266e-6，比例 1.0133）——否则 float 参数凭空带 1.3% 假误差；②**病理步长显式判死**：eps=1e-9 小于 float 间距时两端点舍入到同一个 float，差分 0/0=NaN，而 `NaN > worstRel` 恒 false ⇒ 不设防的闸门会把"什么都没测"报成"完美一致"。`test_rlcore_gradcheck` **41 项**：已知解析解 2.07e-08、独立 long double 参考 **0.000e+00**、植入 2% 错误被抓到（worstIndex=4，读数 1.961e-02 > 判据 1e-3）、eps 扫描 1e-9/1e-7/1e-6/1e-3 = 判死/2.20e-08/2.07e-08/1.95e-06 |
+| G3 | 推广到 chinesechess（不用 Qt / 不受 D1 阻塞） | ✅ | `test_rlcore_gamegrad` **130 项**。CMake 用 `EXISTS` 探 `../chinesechess/src/rl/activate.h`，并把 `rl/bc.cpp` 编进测试（实测这三个文件 **0 编译错误**）：**① 11 个激活的 f/df** 全部通过（可测点最坏 Selu 4.11e-04、Sigmoid 1.24e-03，判据 1e-2；XTanh 在 x=+2.5 的 1.79e-01 按**噪声地板** 4·ulp(f)/step 划为读数——该点 1−y²≈4e-5，float 的 y 分辨率就有 1.2e-7，根本测不了，不拿放宽判据糊过去）；**② `Softmax::jacobian_transpose_mul`**（策略反向的 O(N) 生产路径）1.016e-07；**③ 三个损失 df** MSE 0.000e+00 / CE 4.888e-08 / BCE 2.743e-07；**④ `maskedCeLogitGrad`** Σt=1 时 6.45e-08、软目标 1.84e-07，Σt=0.5 时 `π−t` 与差分差 **2.543**（相对）而一般式 `π·Σt−t` 与差分只差 6.53e-08 ⇒ **复现并量化了 E5 的口径**：`dz=π−t` 只在 Σt=1 成立 |
+| G4 | **实测缺陷：`rl/loss.h` 的 `BCE::df` 第二项符号错** | ✅ 已修 | 原式 `-t/y - (1−t)/(1−y)`，正确是 `-t/y + (1−t)/(1−y)`。实测 t=0、y=0.12：解析 **−1.1364** vs 差分 **+1.1364**（相对误差 **2.000e+00**，整体反号）。全仓 grep `BCE` **只命中自身定义** ⇒ **0 个调用点、无历史训练被污染**。修正后闸门读数 2.743e-07。修正处留了注释与本闸门的对应关系 |
+| G5 | 仍覆盖不到的 chinesechess 部分 | ⬜ 卡 D1 | `test_grad_main.cpp`（623 行，本来就做 MLP + 生产配置的 FD）与 `dqn/convdqn/ppo/sac/bcq/qlstm` 都 include `net.hpp`，而 `net.hpp` 有 **16 条** v1→v2 API 错误（`flatten` 3 处、`size` 5 处、`copyValuesFrom`、`shape`、`validateEncodedCount`、`clearDecodeFailed`、`lastDecodeFailed`）。清掉这 16 条就能把本闸门扩到算法层 |
+
+
+
 ## 建议顺序（按"阻塞面 × 成本"排；2026-12 范围决策后重排）
 
 1. ~~C3-pre / C3 的 A3 → A4 → A5~~ —— **⏸ 作废**（RL 算法留各游戏，见范围决策文档）。
@@ -111,19 +127,22 @@
 5. ~~F1/F2/F3 三个工具头的处置~~ —— **✅ 已完成**（`test_rlcore_util` 200 项/178 项逐位、
    `test_rlcore_cpuinfo` 15 项、`test_rlcore_deviceinfo` 12 项；见 F 段与 `utility_port_2026_12.md`）。
    **F5 `vae.hpp` 已评估：不迁移**（唯一使用者 BCQ 不在保留集；自身 2 条 v1 API 错误、另有 16 条卡在 `net.hpp`）。
-6. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
+6. ~~G1–G4 梯度校验与推广~~ —— **✅ 已完成**（`ctest` **44/44**；新增 `facilities/grad_check.h`
+   + 自检闸门 41 项 + 棋侧闸门 130 项；实测修正 `rl/loss.h` 的 `BCE::df` 符号错）。
+   **G5** 仍卡 D1：`net.hpp` 的 16 条 v1→v2 错误清掉后，才能把闸门扩到 dqn/ppo 等算法层。
+7. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
    `ppo.cpp`/`seq_transformer.hpp` **只做最小改动**（不再有 A5 重写这条路）。
-7. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
-8. **B4/B5/B6 设备侧补齐**、**量化路径（`DType::F16` 有类型无内核）**、**批环境**。
-9. **E2 编码闸门**、**D3（把 `ActionSpace` 接进两个游戏）**、**D5**、**D4（⏸ 等指示）**。
+8. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
+9. **B4/B5/B6 设备侧补齐**、**量化路径（`DType::F16` 有类型无内核）**、**批环境**。
+10. **E2 编码闸门**、**D3（把 `ActionSpace` 接进两个游戏）**、**D5**、**D4（⏸ 等指示）**。
 
 ## 本轮已验证的锚点（供后续对照，别退化）
 
-- `ctest`：rlcore **42/42**（连跑 3 轮全绿）、intlchess **7/7**；编码闸门 **783 文件** 全绿
+- `ctest`：rlcore **44/44**（连跑 3 轮全绿）、intlchess **7/7**；编码闸门 **787 文件** 全绿
 - 设备直通：Transformer 38 / MoE 230 / TokenMoE 162 / ConvResNet 143 项闸门全绿
 - 框架：EvalPlan 22 / LayerGraph 49 / loss 50 / policies 67 / select 152 / td 147 / bc 89 / dqn 154 /
   **recurrent 76 / ssm_mamba 63 / composite 47 / diagnostics 2734 / actions 24 / model 51 /
-  util 200（178 项逐位）/ cpuinfo 15 / deviceinfo 12**
+  util 200（178 项逐位）/ cpuinfo 15 / deviceinfo 12 / gradcheck 41 / gamegrad 130**
 - intlchess：规则 / nn / 训练 / 搜索 / bench / EVAB / GUI 共 **7 套**
 - 新增模块（2026-12）：`diagnostics/`（C11 ✅）、`actions/`（C4 接口 ✅）、`model/{param_initializer,checkpoint}`、
   `facilities/cpuinfo.h`（F2 ✅）、`backends/gpu/device_info.h`（F3 ✅）

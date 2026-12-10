@@ -340,6 +340,26 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_deviceinfo PRIVATE rlcore)
     add_test(NAME rlcore_deviceinfo COMMAND test_rlcore_deviceinfo)
 
+    # facilities/grad_check.h：中心差分核对梯度的公共工具（闸门基础设施）。
+    # 这个工具自己必须先被验过：已知解析解 / 独立参考实现逐点比对 / 植入错误必须被抓到 /
+    # eps 太小（低于 float 间距）必须被显式判死而不是伪装成"完美一致"。
+    add_executable(test_rlcore_gradcheck test/test_rlcore_gradcheck.cpp)
+    target_link_libraries(test_rlcore_gradcheck PRIVATE rlcore)
+    add_test(NAME rlcore_gradcheck COMMAND test_rlcore_gradcheck)
+
+    # 把梯度校验推广到 chinesechess 的算子/算法：只取**与棋盘/Qt/net.hpp 无关**的三个文件
+    # （rl/activate.h、rl/loss.h、rl/bc.h + bc.cpp，实测 0 编译错误），因此不受 D1 阻塞。
+    # 旧树里缺文件时打印 SKIP；完整版的 test_grad_main.cpp 仍要等 D1 清零。
+    add_executable(test_rlcore_gamegrad test/test_rlcore_gamegrad.cpp)
+    target_link_libraries(test_rlcore_gamegrad PRIVATE rlcore)
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl/activate.h")
+        target_sources(test_rlcore_gamegrad PRIVATE ../chinesechess/src/rl/bc.cpp)
+        target_include_directories(test_rlcore_gamegrad PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl")
+        target_compile_definitions(test_rlcore_gamegrad PRIVATE RLCORE_HAS_GAME_RL=1)
+    endif()
+    add_test(NAME rlcore_gamegrad COMMAND test_rlcore_gamegrad)
+
     # util.hpp 里"算法无关"的那部分（统计/one-hot/逐点熵项）。见 docs/utility_port_2026_12.md。
     # 闸门: 与旧 util.{hpp,cpp} **逐位对拍**（旧头/旧 TU 存在时；CMake 探测）+ 手算钉子 +
     #      空张量的"旧给 NaN / 新响亮失败"这条有意差异。
