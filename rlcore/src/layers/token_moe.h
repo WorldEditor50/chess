@@ -43,6 +43,7 @@
 #include "data/tensor.h"
 #include "layers/activation.h"
 #include "layers/layer.h"
+#include "model/param_initializer.h"
 #include "layers/transformer.h"   /* 复用 FeedForward 作为单专家 */
 #include "linalg/gemm.h"
 #include "linalg/softmax.h"
@@ -421,13 +422,8 @@ private:
 
     static void initUniform(Tensor &t, float lo, float hi, unsigned seed)
     {
-        unsigned state = seed ? seed : 0x1234567u;
-        float *p = t.data();
-        for (int64_t i = 0; i < t.numel(); ++i) {
-            state = state * 1664525u + 1013904223u;
-            const float u = (float)((state >> 8) & 0xFFFFFF) / 16777216.0f;
-            p[i] = lo + (hi - lo) * u;
-        }
+        init::Lcg state = seed ? seed : 0x1234567u;
+        init::uniformRange(t, lo, hi, state);
     }
 
     int m_dim = 0, m_hidden = 0, m_experts = 0, m_topK = 1;

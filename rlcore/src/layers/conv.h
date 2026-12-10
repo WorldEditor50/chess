@@ -45,6 +45,7 @@
 #include "backends/simd/winograd3x3.h"
 #include "data/tensor.h"
 #include "layers/layer.h"
+#include "model/param_initializer.h"
 #include "linalg/gemm.h"
 
 namespace RL {
@@ -147,14 +148,9 @@ public:
         if (pad < 0) { throw std::invalid_argument("RL::layers::Conv2d: padding 不能为负"); }
         m_W.fill(0.0f);
         m_b.fill(0.0f);
-        unsigned state = seed;
+        init::Lcg state = seed;   /* 注意：这里 seed 不兜底（与原实现一致，seed=0 是合法种子） */
         const float scale = std::sqrt(6.0f / (float)(inCh * kh * kw + outCh * kh * kw));
-        float *p = m_W.data();
-        for (int64_t i = 0; i < m_W.numel(); ++i) {
-            state = state * 1664525u + 1013904223u;
-            const float u = (float)((state >> 8) & 0xFFFFFF) / 16777216.0f;
-            p[i] = (u * 2.0f - 1.0f) * scale;
-        }
+        init::uniformSymmetric(m_W, scale, state);
         std::vector<Tensor *> ps;
         ps.push_back(&m_W);
         if (m_bias) { ps.push_back(&m_b); }
@@ -688,14 +684,9 @@ public:
         if (pad < 0) { throw std::invalid_argument("RL::layers::Conv1d: padding 不能为负"); }
         m_W.fill(0.0f);
         m_b.fill(0.0f);
-        unsigned state = seed;
+        init::Lcg state = seed;
         const float scale = std::sqrt(6.0f / (float)(m_cin * m_k + m_cout * m_k));
-        float *p = m_W.data();
-        for (int64_t i = 0; i < m_W.numel(); ++i) {
-            state = state * 1664525u + 1013904223u;
-            const float u = (float)((state >> 8) & 0xFFFFFF) / 16777216.0f;
-            p[i] = (u * 2.0f - 1.0f) * scale;
-        }
+        init::uniformSymmetric(m_W, scale, state);
         std::vector<Tensor *> ps;
         ps.push_back(&m_W);
         if (m_bias) { ps.push_back(&m_b); }

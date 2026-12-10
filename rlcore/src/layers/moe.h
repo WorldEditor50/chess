@@ -641,13 +641,9 @@ private:
 
     static void initUniform(Tensor &t, float lo, float hi, unsigned seed)
     {
-        unsigned state = seed ? seed : 0x1234567u;
-        float *p = t.data();
-        for (int64_t i = 0; i < t.numel(); ++i) {
-            state = state * 1664525u + 1013904223u;
-            const float u = (float)((state >> 8) & 0xFFFFFF) / 16777216.0f;
-            p[i] = lo + (hi - lo) * u;
-        }
+        /* LCG 与区间公式在 `model/param_initializer.h`（仓库里唯一一份） */
+        init::Lcg state = seed ? seed : 0x1234567u;
+        init::uniformRange(t, lo, hi, state);
     }
     static void scaleInPlace(Tensor &t, float s)
     {

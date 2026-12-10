@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "actions/action_space.h"
 #include "nn/nn_tensor.h"
 
 namespace RL { namespace nn {
@@ -78,6 +79,15 @@ struct NetConfig
 
     /* 头 */
     bool usePromoHead = true;
+
+    /*
+     *  动作空间（2026-12，规则 9 的"动作维度由 ActionSpace 注入"）:
+     *  非空时 `makeNet` 会校验 `actionDim == space->actionDim()`，不一致**抛异常**
+     *  —— 把此前"三处各传一个 int、值对不上没人拦"的隐式约定变成显式契约。
+     *  留空（默认）表示调用方自己负责，行为与之前完全一致。
+     *  ⚠ 不参与序列化：检查点里存的仍是 actionDim 这个数（旧文件因此可读）。
+     */
+    const actions::iActionSpace *actionSpace = nullptr;
 };
 
 std::string backboneName(Backbone b);

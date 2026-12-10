@@ -25,6 +25,7 @@
 #include <sstream>
 
 #include "layers/composite/seq_policy_value.h"
+#include "model/checkpoint.h"   /* v2 写出 / v1 兼容读入（两套存盘格式合并到这里） */
 
 namespace RL {
 namespace nn {
@@ -264,6 +265,11 @@ private:
 
 std::unique_ptr<INet> makeNet(const NetConfig &cfg, Rng &rng)
 {
+    /* 动作空间显式化（2026-12）: 给了 `actionSpace` 就必须与 actionDim 一致，
+       不一致立刻炸 —— 而不是等训练三天后从曲线里猜"策略头宽度不对"。 */
+    if (cfg.actionSpace != nullptr) {
+        actions::contract(*cfg.actionSpace, cfg.actionDim, "NetConfig");
+    }
     switch (cfg.backbone) {
     case Backbone::MLP:
         return std::unique_ptr<INet>(new MlpNetAdapter(cfg, rng));
@@ -329,83 +335,102 @@ int maskedArgmax(const Tensor &logits, const std::vector<float> &mask)
 }
 
 /* =========================================================================
- *  持久化（与旧实现的二进制格式**逐字节兼容**：旧的 .dat 可以直接 load）
- * ========================================================================= */
-static const char kMagic[4] = { 'I', 'C', 'N', 'N' };
-static const uint32_t kVersion = 1;
-
+ *  持久化
+ * =========================================================================
+ *  D2' 之后统一走 `model/checkpoint.h`：
+ *    * **写出 v2**（magic "RLCK" + 元数据 + 张量表 + 每张量 CRC32）
+ *    * **读入 v2 或 v1**（v1 是旧 `INet::save` 的 ICNN 裸 float 格式；老检查点不用
+ *      转换就能直接载入 —— `test/data/golden_*.dat` 就是 v1 文件，天然是兼容性闸门）
+ *
+ *  ⚠ 元数据里刻意保留 `actionDim` 这个**数**（而不是动作空间对象）：检查点要能被
+ *  不认识动作空间代码的旧工具读出；`NetConfig.actionSpace` 只用于装配期校验。
+ */
 bool INet::save(const std::string &path) const
 {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) {
+    const NetConfig &c = config();
+    model::CheckpointMeta meta;
+    meta.set("format", "rlcore-icnn-v2");
+    meta.set("backbone", backboneName(backbone()));
+    meta.set("stateDim", std::to_string(c.stateDim));
+    meta.set("auxDim", std::to_string(c.auxDim));
+    meta.set("actionDim", std::to_string(c.actionDim));
+    meta.set("hidden", std::to_string(c.hidden));
+    meta.set("dim", std::to_string(c.dim));
+    meta.set("layers", std::to_string(c.layers));
+    meta.set("heads", std::to_string(c.heads));
+    meta.set("ffnHidden", std::to_string(c.ffnHidden));
+    meta.set("experts", std::to_string(c.experts));
+    meta.set("topK", std::to_string(c.topK));
+    meta.set("usePromoHead", c.usePromoHead ? "1" : "0");
+    meta.set("paramCount", std::to_string(paramCount()));
+
+    std::vector<model::NamedTensor> tensors;
+    tensors.resize(1);
+    tensors[0].name = "params";
+    tensors[0].values.assign(parameters(), parameters() + paramCount());
+    std::string err;
+    if (!model::save(path, meta, tensors, &err)) {
         return false;
     }
-    const NetConfig &c = config();
-    f.write(kMagic, 4);
-    uint32_t ver = kVersion;
-    f.write((const char *)&ver, 4);
-    int32_t backboneId = (int32_t)backbone();
-    f.write((const char *)&backboneId, 4);
-    int32_t fields[10] = { c.stateDim, c.auxDim, c.actionDim, c.hidden, c.dim,
-                           c.layers, c.heads, c.ffnHidden, c.experts, c.topK };
-    f.write((const char *)fields, sizeof(fields));
-    uint8_t usePromo = c.usePromoHead ? 1 : 0;
-    f.write((const char *)&usePromo, 1);
-    uint64_t n = (uint64_t)paramCount();
-    f.write((const char *)&n, 8);
-    f.write((const char *)parameters(), (std::streamsize)(sizeof(float) * n));
-    return f.good();
+    return true;
 }
 
 bool INet::load(const std::string &path)
 {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        return false;
-    }
-    char magic[4];
-    f.read(magic, 4);
-    if (std::memcmp(magic, kMagic, 4) != 0) {
-        return false;
-    }
-    uint32_t ver = 0;
-    f.read((char *)&ver, 4);
-    if (ver != kVersion) {
-        return false;
-    }
-    int32_t backboneId = -1;
-    f.read((char *)&backboneId, 4);
-    if (backboneId != (int32_t)backbone()) {
-        return false;
-    }
-    int32_t fields[10] = { 0 };
-    f.read((char *)fields, sizeof(fields));
     const NetConfig &c = config();
-    const int32_t expect[10] = { c.stateDim, c.auxDim, c.actionDim, c.hidden, c.dim,
-                                 c.layers, c.heads, c.ffnHidden, c.experts, c.topK };
-    for (int i = 0; i < 10; i++) {
-        if (fields[i] != expect[i]) {
-            return false;
+
+    /* ---- 先试 v2 ---- */
+    {
+        model::CheckpointMeta meta;
+        std::vector<model::NamedTensor> tensors;
+        std::string err;
+        if (model::load(path, meta, tensors, &err)) {
+            if (tensors.size() != 1 || tensors[0].name != "params") {
+                return false;
+            }
+            if (tensors[0].values.size() != (std::size_t)paramCount()) {
+                return false;
+            }
+            /* 元数据里的配置必须与本网一致（否则权重形状对不上，静默载入等于坏网） */
+            const int32_t expect[10] = { c.stateDim, c.auxDim, c.actionDim, c.hidden, c.dim,
+                                         c.layers, c.heads, c.ffnHidden, c.experts, c.topK };
+            const char *keys[10] = { "stateDim", "auxDim", "actionDim", "hidden", "dim",
+                                     "layers", "heads", "ffnHidden", "experts", "topK" };
+            for (int i = 0; i < 10; ++i) {
+                if (meta.get(keys[i]) != std::to_string(expect[i])) { return false; }
+            }
+            if (meta.get("usePromoHead") != (c.usePromoHead ? "1" : "0")) { return false; }
+            if (meta.get("backbone") != backboneName(backbone())) { return false; }
+            std::memcpy(parametersMutable(), tensors[0].values.data(),
+                        tensors[0].values.size() * sizeof(float));
+            syncLayersFromFlat();
+            zeroGrad();
+            return true;
         }
     }
-    uint8_t usePromo = 0;
-    f.read((char *)&usePromo, 1);
-    if ((usePromo != 0) != c.usePromoHead) {
+
+    /* ---- 再试 v1（旧 ICNN；老检查点直接可读） ---- */
+    model::LegacyICNN legacy;
+    std::string err;
+    if (!model::loadLegacyICNN(path, legacy, &err)) {
         return false;
     }
-    uint64_t n = 0;
-    f.read((char *)&n, 8);
-    if (n != (uint64_t)paramCount()) {
-        return false;
+    if (legacy.backbone != (int)backbone()) { return false; }
+    const int32_t expect[10] = { c.stateDim, c.auxDim, c.actionDim, c.hidden, c.dim,
+                                 c.layers, c.heads, c.ffnHidden, c.experts, c.topK };
+    for (int i = 0; i < 10; ++i) {
+        if (legacy.fields[i] != expect[i]) { return false; }
     }
-    f.read((char *)const_cast<INet *>(this)->parametersMutable(),
-           (std::streamsize)(sizeof(float) * n));
+    if ((legacy.usePromoHead != 0) != c.usePromoHead) { return false; }
+    if (legacy.params.size() != (std::size_t)paramCount()) { return false; }
+    std::memcpy(parametersMutable(), legacy.params.data(),
+                legacy.params.size() * sizeof(float));
     /* 关键: 把扁平参数拆回各层。forward() 读的是层里的张量，不是这块扁平缓冲区 ——
        漏了这一步 load() 会"返回 true 但前向还是旧权重"，而且没有任何报错。 */
-    const_cast<INet *>(this)->syncLayersFromFlat();
+    syncLayersFromFlat();
     /* load() 不碰梯度缓冲，但换过权重后旧梯度没有意义，显式清零 */
-    const_cast<INet *>(this)->zeroGrad();
-    return f.good();
+    zeroGrad();
+    return true;
 }
 
 }  // namespace nn

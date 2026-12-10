@@ -20,6 +20,7 @@
 #include "data/tensor.h"
 #include "linalg/gemm.h"
 #include "layers/layer.h"
+#include "model/param_initializer.h"
 
 namespace RL {
 namespace layers {
@@ -40,15 +41,10 @@ public:
         }
         m_W.fill(0.0f);
         m_b.fill(0.0f);
-        /* 确定性初始化 (Xavier-uniform): 便于测试与可复现 */
-        unsigned state = seed ? seed : 0x1234567u;
-        const float scale = std::sqrt(6.0f / (float)(inDim + outDim));
-        float *p = m_W.data();
-        for (int64_t i = 0; i < m_W.numel(); ++i) {
-            state = state * 1664525u + 1013904223u;
-            const float u = (float)((state >> 8) & 0xFFFFFF) / 16777216.0f;   /* [0,1) */
-            p[i] = (u * 2.0f - 1.0f) * scale;
-        }
+        /* 确定性初始化 (Xavier-uniform): 便于测试与可复现。
+           LCG 与尺度公式已收进 `model/param_initializer.h`（仓库里唯一一份）。 */
+        init::Lcg state = seed ? seed : 0x1234567u;
+        init::xavierUniform(m_W, inDim, outDim, state);
         std::vector<Tensor *> ps;
         ps.push_back(&m_W);
         if (m_bias) { ps.push_back(&m_b); }

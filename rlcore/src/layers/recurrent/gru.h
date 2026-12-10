@@ -66,6 +66,7 @@
 #include "linalg/unary.h"     /* tanhTo / tanhBackwardTo */
 #include "layers/layer.h"
 #include "layers/recurrent/detail.h"   /* recurrent_detail: 逐元素碎活（*Into 是赋值语义） */
+#include "model/param_initializer.h"   /* init::Lcg / uniformSymmetric（仓库里唯一一份 LCG） */
 
 namespace RL {
 namespace layers {
@@ -276,13 +277,9 @@ private:
 
     static void initUniform(Tensor &t, float scale, unsigned seed)
     {
-        unsigned s = seed ? seed : 0x1234567u;
-        float *p = t.data();
-        for (int64_t i = 0; i < t.numel(); ++i) {
-            s = s * 1664525u + 1013904223u;
-            const float u = (float)((s >> 8) & 0xFFFFFF) / 16777216.0f;   /* [0,1) */
-            p[i] = (u * 2.0f - 1.0f) * scale;
-        }
+        /* LCG 在 `model/param_initializer.h`（仓库里唯一一份） */
+        init::Lcg s = seed ? seed : 0x1234567u;
+        init::uniformSymmetric(t, scale, s);
     }
 
     void rebuildParamLists()

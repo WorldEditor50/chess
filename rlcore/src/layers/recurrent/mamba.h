@@ -61,6 +61,7 @@
 #include "linalg/unary.h"
 #include "layers/layer.h"
 #include "layers/recurrent/detail.h"
+#include "model/param_initializer.h"
 
 namespace RL {
 namespace layers {

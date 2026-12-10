@@ -77,4 +77,41 @@ rlcore/src/
 
 ## 5. 本轮已落地的读数（逐阶段回填）
 
-（见各阶段提交信息与本文件末尾的"回填"段）
+### 阶段 A · `diagnostics/`（提交 `ad524e0`）
+
+- 新增 `src/diagnostics/metrics.h`（纯标量）+ `diagnostics.h`（记录/汇总/CSV），共 ≈940 行。
+- `test_rlcore_diagnostics` **2734 项全绿**，其中**与旧 `diag.h` 逐位对拍 2651 个读数全部相等**
+  （熵/CE/KL/方差/EV/CV/校准桶/校准误差/pearson/zFrom\* 三口径/appendWindow/qForParent/
+  ValueDiag 全字段；17 组输入交叉组合）。
+- 反例闸门：`diagnostics/` 里没有棋类常量/类型（裸词 `Board` 会误报 `TensorBoard`，
+  已改成 `Board::` 等精确形式）。
+- 旧头缺失时该段自动 SKIP（CMake 探测），手算钉子不受影响。
+
+### 阶段 B · `actions/`（提交 `ad524e0` 之后同一轮）
+
+- 新增 `src/actions/action_space.h`：`iActionSpace` / `FromToSpace` / `contract()`。
+- `nn::NetConfig` 增加可选 `const iActionSpace *actionSpace`；`makeNet` 在维度不符时**抛异常**。
+- `test_rlcore_actions` **24 项**：64²/90² 全空间 encode∘decode 恒等、越界 4 例响亮失败、
+  维度错配 makeNet 抛异常且错误信息含两侧数值、策略头宽度 = actionDim、反例（无具体维度常量）。
+
+### 阶段 C · `model/`（同一轮）
+
+- `param_initializer.h`：`Lcg` + `nextUnit/uniformSymmetric/uniformRange/xavierUniform`；
+  **11 处手抄 LCG 全部收敛**（linear / moe / token_moe / conv ×2 / seq_transformer /
+  transformer_encoder / gru / lstm / composite）。种子解析留在调用点（各层默认种子不同）。
+- `checkpoint.h`：v2 写出（magic `RLCK` + 元数据 + 张量表 + 每张量 CRC32）、v1(`ICNN`) 读入；
+  `nn::INet::save` 改走 v2，`load` 先试 v2 再退 v1。
+- `test_rlcore_model` **51 项**：
+  * **初始化逐位不变**：10 条夹具（重构前生成、提交为 `test/data/init_pins.txt`）全部相等
+  * `init::` 原语与手写参考逐位相同（4 种子 × 3 尺度 + 区间 + 状态推进）
+  * checkpoint v2 往返逐字节 + 5 条元数据原样 + 损坏一个字节被 CRC 拦下（错误信息含张量名）
+    + 截断一半失败
+  * v1 ICNN 仍可读（94 个 float 逐字节）
+- 交叉回归：`test_rlcore_composite` 的 v1 夹具（`golden_*.dat`）经新版 `INet::load` 仍通过；
+  intlchess 7/7 复跑通过。
+
+### 收口读数
+
+`ctest`：rlcore **39/39**（连跑 3 轮全绿，新增 `rlcore_diagnostics` / `rlcore_actions` /
+`rlcore_model` 三套）；intlchess **7/7**；编码闸门见台账。
+

@@ -53,6 +53,7 @@
 #include "linalg/elementwise.h"
 #include "linalg/gemm.h"
 #include "linalg/unary.h"
+#include "model/param_initializer.h"   /* init::Lcg / uniformSymmetric（仓库里唯一一份 LCG） */
 
 namespace RL {
 namespace layers {
@@ -581,20 +582,17 @@ public:
         m_posEmb = Tensor::zeros(Shape{squares, dim});
         m_embCls = Tensor::zeros(Shape{dim, auxDim});
         {
-            unsigned s = seed ? seed : 0x51ED270Bu;
-            auto next = [&s]() {
-                s = s * 1664525u + 1013904223u;
-                return (float)((s >> 8) & 0xFFFFFF) / 16777216.0f;
+            /* 同一条 LCG 交错取数：embTok → embCls → posEmb（顺序不能改，否则数值全变）。
+               LCG 本体在 `model/param_initializer.h`。 */
+            init::Lcg s = seed ? seed : 0x51ED270Bu;
+            auto xavierHalf = [&s](Tensor &t, int fanIn) {
+                const float scale =
+                    std::sqrt(6.0f / (float)(fanIn > 0 ? fanIn : 1)) * 0.5f;
+                init::uniformSymmetric(t, scale, s);
             };
-            auto xavier = [&next](Tensor &t, int fanIn) {
-                const float scale = std::sqrt(6.0f / (float)(fanIn > 0 ? fanIn : 1));
-                float *p = t.data();
-                for (int64_t i = 0; i < t.numel(); ++i) { p[i] = (next() * 2.0f - 1.0f) * scale * 0.5f; }
-            };
-            xavier(m_embTok, tokFeat);
-            xavier(m_embCls, auxDim > 0 ? auxDim : 1);
-            float *pp = m_posEmb.data();
-            for (int64_t i = 0; i < m_posEmb.numel(); ++i) { pp[i] = (next() * 2.0f - 1.0f) * 0.02f; }
+            xavierHalf(m_embTok, tokFeat);
+            xavierHalf(m_embCls, auxDim > 0 ? auxDim : 1);
+            init::uniformSymmetric(m_posEmb, 0.02f, s);
         }
         rebuildParamLists();
     }

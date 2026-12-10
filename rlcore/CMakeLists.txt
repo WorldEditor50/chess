@@ -303,6 +303,24 @@ if (RLCORE_BUILD_TESTS)
     endif()
     add_test(NAME rlcore_diagnostics COMMAND test_rlcore_diagnostics)
 
+    # 动作空间契约: `FromToSpace` 双射 + `contract()` + `NetConfig.actionSpace` 接线。
+    # 闸门: 64²/90² 全空间 encode∘decode 恒等 / 越界响亮失败 / 维度错配 makeNet 抛异常 /
+    #      反例（actions/ 里不许出现具体动作维度常量）。
+    add_executable(test_rlcore_actions test/test_rlcore_actions.cpp)
+    target_link_libraries(test_rlcore_actions PRIVATE rlcore)
+    target_compile_definitions(test_rlcore_actions PRIVATE
+        RLCORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME rlcore_actions COMMAND test_rlcore_actions)
+
+    # model/: 参数初始化器（唯一一份 LCG）+ 统一检查点（v2 写 / v1 兼容读）。
+    # 闸门: 初始化与**重构前**生成的夹具 `test/data/init_pins.txt` 逐字节相同；
+    #      checkpoint v2 往返逐字节 + 元数据 + CRC 拦损坏/截断；v1（ICNN）仍可读。
+    add_executable(test_rlcore_model test/test_rlcore_model.cpp)
+    target_link_libraries(test_rlcore_model PRIVATE rlcore)
+    target_compile_definitions(test_rlcore_model PRIVATE
+        RLCORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME rlcore_model COMMAND test_rlcore_model)
+
     # 骨干组装类 (D2'): `layers::composite` 三骨干 + `nn::INet` 适配层，回归对拍用**夹具**
     # （test/data/golden_*.dat/.txt，删除 legacy 之前从旧实现生成并提交）。
     # 闸门: 旧 checkpoint 可读 / 前向与旧实现一致(policy rel<=2e-4) / MoE 的 L_aux 与路由直方图 /

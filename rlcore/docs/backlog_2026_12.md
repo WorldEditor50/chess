@@ -45,14 +45,14 @@
 | C2 | `loss/`、`policies/` 类化 | ✅ | 6 个 loss 类：值 vs `diag.h` double 参考 ≤9.6e-8、梯度 vs 差分 ≤3.9e-8、稀疏 Σt<1 对 `p·Σt−t` 差 0 而对 `p−t` 差 1.38e-1；11 个策略标签与 `linalg`/`clipGrads` 位模式 0 差（50+67 闸门） |
 | C3 | RL 算法复刻（A1–A5） | ⏸ A1/A2 ✅，A3–A5 **作废** | **A1** ✅（`iAlgorithm`+`Sample`+`Batch`+`BC`，89 闸门，`3cc15da`）；**A2** ✅（`Dqn`+`DoubleDqn`，154 闸门，`48570e1`，Polyak τ=0.5 相对误差 **0.000e+00**、Double 与 DQN \|Δy\|=8.01507）；**A3/A4/A5 ⏸ 按用户口径作废**（算法留各游戏，见 `scope_decision_2026_12_algorithms_stay_per_game.md`）；**A5b ✗ 取消**（没有 rlcore 版 PPO 可对拍） |
 | C3-pre | A3 的前置缺口 | ⏸ 大部分作废 | 原来四项里 ①参数分组/确定性 `actGreedy`/save-load、②`ret/adv/oldLogp`、③`alg/replay.h`、④`makeTdTarget` 外置 **只服务于 A3–A5**，随 C3 作废；若将来有游戏要复用"逐行权重的 Batch"再单独评估 |
-| C4 | 动作维度注入（`8100` 这类常量） | 🟡 | 新代码已不硬编码（`alg/*` 有反例闸门，`selfplay.h` 命中 4 为既有基线）；老棋 Net 的 `stateDim=1280/actionDim=4096/boardSquares=64` 已隔离到 `nn/legacy/` |
+| C4 | 动作维度注入（`8100` 这类常量） | ✅ **接口已立** | `actions/action_space.h`：`iActionSpace` / `FromToSpace`（N×N 双射）/ `contract()`；`nn::NetConfig` 增加可选 `actionSpace`，`makeNet` 维度不符即抛异常 ⇒ "动作维度由 ActionSpace 注入"从口号变成**可执行契约**。`test_rlcore_actions` 24 项（全空间双射、越界响亮失败、错配抛异常、反例无具体维度）。**游戏侧接线**（象棋 `action_space.h` / 国际象棋 `LegalSet` → 传 `actionSpace`）仍属 D3 |
 | C5 | `layers/` 全面切 `policies/` 标签 | ⬜ | 切换点：`activation.h:31/113/123`、`transformer.h:56/110/134`（`m_act` 需模板化）、`token_moe.h:62`、`transformer_encoder.h:65`、`seq_transformer.h:77`、`moe.h:70/71`+8 处 switch、`optim/optimizer.h:131`；生产侧 `makeActivation` 只有 2 个调用点。**改完必须重跑 GPU 四条对拍闸门** |
 | C6 | `loss` 的归约标签接入 | ⬜ | `template<class Reduction> ...` 会动 6 个 loss 头；原本建议与 C3 同轮做，C3 作废后**单独排期** |
 | C7 | `EvalPlan` 偏移打包 / 分支合并建模 | ⬜ | 同 A5 |
 | C8 | 删除 `nn/legacy/`（老棋 Net） | ✅ **已删除** | `nn/legacy/` 4 个文件（2 163 行）已删；`nn::INet` 改成**适配层**（`src/nn/nn_net.{h,cpp}`：配置 → `layers/composite` 组装 + 扁平参数桥 + 序列化），对外 API（`NetConfig`/`NetOut`/`INet`/`makeNet`/`masked*`/二进制存盘格式）**逐项不变** ⇒ intlchess / mcts / selfplay 一行未改。副作用：**intlchess 现在能编了**（此前它 include 的 `nn/nn_net.h` 根本不存在 —— 那次文件搬迁漏改了 intlchess 的 include，`intlchess` 已停编多时）。 |
 | C9 | 循环单元 `layers/recurrent/` | ✅ **四个单元全部落地** | `gru.h`（`GRUCell`+`GRU`）、`lstm.h`（`LSTMCell`+`LSTM`）、`ssm.h`（`SSMCell`+`SSM`，完整 A）、`mamba.h`（`MambaCell`+`Mamba`，对角 A + 输入相关 B/Δ），序列布局 **(T,B,in)**。闸门 **139 项**（`test_rlcore_recurrent` 76 + `test_rlcore_ssm_mamba` 63）：前向对独立 double 标量参考（GRU 2.95e-03 / LSTM 1.77e-03 / SSM 2.04e-05 / Mamba 1.12e-02 tol）、FD 覆盖输入与**全部**参数张量（GRU 1.68e-03 / LSTM 7.65e-04 / SSM 3.71e-06 / Mamba 2.65e-03 tol）、T=1 与单元单步逐位、批各行独立、状态延续、`Ā` 纯衰减与"零输入零初态"不变量、6 路响亮失败。**与旧实现的差异**：SSM/Mamba 补了 dX（旧实现只算参数梯度）、Mamba 门控用标准 logistic（旧码是 1.702 斜率）、softplus 数值稳定、初始化确定性 |
 | C10 | 回放池与 PER | ⏸ | 随 C3-pre 作废（PER 属算法侧能力，游戏自持） |
-| C11 | 诊断读数迁移 | ⬜ | 旧 `diag.h` 884 行（熵/CE/KL/覆盖率/负载 CV）尚未有 rlcore 对应物；`BatchStats` 只覆盖了很小一部分。**注意**：算法留在游戏后，诊断的"算法项"（熵/ratio/KL）也留在游戏；rlcore 只该收"与算法无关的统计" |
+| C11 | 诊断读数迁移 | ✅ **完成** | `diagnostics/{metrics,diagnostics}.h`（≈940 行，搬自 `chinesechess/src/rl/diag.h` 并去掉游戏语义）。`test_rlcore_diagnostics` **2734 项**，其中**与旧 `diag.h` 逐位对拍 2651 个读数全部相等**（旧头只依赖标准库，测试直接 include 它当参考；旧头缺失时自动 SKIP）。内容：熵/CE/KL/方差/EV/CV/校准/pearson/zFrom\* 三口径/qForParent/ValueDiag/RootDiag/MoveBehavior/TrainDiag/GameStat/Aggregates/CSV（宽表 + TB 长表） |
 
 ## D. 工程接线与遗留破损
 
@@ -89,19 +89,21 @@
 1. ~~C3-pre / C3 的 A3 → A4 → A5~~ —— **⏸ 作废**（RL 算法留各游戏，见范围决策文档）。
 2. ~~C9 第二切片（Mamba / SSM）~~ —— **✅ 已完成**（见 C9 行：139 项闸门）。
 3. ~~D2'（三骨干迁移 + 删 legacy + 补 evab）~~ —— **✅ 已完成**（见 D2' 与 C8 行：
-   `layers/composite` 三骨干 + `nn::INet` 适配层 + `intlchess` 的 EVAB agent；rlcore 36/36、
-   intlchess 7/7）。**剩下的只有 EVAB 的训练侧（TD-leaf）**，按
-   `chinesechess/docs/agent_evab_design.md` 另立条目。
-4. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
+   `layers/composite` 三骨干 + `nn::INet` 适配层 + `intlchess` 的 EVAB agent）。
+4. ~~C11 `diagnostics/` + `actions/` + `model/`~~ —— **✅ 本轮完成**（三套新模块与闸门，
+   见各提交；规划与读数在 `diagnostics_actions_model_plan_2026_12.md`）。
+5. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
    `ppo.cpp`/`seq_transformer.hpp` **只做最小改动**（不再有 A5 重写这条路）。
-5. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
-6. **B4/B5/B6 设备侧补齐**、**C11 诊断读数**（只收算法无关的那部分）。
-7. **E2 编码闸门**、**D3/D5**、**D4（⏸ 等指示）**。
+6. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
+7. **B4/B5/B6 设备侧补齐**、**量化路径（`DType::F16` 有类型无内核）**、**批环境**。
+8. **E2 编码闸门**、**D3（把 `ActionSpace` 接进两个游戏）**、**D5**、**D4（⏸ 等指示）**。
 
 ## 本轮已验证的锚点（供后续对照，别退化）
 
-- `ctest`：rlcore **36/36**（连跑 3 轮全绿）、intlchess **7/7**（新增 `intl_evab`）；编码闸门 **767 文件 OK**
+- `ctest`：rlcore **39/39**（连跑 3 轮全绿）、intlchess **7/7**；编码闸门见下
 - 设备直通：Transformer 38 / MoE 230 / TokenMoE 162 / ConvResNet 143 项闸门全绿
 - 框架：EvalPlan 22 / LayerGraph 49 / loss 50 / policies 67 / select 152 / td 147 / bc 89 / dqn 154 /
-  **recurrent 76 / ssm_mamba 63 / composite 47**；intlchess：规则/搜索/训练/EVAB 共 **7 套**
+  **recurrent 76 / ssm_mamba 63 / composite 47 / diagnostics 2734 / actions 24 / model 51**
+- intlchess：规则 / nn / 训练 / 搜索 / bench / EVAB / GUI 共 **7 套**
+- 新增模块（2026-12）：`diagnostics/`（C11 ✅）、`actions/`（C4 接口 ✅）、`model/{param_initializer,checkpoint}`
 - 未接入设备侧的性能结论：**全部比 CPU 慢**（详见 A4、B1–B3 行）
