@@ -605,6 +605,34 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_rules COMMAND test_rules)
     set_tests_properties(test_rules PROPERTIES TIMEOUT 120)
 
+    # ---------------------------------------------------- 动作空间接线 (L2 闸门)
+    # [2026-12 三层判据の L2] 把"动作维度由 ActionSpace 注入"这条契约钉住：
+    #   `rlcore::actions::FromToSpace(90)` 必须是象棋 8100 动作空间的那一个实例，
+    #   与生产编码 `fromCell*CELLS + toCell` 逐项一致，并且 `PPO::setActionSpace()`
+    #   对错配**响亮拒绝**（抛异常且不改状态）。
+    # 只链 RL_CORE + 棋规层，秒级完成，进 ctest。
+    add_executable(test_action_space
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_action_space_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    chess_add_header_deps(test_action_space)
+    target_include_directories(test_action_space PRIVATE ${SRC_DIR})
+    target_link_libraries(test_action_space PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(test_action_space PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_action_space PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    add_test(NAME test_action_space COMMAND test_action_space)
+    set_tests_properties(test_action_space PROPERTIES TIMEOUT 300)
+
     # ------------------------------------------------------- diagnostics matrix
     # 诊断指标矩阵 (rl/diag.h): 棋力是滞后指标, 这一层量的是"信号健康度"。
     # 它做两件事:

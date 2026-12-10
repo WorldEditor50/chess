@@ -145,6 +145,32 @@ std::shared_ptr<RL::iLayer> makeMoeLayer(int stateDim, bool withGrad, int expert
 
 } // namespace
 
+/*
+ * [2026-12 三层判据の L2] 注入动作空间 —— 用 rlcore 的 `iActionSpace` 表达"动作维度"，
+ * 而不是让每个调用点各自硬编码 8100。
+ *
+ * 校验口径（响亮失败，不静默降级）：
+ *   * `space == nullptr` ⇒ 退回"未注入"状态（默认口径，与改动前逐位相同）；
+ *   * `space->actionDim() != actionDim` ⇒ **抛 std::invalid_argument**，并把两边的数
+ *     都写进消息 —— "维度和网络对不上"是最典型的"算出一堆看起来合理的数字"的来源；
+ *   * 拒绝时**不改动**任何状态（成员保持原值）。
+ * 指针不接管所有权：调用方保证它比本对象活得久（通常是函数内 static 或 agent 成员）。
+ */
+void RL::PPO::setActionSpace(const RL::actions::iActionSpace *space)
+{
+    if (space == nullptr) {
+        actionSpacePtr = nullptr;
+        return;
+    }
+    if (space->actionDim() != actionDim) {
+        throw std::invalid_argument(
+            std::string("RL::PPO::setActionSpace: 动作空间 \"") + space->name() + "\" 的维度 " +
+            std::to_string(space->actionDim()) + " 与网络的 actionDim " +
+            std::to_string(actionDim) + " 不一致");
+    }
+    actionSpacePtr = space;
+}
+
 const char *RL::PPO::backboneName(Backbone b)
 {
     switch (b) {

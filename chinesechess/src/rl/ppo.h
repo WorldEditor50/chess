@@ -15,6 +15,7 @@
 #include <cstring>
 #include <algorithm>
 #include "net.hpp"
+#include "actions/action_space.h"   /* [2026-12 L2] rlcore 的 iActionSpace / FromToSpace */
 #include "rl_basic.h"
 #include "parameter.hpp"
 #include "annealing.hpp"
@@ -1807,6 +1808,25 @@ public:
 public:
     int stateDim;
     int actionDim;
+    /*
+       ================================================================
+        [2026-12 三层判据の L2] 动作空间由 rlcore 的接口表达
+       ================================================================
+        规则 9 要求"动作维度由 `ActionSpace` 注入"；rlcore 侧已有
+        `RL::actions::iActionSpace`（`FromToSpace(n)` 就是 `action = from*n+to` 的双射）。
+        本类**不**再硬编码语义：`setActionSpace()` 校验 `actionDim() == actionDim`，
+        不一致就抛异常（响亮失败，而不是算出一堆看起来合理的数字）。
+        * 默认 nullptr ⇒ 行为与改动前逐位相同（不强制游戏侧立刻注入）；
+        * 指针**不接管所有权**，调用方保证生命周期长于本对象；
+        * 名字进日志/自检面板（`actionSpaceName()`），用于核对"跑的是哪套动作空间"。
+    */
+    const RL::actions::iActionSpace *actionSpacePtr = nullptr;
+    void setActionSpace(const RL::actions::iActionSpace *space);
+    const RL::actions::iActionSpace *actionSpace() const { return actionSpacePtr; }
+    std::string actionSpaceName() const
+    {
+        return actionSpacePtr != nullptr ? std::string(actionSpacePtr->name()) : std::string("(未注入)");
+    }
     int expertHidden;      /* MLP 专家的隐层宽度 (只有 MlpExperts 骨干用它) */
     /* 本实例的骨干 (构造时定, 之后不要改: 网络结构已经按它建好了) */
     Backbone backbone = Backbone::TbExperts;
