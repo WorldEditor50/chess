@@ -423,8 +423,8 @@ static void testDuelingGradient()
        k = row * rowStride + col, rowStride = w.strideOf(0) (= 输入维); 越界的组合直接跳过。
     */
     auto checkElem = [&](RL::iFcLayer *layer, int row, int col) {
-        const std::size_t rowStride = (std::size_t)layer->w.strideOf(0);
-        if (row < 0 || (std::size_t)row >= (std::size_t)layer->w.strideOf(1)) { return; }
+        const std::size_t rowStride = (std::size_t)layer->w.stride()[0];
+        if (row < 0 || (std::size_t)row >= (std::size_t)layer->w.stride()[1]) { return; }
         if (col < 0 || (std::size_t)col >= rowStride) { return; }
         const std::size_t k = (std::size_t)row * rowStride + (std::size_t)col;
         if (k >= layer->w.numel() || k >= layer->g.w.size()) { return; }
@@ -1278,8 +1278,8 @@ static void testMarkovAndNegamax()
         auto bake = [](RL::Net &net, bool valueOne) {
             RL::iFcLayer *out = dynamic_cast<RL::iFcLayer*>(net[net.size() - 1]);
             if (out == nullptr) { return false; }
-            for (std::size_t k = 0; k < out->w.size(); k++) { out->w[k] = 0.0f; }
-            for (std::size_t k = 0; k < out->b.size(); k++) {
+            for (std::size_t k = 0; k < out->w.numel(); k++) { out->w[k] = 0.0f; }
+            for (std::size_t k = 0; k < out->b.numel(); k++) {
                 /* V 头是 Tanh 输出: tanh(20) = 1.0f (float 下精确饱和) ⇒ V ≡ +1 */
                 out->b[k] = valueOne ? 20.0f : 0.0f;
             }

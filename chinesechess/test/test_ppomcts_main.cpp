@@ -696,7 +696,7 @@ static bool testLoadModelReportsFailure()
     RL::Tensor pB = b.ppo.action(st);
 
     float diffInit = 0.0f;
-    const std::size_t nOut = std::min(pA.numel(), pB.size());
+    const std::size_t nOut = std::min(pA.numel(), pB.numel());
     for (std::size_t i = 0; i < nOut; i++) {
         diffInit = std::max(diffInit, std::fabs(pA[i] - pB[i]));
     }
@@ -1294,7 +1294,7 @@ static bool testMirrorAugmentation()
                 if (sa.empty()) {
                     break;
                 }
-                for (std::size_t j = 0; j < sa.size(); j++) {
+                for (std::size_t j = 0; j < sa.numel(); j++) {
                     aIdx.push_back(ea.stepToActionIdx(*sa[j], a.sideToMove));
                 }
                 chosenA = *sa[(std::size_t)(i * 7 + 3) % sa.size()];
@@ -1356,7 +1356,7 @@ static bool testMirrorAugmentation()
         PPOMCTSAgent encA(a, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false);
         PPOMCTSAgent encB(b, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false);
         RL::Tensor sa(A::STATE_DIM, 1), sb(A::STATE_DIM, 1), sbM(A::STATE_DIM, 1);
-        sa.fill(0.0f); sb.zero();
+        sa.fill(0.0f); sb.fill(0.0f);
         encA.encodeStateFor(a.sideToMove, sa);
         encB.encodeStateFor(b.sideToMove, sb);
         A::mirrorPlanes(sb, sbM);
@@ -1631,7 +1631,7 @@ static bool testSparsePolicyHead()
         RL::Tensor &trunk = agent.ppo.actorP.forwardTrunk(state);
 
         float d = 0.0f;
-        bool same = (ref.numel() == trunk.size());
+        bool same = (ref.numel() == trunk.numel());
         if (same) {
             for (std::size_t k = 0; k < ref.numel(); k++) {
                 d = std::max(d, std::fabs(ref[k] - trunk[k]));
@@ -2309,13 +2309,13 @@ static bool testMaskedTrainHead()
         env.sideToMove = Stone::COLOR_RED;
 
         RL::Tensor s(A::STATE_DIM, 1);
-        s.zero();
+        s.fill(0.0f);
         agent.encodeState(s);
 
         std::vector<Step*> legal;
         std::vector<int> legalIdx;
         RL::Tensor mask(A::ACTION_DIM, 1);
-        mask.zero();
+        mask.fill(0.0f);
         agent.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
         Steps::instance().put(legal);
         if (legalIdx.size() < 3) { return false; }
@@ -2428,7 +2428,7 @@ static bool testMaskedTrainHead()
                 agent.ppo.accumulateGradSparse(s, legalIdx, tgt, tp, 0.5f);
             } else {
                 RL::Tensor dense(A::ACTION_DIM, 1);
-                dense.zero();
+                dense.fill(0.0f);
                 for (std::size_t k = 0; k < tgt.size(); k++) {
                     dense[(std::size_t)tgt[k]] = tp[k];
                 }
@@ -2523,7 +2523,7 @@ static bool testMaskedTrainHead()
             RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(
                 agent.ppo.actorP[agent.ppo.actorP.size() - 1]);
             if (head == nullptr) { return 0.0; }
-            const std::size_t rs = (std::size_t)head->w.strideOf(0);
+            const std::size_t rs = (std::size_t)head->w.stride()[0];
             std::vector<float> before;
             for (int a = 0; a < A::ACTION_DIM; a++) {
                 const float *row = head->w.data() + (std::size_t)a * rs;

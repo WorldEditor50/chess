@@ -9,7 +9,7 @@
  * P1 speed  : current TanhNorm vs an otherwise-identical layer with
  *             (a) fused activation (no `o1 *= r` pass, no RL::tanh temporary)
  *             (b) preallocated dL/dy (current code heap-allocates 2 tensors per backward)
- *             (c) no redundant o1.zero() in backward
+ *             (c) no redundant o1.fill(0.0f) in backward
  *             Same MM:: calls, same math -> outputs verified equal.
  *
  * P2 init   : the inner scale is the ONLY knob that sets where tanh operates, and it
@@ -41,7 +41,7 @@ static float urand(float lo, float hi)
 }
 static void fillU(Tensor &t, float lo, float hi)
 {
-    for (std::size_t i = 0; i < t.size(); i++) t[i] = urand(lo, hi);
+    for (std::size_t i = 0; i < t.numel(); i++) t[i] = urand(lo, hi);
 }
 static double nrm2(const Tensor &t)
 {
@@ -52,7 +52,7 @@ static double nrm2(const Tensor &t)
 static double maxAbsDiff(const Tensor &a, const Tensor &b)
 {
     double m = 0;
-    for (std::size_t i = 0; i < a.size(); i++)
+    for (std::size_t i = 0; i < a.numel(); i++)
         m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
     return m;
 }
@@ -65,7 +65,7 @@ static double nowNs()
 /* chess-like sparse state: 90 dims, 32 non-zero, value k/7 */
 static void chessLikeState(Tensor &x)
 {
-    x.zero();
+    x.fill(0.0f);
     for (int k = 0; k < 32; k++) {
         int idx = (int)urand(0.0f, 89.999f);
         int v = (int)urand(-7.0f, 7.99f);
@@ -100,11 +100,11 @@ public:
     Tensor& forward(const Tensor &x, bool inference=false) override
     {
         o1.zero();
-        Tensor::MM::ikkj(o1, w, x);
+        RL::linalg::matmulAcc(o1, w, x);
         if (fused) {
             const float rr = r;
             if (bias) {
-                for (std::size_t i = 0; i < o.size(); i++) {
+                for (std::size_t i = 0; i < o.numel(); i++) {
                     o2[i] = std::tanh(rr*o1[i]);
                     o[i] = Fn::f(o2[i] + b[i]);
                 }
@@ -132,8 +132,8 @@ public:
             dy[i] = d1;
             dL[i] = r*(1.0f - o2[i]*o2[i])*d1;
         }
-        Tensor::MM::kikj(ei, w, dL);
-        Tensor::MM::ikjk(g.w, dL, x);
+        RL::linalg::matmulTnAcc(ei, w, dL);
+        RL::linalg::matmulNtAcc(g.w, dL, x);
         if (bias) g.b += dy;
         e.zero();
         /* o1 not zeroed here: forward() zeroes it anyway */
@@ -201,21 +201,21 @@ static void p1()
         /* correctness: outputs AND gradients must match the original */
         Tensor &oc = cur->forward(x, true);
         Tensor ocCopy = oc;
-        cur->e = c; cur->g.zero();
+        cur->e = c; cur->g.fill(0.0f);
         Tensor eic(I, 1);
         cur->backward(x, eic);
         Tensor gwc = cur->g.w;
 
         Tensor &om = mid->forward(x, true);
         double dOutM = maxAbsDiff(ocCopy, om);
-        mid->e = c; mid->g.zero();
+        mid->e = c; mid->g.fill(0.0f);
         Tensor eim(I, 1);
         mid->backward(x, eim);
         double dGwM = maxAbsDiff(gwc, mid->g.w);
 
         Tensor &of = fast->forward(x, true);
         double dOutF = maxAbsDiff(ocCopy, of);
-        fast->e = c; fast->g.zero();
+        fast->e = c; fast->g.fill(0.0f);
         Tensor eif(I, 1);
         fast->backward(x, eif);
         double dGwF = maxAbsDiff(gwc, fast->g.w);
@@ -294,8 +294,8 @@ static HStat stats(std::shared_ptr<LayerT> hidden, double wScale, int nState)
     double dx = 0, qmin = 1e30, qmax = -1e30;
     for (int k = 0; k < 16; k++) {
         Tensor &q = net.forward(st[k], true);
-        for (std::size_t a = 0; a < q.size(); a++) { qmin = std::min(qmin, (double)q[a]); qmax = std::max(qmax, (double)q[a]); }
-        Tensor onehot(128, 1); onehot.zero(); onehot[(std::size_t)(k*7 % 128)] = 1.0f;
+        for (std::size_t a = 0; a < q.numel(); a++) { qmin = std::min(qmin, (double)q[a]); qmax = std::max(qmax, (double)q[a]); }
+        Tensor onehot(128, 1); onehot.fill(0.0f); onehot[(std::size_t)(k*7 % 128)] = 1.0f;
         net.backward(st[k], onehot);
         dx += nrm2(net.inputGrad);
     }
@@ -417,26 +417,26 @@ static void p6()
     auto newL = TanhNorm<Sigmoid>::_(90, 64, true, true);
     float r = oldL->r;
     newL->r = 1.0f;                                            /* r folded into W instead */
-    for (std::size_t i = 0; i < newL->w.size(); i++) newL->w[i] *= r;
+    for (std::size_t i = 0; i < newL->w.numel(); i++) newL->w[i] *= r;
 
     Tensor &o1 = oldL->forward(x, true);   Tensor oc = o1;
-    oldL->e = c; oldL->g.zero(); Tensor e1(90, 1); oldL->backward(x, e1);
+    oldL->e = c; oldL->g.fill(0.0f); Tensor e1(90, 1); oldL->backward(x, e1);
     Tensor gwOld = oldL->g.w;
     Tensor gbOld = oldL->g.b;
 
     Tensor &o2 = newL->forward(x, true);
-    newL->e = c; newL->g.zero(); Tensor e2(90, 1); newL->backward(x, e2);
+    newL->e = c; newL->g.fill(0.0f); Tensor e2(90, 1); newL->backward(x, e2);
     Tensor gwNew = newL->g.w;
     Tensor gbNew = newL->g.b;
 
     /* gradient w.r.t. the ORIGINAL W is g_new * r (chain rule through W' = r*W) */
     Tensor gwScaled = gwNew;
-    for (std::size_t i = 0; i < gwScaled.size(); i++) gwScaled[i] *= r;
+    for (std::size_t i = 0; i < gwScaled.numel(); i++) gwScaled[i] *= r;
 
     /* W' = r*W and dL/dW' = dL/dW / r  =>  dL/dx = W'^T dL' = W^T dL : INVARIANT in x */
     std::printf("  r = %.6f\n", (double)r);
     std::printf("  forward  max|o_new - o_old|            = %.3e   (|o| ~ %.3f)\n",
-                maxAbsDiff(oc, o2), nrm2(oc)/std::sqrt((double)oc.size()));
+                maxAbsDiff(oc, o2), nrm2(oc)/std::sqrt((double)oc.numel()));
     std::printf("  bias grad max|gb_new - gb_old|         = %.3e\n", maxAbsDiff(gbOld, gbNew));
     std::printf("  dL/dx    max|e_new - e_old|            = %.3e   (|e| ~ %.4f, ratio |e_new|/|e_old| = %.6f)\n",
                 maxAbsDiff(e1, e2), nrm2(e1), nrm2(e2)/(nrm2(e1) + 1e-30));

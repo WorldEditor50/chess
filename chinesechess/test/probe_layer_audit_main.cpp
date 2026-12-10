@@ -46,7 +46,7 @@ static float urand(float lo, float hi)
 }
 static void fillU(Tensor &t, float lo, float hi)
 {
-    for (std::size_t i = 0; i < t.size(); i++) t[i] = urand(lo, hi);
+    for (std::size_t i = 0; i < t.numel(); i++) t[i] = urand(lo, hi);
 }
 static double nrm2(const Tensor &t)
 {
@@ -77,7 +77,7 @@ static double lossOf(L &layer, const Tensor &x, const Tensor &c)
 {
     Tensor &o = layer.forward(x, true);
     double s = 0;
-    for (std::size_t i = 0; i < o.size(); i++) s += (double)c[i]*(double)o[i];
+    for (std::size_t i = 0; i < o.numel(); i++) s += (double)c[i]*(double)o[i];
     return s;
 }
 
@@ -202,12 +202,12 @@ static void p0b()
         Tensor dz(N, 1);
         for (std::size_t i = 0; i < N; i++) dz[i] = (float)(g*((double)dy[i] - mdy));
         Tensor eiRef(N, 1);
-        Tensor::MM::kikj(eiRef, L->w, dz);
+        RL::linalg::matmulTnAcc(eiRef, L->w, dz);
 
         L->forward(x, true);
         L->e = c;
         Tensor ei(N, 1);
-        L->g.zero();
+        L->g.fill(0.0f);
         L->backward(x, ei);
 
         double dot = 0, na = 0, nb = 0;
@@ -251,7 +251,7 @@ static void p1()
         for (int t = 0; t < 200; t++) {
             Tensor ga = dirs[t];
             Tensor gb = dirs[t];
-            for (std::size_t i = 0; i < gb.size(); i++) gb[i] *= 1e-3f;
+            for (std::size_t i = 0; i < gb.numel(); i++) gb[i] *= 1e-3f;
             Optimize::RMSProp(wa, va, ga, 0.01f, 0.9f, 0.0f, clip == 1);
             Optimize::RMSProp(wb, vb, gb, 0.01f, 0.9f, 0.0f, clip == 1);
         }
@@ -280,7 +280,7 @@ static void p1()
         for (int t = 0; t < 200; t++) {
             Tensor ga = dirs[t];
             if (t == 50 || t == 100 || t == 150)
-                for (std::size_t i = 0; i < ga.size(); i++) ga[i] *= 50.0f;
+                for (std::size_t i = 0; i < ga.numel(); i++) ga[i] *= 50.0f;
             Tensor before = wa;
             Optimize::RMSProp(wa, va, ga, 0.01f, 0.9f, 0.0f, clip == 1);
             biggest = std::max(biggest, maxAbsDiff(wa, before));
@@ -311,7 +311,7 @@ struct Variant {
 
 static void chessLikeState(Tensor &x)
 {
-    x.zero();
+    x.fill(0.0f);
     for (int k = 0; k < 32; k++) {
         int idx = (int)urand(0.0f, 89.999f);
         int v = (int)urand(-7.0f, 7.99f);
@@ -356,7 +356,7 @@ static void p2()
             double n = nrm2(net[0]->o);
             hSum += n;
             hMax = std::max(hMax, n);
-            for (std::size_t k = 0; k < q.size(); k++) {
+            for (std::size_t k = 0; k < q.numel(); k++) {
                 qmin = std::min(qmin, (double)q[k]);
                 qmax = std::max(qmax, (double)q[k]);
             }
@@ -367,7 +367,7 @@ static void p2()
         for (int k = 0; k < KC; k++) {
             net.forward(states[k], true);
             Tensor onehot(ADIM, 1);
-            onehot.zero();
+            onehot.fill(0.0f);
             onehot[(std::size_t)(k*7 % (int)ADIM)] = 1.0f;
             net.backward(states[k], onehot);
             dxSum += nrm2(net.inputGrad);
@@ -375,8 +375,8 @@ static void p2()
             iFcLayer *po = static_cast<iFcLayer*>(net[1]);
             ghSum += std::sqrt(nrm2(ph->g.w)*nrm2(ph->g.w) + nrm2(ph->g.b)*nrm2(ph->g.b));
             ghdSum += std::sqrt(nrm2(po->g.w)*nrm2(po->g.w) + nrm2(po->g.b)*nrm2(po->g.b));
-            ph->g.zero();
-            po->g.zero();
+            ph->g.fill(0.0f);
+            po->g.fill(0.0f);
         }
         std::printf("  %-18s %9.4f %9.2f [%6.2f,%6.2f] %10.4f %9.4f %9.4f\n",
                     v.name, hMean, hMax/(hMean + 1e-12), qmin, qmax,
@@ -485,7 +485,7 @@ static void p3()
                     Tensor out = main.forward(g_states[t.s]);
                     Tensor qT = out;
                     Tensor &vnext = target.forward(g_states[t.s2]);
-                    int k = (int)vnext.argmax();
+                    int k = (int)::RL::linalg::argmax(vnext);
                     qT[(std::size_t)t.a] = t.r + 0.99f*vnext[(std::size_t)k];
                     main.backward(g_states[t.s], Loss::MSE::df(out, qT));
                 }

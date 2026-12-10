@@ -104,7 +104,7 @@ static void mirrorAndSwapColors(Chess &c)
 
 static double maxAbsDiff(const RL::Tensor &a, const RL::Tensor &b)
 {
-    const std::size_t n = (a.numel() < b.size()) ? a.numel() : b.size();
+    const std::size_t n = (a.numel() < b.numel()) ? a.numel() : b.numel();
     double m = 0.0;
     for (std::size_t i = 0; i < n; i++) {
         m = std::max(m, std::fabs((double)a[i] - (double)b[i]));

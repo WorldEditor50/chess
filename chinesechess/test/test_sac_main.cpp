@@ -483,7 +483,7 @@ static void testBatchStatsBoundary()
         MoeType *m = dynamic_cast<MoeType*>(s.actor[0]);
         double sum = 0.0;
         if (m == nullptr) { return sum; }
-        for (std::size_t k = 0; k < m->g_wg.size(); k++) {
+        for (std::size_t k = 0; k < m->g_wg.numel(); k++) {
             sum += std::fabs((double)m->g_wg[k]);
         }
         return sum;

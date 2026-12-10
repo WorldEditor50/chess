@@ -281,7 +281,7 @@ int runSacVsMcts(A &sac, Chess &board, const Cfg &g)
                                 tag, i,
                                 (double)fc->w.data()[0], (double)fc->w.data()[1],
                                 (double)fc->w.data()[2], (double)fc->w.data()[3],
-                                fc->w.size());
+                                fc->w.numel());
                     return;
                 }
             }

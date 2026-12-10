@@ -238,9 +238,9 @@ static void part1()
     for (int i = 0; i < 4; i++) {
         std::printf("%.4f ", (double)lay->gate[i]);
     }
-    std::printf(" (Σ=%.5f, 与手算最大差 %.2e)\n", (double)lay->gate.sum(), worst);
+    std::printf(" (Σ=%.5f, 与手算最大差 %.2e)\n", ::RL::linalg::sumValue(lay->gate), worst);
     CHECK(worst < 1e-5, "gate 与手算 softmax(wg·x+bg) 一致");
-    CHECK(std::fabs((double)lay->gate.sum() - 1.0) < 1e-5, "gate 归一化到 1");
+    CHECK(std::fabs(::RL::linalg::sumValue(lay->gate) - 1.0) < 1e-5, "gate 归一化到 1");
 
     /* top-2 必须正好是概率最大的两个 (按降序) */
     CHECK(lay->nSelected == 2, "topK=2 时选中 2 个专家");
@@ -973,7 +973,7 @@ static void part10()
     auto checkInput = [&](Net &net, const Tensor &tt) {
         FdResult r;
         r.worst = 0; r.maxNum = 0; r.maxAna = 0; r.n = 0;
-        for (std::size_t j = 0; j < x.size(); j++) {
+        for (std::size_t j = 0; j < x.numel(); j++) {
             const float save = x[j];
             x[j] = save + eps;
             const double lp = lossOf(net, x, tt);
@@ -1001,7 +1001,7 @@ static void part10()
         net.backward(x, Loss::MSE::df(o, t));
         CHECK(allFinite(m->g.wg), "MOE<3,4> 门控梯度有限");
         const long long p = net.paramCount();
-        const long long gate = (long long)m->wg.numel() + (long long)m->b.size();
+        const long long gate = (long long)m->wg.numel() + (long long)m->b.numel();
         std::printf("    MOE<3,4> 参数 = %lld (门控 %lld + 专家 %lld)\n", p, gate, p - gate);
         CHECK(p > gate * 10, "paramCount 把专家数进去了 (以前 MOE 没实现, 恒返回 0)");
         CHECK(m->paramCount() == p, "MOE::paramCount 与 Net::paramCount 一致");

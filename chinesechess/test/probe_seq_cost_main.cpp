@@ -323,7 +323,7 @@ static void lnBwdPtr(const float *X, const float *dYv, float *dX, const float *g
 static void fcBatchMM(Tensor &Y, const Tensor &X, const Tensor &W, const Tensor &b, int outD)
 {
     Y.fill(0.0f);
-    Tensor::MM::ikjk(Y, X, W);
+    RL::linalg::matmulNtAcc(Y, X, W);
     for (int t = 0; t < T; t++) {
         for (int j = 0; j < outD; j++) { Y[(std::size_t)(t * outD + j)] += b[(std::size_t)j]; }
     }
@@ -634,9 +634,9 @@ int main(int argc, char **argv)
             gCopy.push_back(nowMs() - t0);
             t0 = nowMs(); for (int t = 0; t < T; t++) { l.forward(xi64, true); } gFwd.push_back(nowMs() - t0);
             t0 = nowMs(); for (int t = 0; t < T; t++) { ei64.fill(0.0f); l.backward(xi64, ei64); } gBwd.push_back(nowMs() - t0);
-            t0 = nowMs(); for (int t = 0; t < T; t++) { Tensor::MM::kikj(ei64, l.w, l.e); } gKikj.push_back(nowMs() - t0);
-            t0 = nowMs(); for (int t = 0; t < T; t++) { Tensor::MM::ikjk(l.g.w, l.e, xi64); } gIkjk.push_back(nowMs() - t0);
-            t0 = nowMs(); for (int t = 0; t < T; t++) { l.e.fill(0.0f); l.o.zero(); } gZero.push_back(nowMs() - t0);
+            t0 = nowMs(); for (int t = 0; t < T; t++) { RL::linalg::matmulTnAcc(ei64, l.w, l.e); } gKikj.push_back(nowMs() - t0);
+            t0 = nowMs(); for (int t = 0; t < T; t++) { RL::linalg::matmulNtAcc(l.g.w, l.e, xi64); } gIkjk.push_back(nowMs() - t0);
+            t0 = nowMs(); for (int t = 0; t < T; t++) { l.e.fill(0.0f); l.o.fill(0.0f); } gZero.push_back(nowMs() - t0);
             t0 = nowMs(); fcBwdToken(l, X64, TOK, TOK, Y64, dX64, xi64, ei64, de64); gAll.push_back(nowMs() - t0);
             control();
         }
@@ -661,7 +661,7 @@ int main(int argc, char **argv)
     /* ============================================================
      *  [H] MM::ikjk 的标量分支: 为什么 FC 反向是前向的 ~24 倍
      * ============================================================
-     * iFcLayer::backward 每次调用都做 `MM::ikjk(g.w, e, x)` —— 单样本的**外积**
+     * iFcLayer::backward 每次调用都做 `RL::linalg::matmulNtAcc(g.w, e, x)` —— 单样本的**外积**
      * (kdim == 1)。它的 SIMD 派发要求每个维度 >= 一个向量宽 (AVX2 是 8), 而
      * x1Col = x2Col = 1 ⇒ 一定走标量分支; 那一支的 j 循环里**重复读 x1row[k]**,
      * 且指针没有 __restrict ⇒ 编译器必须假设 `xrow[j] += ...` 可能改写 x1d,
@@ -678,15 +678,15 @@ int main(int argc, char **argv)
         for (std::size_t i = 0; i < hx2.numel(); i++) { hx2[i] = nrm(rng); }
         std::vector<float> ref((std::size_t)Rr * Cc);
         hz.fill(0.0f);
-        Tensor::MM::ikjk(hz, hx1, hx2);
+        RL::linalg::matmulNtAcc(hz, hx1, hx2);
         for (std::size_t i = 0; i < hz.numel(); i++) { ref[i] = hz[i]; }
 
         double t0 = nowMs();
-        for (int r = 0; r < NH; r++) { Tensor::MM::ikjk(hz, hx1, hx2); }
+        for (int r = 0; r < NH; r++) { RL::linalg::matmulNtAcc(hz, hx1, hx2); }
         const double hReal = (nowMs() - t0) / NH;
         t0 = nowMs();
         for (int r = 0; r < NH; r++) {
-            const float *h1 = hx1.ptr(); const float *h2 = hx2.ptr(); float *zd = hz.ptr();
+            const float *h1 = hx1.data(); const float *h2 = hx2.ptr(); float *zd = hz.ptr();
             for (int i = 0; i < Rr; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * Cc;
@@ -698,7 +698,7 @@ int main(int argc, char **argv)
         Tensor hz2(std::vector<int>{ Rr, Cc });
         for (std::size_t i = 0; i < hz2.numel(); i++) { hz2[i] = 0.0f; }
         {
-            const float *h1 = hx1.ptr(); const float *h2 = hx2.ptr(); float *zd = hz2.ptr();
+            const float *h1 = hx1.data(); const float *h2 = hx2.ptr(); float *zd = hz2.ptr();
             for (int i = 0; i < Rr; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * Cc;
@@ -714,10 +714,10 @@ int main(int argc, char **argv)
         Tensor bg(std::vector<int>{ 360, 1710 }), b1(std::vector<int>{ 360, 1 }), b2(std::vector<int>{ 1710, 1 });
         for (std::size_t i = 0; i < b1.numel(); i++) { b1[i] = nrm(rng); }
         for (std::size_t i = 0; i < b2.numel(); i++) { b2[i] = nrm(rng); }
-        t0 = nowMs(); for (int r = 0; r < 5; r++) { Tensor::MM::ikjk(bg, b1, b2); } const double bigReal = (nowMs() - t0) / 5;
+        t0 = nowMs(); for (int r = 0; r < 5; r++) { RL::linalg::matmulNtAcc(bg, b1, b2); } const double bigReal = (nowMs() - t0) / 5;
         t0 = nowMs();
         for (int r = 0; r < 5; r++) {
-            const float *h1 = b1.ptr(); const float *h2 = b2.ptr(); float *zd = bg.ptr();
+            const float *h1 = b1.data(); const float *h2 = b2.ptr(); float *zd = bg.ptr();
             for (int i = 0; i < 360; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * 1710;
@@ -786,8 +786,8 @@ int main(int argc, char **argv)
         for (std::size_t i = 0; i < xMid.numel(); i++) { xMid[i] = nrm(rng); }
         for (std::size_t i = 0; i < wGelT.numel(); i++) { wGelT[i] = nrm(rng) * 0.1f; }
         const double msMatmul = bestOf([&] {
-            yBig.zero();
-            Tensor::MM::ikjk(yBig, xMid, wGelT);
+            yBig.fill(0.0f);
+            RL::linalg::matmulNtAcc(yBig, xMid, wGelT);
         }, 20);
         g_sink += yBig[0];
         const double msFcFwdGel = bestOf([&] {

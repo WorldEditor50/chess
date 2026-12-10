@@ -26,7 +26,7 @@ static float frand(float lo, float hi)
 }
 static void fill(Tensor &t, float lo, float hi)
 {
-    for (std::size_t i = 0; i < t.size(); i++) t[i] = frand(lo, hi);
+    for (std::size_t i = 0; i < t.numel(); i++) t[i] = frand(lo, hi);
 }
 
 /* L(w) = Σ_i c_i·o_i ,  c = dL/do  (与层的 e 契约一致) */
@@ -35,7 +35,7 @@ static double lossOf(L &layer, const Tensor &x, const Tensor &c)
 {
     Tensor &o = layer.forward(x, true);
     double s = 0;
-    for (std::size_t i = 0; i < o.size(); i++) s += (double)c[i]*(double)o[i];
+    for (std::size_t i = 0; i < o.numel(); i++) s += (double)c[i]*(double)o[i];
     return s;
 }
 
@@ -86,7 +86,7 @@ static double norm2(const Tensor &t)
 static double maxAbs(const Tensor &a, const Tensor &b)
 {
     double m = 0;
-    for (std::size_t i = 0; i < a.size(); i++)
+    for (std::size_t i = 0; i < a.numel(); i++)
         m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
     return m;
 }
@@ -145,8 +145,8 @@ int main()
     {
         Tensor &o = rmsLin->forward(x, true);
         double S = 0;
-        for (std::size_t i = 0; i < rmsLin->op.size(); i++) S += (double)rmsLin->op[i]*(double)rmsLin->op[i];
-        double gamma = 1.0/std::sqrt(S/(double)rmsLin->op.size() + 1e-9);
+        for (std::size_t i = 0; i < rmsLin->op.numel(); i++) S += (double)rmsLin->op[i]*(double)rmsLin->op[i];
+        double gamma = 1.0/std::sqrt(S/(double)rmsLin->op.numel() + 1e-9);
         double dot = 0;
         for (std::size_t i = 0; i < D; i++) dot += (double)rmsLin->op[i]*(double)c[i];
         Tensor dOp(D, 1);

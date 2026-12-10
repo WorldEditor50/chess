@@ -264,7 +264,7 @@ int main()
         auto stepSize = [&](int mode, float maxNorm, float scale) {
             for (std::size_t i = 0; i < net.size(); i++) {
                 RL::iFcLayer *fc = dynamic_cast<RL::iFcLayer *>(net[i]);
-                for (std::size_t k = 0; k < fc->w.size(); k++) { fc->w[k] = 0.024f; }
+                for (std::size_t k = 0; k < fc->w.numel(); k++) { fc->w[k] = 0.024f; }
                 fc->v.w.zero();
                 fc->v.b.zero();
             }
@@ -273,7 +273,7 @@ int main()
             double s = 0;
             for (std::size_t i = 0; i < net.size(); i++) {
                 RL::iFcLayer *fc = dynamic_cast<RL::iFcLayer *>(net[i]);
-                for (std::size_t k = 0; k < fc->w.size(); k++) {
+                for (std::size_t k = 0; k < fc->w.numel(); k++) {
                     const double d = (double)fc->w[k] - 0.024;
                     s += d * d;
                 }
@@ -388,7 +388,7 @@ int main()
         /* 同一输入在两个网上的输出 (逐位比较; 权重相同 ⇒ 输出必须完全相同) */
         auto actorOut = [&](RL::PPO &p) {
             RL::Tensor &o = p.actorP.forward(state);
-            std::vector<float> v(o.size());
+            std::vector<float> v(o.numel());
             for (std::size_t k = 0; k < o.size(); k++) { v[k] = o[k]; }
             return v;
         };

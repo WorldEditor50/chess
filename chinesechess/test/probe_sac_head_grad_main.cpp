@@ -126,7 +126,7 @@ int main(int argc, char **argv)
         const std::size_t rowStride = (std::size_t)head->w.stride()[0];
         std::printf("[SAC ] head: w=(%d,%d) rowStride=%zu bias=%d | actor 参数=%lld | "
                     "state=%d action=%d | 合法=%d\n",
-                    (int)head->w.stride()[0], (int)head->w.strideOf(1), rowStride,
+                    (int)head->w.stride()[0], (int)head->w.stride()[1], rowStride,
                     (int)head->bias, agent.actor.paramCount(),
                     SACAZAgent::STATE_DIM, SACAZAgent::ACTION_DIM, (int)legalIdx.size());
         if (head->w.numel() < (std::size_t)SACAZAgent::ACTION_DIM * rowStride) {

@@ -185,7 +185,7 @@ bool transferAndCompareMoeGrads(const gpu::DeviceMoE &dev, ProdMoE &gpuMoe,
         if (empty) { continue; }
         std::vector<float> buf;
         auto doT = [&](gpu::TbTensor t, std::size_t head, Tensor &gdst, const Tensor &csrc) -> bool {
-            buf.assign(csrc.size(), 0.0f);
+            buf.assign(csrc.numel(), 0.0f);
             /* 大张量回读偶发被驱动拒绝（CL_OUT_OF_RESOURCES，见文档 ⑰）：重试两次。 */
             if (!dtb.readGradTensor(t, head, buf.data())) {
                 bool okr = false;
@@ -411,7 +411,7 @@ int runResident(std::size_t seed, int steps, float lr)
         if (okP) {
             /* 设备侧权重下载到 moeG 再比（moeG 稍后会被重新上传，不影响主流程） */
             okP = gpu::downloadMoEWeights(pre.moe(), *moeG);
-            std::vector<float> w1(r1->w.size()), b1(r1->b.size()), w2(r2->w.size()), b2(r2->b.size());
+            std::vector<float> w1(r1->w.numel()), b1(r1->b.numel()), w2(r2->w.numel()), b2(r2->b.numel());
             okP = okP && pre.head().readWeights(0, w1.data(), b1.data());
             okP = okP && pre.head().readWeights(1, w2.data(), b2.data());
             if (okP) {
@@ -884,43 +884,43 @@ int runPpoAb(std::size_t seed, int steps)
             for (std::size_t h = 0; h < x.attn.heads.size(); h++) {
                 sa.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.numel());
                 sa.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.numel());
-                sa.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.size());
+                sa.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.numel());
             }
-            sa.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.size());
-            sa.add(x.ffn_up.w.data(), y.ffn_up.w.data(), x.ffn_up.w.size());
-            sa.add(x.ffn_down.w.data(), y.ffn_down.w.data(), x.ffn_down.w.size());
-            sa.add(x.gamma1.data(), y.gamma1.data(), x.gamma1.size());
-            sa.add(x.ffn_up.b.data(), y.ffn_up.b.data(), x.ffn_up.b.size());
+            sa.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.numel());
+            sa.add(x.ffn_up.w.data(), y.ffn_up.w.data(), x.ffn_up.w.numel());
+            sa.add(x.ffn_down.w.data(), y.ffn_down.w.data(), x.ffn_down.w.numel());
+            sa.add(x.gamma1.data(), y.gamma1.data(), x.gamma1.numel());
+            sa.add(x.ffn_up.b.data(), y.ffn_up.b.data(), x.ffn_up.b.numel());
         }
         std::printf("  整网：actor MoE %.2e | gate.bg %.2e\n", sa.l2rel(), sbg.l2rel());
         {
             Stats v1, v2, v3, v4;
             const auto &x = ac->experts[0];
             const auto &y = ag->experts[0];
-            v1.add(x.beta1.data(), y.beta1.data(), x.beta1.size());
-            v2.add(x.gamma2.data(), y.gamma2.data(), x.gamma2.size());
-            v3.add(x.beta2.data(), y.beta2.data(), x.beta2.size());
-            v4.add(x.ffn_down.b.data(), y.ffn_down.b.data(), x.ffn_down.b.size());
+            v1.add(x.beta1.data(), y.beta1.data(), x.beta1.numel());
+            v2.add(x.gamma2.data(), y.gamma2.data(), x.gamma2.numel());
+            v3.add(x.beta2.data(), y.beta2.data(), x.beta2.numel());
+            v4.add(x.ffn_down.b.data(), y.ffn_down.b.data(), x.ffn_down.b.numel());
             std::printf("  向量块：E1.beta1 %.2e | E1.gamma2 %.2e | E1.beta2 %.2e | E1.down.b %.2e\n",
                         v1.l2rel(), v2.l2rel(), v3.l2rel(), v4.l2rel());
         }
         if (cc != nullptr && cg != nullptr) {
             Stats scc;
-            scc.add(cc->wg.data(), cg->wg.data(), cc->wg.size());
-            scc.add(cc->bg.data(), cg->bg.data(), cc->bg.size());
+            scc.add(cc->wg.data(), cg->wg.data(), cc->wg.numel());
+            scc.add(cc->bg.data(), cg->bg.data(), cc->bg.numel());
             for (std::size_t k = 0; k < 4; k++) {
                 const auto &x = cc->experts[k];
                 const auto &y = cg->experts[k];
                 for (std::size_t h = 0; h < x.attn.heads.size(); h++) {
-                    scc.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.size());
-                    scc.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.size());
-                    scc.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.size());
+                    scc.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.numel());
+                    scc.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.numel());
+                    scc.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.numel());
                 }
-                scc.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.size());
-                scc.add(x.ffn_up.w.data(), y.ffn_up.w.data(), x.ffn_up.w.size());
-                scc.add(x.ffn_down.w.data(), y.ffn_down.w.data(), x.ffn_down.w.size());
-                scc.add(x.gamma1.data(), y.gamma1.data(), x.gamma1.size());
-                scc.add(x.ffn_up.b.data(), y.ffn_up.b.data(), x.ffn_up.b.size());
+                scc.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.numel());
+                scc.add(x.ffn_up.w.data(), y.ffn_up.w.data(), x.ffn_up.w.numel());
+                scc.add(x.ffn_down.w.data(), y.ffn_down.w.data(), x.ffn_down.w.numel());
+                scc.add(x.gamma1.data(), y.gamma1.data(), x.gamma1.numel());
+                scc.add(x.ffn_up.b.data(), y.ffn_up.b.data(), x.ffn_up.b.numel());
             }
             std::printf("  整网：critic MoE %.2e\n", scc.l2rel());
         }
@@ -1066,7 +1066,7 @@ int main()
         Stats stG, stVecG;
         if (okTr) { okTr = transferAndCompareMoeGrads(trainer.moe(), *moeG, *moeC, stG, stVecG); }
         if (okTr) {
-            const std::size_t n1 = g1->g.w.size(), n2 = g2->g.w.size();
+            const std::size_t n1 = g1->g.w.numel(), n2 = g2->g.w.size();
             okTr = okTr && head.readGrads(0, buf1.data(), buf1b.data());
             if (!okTr) { gFailWhere = "head.readGrads(0)"; }
             okTr = okTr && head.readGrads(1, buf2.data(), buf2b.data());
@@ -1120,8 +1120,8 @@ int main()
             iFcLayer *c2 = dynamic_cast<iFcLayer *>(layersC[2].get());
             iFcLayer *g1b = dynamic_cast<iFcLayer *>(layersG[1].get());
             iFcLayer *g2b = dynamic_cast<iFcLayer *>(layersG[2].get());
-            stW.add(c1->w.data(), g1b->w.data(), c1->w.size());
-            stW.add(c2->w.data(), g2b->w.data(), c2->w.size());
+            stW.add(c1->w.data(), g1b->w.data(), c1->w.numel());
+            stW.add(c2->w.data(), g2b->w.data(), c2->w.numel());
         }
 
         const double gradL2 = stG.l2rel(), wz = stW.l2rel(), vecMax = stVecG.maxAbs;

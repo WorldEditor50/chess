@@ -185,8 +185,8 @@ static void partA()
     Tensor &o = net.forward(x, false);
     net.backward(x, Loss::MSE::df(o, t));
 
-    std::printf("  eps = 1e-2 (全部 %zu 个权重/偏置):\n", l1->w.numel() + l1->b.size()
-                + l2->w.numel() + l2->b.size() + l3->w.size() + l3->b.size());
+    std::printf("  eps = 1e-2 (全部 %zu 个权重/偏置):\n", l1->w.numel() + l1->b.numel()
+                + l2->w.numel() + l2->b.numel() + l3->w.numel() + l3->b.numel());
     const double coarse = mlpWorst(net, *l1, *l2, *l3, x, t, 1e-2f);
     std::printf("  eps = 1e-3:\n");
     const double fine = mlpWorst(net, *l1, *l2, *l3, x, t, 1e-3f);
@@ -298,8 +298,8 @@ static void probeIkjk(const char *tag, std::size_t r, std::size_t c, std::size_t
     z.fill(0.0f);
 
     /* 两次 ikjk: 期望 = 2 × A·Bᵀ (标量语义是累加) */
-    Tensor::MM::ikjk(z, a, b);
-    Tensor::MM::ikjk(z, a, b);
+    RL::linalg::matmulNtAcc(z, a, b);
+    RL::linalg::matmulNtAcc(z, a, b);
 
     double got = 0;
     for (std::size_t i = 0; i < z.numel(); i++) {
@@ -332,8 +332,8 @@ static void probeKijk(const char *tag, std::size_t r, std::size_t c, std::size_t
     Tensor z(r, c);
     z.fill(0.0f);
 
-    Tensor::MM::kijk(z, a, b);
-    Tensor::MM::kijk(z, a, b);
+    RL::matmulKijkAcc(z, a, b);
+    RL::matmulKijkAcc(z, a, b);
 
     double got = 0;
     for (std::size_t i = 0; i < z.numel(); i++) {
@@ -378,7 +378,7 @@ static void partC()
 
     /*
        C3: 直接问 dispatch 的判据。库里 ikjk/kijk 的 kdim 永远是 1
-       (MM::ikjk(g.w, e, x), e 是 ∂L/∂o 列向量), 所以:
+       (RL::linalg::matmulNtAcc(g.w, e, x), e 是 ∂L/∂o 列向量), 所以:
      */
     const bool simdForColumn = simdops::mmShapeOk<float>(90, 90, 1, 1);
     const bool simdForK32 = simdops::mmShapeOk<float>(90, 90, 32, 32);
@@ -424,8 +424,8 @@ static void partD()
         for (int rep = 0; rep < 3; rep++) {
             const auto a = std::chrono::steady_clock::now();
             for (int i = 0; i < iters; i++) {
-                o.zero();
-                Tensor::MM::ikkj(o, w, x);
+                o.fill(0.0f);
+                RL::linalg::matmulAcc(o, w, x);
             }
             const auto b = std::chrono::steady_clock::now();
             const double ns = std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()
@@ -439,8 +439,8 @@ static void partD()
         for (int rep = 0; rep < 3; rep++) {
             const auto a = std::chrono::steady_clock::now();
             for (int i = 0; i < iters; i++) {
-                ei.zero();
-                Tensor::MM::kikj(ei, w, e);
+                ei.fill(0.0f);
+                RL::linalg::matmulTnAcc(ei, w, e);
             }
             const auto b = std::chrono::steady_clock::now();
             const double ns = std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count()
@@ -468,7 +468,7 @@ static void partD()
         ref[i] = 0.25f;      /* 非零初值: 覆盖型实现会把它抹掉 */
     }
     ei = ref;
-    Tensor::MM::kikj(ei, w, e);
+    RL::linalg::matmulTnAcc(ei, w, e);
     double worst = 0.0;
     for (std::size_t i = 0; i < kdim; i++) {
         double acc = (double)ref[i];

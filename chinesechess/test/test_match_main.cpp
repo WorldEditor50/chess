@@ -2312,7 +2312,7 @@ int main(int argc, char *argv[])
         /* 两种骨干的**前向**都要能跑出有限值 (不是只把层搭起来) */
         {
             RL::Tensor st(PPOMCTSAgent::STATE_DIM, 1);
-            st.zero();
+            st.fill(0.0f);
             for (int i = 0; i < PPOMCTSAgent::STATE_DIM; i += 97) {
                 st[i] = 1.0f;   /* 稀疏平面编码: 随便点几个 1, 只要不是全 0 */
             }

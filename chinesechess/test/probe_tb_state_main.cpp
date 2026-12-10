@@ -26,7 +26,7 @@ static constexpr int kD = 1710, kF = 360;
 
 static double maxAbsDiff(const Tensor &a, const Tensor &b)
 {
-    const std::size_t n = std::min(a.numel(), b.size());
+    const std::size_t n = std::min(a.numel(), b.numel());
     double m = 0.0;
     for (std::size_t i = 0; i < n; i++) { m = std::max(m, (double)std::fabs(a[i] - b[i])); }
     return m;

@@ -55,7 +55,7 @@ RL::Tensor softmaxF_scalar(const RL::Tensor &x)      /* activate.h 的旧 Softma
 {
     RL::Tensor y = x;
     float s = 0;
-    float maxValue = x.max();
+    float maxValue = ::RL::linalg::maxValue(x);
     y -= maxValue;
     for (std::size_t i = 0; i < y.numel(); i++) {
         y[i] = std::exp(y[i]);
@@ -69,7 +69,7 @@ RL::Tensor softmaxInPlace_scalar(const RL::Tensor &x) /* util.hpp 的旧 RL::sof
 {
     RL::Tensor y = x;
     float s = 0;
-    float maxValue = x.max();
+    float maxValue = ::RL::linalg::maxValue(x);
     y -= maxValue;
     for (std::size_t i = 0; i < y.numel(); i++) {
         y[i] = std::exp(y[i]);
@@ -376,12 +376,12 @@ int main(int argc, char **argv)
         /* 整层口径: 一次跑完 15 个头（各用各的权重），再除以 15 */
         const double msGemv = bench([&] {
             for (int h = 0; h < H; h++) {
-                q.zero(); RL::Tensor::MM::ikkj(q, wq[(std::size_t)h], x);
+                q.fill(0.0f); RL::linalg::matmulAcc(q, wq[(std::size_t)h], x);
             }
         }, 20) / (double)H;
         rows.push_back({"wq/wk/wv GEMV (114x1710)", msGemv, 3, "每头 3 个，整层 x45"});
         const double msQk = bench([&] {
-            z.zero(); RL::Tensor::MM::ikjk(z, q, k);
+            z.fill(0.0f); RL::linalg::matmulNtAcc(z, q, k);
         }, 200);
         rows.push_back({"z = q·k^T (114x114, K=1)", msQk, 1, "整层 x15"});
         const double msScale = bench([&] { z /= d; }, 200);
@@ -398,7 +398,7 @@ int main(int argc, char **argv)
             rows.push_back({"softmax 向量 (114x114)", msSoftVec, 1, "整层 x15"});
         }
         const double msPv = bench([&] {
-            o.zero(); RL::Tensor::MM::ikkj(o, z, v);
+            o.fill(0.0f); RL::linalg::matmulAcc(o, z, v);
         }, 200);
         rows.push_back({"o = z·v (114x114, K=114)", msPv, 1, "整层 x15"});
 

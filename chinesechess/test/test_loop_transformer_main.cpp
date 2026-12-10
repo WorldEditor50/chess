@@ -74,7 +74,7 @@ static void makeState(Tensor &x, std::mt19937 &rng, int nonzero)
 template <class EX>
 static void zeroGrads(EX &ex)
 {
-    ex.embed.g.zero();
+    ex.embed.g.fill(0.0f);
     ex.outProj.g.zero();
     for (int b = 0; b < ex.blocks; b++) {
         ex.wq[(std::size_t)b].g.zero();
@@ -135,7 +135,7 @@ static void fdAudit(const char *tag, EX &ex, int seed)
     const double L0 = loss();
     zeroGrads(ex);
     Tensor ei((std::size_t)D_IN, 1);
-    ei.zero();
+    ei.fill(0.0f);
     ex.e = c;
     ex.backward(x, ei);
 
@@ -165,7 +165,7 @@ static void fdAudit(const char *tag, EX &ex, int seed)
     auto argmaxAbs = [](const Tensor &t) {
         int best = 0;
         double bv = -1.0;
-        for (std::size_t i = 0; i < t.size(); i++) {
+        for (std::size_t i = 0; i < t.numel(); i++) {
             const double v = std::fabs((double)t[i]);
             if (v > bv) { bv = v; best = (int)i; }
         }
@@ -307,7 +307,7 @@ int main(int argc, char **argv)
         CHECK(bitEqualBuf(base.o, loop.o), "前向输出逐位相同 (loopK=1 vs 堆叠)");
 
         Tensor ei0((std::size_t)D_IN, 1), ei1((std::size_t)D_IN, 1);
-        ei0.fill(0.0f); ei1.zero();
+        ei0.fill(0.0f); ei1.fill(0.0f);
         zeroGrads(base); zeroGrads(loop);
         base.e = c; loop.e = c;
         base.backward(x, ei0);

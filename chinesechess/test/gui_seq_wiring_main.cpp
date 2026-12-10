@@ -964,9 +964,9 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         ag.m_phiInit = 0.2f;
         std::vector<RL::Step> traj;
         RL::Tensor st(PPOMCTSAgent::STATE_DIM, 1);
-        st.zero();
+        st.fill(0.0f);
         RL::Tensor ac(PPOMCTSAgent::ACTION_DIM, 1);
-        ac.zero();
+        ac.fill(0.0f);
         traj.emplace_back(st, ac, 0.0f);
         traj.back().potential = 0.3f;
         traj.emplace_back(st, ac, 0.0f);

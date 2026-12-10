@@ -184,7 +184,7 @@ int main()
         L.backward(xs, ei);
         Tensor pre((int)DF, 1);
         pre.fill(0.0f);
-        Tensor::MM::ikkj(pre, L.w, xs);
+        RL::linalg::matmulAcc(pre, L.w, xs);
         pre += L.b;
         double dA = 0.0, dB = 0.0;
         const double rms = rmsOf(std::vector<float>(L.g.w.begin(), L.g.w.end()));

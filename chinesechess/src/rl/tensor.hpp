@@ -144,6 +144,37 @@ inline Tensor concatTensor(int dim, const Tensor &a, const Tensor &b)
     return concatTensor(dim, v);
 }
 
+/*
+   对应 v1 `Tensor_::MM::kijk(z, x1, x2)`：`z(i,j) += Σ_r x1(r,i)·x2(j,r)`，
+   即 `z += x1ᵀ · x2ᵀ`。**rlcore 的三个 gemm 里没有这一种转置组合**
+   （matmulAcc = A·B、matmulNtAcc = A·Bᵀ、matmulTnAcc = Aᵀ·B），
+   所以按 v1 的**通用标量序**（i 外层、j 中层、r 升序、累加）复刻一份。
+
+   ⚠ 口径差异（记在案）：v1 在"x/x1/x2 都连续"时走 `simdops::mm_kijk`（4 累加器 +
+   自定义求和顺序），末位可能与这里的顺序累加不同；本 helper 只在**测试/探针**里用到
+   （`test_grad_main` / `probe_seq_cost` 等），它们的判据都是容差比对，不做逐位断言。
+*/
+inline void matmulKijkAcc(Tensor &z, const Tensor &x1, const Tensor &x2)
+{
+    const int64_t rows = z.shape()[0];   /* k */
+    const int64_t cols = z.shape()[1];   /* c */
+    const int64_t rdim = x1.shape()[0];  /* r */
+    const float *x1d = x1.data();
+    const float *x2d = x2.data();
+    float *zd = z.data();
+    const int64_t x1r = x1.shape()[1];   /* r 维步长（x1 是 (r, k) 连续） */
+    const int64_t x2r = x2.shape()[1];   /* r 维步长（x2 是 (c, r) 连续） */
+    for (int64_t i = 0; i < rows; ++i) {
+        for (int64_t j = 0; j < cols; ++j) {
+            float acc = 0.0f;
+            for (int64_t r = 0; r < rdim; ++r) {
+                acc += x1d[r * x1r + i] * x2d[j * x2r + r];
+            }
+            zd[i * cols + j] += acc;
+        }
+    }
+}
+
 }  // namespace RL
 
 #endif  // RL_SHIM_TENSOR_HPP

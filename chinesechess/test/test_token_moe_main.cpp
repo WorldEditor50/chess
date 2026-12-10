@@ -83,14 +83,14 @@ static std::vector<float> randVec(std::size_t n, unsigned seed, float amp = 0.5f
 static double dotVec(const std::vector<float> &a, const std::vector<float> &b)
 {
     double s = 0.0;
-    const std::size_t n = (a.size() < b.size()) ? a.size() : b.size();
+    const std::size_t n = (a.size() < b.numel()) ? a.size() : b.size();
     for (std::size_t i = 0; i < n; i++) { s += (double)a[i] * (double)b[i]; }
     return s;
 }
 
 static bool sameTensor(const Tensor &a, const Tensor &b)
 {
-    if (a.numel() != b.size()) { return false; }
+    if (a.numel() != b.numel()) { return false; }
     for (std::size_t i = 0; i < a.numel(); i++) {
         if (a[i] != b[i]) { return false; }
     }
@@ -571,7 +571,7 @@ static void part6()
     const Tensor x = stateVec();
     Tensor &y1 = lastOnly->forward(x, true);
     Tensor &y2 = all->forward(x, true);
-    CHECK(y1.numel() == (std::size_t)D && y2.size() == (std::size_t)D, "前向输出维数 == dIn");
+    CHECK(y1.numel() == (std::size_t)D && y2.numel() == (std::size_t)D, "前向输出维数 == dIn");
 
     /* ---- 权重往返 + 标记 ---- */
     std::ostringstream os;
@@ -708,7 +708,7 @@ static void part7()
     /* 一次训练步: 策略输出必须真的变了 (梯度穿过了 token MoE 与整条 trunk) */
     const Tensor s0 = stateVec();
     Tensor &before = a.action(s0);
-    std::vector<float> probs0(before.size(), 0.0f);
+    std::vector<float> probs0(before.numel(), 0.0f);
     for (std::size_t i = 0; i < before.numel(); i++) { probs0[i] = before[i]; }
 
     Tensor target((std::size_t)A, 1);
@@ -819,7 +819,7 @@ static void part9()
         auto fdOn = [&](Tensor &w, Tensor &gw, const char *tag, int stride, int count) -> double {
             double worst = 0.0;
             int n = 0;
-            for (std::size_t i = 0; i < w.size() && n < count; i += (std::size_t)stride, n++) {
+            for (std::size_t i = 0; i < w.numel() && n < count; i += (std::size_t)stride, n++) {
                 const float save = w[i];
                 w[i] = save + eps;
                 gem.invalidateCaches();

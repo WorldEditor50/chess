@@ -359,7 +359,7 @@ int main()
                          RL::PPO::Backbone::ConvExperts);
             std::printf("    PPO actor 参数量 (ConvExperts) = %lld\n", src2.actorParamCount());
             RL::Tensor &oa = src2.actorP.forward(x);
-            std::vector<float> before(oa.size());
+            std::vector<float> before(oa.numel());
             for (std::size_t i = 0; i < oa.numel(); i++) { before[i] = oa[i]; }
             CHECK(src2.save(ap, cp), "PPO(ConvExperts) save 成功");
 

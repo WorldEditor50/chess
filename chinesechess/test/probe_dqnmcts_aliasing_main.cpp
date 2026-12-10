@@ -125,7 +125,7 @@ AliasStat computeAlias(const std::vector<Step *> &legal, int actionDim)
     st.slotsUsed = (int)bucket.size();
     for (std::map<int, std::set<std::string> >::const_iterator it = bucket.begin();
          it != bucket.end(); ++it) {
-        const int n = (int)it->second.size();
+        const int n = (int)it->second.numel();
         st.maxPerSlot = std::max(st.maxPerSlot, n);
         st.sumSq += (long long)n * (long long)n;
     }

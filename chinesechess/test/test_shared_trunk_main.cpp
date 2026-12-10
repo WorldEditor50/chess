@@ -84,7 +84,7 @@ void copyLayer(RL::iLayer *src, RL::iLayer *dst)
 /* 逐元素相对误差 (用两边的最大绝对值做分母, 与小量的绝对误差取大者) */
 bool closeVec(const RL::Tensor &a, const RL::Tensor &b, double relTol)
 {
-    if (a.numel() != b.size()) {
+    if (a.numel() != b.numel()) {
         return false;
     }
     double scale = 1e-12;
@@ -103,7 +103,7 @@ bool closeVec(const RL::Tensor &a, const RL::Tensor &b, double relTol)
 
 double maxAbsDiff(const RL::Tensor &a, const RL::Tensor &b)
 {
-    if (a.numel() != b.size()) {
+    if (a.numel() != b.numel()) {
         return 1e30;
     }
     double m = 0.0;

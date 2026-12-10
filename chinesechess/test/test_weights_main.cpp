@@ -93,7 +93,7 @@ static Tensor makeInput()
 /* 逐比特比较两个张量 (权重无损检查用) */
 static bool sameBits(const Tensor &a, const Tensor &b)
 {
-    if (a.numel() != b.size()) {
+    if (a.numel() != b.numel()) {
         return false;
     }
     return std::memcmp(a.data(), b.data(), a.numel() * sizeof(float)) == 0;
@@ -153,7 +153,7 @@ static void part1()
     std::vector<const Tensor *> b;
     collectFc(net, a);
     collectFc(net2, b);
-    CHECK(a.size() == b.size() && !a.empty(), "收集到同样数量的张量");
+    CHECK(a.size() == b.numel() && !a.empty(), "收集到同样数量的张量");
     bool allSame = true;
     long long total = 0;
     for (std::size_t i = 0; i < a.size() && i < b.size(); i++) {
@@ -212,8 +212,8 @@ static void part2()
         if (fc == nullptr) {
             continue;
         }
-        v1Bytes += (long long)fc->w.toDebugString().size() + 1;
-        v1Bytes += (long long)fc->b.toDebugString().size() + 1;
+        v1Bytes += (long ::RL::tensorToString(long)fc->w).size() + 1;
+        v1Bytes += (long ::RL::tensorToString(long)fc->b).size() + 1;
     }
     std::printf("    v2 (base64+CRC32): %lld 字节, save %.1f ms, load %.1f ms\n",
                 v2Bytes, saveMs, loadMs);
@@ -245,10 +245,10 @@ static void part3()
     const iFcLayer *l0 = dynamic_cast<const iFcLayer *>(net[0]);
     const iFcLayer *l1 = dynamic_cast<const iFcLayer *>(net[1]);
     std::string legacy;
-    legacy += l0->w.toDebugString() + "\n";
-    legacy += l0->b.toDebugString() + "\n";
-    legacy += l1->w.toDebugString() + "\n";
-    legacy += l1->b.toDebugString() + "\n";
+    legacy += ::RL::tensorToString(l0->w) + "\n";
+    legacy += ::RL::tensorToString(l0->b) + "\n";
+    legacy += ::RL::tensorToString(l1->w) + "\n";
+    legacy += ::RL::tensorToString(l1->b) + "\n";
     CHECK(writeWholeFile(p, legacy), "写出一个 v1 格式的文件");
 
     Net other(Layer<Tanh>::_(24, 8, true, true), Layer<Linear>::_(8, 5, true, true));

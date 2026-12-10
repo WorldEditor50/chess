@@ -135,7 +135,7 @@ static void runFrameUnitTest()
         if (mask[i] < 0.5f) { maskedCopy[i] = -1e9f; }
     }
     FRAME_CHECK(blackPick == (int)::RL::linalg::argmax(maskedCopy),
-                "黑方结果与旧写法不一致: %d vs %d", blackPick, maskedCopy.argmax());
+                "黑方结果与旧写法不一致: %d vs %d", blackPick, ::RL::linalg::argmax(maskedCopy));
 
     if (g_frameFails == 0) {
         printf("  [OK] P0-2 走子方视角取最优: 判据全过\n");

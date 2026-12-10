@@ -213,7 +213,7 @@ public:
     {
         const float scale = 1.0f / std::sqrt((float)c.dk);
         S.fill(0.0f);
-        Tensor::MM::ikjk(S, Qh, Kh);                 /* S(i,j) += Σ_c Qh(i,c)·Kh(j,c) */
+        RL::linalg::matmulNtAcc(S, Qh, Kh);                 /* S(i,j) += Σ_c Qh(i,c)·Kh(j,c) */
         for (int i = 0; i < c.T; i++) {
             float mx = -1e30f;
             for (int j = 0; j < c.T; j++) {
@@ -231,7 +231,7 @@ public:
             for (int j = 0; j < c.T; j++) { P[(std::size_t)(i * c.T + j)] *= inv; }
         }
         Oh.fill(0.0f);
-        Tensor::MM::ikkj(Oh, P, Vh);                 /* Oh(i,c) += Σ_j P(i,j)·Vh(j,c) */
+        RL::linalg::matmulAcc(Oh, P, Vh);                 /* Oh(i,c) += Σ_j P(i,j)·Vh(j,c) */
     }
 
     /* bwd: dPh = dOh·Vhᵀ → softmax 雅可比 → dVh = Pᵀ·dOh, dQh = dSh·Kh, dKh = dShᵀ·Qh */
@@ -239,7 +239,7 @@ public:
     {
         const float scale = 1.0f / std::sqrt((float)c.dk);
         dPh.fill(0.0f);
-        Tensor::MM::ikjk(dPh, dOh, Vh);              /* dPh(i,j) += Σ_c dOh(i,c)·Vh(j,c) */
+        RL::linalg::matmulNtAcc(dPh, dOh, Vh);              /* dPh(i,j) += Σ_c dOh(i,c)·Vh(j,c) */
         for (int i = 0; i < c.T; i++) {
             float dot = 0;
             for (int j = 0; j < c.T; j++) {
@@ -251,11 +251,11 @@ public:
             }
         }
         dVh.fill(0.0f);
-        Tensor::MM::kikj(dVh, P, dOh);               /* dVh(j,c) += Σ_i P(i,j)·dOh(i,c) */
+        RL::linalg::matmulTnAcc(dVh, P, dOh);               /* dVh(j,c) += Σ_i P(i,j)·dOh(i,c) */
         dQh.fill(0.0f);
-        Tensor::MM::ikkj(dQh, dSh, Kh);              /* dQh(i,c) += Σ_j dSh(i,j)·Kh(j,c) */
+        RL::linalg::matmulAcc(dQh, dSh, Kh);              /* dQh(i,c) += Σ_j dSh(i,j)·Kh(j,c) */
         dKh.fill(0.0f);
-        Tensor::MM::kikj(dKh, dSh, Qh);              /* dKh(j,c) += Σ_i dSh(i,j)·Qh(i,c) */
+        RL::linalg::matmulTnAcc(dKh, dSh, Qh);              /* dKh(j,c) += Σ_i dSh(i,j)·Qh(i,c) */
         for (std::size_t i = 0; i < dQh.numel(); i++) { dQh[i] *= scale; dKh[i] *= scale; }
     }
 

@@ -72,7 +72,7 @@ static void makeState(Tensor &x, std::mt19937 &rng, int nonzero)
 */
 static void zeroExpertGrads(SeqExp &ex)
 {
-    ex.embed.g.zero(); ex.outProj.g.zero();
+    ex.embed.g.fill(0.0f); ex.outProj.g.zero();
     for (int b = 0; b < 2; b++) {
         ex.wq[(std::size_t)b].g.zero(); ex.wk[(std::size_t)b].g.zero();
         ex.wv[(std::size_t)b].g.zero(); ex.wo[(std::size_t)b].g.zero();
@@ -109,10 +109,10 @@ int main(int argc, char **argv)
         const std::string early = (argc > 1) ? std::string(argv[1]) : std::string();
         if (early == "--mm-shape-guard") {
             RL::Tensor z(90, 90), w(90, 360), x(360, 90);
-            z.fill(0.0f); w.zero(); x.zero();
+            z.fill(0.0f); w.fill(0.0f); x.fill(0.0f);
             RL::Tensor wrong(89, 1);              /* 与 w 的第 1 维 (90) 对不上 */
             wrong.fill(0.0f);
-            RL::Tensor::MM::ikkj(z, w, wrong);    /* 形状契约失守 */
+            RL::linalg::matmulAcc(z, w, wrong);    /* 形状契约失守 */
             std::printf("!! MM 形状契约失守竟然没停\n");
             return 0;
         }
@@ -121,9 +121,9 @@ int main(int argc, char **argv)
                真正要模拟的是"缓冲短于形状": 形状元数据说 (90,90), 缓冲只有 100 个元素。
                `val` 是 public 的 ⇒ 这条路径在仓库里是真能发生的 (谁 resize 错就有了)。 */
             RL::Tensor z(90, 90), w(90, 90), x(90, 90);
-            z.fill(0.0f); w.zero(); x.zero();
+            z.fill(0.0f); w.fill(0.0f); x.zero();
             z.shrinkBufferUncheckedForTest(100);                    /* 100 < 90*90 = 8100 */
-            RL::Tensor::MM::ikkj(z, w, x);        /* 常驻检查必须拦下来 */
+            RL::linalg::matmulAcc(z, w, x);        /* 常驻检查必须拦下来 */
             std::printf("!! 缓冲长度 < 形状乘积竟然没停 (val=%llu, shape=%d x %d)\n",
                         (unsigned long long)z.numel(), z.shape[0], z.shape[1]);
             return 0;
@@ -505,7 +505,7 @@ int main(int argc, char **argv)
                     }
                 }
                 double s = 0;
-                for (std::size_t t = 0; t < z.size(); t++) { z[t] = std::exp(z[t] - mx); s += z[t]; }
+                for (std::size_t t = 0; t < z.numel(); t++) { z[t] = std::exp(z[t] - mx); s += z[t]; }
                 for (std::size_t t = 0; t < z.size(); t++) { z[t] /= s; }
                 for (int i = 0; i < DK; i++) {
                     double acc = 0;
@@ -1041,7 +1041,7 @@ int main(int argc, char **argv)
             const int DELTA = 3, LO = 12, HI = 70;
             const int FEAT = D_IN / 90;
             Tensor xa((std::size_t)D_IN, 1), xb((std::size_t)D_IN, 1);
-            xa.fill(0.0f); xb.zero();
+            xa.fill(0.0f); xb.fill(0.0f);
             for (int t = LO; t < HI; t++) {
                 for (int f = 0; f < FEAT; f++) {
                     /* 确定性的"图案": 与位置有关, 但平移后图案跟着走 */
@@ -1630,10 +1630,10 @@ int main(int argc, char **argv)
         {
             RL::Tensor z(90, 90), w(90, 360), x(360, 90);
             RL::Tensor v(360, 1), ww(360, 1710), u(1710, 1);
-            z.fill(0.0f); w.zero(); x.zero(); v.zero(); ww.zero(); u.zero();
-            RL::Tensor::MM::ikkj(z, w, x);        /* (90,90) = (90,360) * (360,90) ✓ */
-            RL::Tensor::MM::ikkj(v, ww, u);       /* (360,1) = (360,1710) * (1710,1) ✓ */
-            const float s = z.sum() + v.sum();
+            z.fill(0.0f); w.fill(0.0f); x.zero(); v.fill(0.0f); ww.fill(0.0f); u.zero();
+            RL::linalg::matmulAcc(z, w, x);        /* (90,90) = (90,360) * (360,90) ✓ */
+            RL::linalg::matmulAcc(v, ww, u);       /* (360,1) = (360,1710) * (1710,1) ✓ */
+            const float s = ::RL::linalg::sumValue(z) + v.sum();
             std::printf("    (10g) 合法形状: 两次 ikkj 跑通, 两个累加目标的和 = %.1f\n", (double)s);
             CHECK(s == 0.0f, "(10g) 守卫不误拦合法形状 (零初值 + 零输入仍是零)");
         }

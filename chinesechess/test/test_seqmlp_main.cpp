@@ -259,7 +259,7 @@ static void part3()
     const Tensor x = makeState();
 
     Tensor o1 = src.forward(x, true);
-    std::vector<float> v1(o1.size());
+    std::vector<float> v1(o1.numel());
     for (std::size_t i = 0; i < o1.numel(); i++) { v1[i] = o1[i]; }
 
     /* copyTo(layer) 的语义: 把 **this** 复制到 layer (与 iFcLayer 一致) */
@@ -381,7 +381,7 @@ static void part4()
 static std::vector<float> actorOut(PPO &p, const Tensor &st)
 {
     Tensor &o = p.action(st);
-    std::vector<float> v(o.size());
+    std::vector<float> v(o.numel());
     for (std::size_t i = 0; i < o.numel(); i++) { v[i] = o[i]; }
     return v;
 }

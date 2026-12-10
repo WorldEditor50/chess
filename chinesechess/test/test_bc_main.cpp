@@ -846,7 +846,7 @@ static void testSoftTargets()
         const int A = 5;
         RL::Tensor pi(A, 1), target(A, 1);
         /* 合法集 = {0,1,2,3,4} 全用上 (掩码不影响这条等式), 目标是一个三项分布 */
-        target.fill(0.0f);  pi.zero();
+        target.fill(0.0f);  pi.fill(0.0f);
         target[0] = 0.5f; target[1] = 0.25f; target[2] = 0.25f;
         pi[0] = 0.2f; pi[1] = 0.3f; pi[2] = 0.1f; pi[3] = 0.35f; pi[4] = 0.05f;
 
