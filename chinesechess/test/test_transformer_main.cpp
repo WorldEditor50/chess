@@ -72,7 +72,7 @@ static void makeState(Tensor &x, std::mt19937 &rng, int nonzero)
 */
 static void zeroExpertGrads(SeqExp &ex)
 {
-    ex.embed.g.fill(0.0f); ex.outProj.g.zero();
+    ex.embed.g.zero(); ex.outProj.g.zero();
     for (int b = 0; b < 2; b++) {
         ex.wq[(std::size_t)b].g.zero(); ex.wk[(std::size_t)b].g.zero();
         ex.wv[(std::size_t)b].g.zero(); ex.wo[(std::size_t)b].g.zero();
@@ -121,7 +121,7 @@ int main(int argc, char **argv)
                真正要模拟的是"缓冲短于形状": 形状元数据说 (90,90), 缓冲只有 100 个元素。
                `val` 是 public 的 ⇒ 这条路径在仓库里是真能发生的 (谁 resize 错就有了)。 */
             RL::Tensor z(90, 90), w(90, 90), x(90, 90);
-            z.fill(0.0f); w.fill(0.0f); x.zero();
+            z.fill(0.0f); w.fill(0.0f); x.fill(0.0f);
             z.shrinkBufferUncheckedForTest(100);                    /* 100 < 90*90 = 8100 */
             RL::linalg::matmulAcc(z, w, x);        /* 常驻检查必须拦下来 */
             std::printf("!! 缓冲长度 < 形状乘积竟然没停 (val=%llu, shape=%d x %d)\n",
@@ -1630,10 +1630,10 @@ int main(int argc, char **argv)
         {
             RL::Tensor z(90, 90), w(90, 360), x(360, 90);
             RL::Tensor v(360, 1), ww(360, 1710), u(1710, 1);
-            z.fill(0.0f); w.fill(0.0f); x.zero(); v.fill(0.0f); ww.fill(0.0f); u.zero();
+            z.fill(0.0f); w.fill(0.0f); x.fill(0.0f); v.fill(0.0f); ww.fill(0.0f); u.zero();
             RL::linalg::matmulAcc(z, w, x);        /* (90,90) = (90,360) * (360,90) ✓ */
             RL::linalg::matmulAcc(v, ww, u);       /* (360,1) = (360,1710) * (1710,1) ✓ */
-            const float s = ::RL::linalg::sumValue(z) + v.sum();
+            const float s = ::RL::linalg::sum(z) + ::RL::linalg::sum(v);
             std::printf("    (10g) 合法形状: 两次 ikkj 跑通, 两个累加目标的和 = %.1f\n", (double)s);
             CHECK(s == 0.0f, "(10g) 守卫不误拦合法形状 (零初值 + 零输入仍是零)");
         }

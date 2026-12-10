@@ -240,7 +240,7 @@ static void part1()
         lay->wg.fill(0.0f);
         lay->bg.fill(0.0f);
         for (int j = 0; j < D; j++) {
-            lay->wg(0, j) = 1.0f;
+            lay->wg.at(0, j) = 1.0f;
         }
         for (int i = 1; i < N*U; i++) {
             lay->bg[i] = -8.0f;
@@ -252,7 +252,7 @@ static void part1()
                     ratio, N*U);
         CHECK(ratio > 100.0, "新实现的 gate 可以远尖于 e^1 (logits 无界)");
         CHECK(allFinite(lay->gate), "门控有限");
-        CHECK(std::fabs(::RL::linalg::sumValue(lay->gate) - 1.0) < 1e-5, "门控归一化到 1");
+        CHECK(std::fabs(::RL::linalg::sum(lay->gate) - 1.0) < 1e-5, "门控归一化到 1");
 
         /* 有效路数: 尖门控必须远小于单元数 */
         std::vector<float> usage;
@@ -306,7 +306,7 @@ static void part2()
         }
         std::printf("    feat 与手算 concat(proj_i(expert_i(x))) 最大差 = %.2e\n", worst);
         CHECK(worst < 1e-5, "feat 就是各专家的投影输出拼接 (没有被动过)");
-        CHECK(std::fabs(::RL::linalg::sumValue(feat0)) > 1e-3, "feat 不是恒 0 (检查不是拿 0 比 0)");
+        CHECK(std::fabs(::RL::linalg::sum(feat0)) > 1e-3, "feat 不是恒 0 (检查不是拿 0 比 0)");
     }
 
     /* (b) gated == gate ∘ feat */

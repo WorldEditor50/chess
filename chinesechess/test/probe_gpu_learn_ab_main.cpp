@@ -1066,7 +1066,7 @@ int main()
         Stats stG, stVecG;
         if (okTr) { okTr = transferAndCompareMoeGrads(trainer.moe(), *moeG, *moeC, stG, stVecG); }
         if (okTr) {
-            const std::size_t n1 = g1->g.w.numel(), n2 = g2->g.w.size();
+            const std::size_t n1 = g1->g.w.numel(), n2 = g2->g.w.numel();
             okTr = okTr && head.readGrads(0, buf1.data(), buf1b.data());
             if (!okTr) { gFailWhere = "head.readGrads(0)"; }
             okTr = okTr && head.readGrads(1, buf2.data(), buf2b.data());

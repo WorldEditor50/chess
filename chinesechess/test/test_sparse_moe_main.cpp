@@ -156,15 +156,15 @@ static FdResult checkRow(Net &net, Tensor &w, Tensor &g, int row,
     r.n = 0;
     const int cols = (int)w.shape[1];
     for (int j = 0; j < cols; j += stride) {
-        const float save = w(row, j);
-        w(row, j) = save + eps;
+        const float save = w.at(row, j);
+        w.at(row, j) = save + eps;
         const double lp = lossOf(net, x, t);
-        w(row, j) = save - eps;
+        w.at(row, j) = save - eps;
         const double lm = lossOf(net, x, t);
-        w(row, j) = save;
+        w.at(row, j) = save;
 
         const double num = (lp - lm) / (2.0 * (double)eps);
-        const double ana = (double)g(row, j);
+        const double ana = (double)g.at(row, j);
         r.maxNum = std::fmax(r.maxNum, std::fabs(num));
         r.maxAna = std::fmax(r.maxAna, std::fabs(ana));
         const double denom = std::fmax(1.0, std::fmax(std::fabs(num), std::fabs(ana)));
@@ -220,7 +220,7 @@ static void part1()
     for (int i = 0; i < 4; i++) {
         double s = (double)lay->bg[i];
         for (int j = 0; j < D; j++) {
-            s += (double)lay->wg(i, j) * (double)x[j];
+            s += (double)lay->wg.at(i, j) * (double)x[j];
         }
         z[i] = s;
     }
@@ -238,9 +238,9 @@ static void part1()
     for (int i = 0; i < 4; i++) {
         std::printf("%.4f ", (double)lay->gate[i]);
     }
-    std::printf(" (Σ=%.5f, 与手算最大差 %.2e)\n", ::RL::linalg::sumValue(lay->gate), worst);
+    std::printf(" (Σ=%.5f, 与手算最大差 %.2e)\n", ::RL::linalg::sum(lay->gate), worst);
     CHECK(worst < 1e-5, "gate 与手算 softmax(wg·x+bg) 一致");
-    CHECK(std::fabs(::RL::linalg::sumValue(lay->gate) - 1.0) < 1e-5, "gate 归一化到 1");
+    CHECK(std::fabs(::RL::linalg::sum(lay->gate) - 1.0) < 1e-5, "gate 归一化到 1");
 
     /* top-2 必须正好是概率最大的两个 (按降序) */
     CHECK(lay->nSelected == 2, "topK=2 时选中 2 个专家");
@@ -634,14 +634,14 @@ static void part6()
         double worst = 0, maxNum = 0, maxAna = 0;
         for (int i = 0; i < rows; i++) {
             for (int j = 0; j < cols; j += stride) {
-                const float save = w(i, j);
-                w(i, j) = save + eps;
+                const float save = w.at(i, j);
+                w.at(i, j) = save + eps;
                 const double lp = auxRef();
-                w(i, j) = save - eps;
+                w.at(i, j) = save - eps;
                 const double lm = auxRef();
-                w(i, j) = save;
+                w.at(i, j) = save;
                 const double num = (lp - lm) / (2.0 * (double)eps);
-                const double ana = (double)g(i, j);
+                const double ana = (double)g.at(i, j);
                 maxNum = std::fmax(maxNum, std::fabs(num));
                 maxAna = std::fmax(maxAna, std::fabs(ana));
                 const double denom = std::fmax(1.0, std::fmax(std::fabs(num), std::fabs(ana)));
@@ -693,10 +693,10 @@ static void part6()
         Net net3(std::make_shared<SparseMoE<MlpExpert, E, TOP> >(D, true, 8));
         SparseMoE<MlpExpert, E, TOP> *l3 = dynamic_cast<SparseMoE<MlpExpert, E, TOP>*>(net3[0]);
         for (int j = 0; j < D; j++) {
-            l3->wg(0, j) = 0.0f;
-            l3->wg(1, j) = 0.0f;
-            l3->wg(2, j) = 0.0f;
-            l3->wg(3, j) = 0.0f;
+            l3->wg.at(0, j) = 0.0f;
+            l3->wg.at(1, j) = 0.0f;
+            l3->wg.at(2, j) = 0.0f;
+            l3->wg.at(3, j) = 0.0f;
         }
         l3->bg[0] = 3.0f;
         l3->bg[1] = 0.0f;
@@ -732,10 +732,10 @@ static void part7()
 
     /* 人为把路由压到专家 0: 它的 logit 给 +3, 其它给 0 */
     for (int j = 0; j < D; j++) {
-        lay->wg(0, j) = 0.0f;
-        lay->wg(1, j) = 0.0f;
-        lay->wg(2, j) = 0.0f;
-        lay->wg(3, j) = 0.0f;
+        lay->wg.at(0, j) = 0.0f;
+        lay->wg.at(1, j) = 0.0f;
+        lay->wg.at(2, j) = 0.0f;
+        lay->wg.at(3, j) = 0.0f;
     }
     lay->bg[0] = 3.0f;
     lay->bg[1] = 0.0f;

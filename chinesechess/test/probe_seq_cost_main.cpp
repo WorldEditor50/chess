@@ -686,7 +686,7 @@ int main(int argc, char **argv)
         const double hReal = (nowMs() - t0) / NH;
         t0 = nowMs();
         for (int r = 0; r < NH; r++) {
-            const float *h1 = hx1.data(); const float *h2 = hx2.ptr(); float *zd = hz.ptr();
+            const float *h1 = hx1.data(); const float *h2 = hx2.data(); float *zd = hz.ptr();
             for (int i = 0; i < Rr; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * Cc;
@@ -698,7 +698,7 @@ int main(int argc, char **argv)
         Tensor hz2(std::vector<int>{ Rr, Cc });
         for (std::size_t i = 0; i < hz2.numel(); i++) { hz2[i] = 0.0f; }
         {
-            const float *h1 = hx1.data(); const float *h2 = hx2.ptr(); float *zd = hz2.ptr();
+            const float *h1 = hx1.data(); const float *h2 = hx2.data(); float *zd = hz2.ptr();
             for (int i = 0; i < Rr; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * Cc;
@@ -717,7 +717,7 @@ int main(int argc, char **argv)
         t0 = nowMs(); for (int r = 0; r < 5; r++) { RL::linalg::matmulNtAcc(bg, b1, b2); } const double bigReal = (nowMs() - t0) / 5;
         t0 = nowMs();
         for (int r = 0; r < 5; r++) {
-            const float *h1 = b1.data(); const float *h2 = b2.ptr(); float *zd = bg.ptr();
+            const float *h1 = b1.data(); const float *h2 = b2.data(); float *zd = bg.ptr();
             for (int i = 0; i < 360; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * 1710;

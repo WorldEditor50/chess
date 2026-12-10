@@ -828,7 +828,7 @@ void part3()
         }
         auto maxDiff = [](const RL::Tensor &a, const RL::Tensor &b) {
             double m = 0.0;
-            const std::size_t n = (a.numel() < b.numel()) ? a.size() : b.size();
+            const std::size_t n = (a.numel() < b.numel()) ? a.numel() : b.size();
             for (std::size_t k = 0; k < n; k++) {
                 m = std::fmax(m, std::fabs((double)a[k] - (double)b[k]));
             }

@@ -461,7 +461,7 @@ void RL::SAC::applyGradients(float learningRate)
         lastBatchSamples = batchLossCount;   /* [P4] 这批一共攒了多少条样本 */
     } else {
         /* 什么都没累积: 绝不能让上一批的 α 梯度被重复应用一次 */
-        alpha.g.fill(0.0f);
+        alpha.g.fill(0.0f);   /* v1: alpha.g.zero() */
     }
     alpha.RMSProp(learningRateAlpha, 0.9f, 1e-6f);
     alpha.clamp(0.25f, 0.64f, 1.0f);

@@ -74,7 +74,7 @@ static void makeState(Tensor &x, std::mt19937 &rng, int nonzero)
 template <class EX>
 static void zeroGrads(EX &ex)
 {
-    ex.embed.g.fill(0.0f);
+    ex.embed.g.zero();
     ex.outProj.g.zero();
     for (int b = 0; b < ex.blocks; b++) {
         ex.wq[(std::size_t)b].g.zero();
@@ -96,8 +96,8 @@ static void zeroGrads(EX &ex)
 template <class A, class B>
 static bool bitEqualBuf(const A &a, const B &b)
 {
-    if (a.size() != b.size()) { return false; }
-    for (std::size_t i = 0; i < a.size(); i++) {
+    if (a.numel() != b.size()) { return false; }
+    for (std::size_t i = 0; i < a.numel(); i++) {
         float u = a[i];
         float v = b[i];
         if (std::memcmp(&u, &v, sizeof(float)) != 0) { return false; }
