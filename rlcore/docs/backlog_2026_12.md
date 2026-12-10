@@ -94,6 +94,7 @@
 | F2 | `cpuinfo.hpp`（128 行） | ✅ **整份搬** | `facilities/cpuinfo.h`，命名空间 `RL::cpuinfo` **同名同义**（棋侧将来只换 include 路径）。`test_rlcore_cpuinfo` **15 项**：avx2/sse2/compiledSet/activeIsUsable 与旧实现逐个相等、`describe()` 逐字相同（唯一差异是重建命令里的宏名 `CHESS_ENABLE_AVX2`→`RLCORE_ENABLE_AVX2`，闸门里归一化后比对）。本机读数 `avx2Supported=1 sse2Supported=1 compiledSet=AVX2`、`describe()` = `AVX2 kernels active (CPU supports AVX2)`。**它不防非法指令崩溃**（那是编译期选项 + 运行期分派的事），价值是可观测性 |
 | F3 | `gpudevice.hpp`（63 行） | ✅ **不搬，改成框架侧替代品** | `backends/gpu/device_info.h`：`enumerable()`（= `probe().available`，与旧 `deviceAvailable()` 同义）、`usable()`（= `data_copy::available()`，**不按构建宏分叉** —— `device_buffer.cpp` 在 `RLCORE_ENABLE_OPENCL=OFF` 时照样编译）、`deviceSummary()`（有设备报名字/版本/CU/显存，没设备报**原因**，**枚举到但上下文不可用**时补 `(上下文不可用: …)` —— 否则日志上看不出"有设备仍在跑 CPU"）。`test_rlcore_deviceinfo` **12 项**：两个"有没有"各自等于权威来源、摘要与**独立参考实现**逐字相同、没编设备那句文案与旧实现逐字一致（差异只有宏名）。本机：`NVIDIA GeForce RTX 4060 / OpenCL 3.0 CUDA / 24 CU / 8187 MB` |
 | F4 | 设备后端环境变量改名 | ✅ | `RLCORE_SOFTMAX_VEC` / `RLCORE_DOT4` 为规范名，**仍回退认** `CHESS_SOFTMAX_VEC` / `CHESS_DOT4`（改名不能让老脚本/老 CI 失效），解析规则由 `simdops::envFlag(canonical, legacy)` 统一，闸门覆盖"新名优先/旧名仍认/都未设返回 −1"三态 |
+| F5 | `vae.hpp`（159 行 / 5.3 KB） | ✅ **评估完，不迁移** | 唯一使用者是 `bcq.h`/`bcq.cpp`（BCQ 属算法，不在保留集；`bcq.cpp` 本身也是 D1 剩余 13 文件之一）。**编译探针实测**（单 TU `#include "rl/vae.hpp"`，`/utf-8 /I src /I src/rl /I rlcore/src`）：18 条 `error C`，其中 **vae.hpp 自身 2 条**（:73 `.size()`、:126 `.zero()` —— v1 成员 API，`tensor.hpp` 的迁移表写明 → `.numel()` / `.fill(0.0f)`）、**net.hpp 16 条**（`flatten`/`size`/`copyValuesFrom`/`shape`/`validateEncodedCount`/`clearDecodeFailed`）⇒ 它编不过的**主因不是它自己**，而是卡在 D1 未清的 `net.hpp` 上。**口径问题**（真要搬也不该照抄）：①σ 头用 `Sigmoid`（σ∈(0,1)，建模不了 >1 的不确定度；标准做法是 `log σ²` 头）；②μ 头用 `Tanh`（μ∈(−1,1)）；③解码端 `Tanh` 输出 ⇒ 与"输入已归一化到 [−1,1]"绑定；④`priorDecode()` 返回 decoder **内部输出缓冲的引用**（别名陷阱）；⑤只有单样本（`Tensor z(zDim,1)`），无 batch 维；⑥`VAE(){}` 定制构造后 int 成员未初始化。另有 3 处"静默零梯度"坑直接写在注释里（`e1` 被 `Net::backward` 清零、`e2` 被新零张量覆盖、两路头共用 `e2` 未先清零）—— 那些注释本身就是"别照抄这个类"的证据。**若某个游戏真要跑 BCQ/VAE 类生成式策略**，加两个原语就够（①重参数化采样 `sampleNormal(mean,std,rng,out)` —— rlcore 现在**一个正态采样都没有**，`nn::Rng` 只有 `nextUnit`，实测 0 命中；②`layers::GaussianHead`（μ + log σ²）+ 对角高斯到 N(0,I) 的闭式 KL 带 β 旋钮；`loss/kl.h` 是分布间 KL，不是这个）——**现在不做**，无需求不立接口 |
 
 
 
@@ -105,8 +106,9 @@
    `layers/composite` 三骨干 + `nn::INet` 适配层 + `intlchess` 的 EVAB agent）。
 4. ~~C11 `diagnostics/` + `actions/` + `model/`~~ —— **✅ 已完成**（三套新模块与闸门，
    见各提交；规划与读数在 `diagnostics_actions_model_plan_2026_12.md`）。
-5. ~~F1/F2/F3 三个工具头的处置~~ —— **✅ 本轮完成**（`test_rlcore_util` 200 项/178 项逐位、
+5. ~~F1/F2/F3 三个工具头的处置~~ —— **✅ 已完成**（`test_rlcore_util` 200 项/178 项逐位、
    `test_rlcore_cpuinfo` 15 项、`test_rlcore_deviceinfo` 12 项；见 F 段与 `utility_port_2026_12.md`）。
+   **F5 `vae.hpp` 已评估：不迁移**（唯一使用者 BCQ 不在保留集；自身 2 条 v1 API 错误、另有 16 条卡在 `net.hpp`）。
 6. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
    `ppo.cpp`/`seq_transformer.hpp` **只做最小改动**（不再有 A5 重写这条路）。
 7. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
