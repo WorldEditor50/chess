@@ -35,7 +35,12 @@ public:
         }
         explicit FcGrad(const FcGrad &r)
             /* ⚠ v1 是深拷贝；新 Tensor 的拷贝只共享 Storage ⇒ 显式 clone() */
-            :w(r.w.clone()),b(r.b.clone()){}
+            /* ⚠ 空张量（withGrad=false 时 g/v/m 根本没分配）不能 clone ——
+               rlcore 的 `Tensor::clone` 对空张量是**响亮失败**（throw），
+               而"按值拷贝一个未分配梯度的层"在构造期就会命中（实测：
+               SeqTransformerExpert 构造时抛 `Tensor::clone: 空张量`）。 */
+            :w(r.w.valid() ? r.w.clone() : Tensor()),
+             b(r.b.valid() ? r.b.clone() : Tensor()){}
         void zero()
         {
             w.fill(0.0f);   /* v1: .zero() */
@@ -114,7 +119,9 @@ public:
         /* ⚠ v1 拷贝是深拷贝；新 Tensor 只共享 Storage ⇒ 每个成员 clone()，
            否则"按值返回一个 Layer"会和原层共用同一份权重缓冲。 */
         :iLayer(r), inputDim(r.inputDim), outputDim(r.outputDim), bias(r.bias),
-         w(r.w.clone()), b(r.b.clone()), g(r.g), v(r.v), m(r.m){}
+         w(r.w.valid() ? r.w.clone() : Tensor()),
+         b(r.b.valid() ? r.b.clone() : Tensor()),
+         g(r.g), v(r.v), m(r.m){}
     virtual ~iFcLayer(){}
     virtual void initParams() override
     {
