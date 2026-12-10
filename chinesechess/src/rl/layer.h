@@ -11,7 +11,7 @@
    rlcore 的 data/tensor_io.h（`codec::encodeTensorLine` / `decodeTensorLine`），
    存量权重文件格式与解码失败旗标语义都不变。 */
 #include "data/tensor_io.h"
-/* [2026-12 D1] v1 的 `Tensor::MM::ikkj/kikj/ikjk` 现在就是 rlcore 的
+/* [2026-12 D1] v1 的 `linalg::matmulAcc/kikj/ikjk` 现在就是 rlcore 的
    linalg::gemvAcc / matmulTnAcc / matmulNtAcc（取头的注释写明"≡ 旧 MM::xxx"，
    累加语义与 k 升序口径也一致 ⇒ 逐位不变）。 */
 #include "linalg/gemm.h"
@@ -124,7 +124,7 @@ public:
     }
     virtual Tensor& forward(const Tensor& x, bool inference=false) override
     {
-        /* MM::ikkj ACCUMULATES into o; o must be cleared first, otherwise a
+        /* linalg::matmulAcc ACCUMULATES into o; o must be cleared first, otherwise a
            second forward without an intervening backward sums onto the stale
            output (forward() no longer relies on backward() to zero o). */
         o.fill(0.0f);   /* v1: .zero() */
@@ -378,7 +378,7 @@ public:
         return;
     }
 
-    /* o += W·x 的 fp16 版本；返回 false = 这次用不了（调用方回退 MM::ikkj）。
+    /* o += W·x 的 fp16 版本；返回 false = 这次用不了（调用方回退 linalg::matmulAcc）。
        累加语义、输入形状要求与 gemv_ikkj 完全一致。 */
     bool forwardHalfAcc(Tensor &o, const Tensor &x) const
     {
@@ -403,7 +403,7 @@ public:
         /* w */
         std::string ws;
         std::getline(file, ws);
-        /* v1: `w = Tensor::fromString(ws);` —— 解码失败由 codec 的错误旗标记录
+        /* v1: `w = tensorFromString(ws);` —— 解码失败由 codec 的错误旗标记录
            (Net::load 汇总它会不变) */
         codec::decodeTensorLine(ws.c_str(), ws.size(), w);
         /* b */
@@ -864,7 +864,7 @@ public:
         }
         /* Propagate through w: dL/dx_ = w^T · dy
            ⚠ [2026-10-10 修] 这里原来是 `Tensor dL(outputDim, 1);` —— **错的两处**:
-             * `MM::kikj(z, w, dy)` 的 z 必须是 **(inputDim, 1)** (z = wᵀ·dy, w 是
+             * `linalg::matmulTnAcc(z, w, dy)` 的 z 必须是 **(inputDim, 1)** (z = wᵀ·dy, w 是
                (outputDim, inputDim)); 按 outputDim 分配 ⇒ 输入梯度**只写了前
                outputDim 个坐标**, 剩下的留在旧值/零上 (梯度被静默截断)。
              * 下面那句 `for (i < ei.numel())` 按 **inputDim** 读 `dL[i]` ⇒ 当

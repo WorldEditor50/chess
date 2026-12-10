@@ -367,7 +367,7 @@ void RL::SAC::accumulateGrad(const Transition &x)
        于是 dz 在非法列上**恰好为 0**, 头那层对应行的权重梯度也就恒为 0。
     */
     Tensor dz((std::size_t)A, 1);
-    dz.zero();
+    dz.fill(0.0f);
     double dot = 0.0;
     for (int a = 0; a < A; a++) {
         dot += (double)g[(std::size_t)a] * (double)pi[(std::size_t)a];

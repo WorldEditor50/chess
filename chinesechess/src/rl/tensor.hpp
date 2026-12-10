@@ -74,8 +74,8 @@ inline void copyValuesFrom(Tensor &dst, const Tensor &src)
    转发目标：rlcore 的 `codec::encodeTensorLine` / `codec::decodeTensorLine`
    （rlcore/data/tensor_io.h；与 `Net::load` 的预校验共用同一套解析）。
 
-   为什么要这两个薄包装：v1 的调用点写的是 `file << w.toString()` 与
-   `x = Tensor::fromString(s)`，而新 API 里编码是自由函数、解码是**写出参**。
+   为什么要这两个薄包装：v1 的调用点写的是 `file << w.toString()` 的成员形式，以及
+   `x = Tensor::fromString(s)` 的静态形式；而新 API 里编码是自由函数、解码是**写出参**。
    包装一层能让上百个调用点保持原样（少改一处就少一次静默错的机会）。
 */
 inline std::string tensorToString(const Tensor &t)

@@ -67,7 +67,7 @@ public:
         Tensor wg;
         Tensor b;
         MOEGrad() {}
-        void zero() { wg.zero(); b.zero(); }
+        void zero() { wg.fill(0.0f); b.fill(0.0f); }
     };
 
     int d_model;             // model dimension (shared across all experts)
@@ -166,15 +166,15 @@ public:
 
         /* Step 1: Compute gating distribution */
         /* gate_logits = Wg · x + b */
-        /* MM::ikkj accumulates into gate, so it must be cleared first
+        /* linalg::matmulAcc accumulates into gate, so it must be cleared first
            (gate is a persistent member and is never zeroed in backward). */
-        gate.zero();
-        Tensor::MM::ikkj(gate, wg, x);
+        gate.fill(0.0f);
+        linalg::matmulAcc(gate, wg, x);
         gate += b;
         softmax(gate);        // in-place softmax
 
         /* Step 2: Compute each expert's output and weighted combination */
-        o.zero();
+        o.fill(0.0f);
         for (int i = 0; i < NumExperts; i++) {
             /* Forward through TransformerBlock expert */
             Tensor &exp_out = experts[i].forward(x, inference);
@@ -226,7 +226,7 @@ public:
         Softmax::jacobian_transpose_mul(gate, d_gate, d_gate_logit);
 
         /* ∂L/∂x_gate = Wg^T · ∂L/∂gate_logit (accumulate into ei) */
-        Tensor::MM::kikj(ei, wg, d_gate_logit);
+        linalg::matmulTnAcc(ei, wg, d_gate_logit);
 
         /* ---- Expert path ---- */
         for (int i = 0; i < NumExperts; i++) {
@@ -243,12 +243,12 @@ public:
         }
 
         /* ---- Gating parameter gradients ---- */
-        Tensor::MM::ikjk(g.wg, d_gate_logit, x);   // g.wg += d_gate_logit · x^T
+        linalg::matmulNtAcc(g.wg, d_gate_logit, x);   // g.wg += d_gate_logit · x^T
         g.b += d_gate_logit;                        // g.b  += d_gate_logit
 
         /* Reset output and error */
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
@@ -347,8 +347,8 @@ public:
 
     void write(std::ostream &file) override
     {
-        file << wg.toString() << std::endl;
-        file << b.toString()  << std::endl;
+        file << tensorToString(wg) << std::endl;
+        file << tensorToString(b)  << std::endl;
         for (int i = 0; i < NumExperts; i++) {
             experts[i].write(file);
         }
@@ -358,8 +358,8 @@ public:
     void read(std::istream &file) override
     {
         std::string s;
-        std::getline(file, s); wg = Tensor::fromString(s);
-        std::getline(file, s); b  = Tensor::fromString(s);
+        std::getline(file, s); wg = tensorFromString(s);
+        std::getline(file, s); b  = tensorFromString(s);
         for (int i = 0; i < NumExperts; i++) {
             experts[i].read(file);
         }

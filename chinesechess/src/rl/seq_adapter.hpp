@@ -200,8 +200,8 @@ public:
             }
         }
 
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
     }
 
     void SGD(float lr) override { proj.SGD(lr); }

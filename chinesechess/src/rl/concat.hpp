@@ -94,11 +94,11 @@ public:
         Tensor bg;
         void zero()
         {
-            w1.zero();
-            w2.zero();
-            b.zero();
-            wg.zero();
-            bg.zero();
+            w1.fill(0.0f);
+            w2.fill(0.0f);
+            b.fill(0.0f);
+            wg.fill(0.0f);
+            bg.fill(0.0f);
         }
     };
 
@@ -188,18 +188,18 @@ public:
         Random::uniform(b,  -1.0f, 1.0f);
         const float s1 = 1.0f / std::sqrt((float)Units);
         const float s2 = 1.0f / std::sqrt((float)(dIn > 1 ? dIn : 1));
-        for (std::size_t k = 0; k < w1.size(); k++) {
+        for (std::size_t k = 0; k < w1.numel(); k++) {
             w1[k] *= s1;
         }
-        for (std::size_t k = 0; k < w2.size(); k++) {
+        for (std::size_t k = 0; k < w2.numel(); k++) {
             w2[k] *= s2;
         }
-        for (std::size_t k = 0; k < b.size(); k++) {
+        for (std::size_t k = 0; k < b.numel(); k++) {
             b[k] *= s1;
         }
         if (zeroSkip) {
             /* 跳连零初始化: 开局输出 = 纯门控混合 (梯度照样会把它推起来) */
-            w2.zero();
+            w2.fill(0.0f);
         }
 
         o = Tensor(Out, 1);
@@ -236,8 +236,8 @@ public:
 
     long long paramCount() const override
     {
-        long long total = (long long)wg.size() + (long long)bg.size()
-                        + (long long)w1.size() + (long long)w2.size() + (long long)b.size();
+        long long total = (long long)wg.numel() + (long long)bg.numel()
+                        + (long long)w1.numel() + (long long)w2.numel() + (long long)b.numel();
         for (int i = 0; i < NumExperts; i++) {
             total += experts[i].paramCount();
             total += proj[i].paramCount();
@@ -249,9 +249,9 @@ public:
     Tensor& forward(const Tensor &x, bool inference=false) override
     {
         /* ---- 门控: z = gateScale · (Wg·x + bg), 然后逐单元 softmax ---- */
-        gate.zero();
+        gate.fill(0.0f);
         linalg::matmulAcc(gate, wg, x);
-        gate += bg;
+        simdops::add(gate.data(), gate.data(), bg.data(), (std::size_t)gate.numel());   /* v1: gate += bg */
         if (gateScale != 1.0f) {
             gate *= gateScale;
         }
@@ -276,12 +276,12 @@ public:
         }
 
         /* ---- 输出 ---- */
-        o.zero();
+        o.fill(0.0f);
         linalg::matmulAcc(o, w1, gated);
         linalg::matmulAcc(o, w2, x);
-        o += b;
+        simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
         if (useResidual && Out == dIn) {
-            o += x;
+            simdops::add(o.data(), o.data(), x.data(), (std::size_t)o.numel());   /* v1: o += x */
         }
         for (int k = 0; k < Out; k++) {
             o[k] = Tanh::f(o[k]);
@@ -318,9 +318,9 @@ public:
         }
         linalg::matmulNtAcc(g.w1, dz, gated);
         linalg::matmulNtAcc(g.w2, dz, x);
-        g.b += dz;
+        simdops::add(g.b.data(), g.b.data(), dz.data(), (std::size_t)g.b.numel());   /* v1: g.b += dz */
 
-        dzGated.zero();
+        dzGated.fill(0.0f);
         linalg::matmulTnAcc(dzGated, w1, dz);
         for (int k = 0; k < Units; k++) {
             dGate[k] = dzGated[k] * feat[k];
@@ -333,7 +333,7 @@ public:
             dLogit *= gateScale;      /* logits = gateScale·(Wg·x+bg) */
         }
         linalg::matmulNtAcc(g.wg, dLogit, x);
-        g.bg += dLogit;
+        simdops::add(g.bg.data(), g.bg.data(), dLogit.data(), (std::size_t)g.bg.numel());   /* v1: g.bg += dLogit */
         linalg::matmulTnAcc(ei, wg, dLogit);        /* ei += Wgᵀ·dlogit */
 
         /* 输入通路 */
@@ -353,7 +353,7 @@ public:
             }
             /* proj_i 的输入是 expert_i 的输出 —— 必须在 expert_i.backward 之前用掉
                (那个调用会把专家的 o 清零) */
-            dEo.zero();
+            dEo.fill(0.0f);
             proj[i].backward(experts[i].o, dEo);
             for (int r = 0; r < dIn; r++) {
                 experts[i].e[r] = dEo[r];
@@ -361,8 +361,8 @@ public:
             experts[i].backward(x, ei);          /* 累加进 ei */
         }
 
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
     }
 
     /* ==================== 优化器 ==================== */
@@ -556,9 +556,9 @@ public:
         ScaledConcatGrad(){}
         void zero()
         {
-            w1.zero();
-            w2.zero();
-            b.zero();
+            w1.fill(0.0f);
+            w2.fill(0.0f);
+            b.fill(0.0f);
         }
     };
 public:
@@ -615,14 +615,14 @@ public:
     {
         for (int i = 0; i < N; i++) {
             Tensor &out = layers[i].forward(x, inference);
-            a.embedding({i*unitDim, 0}, out);
+            linalg::copyTo(a.slice(0, i*unitDim, i*unitDim + (int)out.numel()), out);   /* v1: a.embedding({i*unitDim,0}, out) */
         }
         softmax(a);
-        o.zero();
+        o.fill(0.0f);
         linalg::matmulAcc(o, w1, a);
         linalg::matmulAcc(o, w2, x);
-        o += b;
-        for (std::size_t i = 0; i < o.size(); i++) {
+        simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Tanh::f(o[i]);
         }
         return o;
@@ -631,30 +631,30 @@ public:
     void backward(const Tensor& x, Tensor &ei) override
     {
         /* dz = dL/d(w1·a + w2·x + b) = tanh'(o) ⊙ e */
-        Tensor dz(outputDim, 1);
+        Tensor dz = Tensor::zeros(Shape({outputDim, 1}));
         for (std::size_t i = 0; i < outputDim; i++) {
             dz[i] = Tanh::df(o[i])*e[i];
         }
         /* a-path: dL/da_softmax = w1^T·dz, then through softmax: J^T·(w1^T·dz).
            The per-sublayer error is a slice of THAT, not a slice of e. */
-        Tensor dzSoft(outputDim, 1);
+        Tensor dzSoft = Tensor::zeros(Shape({outputDim, 1}));
         linalg::matmulTnAcc(dzSoft, w1, dz);
-        Tensor da(outputDim, 1);
+        Tensor da = Tensor::zeros(Shape({outputDim, 1}));
         Softmax::jacobian_transpose_mul(a, dzSoft, da);
         for (int i = 0; i < N; i++) {
-            layers[i].e = da.block({unitDim*i, 0}, {unitDim, 1});
+            layers[i].e = da.slice(0, unitDim*i, unitDim*i + unitDim).clone();   /* v1: da.block(...) 是深拷贝 */
         }
         /* x-path: dL/dx += w2^T·dz */
         linalg::matmulTnAcc(ei, w2, dz);
 
         linalg::matmulNtAcc(g.w1, dz, a);
         linalg::matmulNtAcc(g.w2, dz, x);
-        g.b += dz;
+        simdops::add(g.b.data(), g.b.data(), dz.data(), (std::size_t)g.b.numel());   /* v1: g.b += dz */
         for (int i = 0; i < N; i++) {
             layers[i].backward(x, ei);
         }
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
@@ -784,10 +784,10 @@ public:
         ScaledConcatPGrad(){}
         void zero()
         {
-            w0.zero();
-            w1.zero();
-            w2.zero();
-            b.zero();
+            w0.fill(0.0f);
+            w1.fill(0.0f);
+            w2.fill(0.0f);
+            b.fill(0.0f);
         }
     };
 public:
@@ -853,19 +853,19 @@ public:
     {
         for (int i = 0; i < N; i++) {
             Tensor &out = layers[i].forward(x, inference);
-            a.embedding({i*unitDim, 0}, out);
+            linalg::copyTo(a.slice(0, i*unitDim, i*unitDim + (int)out.numel()), out);   /* v1: a.embedding({i*unitDim,0}, out) */
         }
-        z1.zero();
+        z1.fill(0.0f);
         linalg::matmulAcc(z1, w0, a);
-        for (std::size_t i = 0; i < z1.size(); i++) {
+        for (std::size_t i = 0; i < z1.numel(); i++) {
             z1[i] = Tanh::f(z1[i]);
         }
         z2 = Softmax::f(z1);
-        o.zero();
+        o.fill(0.0f);
         linalg::matmulAcc(o, w1, z2);
         linalg::matmulAcc(o, w2, x);
-        o += b;
-        for (std::size_t i = 0; i < o.size(); i++) {
+        simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Tanh::f(o[i]);
         }
         return o;
@@ -874,14 +874,14 @@ public:
     void backward(const Tensor &x, Tensor &ei) override
     {
         /* dz = dL/d(w1·z2 + w2·x + b) = tanh'(o) ⊙ e */
-        Tensor dz(outputDim, 1);
+        Tensor dz = Tensor::zeros(Shape({outputDim, 1}));
         for (std::size_t i = 0; i < outputDim; i++) {
             dz[i] = Tanh::df(o[i])*e[i];
         }
 
         linalg::matmulNtAcc(g.w1, dz, z2);
         linalg::matmulNtAcc(g.w2, dz, x);
-        g.b += dz;
+        simdops::add(g.b.data(), g.b.data(), dz.data(), (std::size_t)g.b.numel());   /* v1: g.b += dz */
         /*
             z1   = tanh(w0·a)
             z2   = softmax(z1)
@@ -893,27 +893,27 @@ public:
             g.w0 += dpre1 · a^T
             da    = w0^T · dpre1           (fed to the sublayers)
         */
-        Tensor dz2(outputDim, 1);
+        Tensor dz2 = Tensor::zeros(Shape({outputDim, 1}));
         linalg::matmulTnAcc(dz2, w1, dz);
-        Tensor dpre1(outputDim, 1);
+        Tensor dpre1 = Tensor::zeros(Shape({outputDim, 1}));
         Softmax::jacobian_transpose_mul(z2, dz2, dpre1);
         for (std::size_t i = 0; i < outputDim; i++) {
             dpre1[i] *= Tanh::df(z1[i]);
         }
         linalg::matmulNtAcc(g.w0, dpre1, a);
-        Tensor da(outputDim, 1);
+        Tensor da = Tensor::zeros(Shape({outputDim, 1}));
         linalg::matmulTnAcc(da, w0, dpre1);
         for (int i = 0; i < N; i++) {
-            layers[i].e = da.block({unitDim*i, 0}, {unitDim, 1});
+            layers[i].e = da.slice(0, unitDim*i, unitDim*i + unitDim).clone();   /* v1: da.block(...) 是深拷贝 */
         }
         /* x-path: dL/dx += w2^T·dz */
         linalg::matmulTnAcc(ei, w2, dz);
         for (int i = 0; i < N; i++) {
             layers[i].backward(x, ei);
         }
-        z1.zero();
-        o.zero();
-        e.zero();
+        z1.fill(0.0f);
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
@@ -1053,9 +1053,9 @@ public:
         ConcatGrad(){}
         void zero()
         {
-            w1.zero();
-            w2.zero();
-            b.zero();
+            w1.fill(0.0f);
+            w2.fill(0.0f);
+            b.fill(0.0f);
         }
     };
 public:
@@ -1078,7 +1078,7 @@ public:
         type = LAYER_CONCAT;
         outputDim = 0;
         for (std::size_t i = 0; i < layers.size(); i++) {
-            outputDim += layers[i]->o.size();
+            outputDim += layers[i]->o.numel();
         }
         w1 = Tensor(outputDim, outputDim);
         w2 = Tensor(outputDim, inputDim);
@@ -1112,15 +1112,15 @@ public:
         int offset = 0;
         for (int i = 0; i < layers.size(); i++) {
             Tensor &out = layers[i]->forward(x, inference);
-            a.embedding({offset, 0}, out);
-            offset += out.size();
+            linalg::copyTo(a.slice(0, offset, offset + (int)out.numel()), out);   /* v1: a.embedding({offset,0}, out) */
+            offset += out.numel();
         }
         softmax(a);
-        o.zero();
+        o.fill(0.0f);
         linalg::matmulAcc(o, w1, a);
         linalg::matmulAcc(o, w2, x);
-        o += b;
-        for (std::size_t i = 0; i < o.size(); i++) {
+        simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Tanh::f(o[i]);
         }
         return o;
@@ -1129,32 +1129,32 @@ public:
     void backward(const Tensor& x, Tensor &ei) override
     {
         /* dz = dL/d(w1·a + w2·x + b) = tanh'(o) ⊙ e */
-        Tensor dz(outputDim, 1);
+        Tensor dz = Tensor::zeros(Shape({outputDim, 1}));
         for (std::size_t i = 0; i < outputDim; i++) {
             dz[i] = Tanh::df(o[i])*e[i];
         }
         /* a-path: dL/da_softmax = w1^T·dz, then through softmax: J^T·(w1^T·dz) */
-        Tensor dzSoft(outputDim, 1);
+        Tensor dzSoft = Tensor::zeros(Shape({outputDim, 1}));
         linalg::matmulTnAcc(dzSoft, w1, dz);
-        Tensor da(outputDim, 1);
+        Tensor da = Tensor::zeros(Shape({outputDim, 1}));
         Softmax::jacobian_transpose_mul(a, dzSoft, da);
         int offset = 0;
         for (int i = 0; i < layers.size(); i++) {
-            int unitDim = layers[i]->o.size();
-            layers[i]->e = da.block({offset, 0}, {unitDim, 1});
+            int unitDim = layers[i]->o.numel();
+            layers[i]->e = da.slice(0, offset, offset + unitDim).clone();   /* v1: da.block(...) 是深拷贝 */
             offset += unitDim;
         }
 
         linalg::matmulNtAcc(g.w1, dz, a);
         linalg::matmulNtAcc(g.w2, dz, x);
-        g.b += dz;
+        simdops::add(g.b.data(), g.b.data(), dz.data(), (std::size_t)g.b.numel());   /* v1: g.b += dz */
         /* x-path: dL/dx += w2^T·dz */
         linalg::matmulTnAcc(ei, w2, dz);
         for (int i = 0; i < layers.size(); i++) {
             layers[i]->backward(x, ei);
         }
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 

@@ -39,7 +39,7 @@ public:
 
     void zero()
     {
-        A.zero(); B.zero(); C.zero(); b.zero();
+        A.zero(); B.zero(); C.zero(); b.fill(0.0f);
         return;
     }
 

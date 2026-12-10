@@ -279,14 +279,14 @@ public:
     */
     void write(std::ostream &f) const
     {
-        f << gamma.toString() << std::endl;
-        f << beta.toString() << std::endl;
+        f << tensorToString(gamma) << std::endl;
+        f << tensorToString(beta) << std::endl;
     }
     void read(std::istream &f)
     {
         std::string s;
-        std::getline(f, s); gamma = Tensor::fromString(s);
-        std::getline(f, s); beta = Tensor::fromString(s);
+        std::getline(f, s); gamma = tensorFromString(s);
+        std::getline(f, s); beta = tensorFromString(s);
     }
 };
 
@@ -583,7 +583,7 @@ public:
     {
         if (mode == LEARN_2D)        { f << "POS2D" << std::endl; }
         else if (mode == ROPE)       { f << "POSROPE" << std::endl; }
-        for (std::size_t p = 0; p < emb.size(); p++) { f << emb[p].val.toString() << std::endl; }
+        for (std::size_t p = 0; p < emb.size(); p++) { f << tensorToString(emb[p].val) << std::endl; }
     }
     void read(std::istream &f)
     {
@@ -618,10 +618,10 @@ public:
                  + " —— 结构不一致, 继续读下去会把后面的权重全部错位");
         }
         if (hasParams()) {
-            emb[0].val = Tensor::fromString(s);
+            emb[0].val = tensorFromString(s);
             if (emb.size() > 1) {
                 if (!std::getline(f, s)) { fail("2D 位置编码缺少列嵌入那一行"); }
-                emb[1].val = Tensor::fromString(s);
+                emb[1].val = tensorFromString(s);
             }
         }
     }
@@ -1313,8 +1313,8 @@ public:
            因为 RMSProp 的逐坐标归一会吃掉整体倍率, 所以它属于最难查的静默错)。
            清 o 同理: 与 iFcLayer 一样, 反向之后输出缓存不再有效。
         */
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
     }
 
     /* ============================================================
@@ -1812,7 +1812,7 @@ private:
        的输出 (Gelu 反向重算一次, 一次 GEMM) ⇒ "逐 token 重跑 forward" 整块消失。
 
        ⚠ **为什么 `g.w += dPᵀ·X` 必须是 `kikj` 而不是 `ikjk`**: 逐 token 时
-       `MM::ikjk(g.w, e, x)` 是对的 —— 那三个张量是 (outD×1)、(inD×1), 收缩维 = 1
+       `linalg::matmulNtAcc(g.w, e, x)` 是对的 —— 那三个张量是 (outD×1)、(inD×1), 收缩维 = 1
        (样本维), 两个形状的"最后维"都是那个 1, 所以 ikjk 与 kikj 恰好同义。
        批量之后样本维变成**第一个**维 (T): ikjk 收缩的是两个操作数的**最后**维
        (inD), 语义完全不对 —— 而 `mmShapeOk` 只看"每一维是否 >= 向量宽", 四个形状
@@ -1862,7 +1862,7 @@ private:
             std::memset(Yd, 0, T * N * sizeof(float));
         }
         if (!simdops::mm_ikjk<float>(Yd, T, N, Xd, T, K, Wd, N, K)) {
-            /* 兜底: 有任一维 < 向量宽 (step) 时内核拒接 —— 与 MM::ikjk 的通用分支同义 */
+            /* 兜底: 有任一维 < 向量宽 (step) 时内核拒接 —— 与 linalg::matmulNtAcc 的通用分支同义 */
             for (std::size_t t = 0; t < T; t++) {
                 const float *xr = Xd + t * K;
                 float *yr = Yd + t * N;
@@ -2019,7 +2019,7 @@ private:
                 }
             }
             attnScr.S.zero();                       /* MM:: 累加 ⇒ 先清零 */
-            Tensor::MM::ikjk(attnScr.S, attnScr.Qh, attnScr.Kh);
+            linalg::matmulNtAcc(attnScr.S, attnScr.Qh, attnScr.Kh);
             float *Ph = &P[(std::size_t)(h * SeqLen * SeqLen)];
             /*
                [2026-12 R1.19 / Part 21] **逐行 softmax 向量化**。
@@ -2048,7 +2048,7 @@ private:
                 std::memcpy(Ph + off, prow, nRow * sizeof(float));  /* 反向必须看到**未丢弃**的 P */
             }
             attnScr.Oh.zero();
-            Tensor::MM::ikkj(attnScr.Oh, attnScr.P, attnScr.Vh);
+            linalg::matmulAcc(attnScr.Oh, attnScr.P, attnScr.Vh);
             for (int t = 0; t < SeqLen; t++) {
                 for (int c = 0; c < dk; c++) {
                     Out[(std::size_t)(t * tokDim + h * dk + c)] = attnScr.Oh[(std::size_t)(t * dk + c)];
@@ -2092,7 +2092,7 @@ private:
             if (Mh != nullptr) { simdops::mul(Pmd, Ph, Mh, nRow * nRow); }
             /* dP_ij = Σ_c dOh_ic · V_jc  (再做 dropout ① 的 mask: P 的那一层已经乘过) */
             attnScr.dPh.zero();
-            Tensor::MM::ikjk(attnScr.dPh, attnScr.dOh, attnScr.Vh);
+            linalg::matmulNtAcc(attnScr.dPh, attnScr.dOh, attnScr.Vh);
             float *dPd = attnScr.dPh.data();
             if (Mh != nullptr) { simdops::mul(dPd, dPd, Mh, nRow * nRow); }
             /* 按行 softmax 的雅可比: dS_ij = P_ij (dP_ij − Σ_l P_il dP_il)
@@ -2110,11 +2110,11 @@ private:
                而给 dV 用未丢弃的 P 是错的 (dropout 第一版就是这样, 冻住 mask 的有限差分
                当场把它抓了出来: wq 的梯度偏大 15.6%、embed 偏大 24.6%)。 */
             attnScr.dVh.zero();
-            Tensor::MM::kikj(attnScr.dVh, (Mh != nullptr) ? attnScr.Pm : attnScr.P, attnScr.dOh);
+            linalg::matmulTnAcc(attnScr.dVh, (Mh != nullptr) ? attnScr.Pm : attnScr.P, attnScr.dOh);
             attnScr.dQh.zero();
-            Tensor::MM::ikkj(attnScr.dQh, attnScr.dSh, attnScr.Kh);
+            linalg::matmulAcc(attnScr.dQh, attnScr.dSh, attnScr.Kh);
             attnScr.dKh.zero();
-            Tensor::MM::kikj(attnScr.dKh, attnScr.dSh, attnScr.Qh);
+            linalg::matmulTnAcc(attnScr.dKh, attnScr.dSh, attnScr.Qh);
             for (int t = 0; t < SeqLen; t++) {
                 for (int c = 0; c < dk; c++) {
                     const std::size_t dst = (std::size_t)(t * tokDim + h * dk + c);

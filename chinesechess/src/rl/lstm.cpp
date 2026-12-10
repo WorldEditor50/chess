@@ -151,12 +151,12 @@ void RL::LSTM::backwardAtTime(int t,
        索引越界。改成 kikj 后: 列向量下结果逐位相同 (同一个下标代数), 多列下也是对的;
        顺带走上新加的反向 GEMV 分支 (见 tensor.hpp), 实测这一处比原来快一个量级。
     */
-    Tensor::MM::kikj(delta.h, w, outputError);
+    linalg::matmulTnAcc(delta.h, w, outputError);
 
-    Tensor::MM::kikj(delta.h, ui, delta_.i);
-    Tensor::MM::kikj(delta.h, uf, delta_.f);
-    Tensor::MM::kikj(delta.h, ug, delta_.g);
-    Tensor::MM::kikj(delta.h, uo, delta_.o);
+    linalg::matmulTnAcc(delta.h, ui, delta_.i);
+    linalg::matmulTnAcc(delta.h, uf, delta_.f);
+    linalg::matmulTnAcc(delta.h, ug, delta_.g);
+    linalg::matmulTnAcc(delta.h, uo, delta_.o);
 
     /*
         δht = E + δht+1
@@ -183,15 +183,15 @@ void RL::LSTM::backwardAtTime(int t,
         g.b[i] += outputError[i];
     }
 
-    Tensor::MM::ikjk(g.wi, delta.i, x);
-    Tensor::MM::ikjk(g.wf, delta.f, x);
-    Tensor::MM::ikjk(g.wg, delta.g, x);
-    Tensor::MM::ikjk(g.wo, delta.o, x);
+    linalg::matmulNtAcc(g.wi, delta.i, x);
+    linalg::matmulNtAcc(g.wf, delta.f, x);
+    linalg::matmulNtAcc(g.wg, delta.g, x);
+    linalg::matmulNtAcc(g.wo, delta.o, x);
     Tensor _h = t > 0 ? states[t - 1].h : Tensor(hiddenDim, 1);
-    Tensor::MM::ikjk(g.ui, delta.i, _h);
-    Tensor::MM::ikjk(g.uf, delta.f, _h);
-    Tensor::MM::ikjk(g.ug, delta.g, _h);
-    Tensor::MM::ikjk(g.uo, delta.o, _h);
+    linalg::matmulNtAcc(g.ui, delta.i, _h);
+    linalg::matmulNtAcc(g.uf, delta.f, _h);
+    linalg::matmulNtAcc(g.ug, delta.g, _h);
+    linalg::matmulNtAcc(g.uo, delta.o, _h);
 
     g.bi += delta.i;
     g.bf += delta.f;

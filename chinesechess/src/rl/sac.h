@@ -98,7 +98,7 @@ using SACExpert = TransformerBlock<16>;
  *
  * 另外顺带修的两处**静默**缺陷 (不修的话上面这些"口径"都无从谈起):
  *   1. critic 的输入被拼成 `[state; prob]` (stateDim+actionDim 维), 但 critic 的
- *      第一层是按 stateDim 建的。`MM::ikkj` 的契约是 `x1.shape[1] == x2.shape[0]`,
+ *      第一层是按 stateDim 建的。`linalg::matmulAcc` 的契约是 `x1.shape[1] == x2.shape[0]`,
  *      Release 下断言被 NDEBUG 关掉, 于是它**只读了前 stateDim 个元素** ——
  *      拼进去的策略概率被静默丢掉, Debug 构建里则会直接断言失败。
  *      现在 critic/目标网的第一层按 `stateDim + actionDim` 建, 拼接是有意义的。

@@ -28,7 +28,7 @@
  *  (`src/sacazagent.cpp` 的 TrunkMode::Shared) 已经在用现成的两个入口做到同一件事,
  *  它靠的是
  *    * `Net::backward()` 结束时把 dL/dx 留在 `Net::inputGrad` 里;
- *    * `iLayer::backward` 对**权重梯度是累加** (`MM::ikjk` 累加进 `g.w`,
+ *    * `iLayer::backward` 对**权重梯度是累加** (`linalg::matmulNtAcc` 累加进 `g.w`,
  *      `g.b += e`), 对 `o`/`e` 是清零。
  *  所以"两份损失在骨干上相加"可以这样写 (**顺序是硬约束**):
  *      ① 骨干前向**一次** -> h;

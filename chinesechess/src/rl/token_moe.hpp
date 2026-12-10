@@ -213,7 +213,7 @@ public:
         Wg = Tensor((std::size_t)E, (std::size_t)D);
         bg = Tensor((std::size_t)E, 1);
         Random::uniform(Wg, -0.1f, 0.1f);
-        bg.zero();
+        bg.fill(0.0f);
         for (int i = 0; i < E; i++) {
             W1.push_back(Tensor((std::size_t)dff, (std::size_t)D));
             b1.push_back(Tensor((std::size_t)dff, 1));
@@ -235,11 +235,11 @@ public:
         }
         if (withGrad) {
             gWg = Tensor((std::size_t)E, (std::size_t)D); gWg.zero();
-            gbg = Tensor((std::size_t)E, 1); gbg.zero();
+            gbg = Tensor((std::size_t)E, 1); gbg.fill(0.0f);
             vWg = Tensor((std::size_t)E, (std::size_t)D); vWg.zero();
             mWg = Tensor((std::size_t)E, (std::size_t)D); mWg.zero();
-            vbg = Tensor((std::size_t)E, 1); vbg.zero();
-            mbg = Tensor((std::size_t)E, 1); mbg.zero();
+            vbg = Tensor((std::size_t)E, 1); vbg.fill(0.0f);
+            mbg = Tensor((std::size_t)E, 1); mbg.fill(0.0f);
             for (int i = 0; i < E; i++) {
                 gW1.push_back(Tensor((std::size_t)dff, (std::size_t)D));
                 gb1.push_back(Tensor((std::size_t)dff, 1));
@@ -930,7 +930,7 @@ public:
     void SGDClear()
     {
         if (!withGradFlag) { return; }
-        gWg.zero(); gbg.zero();
+        gWg.zero(); gbg.fill(0.0f);
         for (int i = 0; i < E; i++) {
             gW1[(std::size_t)i].zero(); gb1[(std::size_t)i].zero();
             gW2[(std::size_t)i].zero(); gb2[(std::size_t)i].zero();
@@ -1018,11 +1018,11 @@ public:
 
     void write(std::ostream &file) const
     {
-        file << Wg.toString() << std::endl;
+        file << tensorToString(Wg) << std::endl;
         file << bg.toString() << std::endl;
         for (int i = 0; i < E; i++) {
             file << W1[(std::size_t)i].toString() << std::endl;
-            file << b1[(std::size_t)i].toString() << std::endl;
+            file << tensorToString(b1[(std::size_t)i]) << std::endl;
             file << W2[(std::size_t)i].toString() << std::endl;
             file << b2[(std::size_t)i].toString() << std::endl;
         }
@@ -1030,13 +1030,13 @@ public:
     void read(std::istream &file)
     {
         std::string s;
-        std::getline(file, s); Wg = Tensor::fromString(s);
-        std::getline(file, s); bg = Tensor::fromString(s);
+        std::getline(file, s); Wg = tensorFromString(s);
+        std::getline(file, s); bg = tensorFromString(s);
         for (int i = 0; i < E; i++) {
-            std::getline(file, s); W1[(std::size_t)i] = Tensor::fromString(s);
-            std::getline(file, s); b1[(std::size_t)i] = Tensor::fromString(s);
-            std::getline(file, s); W2[(std::size_t)i] = Tensor::fromString(s);
-            std::getline(file, s); b2[(std::size_t)i] = Tensor::fromString(s);
+            std::getline(file, s); W1[(std::size_t)i] = tensorFromString(s);
+            std::getline(file, s); b1[(std::size_t)i] = tensorFromString(s);
+            std::getline(file, s); W2[(std::size_t)i] = tensorFromString(s);
+            std::getline(file, s); b2[(std::size_t)i] = tensorFromString(s);
         }
         cacheDirty = true;   /* 读进来的权重变了 ⇒ 转置缓存重建 */
     }

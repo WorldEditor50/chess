@@ -333,8 +333,8 @@ public:
         }
 
         /* Reset all cached intermediate values */
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         x_norm1.zero();
         x_res1.zero();
         x_norm2.zero();
@@ -453,8 +453,8 @@ public:
     {
         file << gamma1.toString() << std::endl;
         file << beta1.toString()  << std::endl;
-        file << gamma2.toString() << std::endl;
-        file << beta2.toString()  << std::endl;
+        file << tensorToString(gamma2) << std::endl;
+        file << tensorToString(beta2)  << std::endl;
         attn.write(file);
         ffn_up.write(file);
         ffn_down.write(file);
@@ -464,10 +464,10 @@ public:
     void read(std::istream &file) override
     {
         std::string s;
-        std::getline(file, s); gamma1 = Tensor::fromString(s);
-        std::getline(file, s); beta1  = Tensor::fromString(s);
-        std::getline(file, s); gamma2 = Tensor::fromString(s);
-        std::getline(file, s); beta2  = Tensor::fromString(s);
+        std::getline(file, s); gamma1 = tensorFromString(s);
+        std::getline(file, s); beta1  = tensorFromString(s);
+        std::getline(file, s); gamma2 = tensorFromString(s);
+        std::getline(file, s); beta2  = tensorFromString(s);
         attn.read(file);
         ffn_up.read(file);
         ffn_down.read(file);

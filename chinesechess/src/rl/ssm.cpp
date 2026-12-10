@@ -71,7 +71,7 @@ void SSM::initParams()
     }
     Random::uniform(B, -0.1f, 0.1f);
     Random::uniform(C, -0.1f, 0.1f);
-    b.zero();
+    b.fill(0.0f);
     return;
 }
 
@@ -86,11 +86,11 @@ SSM::State SSM::feedForward(const Tensor &x, const Tensor &_h)
     State state(hiddenDim, outputDim);
 
     /* h(t) = A · h(t-1) + B · x(t) */
-    Tensor::MM::ikkj(state.h, A, _h);   // state.h  = A · h(t-1)
-    Tensor::MM::ikkj(state.h, B, x);    // state.h += B · x(t)  (A·h is already in there)
+    linalg::matmulAcc(state.h, A, _h);   // state.h  = A · h(t-1)
+    linalg::matmulAcc(state.h, B, x);    // state.h += B · x(t)  (A·h is already in there)
 
     /* y(t) = tanh(C · h(t) + b) */
-    Tensor::MM::ikkj(state.y, C, state.h);
+    linalg::matmulAcc(state.y, C, state.h);
     for (std::size_t i = 0; i < outputDim; i++) {
         state.y[i] = Tanh::f(state.y[i] + b[i]);
     }
@@ -147,13 +147,13 @@ void SSM::backwardAtTime(int t,
     }
 
     /* ∂L/∂h += C^T · δy  (output-to-hidden contribution) */
-    Tensor::MM::kikj(delta.h, C, delta.y);
+    linalg::matmulTnAcc(delta.h, C, delta.y);
 
     /* Add future gradient propagated through A:  ∂L/∂h += A^T · δh_{t+1} */
-    Tensor::MM::kikj(delta.h, A, delta_.h);
+    linalg::matmulTnAcc(delta.h, A, delta_.h);
 
     /* Parameter gradients */
-    Tensor::MM::ikjk(g.C, delta.y, states[t].h);  // g.C += δy · h(t)^T
+    linalg::matmulNtAcc(g.C, delta.y, states[t].h);  // g.C += δy · h(t)^T
     g.b += delta.y;                                // g.b  += δy
 
     /*
@@ -166,9 +166,9 @@ void SSM::backwardAtTime(int t,
         h_prev = states[t-1].h;
     }
 
-    Tensor::MM::ikjk(g.A, delta.h, h_prev);  // g.A += δh · h(t-1)^T
+    linalg::matmulNtAcc(g.A, delta.h, h_prev);  // g.A += δh · h(t-1)^T
 
-    Tensor::MM::ikjk(g.B, delta.h, x);  // g.B += δh · x(t)^T
+    linalg::matmulNtAcc(g.B, delta.h, x);  // g.B += δh · x(t)^T
 
     /*
      * Propagate gradient to previous timestep.

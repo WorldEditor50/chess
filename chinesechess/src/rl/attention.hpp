@@ -98,7 +98,7 @@ inline bool gemvQ8Acc(Tensor &z, const std::vector<unsigned char> &buf, std::siz
     return simdops::gemv_q8(z.data(), (std::size_t)rows, buf.data(), kpad, tq.data(), ts.data());
 }
 
-/* z += W*x 的 fp16 版本（W 以 half 常驻）；返回 false = 这次走不了, 调用方回退 MM::ikkj */
+/* z += W*x 的 fp16 版本（W 以 half 常驻）；返回 false = 这次走不了, 调用方回退 linalg::matmulAcc */
 inline bool gemvHalfAcc(Tensor &z, const std::vector<std::uint16_t> &wh,
                         const Tensor &x, int rows, int kdim)
 {
@@ -712,10 +712,10 @@ public:
      virtual void write(std::ostream &file) override
      {
          /* w */
-         file<<w1.toString()<<std::endl;
-         file<<w2.toString()<<std::endl;
+         file<<tensorToString(w1)<<std::endl;
+         file<<tensorToString(w2)<<std::endl;
          /* b */
-         file<<b.toString()<<std::endl;
+         file<<tensorToString(b)<<std::endl;
          for (int i = 0; i < N; i++) {
              dotProduct[i].write(file);
          }
@@ -727,13 +727,13 @@ public:
          /* w */
          std::string w1s;
          std::getline(file, w1s);
-         w1 = Tensor::fromString(w1s);
+         w1 = tensorFromString(w1s);
          std::string w2s;
          std::getline(file, w2s);
-         w2 = Tensor::fromString(w2s);
+         w2 = tensorFromString(w2s);
          std::string bs;
          std::getline(file, bs);
-         b = Tensor::fromString(bs);
+         b = tensorFromString(bs);
 
          for (int i = 0; i < N; i++) {
              dotProduct[i].read(file);
@@ -976,7 +976,7 @@ public:
         }
         for (int i = 0; i < numHeads; i++) {
             Tensor &head_out = heads[(std::size_t)i].forward(x, inference);
-            a.embedding({i*d_k, 0}, head_out);
+            linalg::copyTo(a.slice(0, i*d_k, i*d_k + d_k), head_out);   /* v1: a.embedding({i*d_k,0}, head_out) */
         }
         /* o = Wo · a */
         o.fill(0.0f);
@@ -1006,7 +1006,7 @@ public:
                 Distribute the output gradient to each head for subsequent gradient()
                 ∂L/∂head_i = block(Wo^T · e, i*d_k, d_k)
             */
-            heads[(std::size_t)i].e = da.block({i*d_k, 0}, {d_k, 1});
+            heads[(std::size_t)i].e = da.slice(0, i*d_k, i*d_k + d_k).clone();   /* v1: da.block(...) 是深拷贝 */
             heads[(std::size_t)i].backward(x, ei);   /* accumulates ∂L/∂x_head into ei */
         }
 
@@ -1116,7 +1116,7 @@ public:
 
     void write(std::ostream &file) override
     {
-        file << wo.toString() << std::endl;
+        file << tensorToString(wo) << std::endl;
         for (std::size_t i = 0; i < heads.size(); i++) {
             heads[i].write(file);
         }
@@ -1127,7 +1127,7 @@ public:
     {
         std::string wos;
         std::getline(file, wos);
-        wo = Tensor::fromString(wos);
+        wo = tensorFromString(wos);
         buildHalfOf(wo, woH);          /* [2026-12 R1.11] 开关关时是空操作 */
         buildQ8Of(wo, woQ, woQk, woQstride); /* [2026-12 R1.13] Q8 常驻副本 */
         for (std::size_t i = 0; i < heads.size(); i++) {

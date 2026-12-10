@@ -1532,7 +1532,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
     if (head == nullptr || legalIdx.empty() || !actorP.sparseOutputSupported() ||
         head->g.w.size() < head->w.size()) {
         Tensor dense((std::size_t)actionDim, 1);
-        dense.zero();
+        dense.fill(0.0f);
         for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
             const int a = targetIdx[k];
             if (a >= 0 && a < actionDim) {
@@ -1564,7 +1564,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
             if (!sharedTrunk_->policyProbs(legalIdx, probsH) || probsH.size() != nh) {
                 /* 走不了分层归一: 退回全量口径 (慢, 但语义是旧的, 不会算错) */
                 Tensor dense((std::size_t)actionDim, 1);
-                dense.zero();
+                dense.fill(0.0f);
                 for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
                     const int a = targetIdx[k];
                     if (a >= 0 && a < actionDim) { dense[(std::size_t)a] = targetProb[k]; }
@@ -1654,7 +1654,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
     if (!sparsePolicyForward(state, legalIdx, targetIdx, targetProb,
                              probs, tgt, ce, degenerate)) {
         Tensor dense((std::size_t)actionDim, 1);
-        dense.zero();
+        dense.fill(0.0f);
         for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
             const int a = targetIdx[k];
             if (a >= 0 && a < actionDim) {

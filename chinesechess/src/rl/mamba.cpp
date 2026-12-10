@@ -162,7 +162,7 @@ MambaLayer::State MambaLayer::feedForward(const Tensor &x, const Tensor &_h)
     /* ——— Input projection ——— */
     Tensor x_proj(hiddenDim, 1);
     if (W_in.size() > 0) {
-        Tensor::MM::ikkj(x_proj, W_in, x);
+        linalg::matmulAcc(x_proj, W_in, x);
         for (std::size_t i = 0; i < hiddenDim; i++) {
             x_proj[i] += b_in[i];
         }
@@ -175,14 +175,14 @@ MambaLayer::State MambaLayer::feedForward(const Tensor &x, const Tensor &_h)
 
     /* ——— Selective B(x) ——— */
     Tensor z_B(hiddenDim, 1);
-    Tensor::MM::ikkj(z_B, W_B, x);
+    linalg::matmulAcc(z_B, W_B, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         state.B[i] = Sigmoid::f(z_B[i] + b_B[i]);
     }
 
     /* ——— Selective Δ(x) ——— */
     Tensor z_delta(hiddenDim, 1);
-    Tensor::MM::ikkj(z_delta, W_delta, x);
+    linalg::matmulAcc(z_delta, W_delta, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float zd = z_delta[i] + b_delta[i];
         state.delta[i] = Softplus::f(zd);
@@ -201,7 +201,7 @@ MambaLayer::State MambaLayer::feedForward(const Tensor &x, const Tensor &_h)
     }
 
     /* ——— Output: y = tanh(C · h + b) ——— */
-    Tensor::MM::ikkj(state.y, C, state.h);
+    linalg::matmulAcc(state.y, C, state.h);
     for (std::size_t i = 0; i < outputDim; i++) {
         state.y[i] = Tanh::f(state.y[i] + b[i]);
     }
@@ -249,14 +249,14 @@ void MambaLayer::backwardAtTime(int t,
 
     /* ——— 2. Output parameter gradients ——— */
     /* g.C += δy · h(t)^T */
-    Tensor::MM::ikjk(g_C, delta_y, states[t].h);
+    linalg::matmulNtAcc(g_C, delta_y, states[t].h);
     /* g.b += δy */
     g_b += delta_y;
 
     /* ——— 3. Hidden state gradient from output ——— */
     /* δh_from_output = C^T · δy */
     Tensor delta_h(hiddenDim, 1);
-    Tensor::MM::kikj(delta_h, C, delta_y);
+    linalg::matmulTnAcc(delta_h, C, delta_y);
 
     /* Add future gradient propagated through Ā: δh(t) += Ā(t+1) ⊙ δh(t+1)
      * delta_.h already carries the decay of the timestep that produced it
@@ -276,7 +276,7 @@ void MambaLayer::backwardAtTime(int t,
         for (std::size_t i = 0; i < hiddenDim; i++) {
             dx_proj[i] = delta_h[i] * states[t].B_bar[i];
         }
-        Tensor::MM::ikjk(g_W_in, dx_proj, x);
+        linalg::matmulNtAcc(g_W_in, dx_proj, x);
         g_b_in += dx_proj;
     }
 
@@ -291,7 +291,7 @@ void MambaLayer::backwardAtTime(int t,
     Tensor dB_bar(hiddenDim, 1);
     Tensor x_proj(hiddenDim, 1);
     if (W_in.size() > 0) {
-        Tensor::MM::ikkj(x_proj, W_in, x);
+        linalg::matmulAcc(x_proj, W_in, x);
         for (std::size_t i = 0; i < hiddenDim; i++) x_proj[i] += b_in[i];
     } else {
         for (std::size_t i = 0; i < hiddenDim; i++) x_proj[i] = x[i];
@@ -329,7 +329,7 @@ void MambaLayer::backwardAtTime(int t,
      * 1.702-scaled fast sigmoid). Equivalent to Softplus::df(states[t].delta).
      */
     Tensor z_delta(hiddenDim, 1);
-    Tensor::MM::ikkj(z_delta, W_delta, x);
+    linalg::matmulAcc(z_delta, W_delta, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float z_pre = z_delta[i] + b_delta[i];
         float sig = 1.0f / (1.0f + std::exp(-z_pre));
@@ -350,7 +350,7 @@ void MambaLayer::backwardAtTime(int t,
 
     /* B = sigmoid(W_B · x + b_B) — approximate */
     Tensor z_B(hiddenDim, 1);
-    Tensor::MM::ikkj(z_B, W_B, x);
+    linalg::matmulAcc(z_B, W_B, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float sig = Sigmoid::f(z_B[i] + b_B[i]);
         float dBz = dB_sel[i] * Sigmoid::df(sig);
@@ -419,7 +419,7 @@ void MambaLayer::SGD(float lr)
     g_A_diag.zero();
     g_W_B.zero(); g_b_B.zero();
     g_W_delta.zero(); g_b_delta.zero();
-    g_C.zero(); g_b.zero();
+    g_C.zero(); g_b.fill(0.0f);
 }
 
 void MambaLayer::RMSProp(float lr, float rho, float decay, bool clipGrad)
@@ -444,7 +444,7 @@ void MambaLayer::RMSProp(float lr, float rho, float decay, bool clipGrad)
     g_A_diag.zero();
     g_W_B.zero(); g_b_B.zero();
     g_W_delta.zero(); g_b_delta.zero();
-    g_C.zero(); g_b.zero();
+    g_C.zero(); g_b.fill(0.0f);
 }
 
 void MambaLayer::Adam(float lr, float alpha, float beta,
@@ -471,7 +471,7 @@ void MambaLayer::Adam(float lr, float alpha, float beta,
     g_A_diag.zero();
     g_W_B.zero(); g_b_B.zero();
     g_W_delta.zero(); g_b_delta.zero();
-    g_C.zero(); g_b.zero();
+    g_C.zero(); g_b.fill(0.0f);
 }
 
 void MambaLayer::clamp(float c0, float cn)

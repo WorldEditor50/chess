@@ -327,7 +327,7 @@ public:
         Random::uniform(bg, -0.1f, 0.1f);
         gate = Tensor((std::size_t)NumExperts, 1);
         biasGate = Tensor((std::size_t)NumExperts, 1);
-        biasGate.zero();
+        biasGate.fill(0.0f);
 
         for (int i = 0; i < NumExperts; i++) {
             experts[i] = ExpertFactory<Expert>::make(d_model_, expertHidden, withGrad);
@@ -411,7 +411,7 @@ public:
         biasRate = (rate > 0.0f) ? rate : 0.0f;
     }
     bool lossFreeBiasEnabled() const override { return biasEnabled; }
-    void resetLossFreeBias() override { biasGate.zero(); }
+    void resetLossFreeBias() override { biasGate.fill(0.0f); }
     void lossFreeBiasSnapshot(std::vector<float> &out) const override
     {
         out.resize((std::size_t)NumExperts);
@@ -475,21 +475,21 @@ public:
     Tensor& forward(const Tensor& x, bool inference=false) override
     {
         /* ---- 门控: 线性(默认) 或 MLP, 再 softmax(默认) 或标准 logistic ---- */
-        gate.zero();
+        gate.fill(0.0f);
         if (gateStruct == GateStructure::Linear) {
-            Tensor::MM::ikkj(gate, wg, x);
+            linalg::matmulAcc(gate, wg, x);
             gate += bg;
         } else {
-            /* ⚠ MM::ikkj 是**累加**语义 (见 layer.h:94-97), 输出必须先清零 ——
+            /* ⚠ linalg::matmulAcc 是**累加**语义 (见 layer.h:94-97), 输出必须先清零 ——
                `gate` 上面已经 zero 过, 但 `hGatePre` 是另一个缓冲, 漏了它就会跨前向
                次累加、门控输出指数级发散 (实测: 有限差分当场从 6e0 变成 1e2+)。 */
-            hGatePre.zero();
-            Tensor::MM::ikkj(hGatePre, wg1, x);
+            hGatePre.fill(0.0f);
+            linalg::matmulAcc(hGatePre, wg1, x);
             hGatePre += bg1;
             for (int j = 0; j < gateHidden; j++) {
                 hGateAct[(std::size_t)j] = std::tanh(hGatePre[(std::size_t)j]);
             }
-            Tensor::MM::ikkj(gate, wg2, hGateAct);
+            linalg::matmulAcc(gate, wg2, hGateAct);
             gate += bg2;
         }
         if (gateAct == GateActivation::Softmax) {
@@ -553,7 +553,7 @@ public:
         }
 
         /* ---- 只计算被选中的专家 ---- */
-        o.zero();
+        o.fill(0.0f);
         for (int s = 0; s < nSelected; s++) {
             const int i = selected[s];
             expert_out[i] = experts[i].forward(x, inference);
@@ -598,7 +598,7 @@ public:
     {
         /* ---- 门控: dL/d(gate_i) = e·expert_out_i, 只对被选中的专家 ---- */
         Tensor d_gate((std::size_t)NumExperts, 1);
-        d_gate.zero();
+        d_gate.fill(0.0f);
         for (int s = 0; s < nSelected; s++) {
             const int i = selected[s];
             float dgi = 0.0f;
@@ -624,23 +624,23 @@ public:
 
         /* ---- 门控参数梯度 (线性: 直接; MLP: 再穿一层 tanh) ---- */
         if (gateStruct == GateStructure::Linear) {
-            Tensor::MM::kikj(ei, wg, d_gate_logit);
-            Tensor::MM::ikjk(g_wg, d_gate_logit, x);
+            linalg::matmulTnAcc(ei, wg, d_gate_logit);
+            linalg::matmulNtAcc(g_wg, d_gate_logit, x);
             g_bg += d_gate_logit;
         } else {
             /* dL/dh_act = wg2ᵀ·d_gate_logit ; dL/dh_pre = dL/dh_act·(1−tanh²) */
             Tensor d_h_act((std::size_t)gateHidden, 1);
             d_h_act.zero();
-            Tensor::MM::kikj(d_h_act, wg2, d_gate_logit);
+            linalg::matmulTnAcc(d_h_act, wg2, d_gate_logit);
             Tensor d_h_pre((std::size_t)gateHidden, 1);
             for (int j = 0; j < gateHidden; j++) {
                 const float a = hGateAct[(std::size_t)j];
                 d_h_pre[(std::size_t)j] = d_h_act[(std::size_t)j] * (1.0f - a * a);
             }
-            Tensor::MM::kikj(ei, wg1, d_h_pre);          /* dL/dx */
-            Tensor::MM::ikjk(g_wg1, d_h_pre, x);         /* dL/dW1 */
+            linalg::matmulTnAcc(ei, wg1, d_h_pre);          /* dL/dx */
+            linalg::matmulNtAcc(g_wg1, d_h_pre, x);         /* dL/dW1 */
             g_bg1 += d_h_pre;
-            Tensor::MM::ikjk(g_wg2, d_gate_logit, hGateAct);   /* dL/dW2 */
+            linalg::matmulNtAcc(g_wg2, d_gate_logit, hGateAct);   /* dL/dW2 */
             g_bg2 += d_gate_logit;
         }
 
@@ -655,8 +655,8 @@ public:
             experts[i].backward(x, ei);   /* 累加进 ei */
         }
 
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
@@ -722,21 +722,21 @@ public:
             }
         }
         if (gateStruct == GateStructure::Linear) {
-            Tensor::MM::ikjk(g_wg, dz, xBar);
+            linalg::matmulNtAcc(g_wg, dz, xBar);
             g_bg += dz;
         } else {
             /* dL/dh_act = wg2ᵀ·dz ; dL/dh_pre = ·(1−tanh²) */
             Tensor d_h_act((std::size_t)gateHidden, 1);
             d_h_act.zero();
-            Tensor::MM::kikj(d_h_act, wg2, dz);
+            linalg::matmulTnAcc(d_h_act, wg2, dz);
             Tensor d_h_pre((std::size_t)gateHidden, 1);
             for (int j = 0; j < gateHidden; j++) {
                 const float a = hGateAct[(std::size_t)j];
                 d_h_pre[(std::size_t)j] = d_h_act[(std::size_t)j] * (1.0f - a * a);
             }
-            Tensor::MM::ikjk(g_wg1, d_h_pre, xBar);
+            linalg::matmulNtAcc(g_wg1, d_h_pre, xBar);
             g_bg1 += d_h_pre;
-            Tensor::MM::ikjk(g_wg2, dz, hGateAct);
+            linalg::matmulNtAcc(g_wg2, dz, hGateAct);
             g_bg2 += dz;
         }
 
@@ -816,13 +816,13 @@ public:
             Optimize::SGD(bg1, g_bg1, lr);
             Optimize::SGD(wg2, g_wg2, lr);
             Optimize::SGD(bg2, g_bg2, lr);
-            g_wg1.zero(); g_bg1.zero(); g_wg2.zero(); g_bg2.zero();
+            g_wg1.zero(); g_bg1.fill(0.0f); g_wg2.zero(); g_bg2.zero();
         }
         for (int i = 0; i < NumExperts; i++) {
             experts[i].SGD(lr);
         }
-        g_wg.zero();
-        g_bg.zero();
+        g_wg.fill(0.0f);
+        g_bg.fill(0.0f);
     }
 
     void RMSProp(float lr, float rho, float decay, bool clipGrad) override
@@ -834,13 +834,13 @@ public:
             Optimize::RMSProp(bg1, v_bg1, g_bg1, lr, rho, decay, clipGrad);
             Optimize::RMSProp(wg2, v_wg2, g_wg2, lr, rho, decay, clipGrad);
             Optimize::RMSProp(bg2, v_bg2, g_bg2, lr, rho, decay, clipGrad);
-            g_wg1.zero(); g_bg1.zero(); g_wg2.zero(); g_bg2.zero();
+            g_wg1.zero(); g_bg1.fill(0.0f); g_wg2.zero(); g_bg2.zero();
         }
         for (int i = 0; i < NumExperts; i++) {
             experts[i].RMSProp(lr, rho, decay, clipGrad);
         }
-        g_wg.zero();
-        g_bg.zero();
+        g_wg.fill(0.0f);
+        g_bg.fill(0.0f);
     }
 
     /*
@@ -901,13 +901,13 @@ public:
             Optimize::Adam(bg1, v_bg1, m_bg1, g_bg1, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
             Optimize::Adam(wg2, v_wg2, m_wg2, g_wg2, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
             Optimize::Adam(bg2, v_bg2, m_bg2, g_bg2, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
-            g_wg1.zero(); g_bg1.zero(); g_wg2.zero(); g_bg2.zero();
+            g_wg1.zero(); g_bg1.fill(0.0f); g_wg2.zero(); g_bg2.zero();
         }
         for (int i = 0; i < NumExperts; i++) {
             experts[i].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
         }
-        g_wg.zero();
-        g_bg.zero();
+        g_wg.fill(0.0f);
+        g_bg.fill(0.0f);
     }
 
     /*
@@ -1008,11 +1008,11 @@ public:
         if (gateStruct == GateStructure::Mlp) {
             file << "#GATE:mlp:" << gateHidden << std::endl;
         }
-        file << wg.toString() << std::endl;
+        file << tensorToString(wg) << std::endl;
         file << bg.toString() << std::endl;
         if (gateStruct == GateStructure::Mlp) {
             file << wg1.toString() << std::endl;
-            file << bg1.toString() << std::endl;
+            file << tensorToString(bg1) << std::endl;
             file << wg2.toString() << std::endl;
             file << bg2.toString() << std::endl;
         }
@@ -1040,14 +1040,14 @@ public:
             std::cerr << "[SparseMoE] 拒绝: 权重文件是线性门控, 而本层是 MLP 门控\n";
             return;
         }
-        wg = Tensor::fromString(s);
+        wg = tensorFromString(s);
         std::getline(file, s);
-        bg = Tensor::fromString(s);
+        bg = tensorFromString(s);
         if (fileIsMlp) {
-            std::getline(file, s); wg1 = Tensor::fromString(s);
-            std::getline(file, s); bg1 = Tensor::fromString(s);
-            std::getline(file, s); wg2 = Tensor::fromString(s);
-            std::getline(file, s); bg2 = Tensor::fromString(s);
+            std::getline(file, s); wg1 = tensorFromString(s);
+            std::getline(file, s); bg1 = tensorFromString(s);
+            std::getline(file, s); wg2 = tensorFromString(s);
+            std::getline(file, s); bg2 = tensorFromString(s);
         }
         for (int i = 0; i < NumExperts; i++) {
             experts[i].read(file);

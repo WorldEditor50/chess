@@ -569,7 +569,7 @@ public:
          * 层类型序列不变   ⇒ v1 指纹不变;
          * 元素总数不变     ⇒ paramCount 兜底也过 (实测 13016 == 13016,
             见 test_weights 的 [O9a] 两条断言);
-         ⇒ 载入被放行, 然后 `iFcLayer::read` 里的 `w = Tensor::fromString(ws)`
+         ⇒ 载入被放行, 然后 `iFcLayer::read` 里的 `w = tensorFromString(ws)`
             把张量整块换成文件里的形状。轻则下一次前向 `contractFailMm` abort,
             重则形状碰巧能乘、输出全是垃圾 —— 而"交叉载入会被结构指纹当场拒绝"
             是本工程的明确承诺 (README / test_match [2.14])。
@@ -822,7 +822,7 @@ public:
            **元素总数校验** (维度守卫)。
            为什么必须有: v2 的"结构指纹"只哈希**层的类型序列**, 不含任何维度 ——
            于是"同一套层结构、但输入维度不同"的文件指纹完全一样, 载入会被放行, 而
-           `Layer::read` 是 `w = Tensor::fromString(...)` (整块替换), 网络的张量就被
+           `Layer::read` 是 `w = tensorFromString(...)` (整块替换), 网络的张量就被
            **静默换成文件里的形状**, 直到某次前向才崩 (或者更糟: 不崩但输出全是垃圾)。
            这正是 CHWGT2 想防的那类失效, 只是漏掉了维度这一维。
            这里的判据是"文件里所有张量的元素总数 == 当前网络的 paramCount()":

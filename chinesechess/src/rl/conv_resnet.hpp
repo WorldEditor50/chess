@@ -49,7 +49,7 @@
  *  3. **逐点 (1x1) 输出投影 + 展平**, 而不是"拍平后接稠密大矩阵":
  *     `Linear(32*90 -> 1710)` 是 4.9 M 参数/专家 (MoE 还要乘 E), 而 `Conv 1x1(32->19)`
  *     只要 608 个参数, 且保留"每格输出只由那一格 (及其邻域) 决定"的结构。
- *  4. **卷积走 im2col + `MM::ikkj/ikjk`** (仓库实测 0.09~0.33 ns/MAC), 而不是
+ *  4. **卷积走 im2col + `linalg::matmulAcc/ikjk`** (仓库实测 0.09~0.33 ns/MAC), 而不是
  *     `conv2d.hpp` 里那个朴素三重循环 (ConvDQN 时代实测 **~10 ns/MAC** ⇒ 本专家
  *     4 M MAC/前向会变成 ~40 ms/前向, 直接不可用)。所以**不共用也不修改** `conv2d()`:
  *     ConvDQN 的数值一位都不许动。
@@ -148,13 +148,13 @@ public:
             vb = Tensor((std::size_t)outC, 1);
             mw = Tensor((std::size_t)outC, K);
             mb = Tensor((std::size_t)outC, 1);
-            gw.zero(); gb.zero(); vw.zero(); vb.zero(); mw.zero(); mb.zero();
+            gw.fill(0.0f); gb.fill(0.0f); vw.fill(0.0f); vb.fill(0.0f); mw.fill(0.0f); mb.fill(0.0f);
         }
         pre.assign((std::size_t)outC * cells, 0.0f);
         act.assign((std::size_t)outC * cells, 0.0f);
     }
     long long paramCount() const { return (long long)w.size() + (long long)b.size(); }
-    void zeroGrad() { if (withGrad) { gw.zero(); gb.zero(); } }
+    void zeroGrad() { if (withGrad) { gw.fill(0.0f); gb.fill(0.0f); } }
     void SGD(float lr)
     {
         if (!withGrad) { return; }
@@ -191,13 +191,13 @@ public:
     void writeTo(std::ostream &f) const
     {
         f << w.toString() << std::endl;
-        f << b.toString() << std::endl;
+        f << tensorToString(b) << std::endl;
     }
     void readFrom(std::istream &f)
     {
         std::string s;
-        std::getline(f, s); w = Tensor::fromString(s);
-        std::getline(f, s); b = Tensor::fromString(s);
+        std::getline(f, s); w = tensorFromString(s);
+        std::getline(f, s); b = tensorFromString(s);
     }
     void copyParamsTo(ConvParam &o) const { o.w = w; o.b = b; }
     void softUpdateParamsTo(ConvParam &o, float alpha) const
@@ -326,8 +326,8 @@ public:
      * ============================================================
      *  im2col: (Cin, ROWS, COLS) -> (Cin*k*k, CELLS) **行主序 (kernel, position)**。
      *  这个布局同时满足两个 MM 内核的契约, 所以反向**不需要**再转置一次:
-     *    * 前向: z(M,N) += W(M,K) · X(K,N)         -> MM::ikkj(z, W, X)
-     *    * dW  : dW(M,K) += dY(M,N) · X(K,N)ᵀ      -> MM::ikjk(dW, dY, X)
+     *    * 前向: z(M,N) += W(M,K) · X(K,N)         -> linalg::matmulAcc(z, W, X)
+     *    * dW  : dW(M,K) += dY(M,N) · X(K,N)ᵀ      -> linalg::matmulNtAcc(dW, dY, X)
      *  (ikjk 的语义是 z(i,j) += Σ_k x1(i,k)·x2(j,k), 这里 x2 的"行"就是 kernel 下标,
      *   正好对上 X 的第一维。)
      */
@@ -464,8 +464,8 @@ public:
         for (int j = 0; j < dIn; j++) { ei[(std::size_t)j] += dImg[(std::size_t)j]; }
 
         /* 与仓库其它专家一致: 用完清掉缓存 (MoE 的 forward/backward 逐样本成对) */
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
     }
 
     /* ---------------- 优化器 / 范数 / 裁剪 / 复制 ---------------- */
@@ -559,8 +559,8 @@ private:
         const int M = L.outC;
         const int N = CELLS;
         Tensor z((std::size_t)M, (std::size_t)N);
-        z.zero();
-        Tensor::MM::ikkj(z, L.w, col);            /* z = W(M,K) · col(K,N) */
+        z.fill(0.0f);
+        linalg::matmulAcc(z, L.w, col);            /* z = W(M,K) · col(K,N) */
         const float *zd = z.data();
         const float *bd = L.b.data();
         for (int o = 0; o < M; o++) {
@@ -579,9 +579,9 @@ private:
     /*
        一次卷积的反向:  dY (outC,CELLS) 已给 (§ 的指针形式, 因为不同层的 outC 不同,
        而 `MM::` 的形状契约要求 Tensor 的形状**精确**匹配 ⇒ 这里按层现建 Tensor)
-         gW  += dY · colᵀ         (MM::ikjk)
+         gW  += dY · colᵀ         (linalg::matmulNtAcc)
          gb  += Σ_n dY
-         dX   = Wᵀ · dY           (MM::ikkj)  → col2im 散加进 dXOut (形状 (inC,ROWS,COLS))
+         dX   = Wᵀ · dY           (linalg::matmulAcc)  → col2im 散加进 dXOut (形状 (inC,ROWS,COLS))
     */
     void convBackward(ConvParam &L, const Tensor &col, const float *dYData, float *dXOut)
     {
@@ -591,7 +591,7 @@ private:
         for (std::size_t i = 0; i < dY.size(); i++) { dY[i] = dYData[i]; }
 
         if (L.withGrad) {
-            Tensor::MM::ikjk(L.gw, dY, col);       /* gW += dY(M,N) · col(K,N)ᵀ */
+            linalg::matmulNtAcc(L.gw, dY, col);       /* gW += dY(M,N) · col(K,N)ᵀ */
             const float *dd = dY.data();
             for (int o = 0; o < M; o++) {
                 const float *r = dd + (std::size_t)o * CELLS;
@@ -609,7 +609,7 @@ private:
         }
         Tensor dX((std::size_t)K, (std::size_t)CELLS);
         dX.zero();
-        Tensor::MM::ikkj(dX, wT, dY);              /* (K,M)·(M,CELLS) -> (K,CELLS) */
+        linalg::matmulAcc(dX, wT, dY);              /* (K,M)·(M,CELLS) -> (K,CELLS) */
         col2imAdd(dX.data(), L.inC, L.k, dXOut);
     }
 };
