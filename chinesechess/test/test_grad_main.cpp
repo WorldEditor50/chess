@@ -87,6 +87,18 @@ static double checkParam(Net &net, const char *tag, Tensor &w, Tensor &gw,
     double maxNum = 0, maxAna = 0;
     int wi = -1;
     double wnum = 0, wana = 0;
+    /*
+       噪声地板 (与 rlcore 的 facilities/grad_check.h 同一条判据, 见台账 G2):
+       损失 L 自己是 float32 累加出来的, 它在 |L| 量级上的量化步长是 |L|·2^-23。
+       一次 ±eps 扰动引起的 |L(+eps) − L(−eps)| 若低于这个步长, 差分读到的就是
+       **舍入噪声**而不是导数 —— 这时把它算成"解析梯度错"是错的。
+       实测 (台账 G12): L ≈ 5.1e4 的 MSE 下, 量化步长 ≈ 6.1e-3; moe.wg 的解析值最大
+       只有 0.108, eps=1e-2 时信号 2·eps·g ≈ 2.2e-3 < 6.1e-3 ⇒ 该张量在这个 eps 下
+       逐个元素都不可判。所以这里分两栏: "可判点"的最坏相对误差 (参与断言) 与
+       "噪声地板点"的个数 (只打印)。
+    */
+    int nJudged = 0, nNoise = 0;
+    double worstNoise = 0;
     const std::size_t n = w.numel();
     for (std::size_t i = 0; i < n; i += (std::size_t)stride) {
         const float save = w[i];
@@ -102,9 +114,21 @@ static double checkParam(Net &net, const char *tag, Tensor &w, Tensor &gw,
         maxAna = std::fmax(maxAna, std::fabs(ana));
         const double denom = std::fmax(1.0, std::fmax(std::fabs(num), std::fabs(ana)));
         const double rel = std::fabs(num - ana)/denom;
+        /* 8 倍量化步长 = 3 bit 信噪比; 低于它就不判 */
+        const double noise = std::fabs(lp) * 1.1921e-7 * 8.0;
+        if (std::fabs(lp - lm) < noise) {
+            ++nNoise;
+            worstNoise = std::fmax(worstNoise, rel);
+            continue;
+        }
+        ++nJudged;
         if (rel > worst) {
             worst = rel; wi = (int)i; wnum = num; wana = ana;
         }
+    }
+    if (nNoise > 0) {
+        std::printf("      %-32s 噪声地板: %d/%d 点 |L(+eps)-L(-eps)| < 8·ulp(L) (最高虚假 max_rel=%.2e, 不参与断言)\n",
+                    tag, nNoise, nNoise + nJudged, worstNoise);
     }
     /*
        max|num| 与 max|ana| 分成两列:

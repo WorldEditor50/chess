@@ -133,6 +133,12 @@ public:
             v2.beta  = Tensor(d_model, 1);
             m2.gamma = Tensor(d_model, 1);
             m2.beta  = Tensor(d_model, 1);
+
+            /* ⚠ 同 moe.hpp 的说明：这 6 份是**累加**目标（`g2.gamma[i] +=`、
+               `g1.gamma[i] +=`，以及 RMSProp/Adam 的就地更新），v1 的 `Tensor(n,1)`
+               零填充保证了初值 0，rlcore 的 `Tensor(shape)` 不填充（陷阱 A）。 */
+            g1.zero(); v1.zero(); m1.zero();
+            g2.zero(); v2.zero(); m2.zero();
         }
     }
 

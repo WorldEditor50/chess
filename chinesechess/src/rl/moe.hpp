@@ -134,12 +134,24 @@ public:
 
         /* Gradient tensors */
         if (withGrad) {
+            /*
+               ⚠ v1 `Tensor(rows, cols)` 是**零填充**；rlcore 的 `Tensor(shape)` 只分配
+               不填充（迁移陷阱 A）。这三份张量（梯度 + 两个优化器状态）都是**累加**目标
+               （`matmulNtAcc` / `simdops::add` / RMSProp、Adam 就地更新），初值必须是 0。
+               实测（台账 G13）：不置零时 `MOE<16,16>` 的门控解析梯度带上一笔常量偏置 ——
+               `test_grad` B 节里 `moe.b[0]` 解析 0.9536 vs 差分 0.0175（**54 倍**），
+               而孤立探针（同进程堆刚好是 0）里 4.6e-04 完全对得上。梯度累加的语义
+               （一次 backward 累加一层）保持不变，所以这里只置初值、不改 backward。
+            */
             g.wg = Tensor(NumExperts, d_model);
             g.b  = Tensor(NumExperts, 1);
             v.wg = Tensor(NumExperts, d_model);
             v.b  = Tensor(NumExperts, 1);
             m.wg = Tensor(NumExperts, d_model);
             m.b  = Tensor(NumExperts, 1);
+            g.zero();
+            v.zero();
+            m.zero();
         }
     }
 
