@@ -80,7 +80,7 @@
 | E6 | 工程陷阱：`layers::Linear` 的 bias **零初始化** | ✅ 已记录 | 配 tanh 时"把全部参数取反"输出完全不变（`W₂·tanh(−W₁x) − b₂ = Q`，b₂=0）。构造"目标 ≠ 在线"的闸门时必须抬偏置，否则得到"两份恒等"的假绿 |
 | E7 | 构建环境依赖 vcvars | ✅ 已记录 | 无 vcvars 时 `cmake --build` 报"找不到 cmath"；所有构建命令都必须包在 `cmd /c 'call vcvars64.bat >nul && …'` 里 |
 | E8 | 迭代器/便捷糖的归属 | ✅ 已定 | rlcore 的 `Tensor` **不加**数值/便捷成员（规则 9 成员边界）；棋侧只允许**纯转发**糖（现仅 `RL::flatten`、`RL::copyValuesFrom` 两个） |
-| E9 | **legacy Transformer 的反向本身是错的** | ✅ 已随 legacy 删除而消失（根因未定位） | D2' 第 2 步对拍时发现：同一组权重下 legacy `TransformerNet` 前向与 composite **一致到 1.4e-9**，但反向与中心差分不符（最坏 **2.899e-01**，抽查 25 个下标覆盖三类嵌入 + 两层 block + 收尾 + 三头），而同一批抽查下新实现是 **1.007e-04**；legacy 的 MLP 骨干则与新实现一致到 **1.19e-07** ⇒ 序列骨干路径的反向 bug 确凿。已定位边界：`finalNorm` 自己的 γ/β 梯度与差分相符（dXf 与最终 LN backward 正确），错在其上游（block 链/嵌入组装）。**现在 legacy 已删除（C8），该路径不存在，根因不再有可复现体**；保留读数是为了说明"为什么值得迁"以及"新实现的反向要用 FD 而不是旧实现来验"。 |
+| E9 | **legacy Transformer 的反向本身是错的** | ✅ 已随 legacy 删除而消失；**根因已定位到函数与分段**（未到行） | D2' 对拍时发现：同一组权重下 legacy `TransformerNet` 前向与 composite **一致到 1.4e-9**，但反向与中心差分不符（最坏 **2.899e-01**），同批抽查下新实现 **1.007e-04**；legacy 的 MLP 骨干则与新实现一致到 **1.19e-07**。**事后定位**（把已删除的 legacy 从 git 取回做逐层 FD 闸门，`L = 0.5·Σy²`）：`LayerNorm` 输入梯度 **4.7e-05 ✅**、`FeedForward` **1.4e-05 ✅**、**`MultiHeadAttention` 4.5e-02 ❌** ⇒ 错在 MHA 的 `backward`。再看 seq 扫：`seq=1` 时 **8.4e-06 ✅**、`seq=2/3` 时 **4.7–6.6e-02 ❌** ⇒ 只可能落在**跨 token 那一段**（softmax 雅可比 `dscore` 或 `dq/dk` 的累加；`seq=1` 时 `dscore≡0`、只有 dv 路径，所以过）。另外 `qW` 的**参数梯度**也错（**4.9e-02**）⇒ 不是 `dx` 组装（三个 `Linear::backward`）的锅，而是 `dq/dk` 本身算错。**行级根因未追到**（代码已删除，追下去对现状无收益）；复跑脚本与读数思路见提交信息 |
 
 ---
 
