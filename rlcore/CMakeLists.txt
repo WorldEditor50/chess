@@ -283,6 +283,26 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_ssm_mamba PRIVATE rlcore)
     add_test(NAME rlcore_ssm_mamba COMMAND test_rlcore_ssm_mamba)
 
+    # 诊断读数 (C11): diagnostics/ 从 chinesechess/src/rl/diag.h 搬进来并去掉游戏语义。
+    # 闸门: 与旧 diag.h **逐值对拍**（旧头存在时；它只 include 标准库）+ 手算钉子 +
+    #      退化路径 + 反例（diagnostics/ 源码里不许出现棋类常量/类型）。
+    add_executable(test_rlcore_diagnostics test/test_rlcore_diagnostics.cpp)
+    target_link_libraries(test_rlcore_diagnostics PRIVATE rlcore)
+    target_compile_definitions(test_rlcore_diagnostics PRIVATE
+        RLCORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    set(RLCORE_LEGACY_DIAG "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl/diag.h")
+    if (EXISTS "${RLCORE_LEGACY_DIAG}")
+        # 旧头只依赖标准库 ⇒ 测试可以直接 include 它当参考实现（"另一侧"的代码）
+        target_include_directories(test_rlcore_diagnostics PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl")
+        target_compile_definitions(test_rlcore_diagnostics PRIVATE RLCORE_HAS_LEGACY_DIAG=1)
+        message(STATUS "rlcore: diagnostics 逐值对拍启用（找到 ${RLCORE_LEGACY_DIAG}）")
+    else()
+        message(STATUS
+            "rlcore: 未找到 chinesechess/src/rl/diag.h，diagnostics 跳过逐值对拍（手算钉子仍生效）")
+    endif()
+    add_test(NAME rlcore_diagnostics COMMAND test_rlcore_diagnostics)
+
     # 骨干组装类 (D2'): `layers::composite` 三骨干 + `nn::INet` 适配层，回归对拍用**夹具**
     # （test/data/golden_*.dat/.txt，删除 legacy 之前从旧实现生成并提交）。
     # 闸门: 旧 checkpoint 可读 / 前向与旧实现一致(policy rel<=2e-4) / MoE 的 L_aux 与路由直方图 /
