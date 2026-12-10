@@ -109,6 +109,29 @@ protected:
     }
 };
 
+/*
+ *  GeluErf —— **精确 erf 口径**（与上面 tanh 近似版并存，不要混用）。
+ *
+ *  存在的唯一理由：`chinesechess` 与 `nn/legacy` 用的都是精确 erf 版
+ *  （`nn_tensor.cpp:190`、`nn_layers.cpp:505`）。D2' 要把国际象棋的 MLP/Transformer
+ *  agent 迁到 `layers/composite` 并逐项对拍，直接复用 tanh 近似版会引入
+ *  **4.73e-4 @ x=2.7** 的差（见 `docs/composite_backbones_spec_2026_12.md` §1），
+ *  对拍容差被迫放到 1e-3、闸门失效。按规则 9 的"变体靠新增类"，这里新增一个类，
+ *  而不是给 `Gelu` 加模式开关。
+ */
+class GeluErf : public iActivation
+{
+public:
+    const char *name() const override { return "GeluErf"; }
+
+protected:
+    void apply(Tensor &y) override { RL::linalg::geluErfTo(y); }
+    void applyBackward(Tensor &out, const Tensor &dY) override
+    {
+        RL::linalg::geluErfBackwardTo(out, m_x, dY);   /* erf 版 gelu' 也要输入 */
+    }
+};
+
 /* 按标签造激活 (组装层用: FFN / Transformer 的隐层激活可配) */
 inline std::unique_ptr<iActivation> makeActivation(ActKind kind)
 {

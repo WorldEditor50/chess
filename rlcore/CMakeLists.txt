@@ -283,6 +283,14 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_ssm_mamba PRIVATE rlcore)
     add_test(NAME rlcore_ssm_mamba COMMAND test_rlcore_ssm_mamba)
 
+    # 骨干组装类 (D2' 第一步): `layers::MlpPolicyValue` 与 `nn/legacy` 的 MLPNet 逐项对拍。
+    # 闸门: 参数表(数量/形状/按序拷贝逐字节) / 前向三头(含 aux=nullptr 的生产路径) /
+    #      整张扁平梯度 / 反例(搅动权重必须明显不等) / 无升变头配置。
+    # 对拍对象是 deprecated 的 nn/legacy —— 这正是 D2' 要拆掉的那一块(C8 的前置)。
+    add_executable(test_rlcore_composite test/test_rlcore_composite.cpp)
+    target_link_libraries(test_rlcore_composite PRIVATE rlcore)
+    add_test(NAME rlcore_composite COMMAND test_rlcore_composite)
+
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)

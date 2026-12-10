@@ -122,6 +122,61 @@ inline void geluBackwardTo(Tensor &out, const Tensor &x, const Tensor &v)
     for (int64_t i = 0; i < n; ++i) { op[i] = vp[i] * geluDeriv(xp[i]); }
 }
 
+/* ============================================================================
+ *  gelu（**精确 erf 版**）—— 与上面 tanh 近似版**并存的两种口径**，不要混用。
+ *
+ *  为什么要有两个：`chinesechess` / `nn/legacy` 的口径是**精确 erf**
+ *  （`nn_tensor.cpp:190` 与 `nn_layers.cpp:505`），D2' 要把国际象棋的 MLP/Transformer
+ *  agent 从 legacy 迁到 `layers/composite` 并逐项对拍，就必须能原样复现 erf 版；
+ *  而 rlcore 既有的 `layers::Gelu` 是 tanh 近似（`geluF`）。
+ *  实测两者差 **4.73e-4 @ x=2.7**（见 `docs/composite_backbones_spec_2026_12.md` §1）——
+ *  直接复用近似版会把对拍容差撑到 1e-3，等于失去闸门意义。
+ *
+ *      gelu_erf(x)      = 0.5·x·(1 + erf(x/√2))
+ *      gelu_erf'(x)     = Φ(x) + x·φ(x) ,  Φ = 0.5(1+erf(x/√2)),  φ = exp(−x²/2)/√(2π)
+ *
+ *  与 legacy 的常数逐位同源（0.70710678f / 0.3989422804014327f）。
+ * ============================================================================ */
+constexpr float kGeluErfInvSqrt2 = 0.70710678f;
+constexpr float kInvSqrt2Pi = 0.3989422804014327f;
+
+inline float geluErfF(float x)
+{
+    return 0.5f * x * (1.0f + std::erf(x * kGeluErfInvSqrt2));
+}
+
+inline float geluErfDeriv(float x)
+{
+    const float phi = 0.5f * (1.0f + std::erf(x * kGeluErfInvSqrt2));
+    const float pdf = kInvSqrt2Pi * std::exp(-0.5f * x * x);
+    return phi + x * pdf;
+}
+
+inline bool geluErfTo(Tensor &y)
+{
+    detail::requireActionVector(y, "geluErfTo");
+    const int64_t n = y.numel();
+    if (n == 0) { return false; }
+    float *p = y.data();
+    for (int64_t i = 0; i < n; ++i) { p[i] = geluErfF(p[i]); }
+    return true;
+}
+
+/* out = v ⊙ gelu_erf'(x)，x 是**输入**（不是输出） */
+inline void geluErfBackwardTo(Tensor &out, const Tensor &x, const Tensor &v)
+{
+    detail::requireActionVector(out, "geluErfBackwardTo(out)");
+    detail::requireActionVector(x, "geluErfBackwardTo(x)");
+    detail::requireActionVector(v, "geluErfBackwardTo(v)");
+    detail::requireSameNumel(out, x, "geluErfBackwardTo");
+    detail::requireSameNumel(out, v, "geluErfBackwardTo");
+    const int64_t n = out.numel();
+    const float *xp = x.data();
+    const float *vp = v.data();
+    float *op = out.data();
+    for (int64_t i = 0; i < n; ++i) { op[i] = vp[i] * geluErfDeriv(xp[i]); }
+}
+
 }  // namespace linalg
 }  // namespace RL
 

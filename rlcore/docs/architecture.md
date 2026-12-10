@@ -52,7 +52,7 @@ rlcore/
 │   ├── tensor/                  #   Concat / ScaledConcat / Attention / MultiHeadAttention / PositionalEncoder
 │   ├── conv/                    #   Conv2d / MaxPool2d / AvgPool2d / ConvResNet 块
 │   ├── moe/                     #   SparseMoE / TokenMoE / 专家池
-│   ├── composite/               #   由上面几类拼出来的骨干: MLP / SeqTransformer / LoopTransformer / SharedTrunk
+│   ├── composite/               #   骨干组装: `policy_value.h`（iPolicyValueNet + MlpPolicyValue，D2' 第 1 步）
 │   └── recurrent/               # ✅ C9: GRU / LSTM / Mamba / SSM（单元 + 序列层 + BPTT）
 ├── model/                       # 参数与训练状态 (MetaNN: model/)
 │   ├── param_initializer/       #   constant / uniform / gaussian / var_scale 初始化器
@@ -259,8 +259,24 @@ GRU/LSTM 的 `b` 用一维 (H,) 且 Xavier 初始化、forward 无隐式状态�
    `∂pre/∂h = U`。写成 `matmulNtAcc` 在 H=1 时与 `matmulAcc` 完全相同（标量），
    H>1 才分叉 —— 单步 H=1 的探针全绿、H=2 立刻错。**FD 闸门必须至少有一个 H>1 的配置**。
 
-### 6.1 设备侧对应物（`backends/gpu/`）
-设备直通**不在** `layers/` 里实现（规则 9：GPU/SIMD 只进 `backends/`），而是与层一一对应的
+### 6.0b 骨干组装类（`layers/composite/`，D2' 第一步，2026-12）
+
+国际象棋保留的 8 个 agent 里有 4 种走 `nn/legacy` 的 `INet`（deprecated）。要删 legacy（C8）
+必须先在对的框架类上重建同样的网络并对拍。规格见 `composite_backbones_spec_2026_12.md`
+（939 行，含三骨干的层表 / 参数顺序 / 存盘格式 / 风险 R1–R18）。
+
+| 新增 | 契约 | 读数 |
+|---|---|---|
+| `layers::iPolicyValueNet` | 多输出网络契约（policy logits / value / promo）；**不用 `iLayer`**：它的 forward 是单输入单输出，装不下三头 | — |
+| `layers::MlpPolicyValue` | 与 legacy `MLPNet` 同构：`Linear+GeluErf ×2 → 三头`，参数顺序 = l1,l2,policy,value,[promo]（与旧 checkpoint 一致） | 与 legacy 对拍 **21 项**：参数 6729 float 按序搬入**逐字节相同**；前向 policy rel **1.16e-09**、value 4.66e-08、promo 5.96e-08；`aux=nullptr`（生产路径）同；整张扁平梯度 rel **1.19e-07**；反例（扰 policy.W[0]）rel 8.5e-02 证明闸门非恒真 |
+| `layers::GeluErf`（+`linalg::{geluErfF,geluErfDeriv}`） | legacy 用**精确 erf** GELU（`nn_tensor.cpp:190`），框架原有的是 tanh 近似 —— 两者差 **4.73e-4 @x=2.7**，直接复用会把对拍容差撑到 1e-3 | 与 legacy 口径同源（同常数），对拍容差因此能压在 2e-5 |
+| 扁平参数桥 `flattenParamsInto` / `loadParamsFromFlat` / `flatParamCount` | 老 checkpoint 与 `INet` 的 `parameters()` 是**裸 float 串**（无张量名）⇒ 只能靠顺序搬 | 往返 memcmp 相同即通过 |
+
+**为什么不能要求逐位**（规格 §5.2）：legacy 的 `dotF` 是 **double 累加**（AVX2 4 路）、rlcore 全
+float；三个头都是 1 行输入会命中 `gemv_ikkj` 快路径；LayerNorm 是"乘倒数"vs"除"；softmax 分母
+double vs float。⇒ 可逐位的只有：参数字节、`paramCount`、路由集合/直方图、`maskedArgmax` 下标。
+
+### 6.1 设备侧对应物（`backends/gpu/`）设备直通**不在** `layers/` 里实现（规则 9：GPU/SIMD 只进 `backends/`），而是与层一一对应的
 平行类，由测试逐项对拍：
 
 | 设备类 | 对齐的层 | 输入几何 | 权重顺序 |
