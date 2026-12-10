@@ -975,8 +975,13 @@ public:
             }
         }
         for (int i = 0; i < numHeads; i++) {
-            Tensor &head_out = heads[(std::size_t)i].forward(x, inference);
-            Tensor dstHead = a.slice(0, i*d_k, i*d_k + d_k);   /* v1: block 是就地写入的目标 */
+            const Tensor &head_out = heads[(std::size_t)i].forward(x, inference);
+            /* v1 是 `a.block(i*d_k, d_k) = head_out;` —— block 返回可写视图, 赋值即就地写入。
+               v2 的 slice 返回**新的 Tensor 描述符**(共享 Storage), 必须显式 copyTo:
+               原来的 `Tensor dstHead = a.slice(...);` 只创建了一个没人用到的局部变量,
+               各头输出**从未写进 `a`** —— 于是 o = Wo·a 与 x 无关 (前向死支)。 */
+            Tensor dstHead = a.slice(0, i*d_k, i*d_k + d_k);
+            linalg::copyTo(dstHead, head_out);
         }
         /* o = Wo · a */
         o.fill(0.0f);
