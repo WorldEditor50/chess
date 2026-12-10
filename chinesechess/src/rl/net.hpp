@@ -356,6 +356,19 @@ public:
                chinesechess/docs/tb_expert_training_2026_10.md §9.3)。删掉它不改变任何行为。
             */
             else {
+                /*
+                   ⚠ [2026-12 迁移修正] `layer->backward(preLayer->o, preLayer->e)` 的第三个
+                   参数是**累加出参**（层内部一律走 `matmulTnAcc` / `simdops::add`），所以
+                   `preLayer->e` 必须先清零。v1 的 Tensor 构造是零填充，于是"层自己在上一次
+                   反向末尾把 e 清零"这条协议之外**还有一层兜底**；v2 不清零 ⇒ 第一次反向
+                   就把堆垃圾累加进去。
+                   实测：`test_grad` 的 B 节（生产配置 MOE<TB>）`moe.wg@805` 解析 +0.028730
+                   而中心差分 −0.0113（且随 eps 稳定），以及 `test_bc` 的
+                   "克隆前一致、克隆后跨运行跳变"。
+                */
+                if (preLayer->e.valid() && preLayer->e.numel() > 0) {
+                    preLayer->e.fill(0.0f);
+                }
                 layer->backward(preLayer->o, preLayer->e);
             }
         }
