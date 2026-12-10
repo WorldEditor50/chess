@@ -67,7 +67,7 @@ public:
                                      &bi, &bg, &bf, &bo,
                                      &w, &b};
         for (std::size_t i = 0; i < weights.size(); i++) {
-            weights[i]->zero();
+            weights[i]->fill(0.0f);
         }
         return;
     }
@@ -109,11 +109,11 @@ public:
 
         void zero()
         {
-            for (std::size_t k = 0; k < i.size(); k++) {
+            for (std::size_t k = 0; k < i.numel(); k++) {
                 i[k] = 0; f[k] = 0; g[k] = 0;
                 o[k] = 0; c[k] = 0; h[k] = 0;
             }
-            for (std::size_t k = 0; k < y.size(); k++) {
+            for (std::size_t k = 0; k < y.numel(); k++) {
                 y[k] = 0;
             }
             return;

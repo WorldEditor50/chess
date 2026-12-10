@@ -36,10 +36,10 @@ void scaleLayerInit(RL::Net &net)
         }
         const float fanIn = (float)(fc->inputDim > 1 ? fc->inputDim : 1);
         const float s = 1.0f / std::sqrt(fanIn);
-        for (std::size_t k = 0; k < fc->w.size(); k++) {
+        for (std::size_t k = 0; k < fc->w.numel(); k++) {
             fc->w[k] *= s;
         }
-        for (std::size_t k = 0; k < fc->b.size(); k++) {
+        for (std::size_t k = 0; k < fc->b.numel(); k++) {
             fc->b[k] *= s;
         }
     }
@@ -984,13 +984,13 @@ void RL::PPO::accumulateGrad(const Tensor &state,
         sharedTrunk_->forwardTrunk(state);
         Tensor &sp = sharedTrunk_->policyFromTrunk();
         double ceS = 0.0;
-        for (std::size_t i = 0; i < sp.size() && i < actionTarget.size(); i++) {
+        for (std::size_t i = 0; i < sp.numel() && i < actionTarget.numel(); i++) {
             if (actionTarget[i] > 0.0f) {
                 ceS -= (double)actionTarget[i] * std::log((double)sp[i] + 1e-8);
             }
         }
         Tensor ceLossS = Loss::CrossEntropy::df(sp, actionTarget);
-        if (policyWeight != 1.0f) { ceLossS *= policyWeight; }
+        if (policyWeight != 1.0f) { simdops::mul(ceLossS.data(), ceLossS.data(), policyWeight, (std::size_t)ceLossS.numel()); }   /* v1: ceLossS *= policyWeight */
 
         const double vtS = (clampValue > 0.0f)
                                ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
@@ -1020,17 +1020,17 @@ void RL::PPO::accumulateGrad(const Tensor &state,
     Tensor &policy = actorP.forward(state);
     double ce = 0.0;
     /*
-       注意上界是 actionTarget.size(): 动作空间 8100 维而目标通常稀疏 (访问分布只落在
+       注意上界是 actionTarget.numel(): 动作空间 8100 维而目标通常稀疏 (访问分布只落在
        少数合法走法上), 但交叉熵仍要对整个分布求和 —— softmax 的归一化分母把概率质量
        分给了**全部** 8100 个槽位。
     */
-    for (std::size_t i = 0; i < policy.size() && i < actionTarget.size(); i++) {
+    for (std::size_t i = 0; i < policy.numel() && i < actionTarget.numel(); i++) {
         if (actionTarget[i] > 0.0f) {
             ce -= (double)actionTarget[i] * std::log((double)policy[i] + 1e-8);
         }
     }
     Tensor ceLoss = Loss::CrossEntropy::df(policy, actionTarget);
-    if (policyWeight != 1.0f) { ceLoss *= policyWeight; }
+    if (policyWeight != 1.0f) { simdops::mul(ceLoss.data(), ceLoss.data(), policyWeight, (std::size_t)ceLoss.numel()); }   /* v1: ceLoss *= policyWeight */
     actorP.backward(state, ceLoss);
 
     /* ---- Critic: MSE loss (目标按 clampValue 夹住, 见 ppo.h 的说明) ---- */
@@ -1367,7 +1367,7 @@ void RL::PPO::sparsePolicyBackward(const Tensor &state,
     Tensor &h = actorP[headIndex - 1]->o;
 
     const std::size_t in = head->inputDim;
-    const std::size_t wRow = (std::size_t)head->w.strideOf(0);     /* == in (行主序) */
+    const std::size_t wRow = (std::size_t)head->w.stride()[0];     /* == in (行主序) */
     const float *hd = h.data();
     const float *wd = head->w.data();
     float *gwd = head->g.w.data();
@@ -1385,7 +1385,7 @@ void RL::PPO::sparsePolicyBackward(const Tensor &state,
             grow[k] += d * hd[k];
             ei[k] += wrow[k] * d;
         }
-        if (head->bias && a < head->g.b.size()) {
+        if (head->bias && a < head->g.b.numel()) {
             gbd[a] += d;
         }
     }
@@ -1530,7 +1530,7 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
 
     /* ---- 回退: 缺任何前提就回到全量口径 (慢, 但语义是旧的, 不会算错) ---- */
     if (head == nullptr || legalIdx.empty() || !actorP.sparseOutputSupported() ||
-        head->g.w.size() < head->w.size()) {
+        head->g.w.numel() < head->w.numel()) {
         Tensor dense((std::size_t)actionDim, 1);
         dense.fill(0.0f);
         for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
@@ -1793,7 +1793,7 @@ void RL::PPO::bcGradDense(const Tensor &state, const Tensor &target)
     */
     Tensor &policy = actorP.forward(state);     /* 数值必须在 backward 之前读 */
     double ce = 0.0;
-    for (std::size_t i = 0; i < policy.size() && i < target.size(); i++) {
+    for (std::size_t i = 0; i < policy.numel() && i < target.numel(); i++) {
         if (target[i] > 0.0f) {
             ce -= (double)target[i] * std::log((double)policy[i] + 1e-8);
         }
@@ -1829,7 +1829,7 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
     /* 目标摊开只用于回退/对照臂 */
     auto denseTarget = [&](Tensor &out) {
         out = Tensor((std::size_t)actionDim, 1);
-        out.zero();
+        out.fill(0.0f);
         for (std::size_t k = 0; k < targetIdx.size() && k < targetProb.size(); k++) {
             const int a = targetIdx[k];
             if (a >= 0 && a < actionDim) {
@@ -1840,7 +1840,7 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
 
     /* ---- 回退/对照: 全量口径 ---- */
     if (!maskedTrainHead || head == nullptr || legalIdx.empty() ||
-        !actorP.sparseOutputSupported() || head->g.w.size() < head->w.size()) {
+        !actorP.sparseOutputSupported() || head->g.w.numel() < head->w.numel()) {
         Tensor dense;
         denseTarget(dense);
         bcGradDense(state, dense);
@@ -2152,15 +2152,15 @@ bool RL::PPO::learnFromReplayGpu(std::size_t batchSize, int epochs, float lr)
     if ((int)stateDim <= 0 || (int)actionDim <= 0) { return bail("维度非法"); }
     /* 维度自检：MoE 的门控是 (4 × d_model)——用它确认 d_model == stateDim，
        再用两个头的权重规模确认 "hiddenDim → actionDim / 1"。 */
-    if (a.moe->wg.size() != (std::size_t)4 * (std::size_t)stateDim) { return bail("gate 形状不符（d_model≠stateDim?）"); }
-    if (c.moe->wg.size() != (std::size_t)4 * (std::size_t)stateDim) { return bail("critic gate 形状不符"); }
+    if (a.moe->wg.numel() != (std::size_t)4 * (std::size_t)stateDim) { return bail("gate 形状不符（d_model≠stateDim?）"); }
+    if (c.moe->wg.numel() != (std::size_t)4 * (std::size_t)stateDim) { return bail("critic gate 形状不符"); }
     /* hiddenDim 在 PPO 里没存成员（只在构造时用来建层），这里从头层的形状反推并校验 */
-    if (a.tanhL->w.size() % (std::size_t)stateDim != 0) { return bail("tanh 层形状不符"); }
-    const std::size_t hid = a.tanhL->w.size() / (std::size_t)stateDim;
+    if (a.tanhL->w.numel() % (std::size_t)stateDim != 0) { return bail("tanh 层形状不符"); }
+    const std::size_t hid = a.tanhL->w.numel() / (std::size_t)stateDim;
     if (hid == 0 || hid > 4096) { return false; }
-    if (a.head->w.size() != hid * (std::size_t)actionDim) { return bail("actor 头形状不符"); }
-    if (c.tanhL->w.size() != (std::size_t)stateDim * hid) { return bail("critic tanh 形状不符"); }
-    if (c.head->w.size() != hid) { return bail("critic 头形状不符"); }
+    if (a.head->w.numel() != hid * (std::size_t)actionDim) { return bail("actor 头形状不符"); }
+    if (c.tanhL->w.numel() != (std::size_t)stateDim * hid) { return bail("critic tanh 形状不符"); }
+    if (c.head->w.numel() != hid) { return bail("critic 头形状不符"); }
 
     /* ---- 建链（首次 / 批大小变化时重建）---- */
     if (!gpuState_) { gpuState_ = std::make_shared<GpuLearnState>(); }
@@ -2443,7 +2443,7 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
                 continue;
             }
             /* 稀疏目标 -> 稠密: 只填非零项, 其余清零 */
-            target.zero();
+            target.fill(0.0f);
             for (std::size_t k = 0; k < s.actionIdx.size(); k++) {
                 const int a = s.actionIdx[k];
                 if (a >= 0 && a < actionDim) {

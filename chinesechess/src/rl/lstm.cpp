@@ -1,4 +1,5 @@
 #include "lstm.h"
+#include "linalg/gemm.h"   /* matmulAcc/matmulNtAcc/matmulTnAcc (v1 的 Tensor::MM::*) */
 #include <fstream>
 
 RL::LSTM::LSTM(std::size_t inputDim_,
@@ -45,8 +46,8 @@ RL::LSTM::LSTM(std::size_t inputDim_,
 
 void RL::LSTM::reset()
 {
-    h.zero();
-    c.zero();
+    h.fill(0.0f);
+    c.fill(0.0f);
     cacheX.clear();
     cacheE.clear();
     states.clear();
@@ -82,23 +83,23 @@ RL::LSTM::State RL::LSTM::feedForward(const RL::Tensor &x, const RL::Tensor &_h,
         yt = linear(W*ht + b)
     */
     State state(hiddenDim, outputDim);
-    for (int i = 0; i < wi.shape[0]; i++) {
-        for (int j = 0; j < wi.shape[1]; j++) {
-            state.f[i] += wf(i, j) * x[j];
-            state.i[i] += wi(i, j) * x[j];
-            state.g[i] += wg(i, j) * x[j];
-            state.o[i] += wo(i, j) * x[j];
+    for (int i = 0; i < wi.shape()[0]; i++) {
+        for (int j = 0; j < wi.shape()[1]; j++) {
+            state.f[i] += wf.at(i, j) * x[j];
+            state.i[i] += wi.at(i, j) * x[j];
+            state.g[i] += wg.at(i, j) * x[j];
+            state.o[i] += wo.at(i, j) * x[j];
         }
     }
-    for (int i = 0; i < ui.shape[0]; i++) {
-        for (int j = 0; j < ui.shape[1]; j++) {
-            state.f[i] += uf(i, j) * _h[j];
-            state.i[i] += ui(i, j) * _h[j];
-            state.g[i] += ug(i, j) * _h[j];
-            state.o[i] += uo(i, j) * _h[j];
+    for (int i = 0; i < ui.shape()[0]; i++) {
+        for (int j = 0; j < ui.shape()[1]; j++) {
+            state.f[i] += uf.at(i, j) * _h[j];
+            state.i[i] += ui.at(i, j) * _h[j];
+            state.g[i] += ug.at(i, j) * _h[j];
+            state.o[i] += uo.at(i, j) * _h[j];
         }
     }
-    for (std::size_t i = 0; i < state.f.size(); i++) {
+    for (std::size_t i = 0; i < state.f.numel(); i++) {
         state.f[i] = Sigmoid::f(state.f[i] + bf[i]);
         state.i[i] = Sigmoid::f(state.i[i] + bi[i]);
         state.g[i] =    Tanh::f(state.g[i] + bg[i]);
@@ -107,9 +108,9 @@ RL::LSTM::State RL::LSTM::feedForward(const RL::Tensor &x, const RL::Tensor &_h,
         state.h[i] = state.o[i] * Tanh::f(state.c[i]);
     }
 
-    for (int i = 0; i < w.shape[0]; i++) {
-        for (int j = 0; j < w.shape[1]; j++) {
-            state.y[i] += w(i, j) * state.h[j];
+    for (int i = 0; i < w.shape()[0]; i++) {
+        for (int j = 0; j < w.shape()[1]; j++) {
+            state.y[i] += w.at(i, j) * state.h[j];
         }
         state.y[i] = Tanh::f(state.y[i] + b[i]);
     }
@@ -137,16 +138,16 @@ void RL::LSTM::backwardAtTime(int t,
     State delta(hiddenDim, outputDim);
     /* ∂L/∂z_y = E ⊙ tanh'(y): loss gradient w.r.t. pre-activation output */
     Tensor outputError(outputDim, 1);
-    for (std::size_t i = 0; i < outputError.size(); i++) {
+    for (std::size_t i = 0; i < outputError.numel(); i++) {
         outputError[i] = E[i] * Tanh::df(states[t].y[i]);
     }
     /*
        δh(此处) += Wᵀ·δy 与 += Uᵀ·δ{i,f,g,o} —— 形状是"矩阵ᵀ × 列向量", 也就是 **kikj**。
 
-       这里原来写的是 `kijk` (z += x1ᵀ·x2ᵀ, 收缩维是 x1.shape[0], 第二操作数按 (j,k)
+       这里原来写的是 `kijk` (z += x1ᵀ·x2ᵀ, 收缩维是 x1.shape()[0], 第二操作数按 (j,k)
        取址)。它对**列向量**输入恰好退化成同一个式子 (x2 只有一列时 x2(j,k) 与 x2(k,j)
        都落到 x2[k]), 所以结果一直是对的 —— 但那其实是**越约**用法: kijk 自己的形状
-       契约 (x1.shape[0] == x2.shape[1]) 在这里不成立 (tensor.hpp 的 Debug 断言会直接
+       契约 (x1.shape()[0] == x2.shape()[1]) 在这里不成立 (tensor.hpp 的 Debug 断言会直接
        拒绝这次调用), 而且一旦把输入改成多列 (批量化), kijk 那条会把 x2 当成扁平数组、
        索引越界。改成 kikj 后: 列向量下结果逐位相同 (同一个下标代数), 多列下也是对的;
        顺带走上新加的反向 GEMV 分支 (见 tensor.hpp), 实测这一处比原来快一个量级。
@@ -168,7 +169,7 @@ void RL::LSTM::backwardAtTime(int t,
     */
     Tensor f_ = t < states.size() - 1 ? states[t + 1].f : Tensor(hiddenDim, 1);
     Tensor _c = t > 0 ? states[t - 1].c : Tensor(hiddenDim, 1);
-    for (std::size_t i = 0; i < delta.o.size(); i++) {
+    for (std::size_t i = 0; i < delta.o.numel(); i++) {
         delta.c[i] = delta.h[i] * states[t].o[i] * Tanh::df(Tanh::f(states[t].c[i])) + delta_.c[i] * f_[i];
         delta.o[i] = delta.h[i] * Tanh::f(states[t].c[i]) * Sigmoid::df(states[t].o[i]);
         delta.g[i] = delta.c[i] * states[t].i[i] * Tanh::df(states[t].g[i]);
@@ -176,9 +177,9 @@ void RL::LSTM::backwardAtTime(int t,
         delta.f[i] = delta.c[i] * _c[i] * Sigmoid::df(states[t].f[i]);
     }
     /* gradient */
-    for (int i = 0; i < w.shape[0]; i++) {
-        for (int j = 0; j < w.shape[1]; j++) {
-            g.w(i, j) += outputError[i] * states[t].h[j];
+    for (int i = 0; i < w.shape()[0]; i++) {
+        for (int j = 0; j < w.shape()[1]; j++) {
+            g.w.at(i, j) += outputError[i] * states[t].h[j];
         }
         g.b[i] += outputError[i];
     }
@@ -193,10 +194,10 @@ void RL::LSTM::backwardAtTime(int t,
     linalg::matmulNtAcc(g.ug, delta.g, _h);
     linalg::matmulNtAcc(g.uo, delta.o, _h);
 
-    g.bi += delta.i;
-    g.bf += delta.f;
-    g.bg += delta.g;
-    g.bo += delta.o;
+    simdops::add(g.bi.data(), g.bi.data(), delta.i.data(), (std::size_t)g.bi.numel());   /* v1: g.bi += delta.i */
+    simdops::add(g.bf.data(), g.bf.data(), delta.f.data(), (std::size_t)g.bf.numel());   /* v1: g.bf += delta.f */
+    simdops::add(g.bg.data(), g.bg.data(), delta.g.data(), (std::size_t)g.bg.numel());   /* v1: g.bg += delta.g */
+    simdops::add(g.bo.data(), g.bo.data(), delta.o.data(), (std::size_t)g.bo.numel());   /* v1: g.bo += delta.o */
     /* next */
     delta_ = delta;
     return;
@@ -370,24 +371,24 @@ void RL::LSTM::softUpdateTo(iLayer *layer, float rho)
 void RL::LSTM::write(std::ostream &file)
 {
     /* input gate */
-    file<<wi.toString()<<std::endl;
-    file<<ui.toString()<<std::endl;
-    file<<bi.toString()<<std::endl;
+    file<<tensorToString(wi)<<std::endl;
+    file<<tensorToString(ui)<<std::endl;
+    file<<tensorToString(bi)<<std::endl;
     /* generate */
-    file<<wg.toString()<<std::endl;
-    file<<ug.toString()<<std::endl;
-    file<<bg.toString()<<std::endl;
+    file<<tensorToString(wg)<<std::endl;
+    file<<tensorToString(ug)<<std::endl;
+    file<<tensorToString(bg)<<std::endl;
     /* forget gate */
-    file<<wf.toString()<<std::endl;
-    file<<uf.toString()<<std::endl;
-    file<<bf.toString()<<std::endl;
+    file<<tensorToString(wf)<<std::endl;
+    file<<tensorToString(uf)<<std::endl;
+    file<<tensorToString(bf)<<std::endl;
     /* output gate */
-    file<<wo.toString()<<std::endl;
-    file<<uo.toString()<<std::endl;
-    file<<bo.toString()<<std::endl;
+    file<<tensorToString(wo)<<std::endl;
+    file<<tensorToString(uo)<<std::endl;
+    file<<tensorToString(bo)<<std::endl;
     /* predict */
-    file<<w.toString()<<std::endl;
-    file<<b.toString()<<std::endl;
+    file<<tensorToString(w)<<std::endl;
+    file<<tensorToString(b)<<std::endl;
     return;
 }
 
@@ -397,13 +398,13 @@ void RL::LSTM::read(std::istream &file)
     {
         std::string ws;
         std::getline(file, ws);
-        w = Tensor::fromString(ws);
+        w = tensorFromString(ws);
         std::string us;
         std::getline(file, us);
-        u = Tensor::fromString(us);
+        u = tensorFromString(us);
         std::string bs;
         std::getline(file, bs);
-        b = Tensor::fromString(bs);
+        b = tensorFromString(bs);
     };
     /* input gate */
     parse(file, wi, ui, bi);
@@ -417,10 +418,10 @@ void RL::LSTM::read(std::istream &file)
     {
         std::string ws;
         std::getline(file, ws);
-        w = Tensor::fromString(ws);
+        w = tensorFromString(ws);
         std::string bs;
         std::getline(file, bs);
-        b = Tensor::fromString(bs);
+        b = tensorFromString(bs);
     }
     return;
 }

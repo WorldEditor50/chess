@@ -1,4 +1,5 @@
 #include "ssm.h"
+#include "linalg/gemm.h"   /* matmulAcc/matmulNtAcc/matmulTnAcc (v1 的 Tensor::MM::*) */
 #include <fstream>
 
 namespace RL {
@@ -25,17 +26,17 @@ SSM::SSM(std::size_t inputDim_,
     for (std::size_t i = 0; i < hiddenDim; i++) {
         for (std::size_t j = 0; j < hiddenDim; j++) {
             if (i == j) {
-                A(i, j) = 0.95f + 0.04f * (float)std::rand() / RAND_MAX;
+                A.at(i, j) = 0.95f + 0.04f * (float)std::rand() / RAND_MAX;
             } else {
-                A(i, j) = 0.02f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
+                A.at(i, j) = 0.02f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
             }
         }
     }
 
     /* Initialize B, C, b with small random values */
-    for (std::size_t i = 0; i < B.size(); i++) B[i] = 0.1f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
-    for (std::size_t i = 0; i < C.size(); i++) C[i] = 0.1f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
-    for (std::size_t i = 0; i < b.size(); i++) b[i] = 0.0f;
+    for (std::size_t i = 0; i < B.numel(); i++) B[i] = 0.1f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
+    for (std::size_t i = 0; i < C.numel(); i++) C[i] = 0.1f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
+    for (std::size_t i = 0; i < b.numel(); i++) b[i] = 0.0f;
 
     /* Persistent hidden state */
     h = Tensor(hiddenDim, 1);
@@ -50,7 +51,7 @@ SSM::SSM(std::size_t inputDim_,
 
 void SSM::reset()
 {
-    h.zero();
+    h.fill(0.0f);
     cacheX.clear();
     cacheE.clear();
     states.clear();
@@ -63,9 +64,9 @@ void SSM::initParams()
     for (std::size_t i = 0; i < hiddenDim; i++) {
         for (std::size_t j = 0; j < hiddenDim; j++) {
             if (i == j) {
-                A(i, j) = 0.95f + 0.04f * (float)std::rand() / RAND_MAX;
+                A.at(i, j) = 0.95f + 0.04f * (float)std::rand() / RAND_MAX;
             } else {
-                A(i, j) = 0.02f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
+                A.at(i, j) = 0.02f * (2.0f * (float)std::rand() / RAND_MAX - 1.0f);
             }
         }
     }
@@ -154,7 +155,7 @@ void SSM::backwardAtTime(int t,
 
     /* Parameter gradients */
     linalg::matmulNtAcc(g.C, delta.y, states[t].h);  // g.C += δy · h(t)^T
-    g.b += delta.y;                                // g.b  += δy
+    simdops::add(g.b.data(), g.b.data(), delta.y.data(), (std::size_t)g.b.numel());   /* v1: g.b += delta.y */                                // g.b  += δy
 
     /*
      * Previous hidden state h(t-1) for the δA gradient.
@@ -191,7 +192,7 @@ void SSM::backwardAtTime(int t,
 void SSM::backward(const std::vector<Tensor> &x, const std::vector<Tensor> &E)
 {
     State delta_(hiddenDim, outputDim);
-    delta_.h.zero();
+    delta_.h.fill(0.0f);
 
     for (int t = (int)states.size() - 1; t >= 0; t--) {
         backwardAtTime(t, x[t], E[t], delta_);
@@ -289,20 +290,20 @@ void SSM::softUpdateTo(iLayer *layer, float alpha)
 
 void SSM::write(std::ostream &file)
 {
-    file << A.toString() << std::endl;
-    file << B.toString() << std::endl;
-    file << C.toString() << std::endl;
-    file << b.toString() << std::endl;
+    file << tensorToString(A) << std::endl;
+    file << tensorToString(B) << std::endl;
+    file << tensorToString(C) << std::endl;
+    file << tensorToString(b) << std::endl;
     return;
 }
 
 void SSM::read(std::istream &file)
 {
     std::string s;
-    std::getline(file, s); A = Tensor::fromString(s);
-    std::getline(file, s); B = Tensor::fromString(s);
-    std::getline(file, s); C = Tensor::fromString(s);
-    std::getline(file, s); b = Tensor::fromString(s);
+    std::getline(file, s); A = tensorFromString(s);
+    std::getline(file, s); B = tensorFromString(s);
+    std::getline(file, s); C = tensorFromString(s);
+    std::getline(file, s); b = tensorFromString(s);
     return;
 }
 

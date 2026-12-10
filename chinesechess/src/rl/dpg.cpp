@@ -93,11 +93,11 @@ void RL::DPG::reinforce(std::vector<Step>& x, float learningRate)
         r = gamma * r + x[i].reward;
         discountedReward[i] = r;
     }
-    float u = discountedReward.mean();
+    float u = linalg::mean(discountedReward);
     double lossSum = 0.0;   /* 界面曲线的策略梯度损失 (见 dpg.h 的 lastLoss) */
     for (std::size_t t = 0; t < x.size(); t++) {
         const Tensor &prob = x[t].action;
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
         float H = RL::entropy(prob[k]);
         alpha.g[k] += H0 - H;
         x[t].action[k] = prob[k]*(discountedReward[t] - u);
@@ -175,8 +175,8 @@ void RL::DPG::reinforce1(std::vector<Step>& x, float learningRate)
        is floored at 1.0 so a nearly-flat return sequence (advantage already ~0)
        cannot have its numerical noise amplified. */
     Tensor advantage(n, 1);
-    float u = discountedReward.mean();
-    float sd = std::sqrt(discountedReward.variance(u));
+    float u = linalg::mean(discountedReward);
+    float sd = std::sqrt(simdops::variance(discountedReward.data(), u, (std::size_t)discountedReward.numel()));
     float scale = (sd > 1.0f) ? sd : 1.0f;
     for (std::size_t t = 0; t < n; t++) {
         advantage[t] = (discountedReward[t] - u)/scale;
@@ -190,7 +190,7 @@ void RL::DPG::reinforce1(std::vector<Step>& x, float learningRate)
            rewrites it in place, which is why that version is only exact when
            the stored action is a one-hot vector (it produces dLoss[k] scaled by
            the stored probability instead of 1). */
-        int k = x[t].action.argmax();
+        int k = (int)linalg::argmax(x[t].action);
 
         /* --- Forward pass to get current policy --- */
         Tensor &out = policyNet.forward(x[t].state);

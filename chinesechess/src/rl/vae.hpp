@@ -70,7 +70,7 @@ public:
             eps ~ N(0, 1)
         */
         Random::normal(eps, 0, 1);
-        for (std::size_t i = 0; i < z.size(); i++) {
+        for (std::size_t i = 0; i < z.numel(); i++) {
             z[i] = u[i] + std[i]*eps[i];
         }
         /* decode */
@@ -123,7 +123,7 @@ public:
             /* Both heads feed the same encoder output layer, so their errors
                must ACCUMULATE into e2 — which therefore has to start at zero. */
             Tensor& e2 = encoder[1]->e;
-            e2.zero();
+            e2.fill(0.0f);
             meanLayer->backward(o, e2);
             stdLayer->backward(o, e2);
             /* e2 IS the encoder's output-layer error: pass it as the loss.

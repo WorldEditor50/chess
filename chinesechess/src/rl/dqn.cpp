@@ -228,7 +228,7 @@ void RL::DQN::experienceReplay(const Transition& x)
     if (x.done) {
         /* Terminal state: Q-target = reward directly */
         Tensor out = QMainNet.forward(x.state);
-        Tensor qTarget = out;
+        Tensor qTarget = out.clone();   /* ⚠ v1 是深拷贝；不 clone 就会把 TD 目标写进前向输出本身（迁移陷阱 #1） */
         qTarget[i] = x.reward;
         /*
            顺便把这次 TD 误差记下来 (只给界面画"训练损失曲线"用, 不参与任何计算)。
@@ -247,7 +247,7 @@ void RL::DQN::experienceReplay(const Transition& x)
          */
         /* Forward on x.state first (caches values for backward) */
         Tensor out = QMainNet.forward(x.state);
-        Tensor qTarget = out;
+        Tensor qTarget = out.clone();   /* ⚠ v1 是深拷贝；不 clone 就会把 TD 目标写进前向输出本身（迁移陷阱 #1） */
 
         /* Select best next action using QMainNet on SEPARATE network copy
            to avoid overwriting the cached x.state forward in QMainNet */

@@ -62,6 +62,7 @@
  *     * 权重往返 (write → read → 同输入同输出) —— `test_transformer` [3]。
  */
 
+#include <cassert>   /* assert（反向里的形状自检） */
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -85,7 +86,7 @@ namespace RL {
    它原来是专家里的一个 private static, 抽类之后两边都要用。 */
 inline void seqLerpTensor(Tensor &dst, const Tensor &src, float alpha)
 {
-    for (std::size_t i = 0; i < dst.size() && i < src.size(); i++) {
+    for (std::size_t i = 0; i < dst.numel() && i < src.numel(); i++) {
         dst[i] = (1.0f - alpha) * dst[i] + alpha * src[i];
     }
 }
@@ -152,7 +153,7 @@ public:
         }
     }
 
-    bool hasGrad() const { return gG.size() == (std::size_t)dim; }
+    bool hasGrad() const { return gG.numel() == (std::size_t)dim; }
     long long paramCount() const { return 2LL * (long long)dim; }
     /* 由缓冲区长度推出 token 数 —— 这一层不需要知道 SeqLen */
     int tokensIn(const std::vector<float> &X) const
@@ -222,7 +223,7 @@ public:
         }
     }
 
-    void zeroGrad() { if (hasGrad()) { gG.zero(); gB.zero(); } }
+    void zeroGrad() { if (hasGrad()) { gG.fill(0.0f); gB.fill(0.0f); } }
     void SGD(float lr)
     {
         if (!hasGrad()) { return; }
@@ -312,8 +313,8 @@ struct SeqParam
             m = Tensor((std::size_t)n, 1);
         }
     }
-    void zeroGrad() { if (g.size() > 0) { g.zero(); } }
-    long long count() const { return (long long)val.size(); }
+    void zeroGrad() { if (g.numel() > 0) { g.fill(0.0f); } }
+    long long count() const { return (long long)val.numel(); }
 };
 
 /* ============================================================
@@ -410,7 +411,7 @@ public:
     {
         const float s = 1.0f / std::sqrt((tokDimF > 1.0f) ? tokDimF : 1.0f);
         for (std::size_t p = 0; p < emb.size(); p++) {
-            for (std::size_t i = 0; i < emb[p].val.size(); i++) { emb[p].val[i] *= s; }
+            for (std::size_t i = 0; i < emb[p].val.numel(); i++) { emb[p].val[i] *= s; }
         }
     }
 
@@ -441,7 +442,7 @@ public:
     {
         if (mode == LEARN_1D) {
             const Tensor &p = emb[0].val;
-            for (std::size_t i = 0; i < p.size() && i < X.size(); i++) { X[i] += p[i]; }
+            for (std::size_t i = 0; i < p.numel() && i < X.size(); i++) { X[i] += p[i]; }
         } else if (mode == LEARN_2D) {
             const Tensor &pr = emb[0].val;   /* 行 (rows × tokDim) */
             const Tensor &pc = emb[1].val;   /* 列 (cols × tokDim) */
@@ -458,7 +459,7 @@ public:
     void backwardAdd(const std::vector<float> &dX)
     {
         if (mode == LEARN_1D) {
-            for (std::size_t i = 0; i < emb[0].g.size() && i < dX.size(); i++) { emb[0].g[i] += dX[i]; }
+            for (std::size_t i = 0; i < emb[0].g.numel() && i < dX.size(); i++) { emb[0].g[i] += dX[i]; }
         } else if (mode == LEARN_2D) {
             for (int t = 0; t < seqLen; t++) {
                 const int r = t / cols, c = t % cols;
@@ -522,7 +523,7 @@ public:
     void SGD(float lr)
     {
         for (std::size_t p = 0; p < emb.size(); p++) {
-            if (emb[p].g.size() == 0) { continue; }
+            if (emb[p].g.numel() == 0) { continue; }
             Optimize::SGD(emb[p].val, emb[p].g, lr);
             emb[p].zeroGrad();
         }
@@ -530,7 +531,7 @@ public:
     void RMSProp(float lr, float rho, float decay, bool clipGrad)
     {
         for (std::size_t p = 0; p < emb.size(); p++) {
-            if (emb[p].g.size() == 0) { continue; }
+            if (emb[p].g.numel() == 0) { continue; }
             Optimize::RMSProp(emb[p].val, emb[p].v, emb[p].g, lr, rho, decay, clipGrad);
             emb[p].zeroGrad();
         }
@@ -538,7 +539,7 @@ public:
     void Adam(float lr, float alpha, float beta, float alpha_, float beta_, float decay, bool clipGrad)
     {
         for (std::size_t p = 0; p < emb.size(); p++) {
-            if (emb[p].g.size() == 0) { continue; }
+            if (emb[p].g.numel() == 0) { continue; }
             Optimize::Adam(emb[p].val, emb[p].v, emb[p].m, emb[p].g, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
             emb[p].zeroGrad();
         }
@@ -551,14 +552,14 @@ public:
     {
         double s = 0;
         for (std::size_t p = 0; p < emb.size(); p++) {
-            if (emb[p].g.size() > 0) { s += gradNorm2Of(emb[p].g); }
+            if (emb[p].g.numel() > 0) { s += gradNorm2Of(emb[p].g); }
         }
         return s;
     }
     void scaleGrad(float s)
     {
         for (std::size_t p = 0; p < emb.size(); p++) {
-            if (emb[p].g.size() > 0) { scaleTensorGrad(emb[p].g, s); }
+            if (emb[p].g.numel() > 0) { scaleTensorGrad(emb[p].g, s); }
         }
     }
     void copyTo(SeqPosEnc *p) const
@@ -1835,8 +1836,8 @@ private:
         const std::size_t K = (std::size_t)inD;
         const std::size_t N = (std::size_t)outD;
 #ifndef NDEBUG
-        assert(w.shape.size() == 2 && (std::size_t)w.shape[0] == N &&
-               (std::size_t)w.shape[1] == K && w.strideOf(1) == 1);
+        assert(w.shape().rank() == 2 && (std::size_t)w.shape()[0] == N &&
+               (std::size_t)w.shape()[1] == K && w.stride()[1] == 1);
         assert(X.size() >= T * K && Y.size() >= T * N);
 #endif
         float *Yd = Y.data();
@@ -1889,15 +1890,15 @@ private:
         const std::size_t K = (std::size_t)inD;
         const std::size_t N = (std::size_t)outD;
 #ifndef NDEBUG
-        assert(w.shape.size() == 2 && (std::size_t)w.shape[0] == N &&
-               (std::size_t)w.shape[1] == K && w.strideOf(1) == 1);
+        assert(w.shape().rank() == 2 && (std::size_t)w.shape()[0] == N &&
+               (std::size_t)w.shape()[1] == K && w.stride()[1] == 1);
         assert(X.size() >= T * K && dX.size() >= T * K);
         /* withGrad=false 的层不该走到反向 (原来那条路在 Layer::backward 里同样会炸) */
-        assert(gw.size() == N * K && (!bias || gb.size() == N));
+        assert(gw.numel() == N * K && (!bias || gb.numel() == N));
 #endif
         /* 降级判据只在 Release 有意义: 缺梯度缓冲就不累加, 但 Debug 下上面已经响亮断言 */
-        const bool wantW = (gw.size() == N * K);
-        const bool wantB = bias && (gb.size() == N);
+        const bool wantW = (gw.numel() == N * K);
+        const bool wantB = bias && (gb.numel() == N);
         float *dXd = dX.data();
         const float *Xd = X.data();
         const float *Wd = w.data();
@@ -2018,7 +2019,7 @@ private:
                     attnScr.Vh[dst] = V[src];
                 }
             }
-            attnScr.S.zero();                       /* MM:: 累加 ⇒ 先清零 */
+            attnScr.S.fill(0.0f);                       /* MM:: 累加 ⇒ 先清零 */
             linalg::matmulNtAcc(attnScr.S, attnScr.Qh, attnScr.Kh);
             float *Ph = &P[(std::size_t)(h * SeqLen * SeqLen)];
             /*
@@ -2047,7 +2048,7 @@ private:
                 simdops::mul(prow, prow, 1.0f / (sum + 1e-30f), nRow);
                 std::memcpy(Ph + off, prow, nRow * sizeof(float));  /* 反向必须看到**未丢弃**的 P */
             }
-            attnScr.Oh.zero();
+            attnScr.Oh.fill(0.0f);
             linalg::matmulAcc(attnScr.Oh, attnScr.P, attnScr.Vh);
             for (int t = 0; t < SeqLen; t++) {
                 for (int c = 0; c < dk; c++) {
@@ -2091,7 +2092,7 @@ private:
             std::memcpy(Pd, Ph, nRow * nRow * sizeof(float));
             if (Mh != nullptr) { simdops::mul(Pmd, Ph, Mh, nRow * nRow); }
             /* dP_ij = Σ_c dOh_ic · V_jc  (再做 dropout ① 的 mask: P 的那一层已经乘过) */
-            attnScr.dPh.zero();
+            attnScr.dPh.fill(0.0f);
             linalg::matmulNtAcc(attnScr.dPh, attnScr.dOh, attnScr.Vh);
             float *dPd = attnScr.dPh.data();
             if (Mh != nullptr) { simdops::mul(dPd, dPd, Mh, nRow * nRow); }
@@ -2109,11 +2110,11 @@ private:
             /* ⚠ dV 用的是**乘过 mask 的** P (前向的 PV 用的是 mask⊙P) —— 只给 dP 乘 mask
                而给 dV 用未丢弃的 P 是错的 (dropout 第一版就是这样, 冻住 mask 的有限差分
                当场把它抓了出来: wq 的梯度偏大 15.6%、embed 偏大 24.6%)。 */
-            attnScr.dVh.zero();
+            attnScr.dVh.fill(0.0f);
             linalg::matmulTnAcc(attnScr.dVh, (Mh != nullptr) ? attnScr.Pm : attnScr.P, attnScr.dOh);
-            attnScr.dQh.zero();
+            attnScr.dQh.fill(0.0f);
             linalg::matmulAcc(attnScr.dQh, attnScr.dSh, attnScr.Kh);
-            attnScr.dKh.zero();
+            attnScr.dKh.fill(0.0f);
             linalg::matmulTnAcc(attnScr.dKh, attnScr.dSh, attnScr.Qh);
             for (int t = 0; t < SeqLen; t++) {
                 for (int c = 0; c < dk; c++) {

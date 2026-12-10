@@ -41,7 +41,7 @@ public:
         Tensor gamma;
         Tensor beta;
         NormGrad(){}
-        void zero() { gamma.zero(); beta.zero(); }
+        void zero() { gamma.fill(0.0f); beta.fill(0.0f); }
     };
 
     int d_model;             // model dimension
@@ -146,8 +146,8 @@ public:
     long long paramCount() const override
     {
         return attn.paramCount()
-             + (long long)gamma1.size() + (long long)beta1.size()
-             + (long long)gamma2.size() + (long long)beta2.size()
+             + (long long)gamma1.numel() + (long long)beta1.numel()
+             + (long long)gamma2.numel() + (long long)beta2.numel()
              + ffn_up.paramCount() + ffn_down.paramCount();
     }
 
@@ -163,8 +163,8 @@ public:
         const long long d = (long long)d_model;
         attnOut = 4 * d * d;   /* 与头数无关: 无论怎么切 d_k, 3 份 qkv + 1 份 wo 都是 4d² */
         ffnOut  = ffn_up.paramCount() + ffn_down.paramCount();
-        lnOut   = (long long)gamma1.size() + (long long)beta1.size()
-                + (long long)gamma2.size() + (long long)beta2.size();
+        lnOut   = (long long)gamma1.numel() + (long long)beta1.numel()
+                + (long long)gamma2.numel() + (long long)beta2.numel();
     }
 
     /* iLayer 的通用自检读数: 往下委派给 MHA (见 ilayer.h) */
@@ -180,8 +180,8 @@ public:
         //x_orig = x;
 
         /* LayerNorm 1: x_norm1 = gamma1 * (x - mu1) / sig1 + beta1 */
-        mu1 = x.mean();
-        float var1 = x.variance(mu1);
+        mu1 = linalg::mean(x);
+        float var1 = simdops::variance(x.data(), mu1, (std::size_t)x.numel());
         sig1 = std::sqrt(var1 + 1e-9f);
         for (int i = 0; i < d_model; i++) {
             x_norm1[i] = gamma1[i] * (x[i] - mu1) / sig1 + beta1[i];
@@ -196,8 +196,8 @@ public:
         }
 
         /* LayerNorm 2: x_norm2 = gamma2 * (x_res1 - mu2) / sig2 + beta2 */
-        mu2 = x_res1.mean();
-        float var2 = x_res1.variance(mu2);
+        mu2 = linalg::mean(x_res1);
+        float var2 = simdops::variance(x_res1.data(), mu2, (std::size_t)x_res1.numel());
         sig2 = std::sqrt(var2 + 1e-9f);
         for (int i = 0; i < d_model; i++) {
             x_norm2[i] = gamma2[i] * (x_res1[i] - mu2) / sig2 + beta2[i];
@@ -245,19 +245,19 @@ public:
         float inv_N = 1.0f / d_model;
 
         /* === Step 1: Residual 2 — dL/d_x_res1 starts as e === */
-        Tensor d_x_res1 = e;  // shallow copy (d_model x 1)
+        Tensor d_x_res1 = e.clone();  /* ⚠ 原注释写的就是 shallow copy —— v1 的拷贝构造是深拷贝，v2 只共享 Storage（陷阱 B） */
 
         /* === Step 2: FFN backward (via Layer::backward for param grads) === */
         /* ffn_down (Layer<Linear>): d_ffn_hidden = W_down^T · e */
         Tensor d_hidden(d_ff_, 1);
-        d_hidden.zero();
+        d_hidden.fill(0.0f);
         ffn_down.e = e;
         ffn_down.backward(ffn_hidden, d_hidden);
         /* d_hidden now = W_down^T · e (Linear, no activation derivative) */
 
         /* ffn_up (Layer<Gelu>): applies Gelu derivative internally */
         Tensor d_x_norm2(d_model, 1);
-        d_x_norm2.zero();
+        d_x_norm2.fill(0.0f);
         ffn_up.e = d_hidden;
         ffn_up.backward(x_norm2, d_x_norm2);
         /* d_x_norm2 now = W_up^T · [Gelu'(pre_act) · W_down^T · e] */
@@ -296,10 +296,10 @@ public:
               - Compute g.wo += d_x_res1 · a^T
         */
         Tensor d_x_norm1(d_model, 1);
-        d_x_norm1.zero();
+        d_x_norm1.fill(0.0f);
         attn.e = d_x_res1;   // ∂L/∂attn_out = d_x_res1
         attn.backward(x_norm1, d_x_norm1);
-        attn.a.zero();        // clear cached head outputs
+        attn.a.fill(0.0f);        // clear cached head outputs
 
         /* === Step 5: LayerNorm 1 backward + accumulate to ei === */
         /*
@@ -335,10 +335,10 @@ public:
         /* Reset all cached intermediate values */
         o.fill(0.0f);
         e.fill(0.0f);
-        x_norm1.zero();
-        x_res1.zero();
-        x_norm2.zero();
-        ffn_hidden.zero();
+        x_norm1.fill(0.0f);
+        x_res1.fill(0.0f);
+        x_norm2.fill(0.0f);
+        ffn_hidden.fill(0.0f);
         return;
     }
 
@@ -451,8 +451,8 @@ public:
 
     void write(std::ostream &file) override
     {
-        file << gamma1.toString() << std::endl;
-        file << beta1.toString()  << std::endl;
+        file << tensorToString(gamma1) << std::endl;
+        file << tensorToString(beta1)  << std::endl;
         file << tensorToString(gamma2) << std::endl;
         file << tensorToString(beta2)  << std::endl;
         attn.write(file);

@@ -84,7 +84,7 @@ void RL::DDPG::experienceReplay(const Transition& x)
         }
 
         /* build Q-target: copy Q(s) and overwrite the taken action */
-        Tensor qTarget = qCurrent;
+        Tensor qTarget = qCurrent.clone();   /* ⚠ v1 是深拷贝；不 clone 就会改写 qCurrent 本身 */
         qTarget[actionTaken] = tdTarget;
 
         /* train critic: minimize MSE(Q(s), Q-target) */

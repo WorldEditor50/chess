@@ -244,7 +244,7 @@ template<int H, int DFF, bool HonorHeads>
 void scaleExpertInit(TransformerBlock<H, DFF, HonorHeads> &e)
 {
     auto scaleTensor = [](Tensor &t, float s) {
-        for (std::size_t k = 0; k < t.size(); k++) {
+        for (std::size_t k = 0; k < t.numel(); k++) {
             t[k] *= s;
         }
     };

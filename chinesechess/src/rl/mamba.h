@@ -60,11 +60,11 @@ public:
 
         void zero()
         {
-            for (std::size_t k = 0; k < h.size(); k++) {
+            for (std::size_t k = 0; k < h.numel(); k++) {
                 h[k] = 0; B[k] = 0; delta[k] = 0;
                 A_bar[k] = 0; B_bar[k] = 0;
             }
-            for (std::size_t k = 0; k < y.size(); k++) y[k] = 0;
+            for (std::size_t k = 0; k < y.numel(); k++) y[k] = 0;
         }
     };
 

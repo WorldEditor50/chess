@@ -56,7 +56,7 @@ namespace RL {
 inline void scaleTensorFanIn(Tensor &t, int fanIn)
 {
     const float s = 1.0f / std::sqrt((float)(fanIn > 1 ? fanIn : 1));
-    for (std::size_t k = 0; k < t.size(); k++) { t[k] *= s; }
+    for (std::size_t k = 0; k < t.numel(); k++) { t[k] *= s; }
 }
 
 class TokenMoEFFN
@@ -234,10 +234,10 @@ public:
             scaleTensorFanIn(b2[(std::size_t)i], dff);
         }
         if (withGrad) {
-            gWg = Tensor((std::size_t)E, (std::size_t)D); gWg.zero();
+            gWg = Tensor((std::size_t)E, (std::size_t)D); gWg.fill(0.0f);
             gbg = Tensor((std::size_t)E, 1); gbg.fill(0.0f);
-            vWg = Tensor((std::size_t)E, (std::size_t)D); vWg.zero();
-            mWg = Tensor((std::size_t)E, (std::size_t)D); mWg.zero();
+            vWg = Tensor((std::size_t)E, (std::size_t)D); vWg.fill(0.0f);
+            mWg = Tensor((std::size_t)E, (std::size_t)D); mWg.fill(0.0f);
             vbg = Tensor((std::size_t)E, 1); vbg.fill(0.0f);
             mbg = Tensor((std::size_t)E, 1); mbg.fill(0.0f);
             for (int i = 0; i < E; i++) {
@@ -323,12 +323,12 @@ public:
 
     long long paramCount() const
     {
-        long long total = (long long)Wg.size() + (long long)bg.size();
+        long long total = (long long)Wg.numel() + (long long)bg.numel();
         for (int i = 0; i < E; i++) {
-            total += (long long)W1[(std::size_t)i].size()
-                   + (long long)b1[(std::size_t)i].size()
-                   + (long long)W2[(std::size_t)i].size()
-                   + (long long)b2[(std::size_t)i].size();
+            total += (long long)W1[(std::size_t)i].numel()
+                   + (long long)b1[(std::size_t)i].numel()
+                   + (long long)W2[(std::size_t)i].numel()
+                   + (long long)b2[(std::size_t)i].numel();
         }
         return total;
     }
@@ -930,10 +930,10 @@ public:
     void SGDClear()
     {
         if (!withGradFlag) { return; }
-        gWg.zero(); gbg.fill(0.0f);
+        gWg.fill(0.0f); gbg.fill(0.0f);
         for (int i = 0; i < E; i++) {
-            gW1[(std::size_t)i].zero(); gb1[(std::size_t)i].zero();
-            gW2[(std::size_t)i].zero(); gb2[(std::size_t)i].zero();
+            gW1[(std::size_t)i].fill(0.0f); gb1[(std::size_t)i].fill(0.0f);
+            gW2[(std::size_t)i].fill(0.0f); gb2[(std::size_t)i].fill(0.0f);
         }
     }
 
@@ -1019,12 +1019,12 @@ public:
     void write(std::ostream &file) const
     {
         file << tensorToString(Wg) << std::endl;
-        file << bg.toString() << std::endl;
+        file << tensorToString(bg) << std::endl;
         for (int i = 0; i < E; i++) {
-            file << W1[(std::size_t)i].toString() << std::endl;
+            file << tensorToString(W1[(std::size_t)i]) << std::endl;
             file << tensorToString(b1[(std::size_t)i]) << std::endl;
-            file << W2[(std::size_t)i].toString() << std::endl;
-            file << b2[(std::size_t)i].toString() << std::endl;
+            file << tensorToString(W2[(std::size_t)i]) << std::endl;
+            file << tensorToString(b2[(std::size_t)i]) << std::endl;
         }
     }
     void read(std::istream &file)

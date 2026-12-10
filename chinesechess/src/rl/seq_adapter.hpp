@@ -171,7 +171,7 @@ public:
 
         /* dshift_p = Σ_c e[p, c] */
         Tensor dshift((std::size_t)planes, 1);
-        dshift.zero();
+        dshift.fill(0.0f);
         for (int p = 0; p < planes; p++) {
             const std::size_t base = (std::size_t)p * CELLS;
             float acc = 0.0f;
@@ -184,7 +184,7 @@ public:
         /* proj 的反向: 帧内梯度 + 参数梯度 (w/b), 输入梯度写到 ds */
         proj.e = dshift;
         Tensor ds((std::size_t)sumDim, 1);
-        ds.zero();
+        ds.fill(0.0f);
         proj.backward(stat, ds);
 
         /* dx = e (恒等路) + dmean/90 (均值路) + dmax[argmax] (最大值路) */

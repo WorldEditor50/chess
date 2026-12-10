@@ -85,6 +85,7 @@
 #include "loss.h"
 #include "net.hpp"
 #include "tensor.hpp"
+#include "linalg/gemm.h"   /* matmulAcc/matmulNtAcc/matmulTnAcc (v1 的 Tensor::MM::*) */
 
 namespace RL
 {
@@ -327,7 +328,7 @@ public:
             return;
         }
         const std::size_t in = head->inputDim;
-        const std::size_t wRow = (std::size_t)head->w.strideOf(0);     /* == in (行主序) */
+        const std::size_t wRow = (std::size_t)head->w.stride()[0];     /* == in (行主序) */
         const float *hd = trunkProbeOutput().data();
         const float *wd = head->w.data();
         float *gwd = head->g.w.data();
@@ -349,7 +350,7 @@ public:
                 grow[k] += d * hd[k];
                 dhOut[k] += wrow[k] * d;
             }
-            if (head->bias && a < head->g.b.size()) {
+            if (head->bias && a < head->g.b.numel()) {
                 gbd[a] += d;
             }
         }
@@ -374,7 +375,7 @@ public:
         Tensor mseLoss = Loss::MSE::df(v, target);
         valueHead.backward(trunkProbeOutput(), mseLoss);
         const Tensor &gh = valueHead.inputGrad;
-        dhOut.assign(gh.size(), 0.0f);
+        dhOut.assign(gh.numel(), 0.0f);
         for (std::size_t i = 0; i < dhOut.size(); i++) {
             dhOut[i] = gh[i];
         }
@@ -436,7 +437,7 @@ public:
         }
         policyHead.backward(trunkProbeOutput(), policyLoss);
         const Tensor &gh = policyHead.inputGrad;
-        dhOut.assign(gh.size(), 0.0f);
+        dhOut.assign(gh.numel(), 0.0f);
         for (std::size_t i = 0; i < dhOut.size(); i++) {
             dhOut[i] = gh[i];
         }
@@ -862,7 +863,7 @@ public:
             return;
         }
         const std::size_t in = head->inputDim;
-        const std::size_t wRow = (std::size_t)head->w.strideOf(0);
+        const std::size_t wRow = (std::size_t)head->w.stride()[0];
         const float *hd = trunkProbeOutput().data();
         const float *wd = head->w.data();
         float *gwd = head->g.w.data();
@@ -879,7 +880,7 @@ public:
                 grow[k] += d * hd[k];
                 dhOut[k] += wrow[k] * d;
             }
-            if (head->bias && a < head->g.b.size()) {
+            if (head->bias && a < head->g.b.numel()) {
                 gbd[a] += d;
             }
         }
@@ -919,7 +920,7 @@ public:
         Tensor &h = trunk.output();
         Tensor &o = thinkHead.forward(h);
         out.assign((std::size_t)thinkDim, 0.0f);
-        for (int k = 0; k < thinkDim && (std::size_t)k < o.size(); k++) {
+        for (int k = 0; k < thinkDim && (std::size_t)k < o.numel(); k++) {
             const double v = (double)o[(std::size_t)k];
             /* 逻辑/线性都夹到 (0,1): 控制信号只需要单调, 不需要概率语义 */
             const double c = 1.0 / (1.0 + std::exp(-v));      /* logistic */
@@ -955,7 +956,7 @@ public:
         }
         thinkHead.backward(trunkProbeOutput(), d);
         const Tensor &gh = thinkHead.inputGrad;
-        dhOut.assign(gh.size(), 0.0f);
+        dhOut.assign(gh.numel(), 0.0f);
         for (std::size_t i = 0; i < dhOut.size(); i++) { dhOut[i] = gh[i]; }
         thinkBackwards++;
     }

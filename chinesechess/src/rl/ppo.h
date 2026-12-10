@@ -1096,7 +1096,7 @@ public:
     static std::uint64_t hashState(const Tensor &state)
     {
         std::uint64_t h = 1469598103934665603ull;
-        for (std::size_t i = 0; i < state.size(); i++) {
+        for (std::size_t i = 0; i < state.numel(); i++) {
             std::uint32_t u = 0;
             const float v = state[i];
             std::memcpy(&u, &v, sizeof(u));

@@ -19,7 +19,7 @@ RL::GRU::GRU(std::size_t inputDim_,
 
 void RL::GRU::clear()
 {
-    h.zero();
+    h.fill(0.0f);
     return;
 }
 
@@ -51,32 +51,32 @@ RL::GRU::State RL::GRU::feedForward(const RL::Tensor &x, const RL::Tensor &_h)
     */
     State state(hiddenDim, outputDim);
     /* pass 1: compute all reset/update gates over the whole hidden vector */
-    for (std::size_t i = 0; i < Wr.shape[0]; i++) {
-        for (std::size_t j = 0; j < Wr.shape[1]; j++) {
-            state.r[i] += Wr(i, j) * x[j];
-            state.z[i] += Wz(i, j) * x[j];
-            state.g[i] += Wg(i, j) * x[j];
+    for (std::size_t i = 0; i < Wr.shape()[0]; i++) {
+        for (std::size_t j = 0; j < Wr.shape()[1]; j++) {
+            state.r[i] += Wr.at(i, j) * x[j];
+            state.z[i] += Wz.at(i, j) * x[j];
+            state.g[i] += Wg.at(i, j) * x[j];
         }
-        for (std::size_t j = 0; j < Ur.shape[1]; j++) {
-            state.r[i] += Ur(i, j) * _h[j];
-            state.z[i] += Uz(i, j) * _h[j];
+        for (std::size_t j = 0; j < Ur.shape()[1]; j++) {
+            state.r[i] += Ur.at(i, j) * _h[j];
+            state.z[i] += Uz.at(i, j) * _h[j];
         }
         state.r[i] = Sigmoid::f(state.r[i] + Br[i]);
         state.z[i] = Sigmoid::f(state.z[i] + Bz[i]);
     }
     /* pass 2: g needs the fully computed r (rt ⊙ ht-1 for every j) */
-    for (std::size_t i = 0; i < Wr.shape[0]; i++) {
-        for (std::size_t j = 0; j < Ur.shape[1]; j++) {
-            state.g[i] += Ug(i, j) * _h[j] * state.r[j];
+    for (std::size_t i = 0; i < Wr.shape()[0]; i++) {
+        for (std::size_t j = 0; j < Ur.shape()[1]; j++) {
+            state.g[i] += Ug.at(i, j) * _h[j] * state.r[j];
         }
         state.g[i] = Tanh::f(state.g[i] + Bg[i]);
         state.h[i] = (1 - state.z[i]) * _h[i] + state.z[i] * state.g[i];
     }
 
-    for (std::size_t i = 0; i < W.shape[0]; i++) {
+    for (std::size_t i = 0; i < W.shape()[0]; i++) {
         float sy = 0;
-        for (std::size_t j = 0; j < W.shape[1]; j++) {
-            sy += W(i, j) * state.h[j];
+        for (std::size_t j = 0; j < W.shape()[1]; j++) {
+            sy += W.at(i, j) * state.h[j];
         }
         state.y[i] = Linear::f(sy + B[i]);
     }
@@ -85,7 +85,7 @@ RL::GRU::State RL::GRU::feedForward(const RL::Tensor &x, const RL::Tensor &_h)
 
 void RL::GRU::forward(const std::vector<RL::Tensor> &sequence)
 {
-    h.zero();
+    h.fill(0.0f);
     for (auto &x : sequence) {
         State state = feedForward(x, h);
         h = state.h;
@@ -107,17 +107,17 @@ void RL::GRU::backward(const std::vector<RL::Tensor> &x, const std::vector<RL::T
     State delta_(hiddenDim, outputDim);
     for (int t = states.size() - 1; t >= 0; t--) {
         /* backward */
-        for (std::size_t i = 0; i < W.shape[0]; i++) {
-            for (std::size_t j = 0; j < W.shape[1]; j++) {
-                delta.h[j] += W(i, j) * E[t][i];
+        for (std::size_t i = 0; i < W.shape()[0]; i++) {
+            for (std::size_t j = 0; j < W.shape()[1]; j++) {
+                delta.h[j] += W.at(i, j) * E[t][i];
             }
         }
         /* BPTT: accumulate the recurrent gradient from the next time step */
-        for (std::size_t i = 0; i < Ur.shape[0]; i++) {
-            for (std::size_t j = 0; j < Ur.shape[1]; j++) {
-                delta.h[j] += Ur(i, j) * delta_.r[i];
-                delta.h[j] += Uz(i, j) * delta_.z[i];
-                delta.h[j] += Ug(i, j) * delta_.g[i];
+        for (std::size_t i = 0; i < Ur.shape()[0]; i++) {
+            for (std::size_t j = 0; j < Ur.shape()[1]; j++) {
+                delta.h[j] += Ur.at(i, j) * delta_.r[i];
+                delta.h[j] += Uz.at(i, j) * delta_.z[i];
+                delta.h[j] += Ug.at(i, j) * delta_.g[i];
             }
         }
         /*
@@ -144,41 +144,41 @@ void RL::GRU::backward(const std::vector<RL::Tensor> &x, const std::vector<RL::T
 
         */
         Tensor _h = t > 0 ? states[t - 1].h : Tensor(hiddenDim, 1);
-        for (std::size_t i = 0; i < Ug.shape[0]; i++) {
+        for (std::size_t i = 0; i < Ug.shape()[0]; i++) {
             delta.g[i] = delta.h[i] * states[t].z[i] * Tanh::df(states[t].g[i]);
             delta.z[i] = delta.h[i] * (states[t].g[i] - _h[i]) * Sigmoid::df(states[t].z[i]);
         }
         Tensor dhr(hiddenDim, 1);
-        for (std::size_t i = 0; i < Ug.shape[0]; i++) {
-            for (std::size_t j = 0; j < Ug.shape[1]; j++) {
-                dhr[j] += Ug(i, j) * delta.g[i];
+        for (std::size_t i = 0; i < Ug.shape()[0]; i++) {
+            for (std::size_t j = 0; j < Ug.shape()[1]; j++) {
+                dhr[j] += Ug.at(i, j) * delta.g[i];
             }
         }
-        for (std::size_t i = 0; i < Ug.shape[0]; i++) {
+        for (std::size_t i = 0; i < Ug.shape()[0]; i++) {
             delta.r[i] = dhr[i] * _h[i] *Sigmoid::df(states[t].r[i]);
         }
         /* gradient */
-        for (std::size_t i = 0; i < W.shape[0]; i++) {
-            for (std::size_t j = 0; j < W.shape[1]; j++) {
-                d.W(i, j) += E[t][i] * Linear::df(states[t].y[i]) * states[t].h[j];
+        for (std::size_t i = 0; i < W.shape()[0]; i++) {
+            for (std::size_t j = 0; j < W.shape()[1]; j++) {
+                d.W.at(i, j) += E[t][i] * Linear::df(states[t].y[i]) * states[t].h[j];
             }
             d.B[i] += E[t][i] * Linear::df(states[t].y[i]);
         }
-        for (std::size_t i = 0; i < Wr.shape[0]; i++) {
-            for (std::size_t j = 0; j < Wr.shape[1]; j++) {
-                d.Wr(i, j) += delta.r[i] * x[t][j];
-                d.Wz(i, j) += delta.z[i] * x[t][j];
-                d.Wg(i, j) += delta.g[i] * x[t][j];
+        for (std::size_t i = 0; i < Wr.shape()[0]; i++) {
+            for (std::size_t j = 0; j < Wr.shape()[1]; j++) {
+                d.Wr.at(i, j) += delta.r[i] * x[t][j];
+                d.Wz.at(i, j) += delta.z[i] * x[t][j];
+                d.Wg.at(i, j) += delta.g[i] * x[t][j];
             }
         }
-        for (std::size_t i = 0; i < Ur.shape[0]; i++) {
-            for (std::size_t j = 0; j < Ur.shape[1]; j++) {
-                d.Ur(i, j) += delta.r[i] * _h[j];
-                d.Uz(i, j) += delta.z[i] * _h[j];
-                d.Ug(i, j) += delta.g[i] * states[t].r[j] * _h[j];
+        for (std::size_t i = 0; i < Ur.shape()[0]; i++) {
+            for (std::size_t j = 0; j < Ur.shape()[1]; j++) {
+                d.Ur.at(i, j) += delta.r[i] * _h[j];
+                d.Uz.at(i, j) += delta.z[i] * _h[j];
+                d.Ug.at(i, j) += delta.g[i] * states[t].r[j] * _h[j];
             }
         }
-        for (std::size_t i = 0; i < Br.size(); i++) {
+        for (std::size_t i = 0; i < Br.numel(); i++) {
             d.Br[i] += delta.r[i];
             d.Bz[i] += delta.z[i];
             d.Bg[i] += delta.g[i];

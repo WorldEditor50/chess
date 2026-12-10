@@ -75,7 +75,7 @@ template <class MoE>
 bool addMoEGrads(const DeviceMoE &dev, MoE &moe)
 {
     const std::size_t E = std::size(moe.experts);
-    std::vector<float> wg(moe.g_wg.size(), 0.0f), bg(E, 0.0f);
+    std::vector<float> wg(moe.g_wg.numel(), 0.0f), bg(E, 0.0f);
     if (!dev.readGateGrad(wg.data(), bg.data())) { return false; }
     for (std::size_t i = 0; i < wg.size(); i++) { moe.g_wg[i] += wg[i]; }
     for (std::size_t i = 0; i < bg.size(); i++) { moe.g_bg[i] += bg[i]; }
@@ -87,15 +87,15 @@ bool addMoEGrads(const DeviceMoE &dev, MoE &moe)
         /* 本批没被路由到的专家：设备侧没跑过 backward ⇒ 梯度缓冲还是 null，读回会失败。
            这种专家这一批的生产梯度本来就该保持 0（累加语义 = "不加"），所以跳过而不是报错。 */
         auto addT = [&](TbTensor t, std::size_t head, auto &dst) -> bool {
-            buf.assign(dst.size(), 0.0f);
+            buf.assign((std::size_t)dst.numel(), 0.0f);
             if (!dtb.readGradTensor(t, head, buf.data())) { return true; }
-            for (std::size_t i = 0; i < dst.size(); i++) { dst[i] += buf[i]; }
+            for (std::size_t i = 0; i < (std::size_t)dst.numel(); i++) { dst[i] += buf[i]; }
             return true;
         };
         auto addV = [&](TbVector v, auto &dst) -> bool {
-            buf.assign(dst.size(), 0.0f);
+            buf.assign((std::size_t)dst.numel(), 0.0f);
             if (!dtb.readGradVector(v, buf.data())) { return true; }
-            for (std::size_t i = 0; i < dst.size(); i++) { dst[i] += buf[i]; }
+            for (std::size_t i = 0; i < (std::size_t)dst.numel(); i++) { dst[i] += buf[i]; }
             return true;
         };
         const std::size_t nHead = std::size(tb.attn.heads);
@@ -121,7 +121,7 @@ bool addMoEGrads(const DeviceMoE &dev, MoE &moe)
 template <class MoE>
 bool downloadMoEWeights(const DeviceMoE &dev, MoE &moe)
 {
-    std::vector<float> wg(moe.wg.size(), 0.0f), bg(std::size(moe.experts), 0.0f);
+    std::vector<float> wg(moe.wg.numel(), 0.0f), bg(std::size(moe.experts), 0.0f);
     if (!dev.readGate(wg.data(), bg.data())) { return false; }
     for (std::size_t i = 0; i < wg.size(); i++) { moe.wg[i] = wg[i]; }
     for (std::size_t i = 0; i < bg.size(); i++) { moe.bg[i] = bg[i]; }
@@ -131,15 +131,15 @@ bool downloadMoEWeights(const DeviceMoE &dev, MoE &moe)
         const DeviceTB &dtb = dev.expert(k);
         std::vector<float> buf;
         auto getT = [&](TbTensor t, std::size_t head, auto &dst) -> bool {
-            buf.assign(dst.size(), 0.0f);
+            buf.assign((std::size_t)dst.numel(), 0.0f);
             if (!dtb.readTensor(t, head, buf.data())) { return false; }
-            for (std::size_t i = 0; i < dst.size(); i++) { dst[i] = buf[i]; }
+            for (std::size_t i = 0; i < (std::size_t)dst.numel(); i++) { dst[i] = buf[i]; }
             return true;
         };
         auto getV = [&](TbVector v, auto &dst) -> bool {
-            buf.assign(dst.size(), 0.0f);
+            buf.assign((std::size_t)dst.numel(), 0.0f);
             if (!dtb.readVector(v, buf.data())) { return false; }
-            for (std::size_t i = 0; i < dst.size(); i++) { dst[i] = buf[i]; }
+            for (std::size_t i = 0; i < (std::size_t)dst.numel(); i++) { dst[i] = buf[i]; }
             return true;
         };
         const std::size_t nHead = std::size(tb.attn.heads);

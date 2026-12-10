@@ -23,10 +23,10 @@ void scaleLayerInit(RL::Net &net)
         }
         const float fanIn = (float)(fc->inputDim > 1 ? fc->inputDim : 1);
         const float s = 1.0f / std::sqrt(fanIn);
-        for (std::size_t k = 0; k < fc->w.size(); k++) {
+        for (std::size_t k = 0; k < fc->w.numel(); k++) {
             fc->w[k] *= s;
         }
-        for (std::size_t k = 0; k < fc->b.size(); k++) {
+        for (std::size_t k = 0; k < fc->b.numel(); k++) {
             fc->b[k] *= s;
         }
     }
@@ -172,11 +172,11 @@ void RL::SAC::trimMemory()
 void RL::SAC::policy(const Tensor &state, const Tensor &legalMask, Tensor &pi)
 {
     const int A = actionDim;
-    const bool useMask = maskedTrainHead && !legalMask.empty() &&
-                         (int)legalMask.size() >= A;
+    const bool useMask = maskedTrainHead && !legalMask.valid() == false &&
+                         (int)legalMask.numel() >= A;
 
     pi = Tensor((std::size_t)A, 1);
-    pi.zero();
+    pi.fill(0.0f);
     if (!useMask) {
         /* ---- 全量口径: 整向量 softmax ---- */
         Tensor &logits = actor.forward(state);
@@ -271,8 +271,8 @@ void RL::SAC::resetMoeBatchStats()
 void RL::SAC::accumulateGrad(const Transition &x)
 {
     const int A = actionDim;
-    const bool useMask = maskedTrainHead && !x.legalMask.empty() &&
-                         (int)x.legalMask.size() >= A;
+    const bool useMask = maskedTrainHead && !x.legalMask.valid() == false &&
+                         (int)x.legalMask.numel() >= A;
 
     /* ---- 1) 目标侧: 目标网算下一局面的软价值 ----
        指数移动的期望必须只在**该局面自己的合法动作**上算 (注意用的是 nextLegalMask,
@@ -280,7 +280,7 @@ void RL::SAC::accumulateGrad(const Transition &x)
        分配价值, 而策略永远走不到那里, 那是纯噪声)。 */
     Tensor piNext;
     policy(x.nextState, x.nextLegalMask, piNext);
-    Tensor nextIn = Tensor::concat(0, x.nextState, piNext);
+    Tensor nextIn = concatTensor(0, x.nextState, piNext);
 
     const Tensor *targetQ[QNET_NUM];
     for (int i = 0; i < QNET_NUM; i++) {
@@ -309,7 +309,7 @@ void RL::SAC::accumulateGrad(const Transition &x)
     /* ---- 2) 当前局面: π 与在线双 Q ---- */
     Tensor pi;
     policy(x.state, x.legalMask, pi);
-    Tensor in = Tensor::concat(0, x.state, pi);
+    Tensor in = concatTensor(0, x.state, pi);
 
     const Tensor *onlineQ[QNET_NUM];
     for (int i = 0; i < QNET_NUM; i++) {
@@ -327,7 +327,7 @@ void RL::SAC::accumulateGrad(const Transition &x)
 
     /* ---- 3) critic 损失: 只对实际走过的那一步回归 ----
        (SAC 的标准做法: 其余动作的误差为 0) */
-    const int k = (int)x.action.argmax();
+    const int k = (int)linalg::argmax(x.action);
     const float err = (*onlineQ[0])[(std::size_t)k] - y;
     batchLossSum += (double)err * (double)err;
 
@@ -461,7 +461,7 @@ void RL::SAC::applyGradients(float learningRate)
         lastBatchSamples = batchLossCount;   /* [P4] 这批一共攒了多少条样本 */
     } else {
         /* 什么都没累积: 绝不能让上一批的 α 梯度被重复应用一次 */
-        alpha.g.zero();
+        alpha.g.fill(0.0f);
     }
     alpha.RMSProp(learningRateAlpha, 0.9f, 1e-6f);
     alpha.clamp(0.25f, 0.64f, 1.0f);

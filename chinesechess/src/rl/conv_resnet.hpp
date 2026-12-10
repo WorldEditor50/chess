@@ -83,6 +83,7 @@
 #include "ilayer.h"
 #include "optimize.h"
 #include "tensor.hpp"
+#include "linalg/gemm.h"   /* matmulAcc/matmulNtAcc/matmulTnAcc (v1 的 Tensor::MM::*) */
 #include "util.hpp"
 
 namespace RL {
@@ -139,8 +140,8 @@ public:
            (与 expert.hpp 的 scaleFcInit 同一个理由)。注意**不额外缩小**残差支路:
            1/sqrt(fan_in) 已经把初始注入压成小量, 这正是 doc §4 要的"接近恒等的起点"。 */
         const float s = 1.0f / std::sqrt((float)(K > 1 ? K : 1));
-        for (std::size_t i = 0; i < w.size(); i++) { w[i] *= s; }
-        for (std::size_t i = 0; i < b.size(); i++) { b[i] *= s; }
+        for (std::size_t i = 0; i < w.numel(); i++) { w[i] *= s; }
+        for (std::size_t i = 0; i < b.numel(); i++) { b[i] *= s; }
         if (withGrad) {
             gw = Tensor((std::size_t)outC, K);
             gb = Tensor((std::size_t)outC, 1);
@@ -153,7 +154,7 @@ public:
         pre.assign((std::size_t)outC * cells, 0.0f);
         act.assign((std::size_t)outC * cells, 0.0f);
     }
-    long long paramCount() const { return (long long)w.size() + (long long)b.size(); }
+    long long paramCount() const { return (long long)w.numel() + (long long)b.numel(); }
     void zeroGrad() { if (withGrad) { gw.fill(0.0f); gb.fill(0.0f); } }
     void SGD(float lr)
     {
@@ -190,7 +191,7 @@ public:
     }
     void writeTo(std::ostream &f) const
     {
-        f << w.toString() << std::endl;
+        f << tensorToString(w) << std::endl;
         f << tensorToString(b) << std::endl;
     }
     void readFrom(std::istream &f)
@@ -202,9 +203,9 @@ public:
     void copyParamsTo(ConvParam &o) const { o.w = w; o.b = b; }
     void softUpdateParamsTo(ConvParam &o, float alpha) const
     {
-        const std::size_t nw = (o.w.size() < w.size()) ? o.w.size() : w.size();
+        const std::size_t nw = (o.w.numel() < w.numel()) ? o.w.numel() : w.numel();
         for (std::size_t i = 0; i < nw; i++) { o.w[i] += alpha * (w[i] - o.w[i]); }
-        const std::size_t nb = (o.b.size() < b.size()) ? o.b.size() : b.size();
+        const std::size_t nb = (o.b.numel() < b.numel()) ? o.b.numel() : b.numel();
         for (std::size_t i = 0; i < nb; i++) { o.b[i] += alpha * (b[i] - o.b[i]); }
     }
 };
@@ -588,7 +589,7 @@ private:
         const int M = L.outC;
         const int K = L.inC * L.k * L.k;
         Tensor dY((std::size_t)M, (std::size_t)CELLS);
-        for (std::size_t i = 0; i < dY.size(); i++) { dY[i] = dYData[i]; }
+        for (std::size_t i = 0; i < dY.numel(); i++) { dY[i] = dYData[i]; }
 
         if (L.withGrad) {
             linalg::matmulNtAcc(L.gw, dY, col);       /* gW += dY(M,N) · col(K,N)ᵀ */
@@ -608,7 +609,7 @@ private:
             for (int kk = 0; kk < K; kk++) { wT[(std::size_t)kk * M + o] = wr[kk]; }
         }
         Tensor dX((std::size_t)K, (std::size_t)CELLS);
-        dX.zero();
+        dX.fill(0.0f);
         linalg::matmulAcc(dX, wT, dY);              /* (K,M)·(M,CELLS) -> (K,CELLS) */
         col2imAdd(dX.data(), L.inC, L.k, dXOut);
     }

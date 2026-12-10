@@ -50,7 +50,7 @@ public:
                                      &Br, &Bz, &Bg,
                                      &W, &B};
         for (std::size_t i = 0; i < weights.size(); i++) {
-            weights[i]->zero();
+            weights[i]->fill(0.0f);
         }
         return;
     }
@@ -85,10 +85,10 @@ public:
             g(Tensor(hiddenDim, 1)), h(Tensor(hiddenDim, 1)), y(Tensor(outputDim, 1)){}
         void zero()
         {
-            for (std::size_t k = 0; k < r.size(); k++) {
+            for (std::size_t k = 0; k < r.numel(); k++) {
                 r[k] = 0; z[k] = 0; g[k] = 0; h[k] = 0;
             }
-            for (std::size_t k = 0; k < y.size(); k++) {
+            for (std::size_t k = 0; k < y.numel(); k++) {
                 y[k] = 0;
             }
             return;

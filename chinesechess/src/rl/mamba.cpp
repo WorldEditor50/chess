@@ -1,4 +1,5 @@
 #include "mamba.h"
+#include "linalg/gemm.h"   /* matmulAcc/matmulNtAcc/matmulTnAcc (v1 的 Tensor::MM::*) */
 #include <fstream>
 
 namespace RL {
@@ -105,7 +106,7 @@ MambaLayer::MambaLayer(std::size_t inputDim_,
 
 void MambaLayer::reset()
 {
-    h.zero();
+    h.fill(0.0f);
     cacheX.clear();
     cacheE.clear();
     states.clear();
@@ -114,7 +115,7 @@ void MambaLayer::reset()
 void MambaLayer::initParams()
 {
     /* Re-init with same scheme as constructor */
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         Random::uniform(W_in, -1.0f, 1.0f);
         Random::uniform(b_in, -1.0f, 1.0f);
     }
@@ -161,7 +162,7 @@ MambaLayer::State MambaLayer::feedForward(const Tensor &x, const Tensor &_h)
 
     /* ——— Input projection ——— */
     Tensor x_proj(hiddenDim, 1);
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         linalg::matmulAcc(x_proj, W_in, x);
         for (std::size_t i = 0; i < hiddenDim; i++) {
             x_proj[i] += b_in[i];
@@ -251,7 +252,7 @@ void MambaLayer::backwardAtTime(int t,
     /* g.C += δy · h(t)^T */
     linalg::matmulNtAcc(g_C, delta_y, states[t].h);
     /* g.b += δy */
-    g_b += delta_y;
+    simdops::add(g_b.data(), g_b.data(), delta_y.data(), (std::size_t)g_b.numel());   /* v1: g_b += delta_y */
 
     /* ——— 3. Hidden state gradient from output ——— */
     /* δh_from_output = C^T · δy */
@@ -266,7 +267,7 @@ void MambaLayer::backwardAtTime(int t,
     }
 
     /* ——— 4. Input projection gradient ——— */
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         /* x_proj contributes to h through: h += B̄ ⊙ x_proj
          * dL/dx_proj = delta_h ⊙ B̄
          * dL/dW_in = dL/dx_proj · x^T
@@ -277,7 +278,7 @@ void MambaLayer::backwardAtTime(int t,
             dx_proj[i] = delta_h[i] * states[t].B_bar[i];
         }
         linalg::matmulNtAcc(g_W_in, dx_proj, x);
-        g_b_in += dx_proj;
+        simdops::add(g_b_in.data(), g_b_in.data(), dx_proj.data(), (std::size_t)g_b_in.numel());   /* v1: g_b_in += dx_proj */
     }
 
     /* ——— 5. Ā gradient and backprop to next timestep ——— */
@@ -290,7 +291,7 @@ void MambaLayer::backwardAtTime(int t,
     /* B̄ gradient: g_B̄ = δh ⊙ x_proj */
     Tensor dB_bar(hiddenDim, 1);
     Tensor x_proj(hiddenDim, 1);
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         linalg::matmulAcc(x_proj, W_in, x);
         for (std::size_t i = 0; i < hiddenDim; i++) x_proj[i] += b_in[i];
     } else {
@@ -334,9 +335,9 @@ void MambaLayer::backwardAtTime(int t,
         float z_pre = z_delta[i] + b_delta[i];
         float sig = 1.0f / (1.0f + std::exp(-z_pre));
         float dDz = dDelta[i] * sig;
-        g_W_delta(i, 0) += dDz * x[0];
+        g_W_delta.at(i, 0) += dDz * x[0];
         for (std::size_t j = 1; j < inputDim; j++) {
-            g_W_delta(i, j) += dDz * x[j];
+            g_W_delta.at(i, j) += dDz * x[j];
         }
         g_b_delta[i] += dDz;
     }
@@ -354,9 +355,9 @@ void MambaLayer::backwardAtTime(int t,
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float sig = Sigmoid::f(z_B[i] + b_B[i]);
         float dBz = dB_sel[i] * Sigmoid::df(sig);
-        g_W_B(i, 0) += dBz * x[0];
+        g_W_B.at(i, 0) += dBz * x[0];
         for (std::size_t j = 1; j < inputDim; j++) {
-            g_W_B(i, j) += dBz * x[j];
+            g_W_B.at(i, j) += dBz * x[j];
         }
         g_b_B[i] += dBz;
     }
@@ -380,7 +381,7 @@ void MambaLayer::backwardAtTime(int t,
 void MambaLayer::backward(const std::vector<Tensor> &x, const std::vector<Tensor> &E)
 {
     State delta_(hiddenDim, outputDim);
-    delta_.h.zero();
+    delta_.h.fill(0.0f);
 
     for (int t = (int)states.size() - 1; t >= 0; t--) {
         backwardAtTime(t, x[t], E[t], delta_);
@@ -402,11 +403,11 @@ void MambaLayer::SGD(float lr)
     cacheX.clear();
     cacheE.clear();
 
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         Optimize::SGD(W_in, g_W_in, lr);
         Optimize::SGD(b_in, g_b_in, lr);
-        g_W_in.zero();
-        g_b_in.zero();
+        g_W_in.fill(0.0f);
+        g_b_in.fill(0.0f);
     }
     Optimize::SGD(A_diag, g_A_diag, lr);
     Optimize::SGD(W_B, g_W_B, lr);
@@ -416,10 +417,10 @@ void MambaLayer::SGD(float lr)
     Optimize::SGD(C, g_C, lr);
     Optimize::SGD(b, g_b, lr);
 
-    g_A_diag.zero();
-    g_W_B.zero(); g_b_B.zero();
-    g_W_delta.zero(); g_b_delta.zero();
-    g_C.zero(); g_b.fill(0.0f);
+    g_A_diag.fill(0.0f);
+    g_W_B.fill(0.0f); g_b_B.fill(0.0f);
+    g_W_delta.fill(0.0f); g_b_delta.fill(0.0f);
+    g_C.fill(0.0f); g_b.fill(0.0f);
 }
 
 void MambaLayer::RMSProp(float lr, float rho, float decay, bool clipGrad)
@@ -428,10 +429,10 @@ void MambaLayer::RMSProp(float lr, float rho, float decay, bool clipGrad)
     cacheX.clear();
     cacheE.clear();
 
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         Optimize::RMSProp(W_in, v_W_in, g_W_in, lr, rho, decay, clipGrad);
         Optimize::RMSProp(b_in, v_b_in, g_b_in, lr, rho, decay, clipGrad);
-        g_W_in.zero(); g_b_in.zero();
+        g_W_in.fill(0.0f); g_b_in.fill(0.0f);
     }
     Optimize::RMSProp(A_diag, v_A_diag, g_A_diag, lr, rho, decay, clipGrad);
     Optimize::RMSProp(W_B, v_W_B, g_W_B, lr, rho, decay, clipGrad);
@@ -441,10 +442,10 @@ void MambaLayer::RMSProp(float lr, float rho, float decay, bool clipGrad)
     Optimize::RMSProp(C, v_C, g_C, lr, rho, decay, clipGrad);
     Optimize::RMSProp(b, v_b, g_b, lr, rho, decay, clipGrad);
 
-    g_A_diag.zero();
-    g_W_B.zero(); g_b_B.zero();
-    g_W_delta.zero(); g_b_delta.zero();
-    g_C.zero(); g_b.fill(0.0f);
+    g_A_diag.fill(0.0f);
+    g_W_B.fill(0.0f); g_b_B.fill(0.0f);
+    g_W_delta.fill(0.0f); g_b_delta.fill(0.0f);
+    g_C.fill(0.0f); g_b.fill(0.0f);
 }
 
 void MambaLayer::Adam(float lr, float alpha, float beta,
@@ -455,10 +456,10 @@ void MambaLayer::Adam(float lr, float alpha, float beta,
     cacheX.clear();
     cacheE.clear();
 
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         Optimize::Adam(W_in, v_W_in, s_W_in, g_W_in, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
         Optimize::Adam(b_in, v_b_in, s_b_in, g_b_in, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
-        g_W_in.zero(); g_b_in.zero();
+        g_W_in.fill(0.0f); g_b_in.fill(0.0f);
     }
     Optimize::Adam(A_diag, v_A_diag, s_A_diag, g_A_diag, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
     Optimize::Adam(W_B, v_W_B, s_W_B, g_W_B, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
@@ -468,15 +469,15 @@ void MambaLayer::Adam(float lr, float alpha, float beta,
     Optimize::Adam(C, v_C, s_C, g_C, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
     Optimize::Adam(b, v_b, s_b, g_b, alpha_, beta_, lr, alpha, beta, decay, clipGrad);
 
-    g_A_diag.zero();
-    g_W_B.zero(); g_b_B.zero();
-    g_W_delta.zero(); g_b_delta.zero();
-    g_C.zero(); g_b.fill(0.0f);
+    g_A_diag.fill(0.0f);
+    g_W_B.fill(0.0f); g_b_B.fill(0.0f);
+    g_W_delta.fill(0.0f); g_b_delta.fill(0.0f);
+    g_C.fill(0.0f); g_b.fill(0.0f);
 }
 
 void MambaLayer::clamp(float c0, float cn)
 {
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         Optimize::clamp(W_in, c0, cn);
         Optimize::clamp(b_in, c0, cn);
     }
@@ -508,7 +509,7 @@ void MambaLayer::copyTo(iLayer *layer)
 void MambaLayer::softUpdateTo(iLayer *layer, float alpha)
 {
     MambaLayer &dst = *static_cast<MambaLayer*>(layer);
-    if (W_in.size() > 0) {
+    if (W_in.numel() > 0) {
         lerp(dst.W_in, W_in, alpha);
         lerp(dst.b_in, b_in, alpha);
     }
@@ -524,16 +525,16 @@ void MambaLayer::softUpdateTo(iLayer *layer, float alpha)
 void MambaLayer::write(std::ostream &file)
 {
     /* Input projection */
-    file << (W_in.size() > 0 ? W_in.toString() : std::string("0,0")) << std::endl;
-    file << (b_in.size() > 0 ? b_in.toString() : std::string("0,0")) << std::endl;
+    file << (W_in.numel() > 0 ? tensorToString(W_in) : std::string("0,0")) << std::endl;
+    file << (b_in.numel() > 0 ? tensorToString(b_in) : std::string("0,0")) << std::endl;
     /* Core params */
-    file << A_diag.toString() << std::endl;
-    file << W_B.toString() << std::endl;
-    file << b_B.toString() << std::endl;
-    file << W_delta.toString() << std::endl;
-    file << b_delta.toString() << std::endl;
-    file << C.toString() << std::endl;
-    file << b.toString() << std::endl;
+    file << tensorToString(A_diag) << std::endl;
+    file << tensorToString(W_B) << std::endl;
+    file << tensorToString(b_B) << std::endl;
+    file << tensorToString(W_delta) << std::endl;
+    file << tensorToString(b_delta) << std::endl;
+    file << tensorToString(C) << std::endl;
+    file << tensorToString(b) << std::endl;
 }
 
 void MambaLayer::read(std::istream &file)
@@ -542,7 +543,7 @@ void MambaLayer::read(std::istream &file)
         std::string s;
         std::getline(f, s);
         if (s == "0,0") return Tensor();
-        return Tensor::fromString(s);
+        return tensorFromString(s);
     };
     W_in = parse(file);
     b_in = parse(file);

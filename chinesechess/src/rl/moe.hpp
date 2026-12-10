@@ -7,6 +7,7 @@
 #include "activate.h"
 #include "ilayer.h"
 #include "layer.h"
+#include "linalg/gemm.h"   /* matmulAcc/matmulNtAcc/matmulTnAcc (v1 的 Tensor::MM::*) */
 #include "expert.hpp"
 #include "transformer.hpp"
 
@@ -150,7 +151,7 @@ public:
     */
     long long paramCount() const override
     {
-        long long total = (long long)wg.size() + (long long)b.size();
+        long long total = (long long)wg.numel() + (long long)b.numel();
         for (int i = 0; i < NumExperts; i++) {
             total += experts[i].paramCount();
         }
@@ -170,7 +171,7 @@ public:
            (gate is a persistent member and is never zeroed in backward). */
         gate.fill(0.0f);
         linalg::matmulAcc(gate, wg, x);
-        gate += b;
+        simdops::add(gate.data(), gate.data(), b.data(), (std::size_t)gate.numel());   /* v1: gate += b */
         softmax(gate);        // in-place softmax
 
         /* Step 2: Compute each expert's output and weighted combination */
@@ -244,7 +245,7 @@ public:
 
         /* ---- Gating parameter gradients ---- */
         linalg::matmulNtAcc(g.wg, d_gate_logit, x);   // g.wg += d_gate_logit · x^T
-        g.b += d_gate_logit;                        // g.b  += d_gate_logit
+        simdops::add(g.b.data(), g.b.data(), d_gate_logit.data(), (std::size_t)g.b.numel());   // g.b += d_gate_logit
 
         /* Reset output and error */
         o.fill(0.0f);

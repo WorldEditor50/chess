@@ -35,7 +35,7 @@ public:
     void reinforce(std::vector<Step>& x, float learningRate);
     void reinforce1(std::vector<Step>& x, float learningRate);
     /* Reset persistent Mamba state to zero (call between independent episodes) */
-    void resetState() { mamba_h.zero(); mamba->h.zero(); }
+    void resetState() { mamba_h.fill(0.0f); mamba->h.fill(0.0f); }
 protected:
     std::size_t stateDim;
     std::size_t actionDim;

@@ -39,7 +39,7 @@ public:
 
     void zero()
     {
-        A.zero(); B.zero(); C.zero(); b.fill(0.0f);
+        A.fill(0.0f); B.fill(0.0f); C.fill(0.0f); b.fill(0.0f);
         return;
     }
 
@@ -87,8 +87,8 @@ public:
 
         void zero()
         {
-            for (std::size_t k = 0; k < h.size(); k++) h[k] = 0;
-            for (std::size_t k = 0; k < y.size(); k++) y[k] = 0;
+            for (std::size_t k = 0; k < h.numel(); k++) h[k] = 0;
+            for (std::size_t k = 0; k < y.numel(); k++) y[k] = 0;
             return;
         }
     };

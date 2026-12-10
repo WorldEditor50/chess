@@ -21,7 +21,7 @@ public:
     /* Reset persistent LSTM state to zero (call between independent episodes).
        Without this the hidden state of one episode leaks into the next, which
        makes an episodic temporal-credit-assignment task unsolvable. */
-    void resetState() { h.zero(); c.zero(); lstm->h.zero(); lstm->c.zero(); }
+    void resetState() { h.fill(0.0f); c.fill(0.0f); lstm->h.fill(0.0f); lstm->c.fill(0.0f); }
 protected:
     std::size_t stateDim;
     std::size_t actionDim;

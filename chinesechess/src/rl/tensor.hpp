@@ -90,6 +90,60 @@ inline Tensor tensorFromString(const std::string &s)
     return t;
 }
 
+/*
+   对应 v1 `Tensor_::concat(dim, a, b, ...)`：沿某一维拼接若干张量。
+   rlcore **没有**对应物（`linalg` 里没有 concat：它对"拼接"这件事没有统一口径，
+   而且它的 Tensor 只有布局语义），所以这里按 v1 的实现逐条复刻：
+     * 输出形状：`out[dim] = Σ parts[k].shape[dim]`，其余维取 `parts[0]` 的；
+     * 逐元素按"多下标"落位（`indexs[dim] += offset`），因此 **dim=0 与 dim=末维都正确**
+       —— v1 就是这么写的，别用 `copyTo` 拼（末维拼接不是连续块）。
+   ⚠ 只在"所有 part 形状除 dim 外一致"时成立，否则越界（与 v1 同）；调用点都满足。
+*/
+inline Tensor concatTensor(int dim, const std::vector<Tensor> &parts)
+{
+    if (parts.empty()) { return Tensor(); }
+    const Shape &s0 = parts[0].shape();
+    std::vector<int> outShape((std::size_t)s0.rank(), 0);
+    for (int d = 0; d < s0.rank(); ++d) { outShape[(std::size_t)d] = s0[d]; }
+    outShape[(std::size_t)dim] = 0;
+    for (const Tensor &p : parts) { outShape[(std::size_t)dim] += p.shape()[dim]; }
+    Tensor out = Tensor::zeros(Shape(outShape));
+    int offset = 0;
+    for (const Tensor &p : parts) {
+        const Shape &ps = p.shape();
+        const int rank = ps.rank();
+        std::vector<int> idx((std::size_t)rank, 0);
+        const float *src = p.data();
+        for (int64_t j = 0; j < p.numel(); ++j) {
+            /* 把 flat 下标拆成多下标（行主序） */
+            int64_t rest = j;
+            for (int d = rank - 1; d >= 0; --d) {
+                const int dd = ps[d];
+                idx[(std::size_t)d] = (dd > 0) ? (int)(rest % dd) : 0;
+                if (dd > 0) { rest /= dd; }
+            }
+            idx[(std::size_t)dim] += offset;
+            /* 合成输出 flat 下标 */
+            int64_t o = 0;
+            for (int d = 0; d < rank; ++d) {
+                o = o * (int64_t)outShape[(std::size_t)d] + (int64_t)idx[(std::size_t)d];
+            }
+            out[(std::size_t)o] = src[j];
+            idx[(std::size_t)dim] -= offset;   /* 复原，下一轮继续拆 */
+        }
+        offset += ps[dim];
+    }
+    return out;
+}
+
+inline Tensor concatTensor(int dim, const Tensor &a, const Tensor &b)
+{
+    std::vector<Tensor> v;
+    v.push_back(a);
+    v.push_back(b);
+    return concatTensor(dim, v);
+}
+
 }  // namespace RL
 
 #endif  // RL_SHIM_TENSOR_HPP

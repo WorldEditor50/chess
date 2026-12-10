@@ -320,7 +320,7 @@ public:
                 /* [2026-10 P3 / C1] 原写法是 `preLayer->e.val = e.val;` —— 直接赋值缓冲
                    (会把长度也一起换掉)。C1 把 `val` 私有化之后走语义明确的入口:
                    只拷值、长度必须一致 (`copyValuesFrom` 内部就是 memcpy + 长度校验)。
-                   这里 `e` 是按 `preLayer->e.size()` 建的, 所以长度天然一致。 */
+                   这里 `e` 是按 `preLayer->e.numel()` 建的, 所以长度天然一致。 */
                 RL::copyValuesFrom(preLayer->e, e);
             } else if (preLayer->type == iLayer::LAYER_LSTM) {
                 /* LSTM uses BPTT via cacheError/cacheX cache */
@@ -360,7 +360,7 @@ public:
                Layer<Fn>::backward index w out of bounds whenever
                inputDim != outputDim;
              * sizing it flat broke conv-first networks entirely — Conv2d::
-               backward indexes ei.shape[1] and ei.shape[2], and a 2-D {N,1}
+               backward indexes ei.shape()[1] and ei.shape()[2], and a 2-D {N,1}
                shape has no index 2, so every training step of ConvPG/ConvDQN
                read past the end of the shape vector (AddressSanitizer:
                heap-buffer-overflow at conv2d.hpp:223).
