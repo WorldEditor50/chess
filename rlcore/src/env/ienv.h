@@ -26,6 +26,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "actions/action_space.h"   /* iActionSpace（环境可选地声明自己的动作空间对象） */
+
 namespace RL {
 
 /* 终局结果 (与具体棋种无关的粗分类; 细原因由游戏侧自己给) */
@@ -57,6 +59,18 @@ public:
 
     /* 动作空间大小 (环境自己的索引空间; 算法层不得假设 128/4096/8100) */
     virtual int actionDim() const = 0;
+
+    /*
+       [2026-12 三层判据の L2] 环境的动作空间**对象**（可选）。
+       默认 nullptr = "没声明"（环境只报 actionDim 这个数，行为与改动前一致）。
+       声明了的话，算法/网络侧可以直接拿它做校验或当索引语义的唯一来源
+       —— 这样"8100 到底是 from*90+to 还是槽位哈希"就只有一个地方说了算。
+
+       契约（由实现方保证，测试按它断言）：
+         * 返回的指针**不由调用方释放**，生命周期 >= 环境对象（通常是函数内 static）；
+         * 非空时 `actionSpace()->actionDim() == actionDim()` 必须成立。
+    */
+    virtual const actions::iActionSpace *actionSpace() const { return nullptr; }
 
     /* 当前合法动作索引 (环境自己的索引空间) */
     virtual const std::vector<int> &legalActions() const = 0;

@@ -24,6 +24,7 @@
 
 #include "chess.h"
 #include "ppomcts_agent.h"
+#include "xiangqi_env.h"   /* [L2] IGameEnv 侧的 actionSpace() 声明 */
 
 #include "actions/action_space.h"
 
@@ -121,6 +122,32 @@ int main()
         /* 拒绝之后必须保持原样（不能把网络/成员改坏） */
         CHECK(ag.ppo.actionSpace() == &good);
         std::printf("  [ok]   错配抛出且原值不变\n");
+    }
+
+    /* ---------------- [3b] env 侧声明：IGameEnv::actionSpace() ---------------- */
+    {
+        /* L2 的另一半：环境自己也把动作空间**声明成一个 rlcore 接口对象**，
+           于是"8100 是 from*90+to"这件事只有一个来源（不是每个调用点各解释一遍）。 */
+        xiq::XiangqiEnv env2;
+        const rlcore::actions::iActionSpace *sp = env2.actionSpace();
+        CHECK(sp != nullptr);
+        if (sp != nullptr) {
+            std::printf("  env.actionSpace(): name=\"%s\" dim=%d (env.actionDim()=%d)\n",
+                        sp->name(), sp->actionDim(), env2.actionDim());
+            CHECK(sp->actionDim() == env2.actionDim());
+            CHECK(std::string(sp->name()) == "xiangqi-fromto");
+            CHECK(sp->isEncodable(0));
+            CHECK(!sp->isEncodable(sp->actionDim()));
+            /* 开局 44 个合法动作必须全部落在动作空间内（可编码） */
+            int bad = 0;
+            for (int a : env2.legalActions()) {
+                if (!sp->isEncodable(a)) { bad++; }
+            }
+            std::printf("  开局合法动作 %zu 个, 越界 %d 个\n", env2.legalActions().size(), bad);
+            CHECK(bad == 0);
+            CHECK(env2.legalActions().size() == 44);
+        }
+        std::printf("  [ok]   env 声明了动作空间且与 actionDim/合法集一致\n");
     }
 
     /* ---------------- [4] 镜像在动作空间内是双射 ---------------- */

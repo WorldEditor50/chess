@@ -622,6 +622,7 @@ if(CHESS_BUILD_TESTS)
     target_include_directories(test_action_space PRIVATE ${SRC_DIR})
     target_link_libraries(test_action_space PRIVATE
         RL_CORE
+        XIANGQI_ENV          # [L2] 要用 XiangqiEnv::actionSpace()
         Qt${QT_VERSION_MAJOR}::Core
         Qt${QT_VERSION_MAJOR}::Sql)
     target_compile_options(test_action_space PRIVATE

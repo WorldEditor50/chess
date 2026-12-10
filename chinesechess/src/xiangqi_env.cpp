@@ -100,6 +100,15 @@ int XiangqiEnv::encodeState(float *out) const
 
 int XiangqiEnv::stateDim() const { return kStateDim; }
 int XiangqiEnv::actionDim() const { return kActionDim; }
+/*
+   [2026-12 三层判据の L2] 动作空间对象：8100 = 90×90 的 from→to 双射，
+   交给 rlcore 的 `iActionSpace` 表达（名字进日志/自检面板）。进程内唯一实例。
+*/
+const rlcore::actions::iActionSpace *XiangqiEnv::actionSpace() const
+{
+    static const rlcore::actions::FromToSpace kSpace(kCells, "xiangqi-fromto");
+    return &kSpace;
+}
 const std::vector<int> &XiangqiEnv::legalActions() const { return m_legal; }
 
 int XiangqiEnv::sideToMove() const

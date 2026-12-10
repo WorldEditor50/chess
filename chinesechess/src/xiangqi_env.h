@@ -41,6 +41,12 @@ public:
     int stateDim() const override;
     int actionDim() const override;
     const std::vector<int> &legalActions() const override;
+    /*
+       [2026-12 三层判据の L2] 把"8100 是 from*90+to 双射"这件事交给 rlcore 的
+       `iActionSpace` 表达（不再由本类自己解释一遍）。返回的是**进程内唯一**的
+       static 实例，调用方不释放。
+    */
+    const rlcore::actions::iActionSpace *actionSpace() const override;
     rlcore::StepResult step(int action) override;
     rlcore::EnvResult result() const override;
     int sideToMove() const override;
