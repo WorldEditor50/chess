@@ -1,4 +1,5 @@
 #include "dqnmctsmoetbagent.h"
+#include "rl/simd_ops.hpp"   /* RL::simdops::add/mul/div（v1 的 a += b 等就地算子） */
 
 #include "chessstate.h"       /* 规范格 / 规则上下文的公共实现 (只有一份) */
 #include "agentrollout.hpp"   /* rolloutFromCurrent: 探索期收样本 */
@@ -167,10 +168,10 @@ void scaleFcLayers(RL::Net &net)
         }
         const float fanIn = (float)(fc->inputDim > 1 ? fc->inputDim : 1);
         const float s = 1.0f / std::sqrt(fanIn);
-        for (std::size_t k = 0; k < fc->w.size(); k++) {
+        for (std::size_t k = 0; k < fc->w.numel(); k++) {
             fc->w[k] *= s;
         }
-        for (std::size_t k = 0; k < fc->b.size(); k++) {
+        for (std::size_t k = 0; k < fc->b.numel(); k++) {
             fc->b[k] *= s;
         }
     }
@@ -474,10 +475,10 @@ void DQNMCTSMOETbAgent::encodeSparse(int color, std::vector<std::uint16_t> &cell
 void DQNMCTSMOETbAgent::expandSparse(const std::vector<std::uint16_t> &cells,
                                      RL::Tensor &state)
 {
-    state.zero();
+    state.fill(0.0f);
     for (std::size_t i = 0; i < cells.size(); i++) {
         const std::size_t idx = (std::size_t)cells[i];
-        if (idx < state.size()) {
+        if (idx < state.numel()) {
             state[idx] = 1.0f;
         }
     }
@@ -490,8 +491,8 @@ void DQNMCTSMOETbAgent::denseToSparse(const RL::Tensor &state,
     cells.reserve(32);
     /* 只取**棋子平面**里非零的格: 上下文那 3 个槽不是"格子", 由 ctx[] 单独带。
        上界必须是 CTX_BASE 而不是 state.size() —— 否则会把上下文标量当成格子。 */
-    const std::size_t limit = (state.size() < (std::size_t)CTX_BASE)
-                                  ? state.size() : (std::size_t)CTX_BASE;
+    const std::size_t limit = (state.numel() < (std::size_t)CTX_BASE)
+                                  ? state.numel() : (std::size_t)CTX_BASE;
     for (std::size_t i = 0; i < limit; i++) {
         if (state[i] != 0.0f) {
             cells.push_back((std::uint16_t)i);
@@ -529,7 +530,7 @@ void DQNMCTSMOETbAgent::contextOf(Chess &c, int color, float out[CTX_COUNT]) con
 
 void DQNMCTSMOETbAgent::writeContext(RL::Tensor &state, const float ctx[CTX_COUNT]) const
 {
-    if (state.size() < (std::size_t)STATE_DIM) {
+    if (state.numel() < (std::size_t)STATE_DIM) {
         return;
     }
     if (ALIGNED_REPR) {
@@ -549,7 +550,7 @@ void DQNMCTSMOETbAgent::readContext(const RL::Tensor &state, float out[CTX_COUNT
     for (int i = 0; i < CTX_COUNT; i++) {
         out[i] = 0.0f;
     }
-    if (state.size() < (std::size_t)STATE_DIM) {
+    if (state.numel() < (std::size_t)STATE_DIM) {
         return;
     }
     if (ALIGNED_REPR) {
@@ -566,10 +567,10 @@ void DQNMCTSMOETbAgent::readContext(const RL::Tensor &state, float out[CTX_COUNT
 
 void DQNMCTSMOETbAgent::encodeStateFor(int color, RL::Tensor &state)
 {
-    if (state.size() != (std::size_t)STATE_DIM) {
+    if (state.numel() != (std::size_t)STATE_DIM) {
         state = RL::Tensor(STATE_DIM, 1);
     }
-    state.zero();
+    state.fill(0.0f);
     std::vector<std::uint16_t> cells;
     encodeSparse(color, cells);
     expandSparse(cells, state);
@@ -607,7 +608,7 @@ void DQNMCTSMOETbAgent::getLegalActions(int color,
                                         std::vector<int> &actionIndices,
                                         RL::Tensor &actionMask)
 {
-    actionMask.zero();
+    actionMask.fill(0.0f);
     chess.sample(color, steps);
     actionIndices.clear();
     actionIndices.reserve(steps.size());
@@ -791,7 +792,7 @@ double DQNMCTSMOETbAgent::getPUCT(int childID, int parentVisits) const
 
 void DQNMCTSMOETbAgent::visitDistribution(int rootID, RL::Tensor &pi) const
 {
-    pi.zero();
+    pi.fill(0.0f);
     int total = 0;
     for (std::size_t i = 0; i < nodes[(std::size_t)rootID].childIDs.size(); i++) {
         total += nodes[(std::size_t)nodes[(std::size_t)rootID].childIDs[i]].visitCount;
@@ -1127,7 +1128,7 @@ Step DQNMCTSMOETbAgent::selectMove(int color, int simulations_, float temp)
            就是这么做的。
         */
         RL::Tensor dist(ACTION_DIM, 1);
-        dist.zero();
+        dist.fill(0.0f);
         double sum = 0.0;
         const double invT = 1.0 / (double)temp;
         for (std::size_t i = 0; i < nodes[(std::size_t)rootID].childIDs.size(); i++) {
@@ -1506,13 +1507,13 @@ float DQNMCTSMOETbAgent::learnBatch(int batchSize_, int epochs)
             target[aidx] = yClamped;
             dq = RL::Loss::MSE::df(q1o, target);
             qHead.backward(h, dq);
-            RL::Tensor gh = qHead.inputGrad;
+            RL::Tensor gh = qHead.inputGrad.clone();   /* v1 深拷贝（陷阱 B） */
             if (twin) {
                 target = q2o;
                 target[aidx] = yClamped;
                 dq = RL::Loss::MSE::df(q2o, target);
                 q2Head.backward(h, dq);
-                gh += q2Head.inputGrad;
+RL::simdops::add(gh.data(), gh.data(), q2Head.inputGrad.data(), (std::size_t)gh.numel());
             }
             trunk.backward(state, gh);
 
@@ -2033,7 +2034,7 @@ DQNMCTSMOETbAgent::pretrainQFromHand(int positions, int epochs, bool trainTrunk,
         dq = RL::Loss::MSE::df(q1o, target);
         qHead.backward(h, dq);
         if (trainTrunk) {
-            RL::Tensor gh = qHead.inputGrad;
+            RL::Tensor gh = qHead.inputGrad.clone();   /* v1 深拷贝（陷阱 B） */
             trunk.backward(state, gh);
         }
         inBatch++;

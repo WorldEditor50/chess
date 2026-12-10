@@ -80,7 +80,7 @@ int rolloutFromCurrent(Agent &agent, Chess &chess, int color, int steps,
         std::vector<Step*> legal;
         std::vector<int> actionIndices;
         RL::Tensor mask(ACTION_DIM, 1);
-        mask.zero();
+        mask.fill(0.0f);
         agent.getLegalActions(turn, legal, actionIndices, mask);
         if (legal.empty()) {
             Steps::instance().put(legal);

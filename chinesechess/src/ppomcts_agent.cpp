@@ -289,7 +289,7 @@ std::string PPOMCTSAgent::getName() const
  * ------------------------------------------------------------------ */
 void PPOMCTSAgent::encodeStateFor(int color, RL::Tensor &state)
 {
-    state.zero();
+    state.fill(0.0f);
 
     const int me   = (color == Stone::COLOR_BLACK) ? Stone::COLOR_BLACK
                                                    : Stone::COLOR_RED;
@@ -365,7 +365,7 @@ void PPOMCTSAgent::getLegalActions(int color,
                                    std::vector<int> &actionIndices,
                                    RL::Tensor &actionMask)
 {
-    actionMask.zero();
+    actionMask.fill(0.0f);
     getLegalActionsBare(color, steps, actionIndices);
     for (std::size_t i = 0; i < actionIndices.size(); i++) {
         actionMask[actionIndices[i]] = 1.0f;
@@ -426,7 +426,7 @@ int PPOMCTSAgent::stepToActionIdx(const Step &s, int color) const
 void PPOMCTSAgent::mirrorPlanes(const RL::Tensor &src, RL::Tensor &dst)
 {
     dst = src;
-    const std::size_t n = src.size();
+    const std::size_t n = src.numel();
     const std::size_t planes = n / (std::size_t)CELLS;
     for (std::size_t p = 0; p < planes; p++) {
         const std::size_t base = p * (std::size_t)CELLS;
@@ -823,7 +823,7 @@ bool PPOMCTSAgent::visitDistributionSparse(int rootID,
 
 bool PPOMCTSAgent::visitDistribution(int rootID, RL::Tensor &pi) const
 {
-    pi.zero();
+    pi.fill(0.0f);
     std::vector<int> idx;
     std::vector<float> prob;
     if (!visitDistributionSparse(rootID, idx, prob)) {
@@ -883,7 +883,7 @@ int PPOMCTSAgent::pickRootChildByVisits(int rootID, float temp)
        (RL::Random::setSeed) 会变。
     */
     RL::Tensor visitProbs(ACTION_DIM, 1);
-    visitProbs.zero();
+    visitProbs.fill(0.0f);
     for (std::size_t k = 0; k < root.childIDs.size(); k++) {
         const AZNode &child = nodes[(std::size_t)root.childIDs[k]];
         if (child.parentAction < 0 || child.parentAction >= ACTION_DIM) {
@@ -2718,7 +2718,7 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
         const RL::Tensor &a = trajectory[t].action;
         idx.clear();
         prob.clear();
-        const std::size_t n = (a.size() < (std::size_t)ACTION_DIM) ? a.size()
+        const std::size_t n = (a.numel() < (std::size_t)ACTION_DIM) ? a.numel()
                                                                    : (std::size_t)ACTION_DIM;
         for (std::size_t i = 0; i < n; i++) {
             if (a[i] > 0.0f) {
@@ -3034,7 +3034,7 @@ int PPOMCTSAgent::acquireRoot(int color, bool withRootNoise)
     std::vector<Step*> rootSteps;
     std::vector<int> rootActionIndices;
     RL::Tensor rootActionMask(ACTION_DIM, 1);
-    rootActionMask.zero();
+    rootActionMask.fill(0.0f);
     getLegalActions(color, rootSteps, rootActionIndices, rootActionMask);
 
     if (rootActionIndices.empty()) {
@@ -4536,7 +4536,7 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                        策略目标用根节点的访问分布 (见 visitDistribution 的说明) */
                     RL::Tensor policyTarget(ACTION_DIM, 1);
                     if (!visitDistribution(rootID, policyTarget)) {
-                        policyTarget.zero();
+                        policyTarget.fill(0.0f);
                         if (chosenAction >= 0) policyTarget[chosenAction] = 1.0f;
                     }
                     trajectory.emplace_back(state, policyTarget,
@@ -4586,7 +4586,7 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                 /* Store transition: 策略目标 = 根节点的访问分布, 不再是"被采样那一步"的 one-hot */
                 RL::Tensor policyTarget(ACTION_DIM, 1);
                 if (!visitDistribution(rootID, policyTarget)) {
-                    policyTarget.zero();
+                    policyTarget.fill(0.0f);
                     if (chosenAction >= 0) policyTarget[chosenAction] = 1.0f;
                 }
                 float reward = computeReward(chosenStep, currentColor);
@@ -4899,7 +4899,7 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                     /* 策略目标 = 根节点的访问分布 (同 trainSelfPlay) */
                     RL::Tensor policyTarget(ACTION_DIM, 1);
                     if (!visitDistribution(rootID, policyTarget)) {
-                        policyTarget.zero();
+                        policyTarget.fill(0.0f);
                         if (chosenAction >= 0) policyTarget[chosenAction] = 1.0f;
                     }
                     trajectory.emplace_back(state, policyTarget,
@@ -4923,7 +4923,7 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
 
                 RL::Tensor policyTarget(ACTION_DIM, 1);
                 if (!visitDistribution(rootID, policyTarget)) {
-                    policyTarget.zero();
+                    policyTarget.fill(0.0f);
                     if (chosenAction >= 0) policyTarget[chosenAction] = 1.0f;
                 }
                 float reward = computeReward(chosenStep, currentColor);
@@ -5078,7 +5078,7 @@ void PPOMCTSAgent::beginOnline()
 void PPOMCTSAgent::recordOnline(const Step& s, int color, const RL::Tensor& stateBefore)
 {
     RL::Tensor oneHotAction(ACTION_DIM, 1);
-    oneHotAction.zero();
+    oneHotAction.fill(0.0f);
     int aidx = stepToActionIdx(s, color);
     oneHotAction[aidx] = 1.0f;
     float reward = computeReward(s, color);
@@ -5207,7 +5207,7 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
                        const RL::Tensor &s, const RL::Tensor &ns,
                        float r, bool done) {
         RL::Tensor oneHot(ACTION_DIM, 1);
-        oneHot.zero();
+        oneHot.fill(0.0f);
         oneHot[actionIdx] = 1.0f;
         traj.emplace_back(s, oneHot, r);
         /*

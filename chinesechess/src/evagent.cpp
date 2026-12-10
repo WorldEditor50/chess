@@ -32,10 +32,10 @@ void scaleLayerInit(RL::Net &net)
         }
         const float fanIn = (float)(fc->inputDim > 1 ? fc->inputDim : 1);
         const float s = 1.0f / std::sqrt(fanIn);
-        for (std::size_t k = 0; k < fc->w.size(); k++) {
+        for (std::size_t k = 0; k < fc->w.numel(); k++) {
             fc->w[k] *= s;
         }
-        for (std::size_t k = 0; k < fc->b.size(); k++) {
+        for (std::size_t k = 0; k < fc->b.numel(); k++) {
             fc->b[k] *= s;
         }
     }
@@ -132,7 +132,7 @@ void EVABAgent::resetStats()
  * ============================================================ */
 void EVABAgent::encodeCanonical(int color, RL::Tensor &state) const
 {
-    state.zero();
+    state.fill(0.0f);
     /*
        14 个棋子平面 (规范视角) + **3 个**规则上下文平面 (无吃子/重复/将军), 由公共实现
        写出 (src/chessstate.h) —— 镜像与规则口径都只有一份, 不在这里重写。
@@ -246,8 +246,8 @@ void EVABAgent::refreshEvalFastPath()
     /* ---- 首层: w 形状 (H, STATE_DIM) -> 转置成 [in][out] ---- */
     {
         const RL::Tensor &w = fc0->w;
-        const std::size_t s0 = (std::size_t)w.strideOf(0);
-        const std::size_t s1 = (std::size_t)w.strideOf(1);
+        const std::size_t s0 = (std::size_t)w.stride()[0];
+        const std::size_t s1 = (std::size_t)w.stride()[1];
         const float *wd = w.data();
         for (int a = 0; a < H; a++) {
             const float *row = wd + (std::size_t)a * s0;
@@ -256,8 +256,8 @@ void EVABAgent::refreshEvalFastPath()
             }
         }
     }
-    if (fc0->bias && fc0->b.size() > 0) {
-        const std::size_t sb = (std::size_t)fc0->b.strideOf(0);
+    if (fc0->bias && fc0->b.numel() > 0) {
+        const std::size_t sb = (std::size_t)fc0->b.stride()[0];
         for (int a = 0; a < H; a++) {
             m_bIn[(std::size_t)a] = fc0->b.data()[(std::size_t)a * sb];
         }
@@ -266,11 +266,11 @@ void EVABAgent::refreshEvalFastPath()
     /* ---- 输出层: w 形状 (1, H), b 形状 (1) ---- */
     {
         const RL::Tensor &w = fc1->w;
-        const std::size_t s1 = (std::size_t)w.strideOf(1);
+        const std::size_t s1 = (std::size_t)w.stride()[1];
         for (int a = 0; a < H; a++) {
             m_wOut[(std::size_t)a] = w.data()[(std::size_t)a * s1];
         }
-        if (fc1->bias && fc1->b.size() > 0) {
+        if (fc1->bias && fc1->b.numel() > 0) {
             m_bOut = fc1->b.data()[0];
         }
     }

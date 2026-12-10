@@ -163,7 +163,7 @@ std::string DQNMCTSAgent::getName() const
  * ------------------------------------------------------------------ */
 void DQNMCTSAgent::encodeState(RL::Tensor &state)
 {
-    state.zero();
+    state.fill(0.0f);
     for (int i = 0; i < 32; i++) {
         Stone *s = chess.stones[i];
         if (s == nullptr || s->alive == false) continue;
@@ -185,7 +185,7 @@ void DQNMCTSAgent::getLegalActions(int color,
                                    std::vector<int> &actionIndices,
                                    RL::Tensor &actionMask)
 {
-    actionMask.zero();
+    actionMask.fill(0.0f);
     chess.sample(color, steps);
     actionIndices.clear();
     actionIndices.reserve(steps.size());
@@ -324,7 +324,7 @@ double DQNMCTSAgent::evaluateLeaf(int color, RL::Tensor &qValues)
  * ------------------------------------------------------------------ */
 void DQNMCTSAgent::legalMaskFor(int color, RL::Tensor &mask)
 {
-    mask.zero();
+    mask.fill(0.0f);
     std::vector<Step *> steps;
     std::vector<int> idx;
     getLegalActions(color, steps, idx, mask);
@@ -387,7 +387,7 @@ Step DQNMCTSAgent::selectMove(int color, int iterations, bool training)
     std::vector<Step*> rootSteps;
     std::vector<int> rootActionIndices;
     RL::Tensor rootActionMask(ACTION_DIM, 1);
-    rootActionMask.zero();
+    rootActionMask.fill(0.0f);
     getLegalActions(color, rootSteps, rootActionIndices, rootActionMask);
 
     if (rootSteps.empty()) {
@@ -481,7 +481,7 @@ Step DQNMCTSAgent::selectMove(int color, int iterations, bool training)
             std::vector<Step*> childSteps;
             std::vector<int> childActionIndices;
             RL::Tensor childActionMask(ACTION_DIM, 1);
-            childActionMask.zero();
+            childActionMask.fill(0.0f);
             getLegalActions(nextColor, childSteps,
                             childActionIndices, childActionMask);
 
@@ -591,9 +591,9 @@ void DQNMCTSAgent::trainVsRandom(int episodes, int iterations,
                 if (!chosenStep.valid) {
                     /* No moves - black loses */
                     RL::Tensor dummyAction(ACTION_DIM, 1);
-                    dummyAction.zero();
+                    dummyAction.fill(0.0f);
                     RL::Tensor zeroState(STATE_DIM, 1);
-                    zeroState.zero();
+                    zeroState.fill(0.0f);
                     dqn.perceive(state, dummyAction, zeroState, -1.0f, true);
                     totalEpisodes++;
                     totalWins[0]++;
@@ -607,7 +607,7 @@ void DQNMCTSAgent::trainVsRandom(int episodes, int iterations,
                 /* Record the experience */
                 int selectedAction = stepToActionIdx(chosenStep);
                 RL::Tensor oneHotAction(ACTION_DIM, 1);
-                oneHotAction.zero();
+                oneHotAction.fill(0.0f);
                 oneHotAction[selectedAction] = 1.0f;
                 float reward = computeReward(chosenStep, Stone::COLOR_BLACK);
 
@@ -677,9 +677,9 @@ void DQNMCTSAgent::trainVsRandom(int episodes, int iterations,
 
                 if (redSteps.empty()) {
                     RL::Tensor dummyAction(ACTION_DIM, 1);
-                    dummyAction.zero();
+                    dummyAction.fill(0.0f);
                     RL::Tensor zeroState(STATE_DIM, 1);
-                    zeroState.zero();
+                    zeroState.fill(0.0f);
                     dqn.perceive(state, dummyAction, zeroState, 1.0f, true);
                     Steps::instance().put(redSteps);
                     totalEpisodes++;
@@ -768,9 +768,9 @@ void DQNMCTSAgent::trainSelfPlay(int episodes, int iterations,
                                  ? Stone::COLOR_BLACK
                                  : Stone::COLOR_RED;
                 RL::Tensor dummyAction(ACTION_DIM, 1);
-                dummyAction.zero();
+                dummyAction.fill(0.0f);
                 RL::Tensor zeroState(STATE_DIM, 1);
-                zeroState.zero();
+                zeroState.fill(0.0f);
                 float terminalReward = (winner == Stone::COLOR_BLACK) ? 1.0f : -1.0f;
                 dqn.perceive(state, dummyAction, zeroState, terminalReward, true);
                 totalEpisodes++;
@@ -788,7 +788,7 @@ void DQNMCTSAgent::trainSelfPlay(int episodes, int iterations,
             /* Record the experience */
             int selectedAction = stepToActionIdx(chosenStep);
             RL::Tensor oneHotAction(ACTION_DIM, 1);
-            oneHotAction.zero();
+            oneHotAction.fill(0.0f);
             oneHotAction[selectedAction] = 1.0f;
             float reward = computeReward(chosenStep, currentColor);
             /* 视角换算 (2026-09): 本 agent 的编码是"黑为正", 而 computeReward 给的
@@ -992,7 +992,7 @@ void DQNMCTSAgent::recordExperience(const Step &chosenStep, int color)
 
     int selectedAction = stepToActionIdx(chosenStep);
     RL::Tensor oneHotAction(ACTION_DIM, 1);
-    oneHotAction.zero();
+    oneHotAction.fill(0.0f);
     oneHotAction[selectedAction] = 1.0f;
     float reward = computeReward(chosenStep, color);
     /* 视角换算 (2026-09): 走子方视角 -> 黑方视角 (见 chinesechess/docs/agents_design.md §17) */
@@ -1201,7 +1201,7 @@ bool DQNMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
     /* 探索策略与 DQN 一致 (noiseAction), 收集的转移同样进 DQN 回放池 */
     auto pick = [this](const RL::Tensor &state, int /*turn*/) -> int {
         RL::Tensor &q = dqn.noiseAction(state);
-        return q.argmax();
+        return (int)RL::linalg::argmax(q);
     };
     /* 视角换算 (2026-09, 同 trainSelfPlay): rolloutFromCurrent 给的 r 是走子方视角的,
        本 agent 的编码是"黑为正", 用 chosen.id 认出走子方再翻符号。
@@ -1210,7 +1210,7 @@ bool DQNMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
                           const RL::Tensor &s, const RL::Tensor &ns,
                           float r, bool done) {
         RL::Tensor oneHot(ACTION_DIM, 1);
-        oneHot.zero();
+        oneHot.fill(0.0f);
         oneHot[actionIdx] = 1.0f;
         /* [2026-12 P0-2 后半] 带的走子方从 chosen.id 认出 (rollout 里没有 color 参数),
          * 下一局面的走子方是它对手; 终局不带掩码。 */

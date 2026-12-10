@@ -1,4 +1,5 @@
 #include "sacazmoetbagent.h"
+#include "rl/simd_ops.hpp"   /* RL::simdops::add/mul/div（v1 的 a += b 等就地算子） */
 
 #include "chessstate.h"   /* 完备 Markov 状态的公共实现 (规则上下文/规范格/动作双射) */
 #include "agentrollout.hpp"
@@ -49,10 +50,10 @@ void scaleLayerInit(RL::Net &net)
         }
         const float fanIn = (float)(fc->inputDim > 1 ? fc->inputDim : 1);
         const float s = 1.0f / std::sqrt(fanIn);
-        for (std::size_t k = 0; k < fc->w.size(); k++) {
+        for (std::size_t k = 0; k < fc->w.numel(); k++) {
             fc->w[k] *= s;
         }
-        for (std::size_t k = 0; k < fc->b.size(); k++) {
+        for (std::size_t k = 0; k < fc->b.numel(); k++) {
             fc->b[k] *= s;
         }
     }
@@ -687,7 +688,7 @@ void SACAZMoETbAgent::contextOf(Chess &c, int color, float out[CTX_COUNT])
 
 void SACAZMoETbAgent::writeContext(RL::Tensor &state, const float ctx[CTX_COUNT])
 {
-    if (state.size() < (std::size_t)STATE_DIM) {
+    if (state.numel() < (std::size_t)STATE_DIM) {
         return;
     }
     if (ALIGNED_REPR) {
@@ -711,7 +712,7 @@ void SACAZMoETbAgent::readContext(const RL::Tensor &state, float out[CTX_COUNT])
 {
     for (int i = 0; i < CTX_COUNT; i++) {
         out[i] = 0.0f;
-        if (state.size() < (std::size_t)STATE_DIM) {
+        if (state.numel() < (std::size_t)STATE_DIM) {
             continue;
         }
         if (ALIGNED_REPR) {
@@ -724,10 +725,10 @@ void SACAZMoETbAgent::readContext(const RL::Tensor &state, float out[CTX_COUNT])
 
 void SACAZMoETbAgent::expandSparse(const std::vector<std::uint16_t> &cells, RL::Tensor &state)
 {
-    state.zero();
+    state.fill(0.0f);
     for (std::size_t i = 0; i < cells.size(); i++) {
         const std::size_t idx = (std::size_t)cells[i];
-        if (idx < state.size()) {
+        if (idx < state.numel()) {
             state[idx] = 1.0f;
         }
     }
@@ -740,8 +741,8 @@ void SACAZMoETbAgent::denseToSparse(const RL::Tensor &state, std::vector<std::ui
     /* 只取**棋子平面**里非零的格: 上下文那 5 个槽不是"格子", 由 ctx[] 单独带。
        注意上界必须是 CTX_BASE 而不是 state.size() —— 否则 flat 布局下会把
        plane 14..18 的常数整平面 (90 个/平面) 全当成"非零格"塞进稀疏列表。 */
-    const std::size_t boardLimit = (state.size() < (std::size_t)CTX_BASE)
-                                       ? state.size() : (std::size_t)CTX_BASE;
+    const std::size_t boardLimit = (state.numel() < (std::size_t)CTX_BASE)
+                                       ? state.numel() : (std::size_t)CTX_BASE;
     for (std::size_t i = 0; i < boardLimit; i++) {
         if (state[i] != 0.0f) {
             cells.push_back((std::uint16_t)i);
@@ -755,7 +756,7 @@ static void expandSparseGrids(const std::vector<std::uint16_t> &cells, RL::Tenso
 {
     for (std::size_t i = 0; i < cells.size(); i++) {
         const std::size_t idx = (std::size_t)cells[i];
-        if (idx < state.size()) {
+        if (idx < state.numel()) {
             state[idx] = 1.0f;
         }
     }
@@ -780,10 +781,10 @@ static void fillContextPlanes(RL::Tensor &state, const float ctx[SACAZMoETbAgent
 
 void SACAZMoETbAgent::encodeStateFor(int color, RL::Tensor &state)
 {
-    if (state.size() != (std::size_t)STATE_DIM) {
+    if (state.numel() != (std::size_t)STATE_DIM) {
         state = RL::Tensor(STATE_DIM, 1);
     }
-    state.zero();
+    state.fill(0.0f);
     std::vector<std::uint16_t> cells;
     encodeSparse(color, cells);
     expandSparseGrids(cells, state);
@@ -845,7 +846,7 @@ void SACAZMoETbAgent::getLegalActions(int color,
                                  std::vector<int> &actionIndices,
                                  RL::Tensor &actionMask)
 {
-    actionMask.zero();
+    actionMask.fill(0.0f);
     chess.sample(color, steps);
     actionIndices.clear();
     actionIndices.reserve(steps.size());
@@ -1103,7 +1104,7 @@ float SACAZMoETbAgent::terminalReward(int chessResult, int perspective) const
 void SACAZMoETbAgent::maskedSoftmax(const RL::Tensor &logits, const RL::Tensor &mask,
                                RL::Tensor &pi)
 {
-    pi.zero();
+    pi.fill(0.0f);
     float maxLogit = -std::numeric_limits<float>::max();
     bool any = false;
     for (int a = 0; a < ACTION_DIM; a++) {
@@ -1126,7 +1127,7 @@ void SACAZMoETbAgent::maskedSoftmax(const RL::Tensor &logits, const RL::Tensor &
         }
     }
     if (sum <= 0.0f) {
-        pi.zero();
+        pi.fill(0.0f);
         return;
     }
     const float inv = 1.0f / sum;
@@ -1161,7 +1162,7 @@ void SACAZMoETbAgent::maskToBits(const RL::Tensor &mask, std::bitset<ACTION_DIM>
 
 void SACAZMoETbAgent::bitsToMask(const std::bitset<ACTION_DIM> &bits, RL::Tensor &mask)
 {
-    mask.zero();
+    mask.fill(0.0f);
     for (int i = 0; i < ACTION_DIM; i++) {
         mask[i] = bits.test((std::size_t)i) ? 1.0f : 0.0f;
     }
@@ -1493,7 +1494,7 @@ bool SACAZMoETbAgent::resultValue(int result, int color, float &out)
 
 void SACAZMoETbAgent::visitDistribution(int rootID, RL::Tensor &pi)
 {
-    pi.zero();
+    pi.fill(0.0f);
     int total = 0;
     for (int childID : nodes[rootID].childIDs) {
         total += nodes[childID].visitCount;
@@ -1708,7 +1709,7 @@ Step SACAZMoETbAgent::selectMove(int color, int simulations_, float temp, RL::Te
     if (root.legalCount == 0) {
         /* 无合法走法: 返回无效 Step, 由调用方按"真无棋可走"处理 (见 issues_review C2) */
         if (piOut != nullptr) {
-            piOut->zero();
+            piOut->fill(0.0f);
         }
         return Step();
     }
@@ -1818,7 +1819,7 @@ Step SACAZMoETbAgent::selectMove(int color, int simulations_, float temp, RL::Te
                     leafValue = (double)valueScale * v;
                 } else {
                     /* 回退: 全量口径 (语义与上面逐元素相同, 只是慢) */
-                    pi.zero();
+                    pi.fill(0.0f);
                     policy(m_stateBuf, mask, pi);
                     qValues(m_stateBuf, qa, qb);
                     for (std::size_t i = 0; i < childIdx.size(); i++) {
@@ -1849,7 +1850,7 @@ Step SACAZMoETbAgent::selectMove(int color, int simulations_, float temp, RL::Te
             encodeStateFor(nodes[nodeID].currentColor, m_stateBuf);
             /* 同样先走稀疏头 (只算合法列), 失败再回退全量 */
             if (!sparseLeafEval || !softValueSparse(m_stateBuf, li, leafValue)) {
-                pi.zero();
+                pi.fill(0.0f);
                 policy(m_stateBuf, mask, pi);
                 qValues(m_stateBuf, qa, qb);
                 leafValue = (double)searchValueFrom(pi, mask, qa, qb);
@@ -1889,7 +1890,7 @@ Step SACAZMoETbAgent::selectMove(int color, int simulations_, float temp, RL::Te
     } else {
         /* 按 N^(1/T) 采样 (自对弈用, 保证开局多样性) */
         RL::Tensor dist(ACTION_DIM, 1);
-        dist.zero();
+        dist.fill(0.0f);
         double sum = 0.0;
         const double invT = 1.0 / (double)temp;
         for (int childID : nodes[rootID].childIDs) {
@@ -1952,13 +1953,13 @@ Step SACAZMoETbAgent::selectMove(int color, int simulations_, float temp, RL::Te
     if (!nodes[rootID].untriedSteps.empty()) {
         if (piOut != nullptr) {
             /* π 目标交给**这一步**: 单点分布, 至少与真正走出的那一手一致 */
-            piOut->zero();
+            piOut->fill(0.0f);
             (*piOut)[nodes[rootID].untriedActionIndices.front()] = 1.0f;
         }
         return nodes[rootID].untriedSteps.front();
     }
     if (piOut != nullptr) {
-        piOut->zero();
+        piOut->fill(0.0f);
     }
     return Step();
 }
@@ -2251,9 +2252,9 @@ float SACAZMoETbAgent::learnBatch(int batchSize_, int epochs)
                把学习率乘 3。
             */
             actorHead.backward(trunk.output(), dz);
-            RL::Tensor gh = actorHead.inputGrad;
-            gh += q1Head.inputGrad;
-            gh += q2Head.inputGrad;
+            RL::Tensor gh = actorHead.inputGrad.clone();   /* v1 深拷贝（陷阱 B） */
+RL::simdops::add(gh.data(), gh.data(), q1Head.inputGrad.data(), (std::size_t)gh.numel());
+RL::simdops::add(gh.data(), gh.data(), q2Head.inputGrad.data(), (std::size_t)gh.numel());
             trunk.backward(state, gh);
         } else {
             actor.backward(state, dz);

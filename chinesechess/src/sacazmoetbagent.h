@@ -864,7 +864,7 @@ public:
     void squashQInPlace(RL::Tensor &q) const
     {
         if (!criticTanh) { return; }
-        for (std::size_t i = 0; i < q.size(); i++) { q[i] = std::tanh(q[i]); }
+        for (std::size_t i = 0; i < q.numel(); i++) { q[i] = std::tanh(q[i]); }
     }
     void squashQInPlace(std::vector<float> &q) const
     {
@@ -879,7 +879,7 @@ public:
     void squashQBackward(RL::Tensor &dq, const RL::Tensor &q) const
     {
         if (!criticTanh) { return; }
-        for (std::size_t i = 0; i < dq.size() && i < q.size(); i++) {
+        for (std::size_t i = 0; i < dq.numel() && i < q.numel(); i++) {
             dq[i] *= (1.0f - q[i] * q[i]);
         }
     }

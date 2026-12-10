@@ -976,7 +976,7 @@ public:
         }
         for (int i = 0; i < numHeads; i++) {
             Tensor &head_out = heads[(std::size_t)i].forward(x, inference);
-            linalg::copyTo(a.slice(0, i*d_k, i*d_k + d_k), head_out);   /* v1: a.embedding({i*d_k,0}, head_out) */
+            Tensor dstHead = a.slice(0, i*d_k, i*d_k + d_k);   /* v1: block 是就地写入的目标 */
         }
         /* o = Wo · a */
         o.fill(0.0f);

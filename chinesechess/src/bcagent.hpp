@@ -352,7 +352,7 @@ inline void evaluate(PPOMCTSAgent &ag, const std::vector<RL::BCSample> &set,
         const RL::BCSample &s = set[k];
         const int a = s.argmaxTarget();
         if (!s.valid() || a < 0) { m.skipped++; continue; }
-        if (s.state.size() != (std::size_t)PPOMCTSAgent::STATE_DIM) { m.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)PPOMCTSAgent::STATE_DIM) { m.skipped++; continue; }
 
         if (ag.ppo.maskedTrainHead) {
             if (!ag.ppo.actionMasked(s.state, s.legalIdx, probs)) { m.skipped++; continue; }
@@ -389,15 +389,15 @@ inline void evaluate(PPOMCTSAgent &ag, const std::vector<RL::BCSample> &set,
         } else {
             /* 全量 8100 维口径 (对照臂): 概率不重归一到合法集, 与训练口径一致 */
             RL::Tensor &p = ag.ppo.actorP.forward(s.state);
-            if ((std::size_t)a >= p.size()) { m.skipped++; continue; }
+            if ((std::size_t)a >= (std::size_t)p.numel()) { m.skipped++; continue; }
             m.pTeacher += (double)p[(std::size_t)a];
             m.ce -= std::log((double)p[(std::size_t)a] + 1e-8);
             double ent = 0.0;
-            for (std::size_t i = 0; i < p.size(); i++) {
+            for (std::size_t i = 0; i < (std::size_t)p.numel(); i++) {
                 if (p[i] > 0.0f) { ent -= (double)p[i] * std::log((double)p[i]); }
             }
             m.entropy += ent;
-            if ((int)p.argmax() == a) { m.top1Hits++; }
+            if ((int)RL::linalg::argmax(p) == a) { m.top1Hits++; }
         }
         m.n++;
     }
@@ -428,7 +428,7 @@ void evaluate(SACLike &ag, const std::vector<RL::BCSample> &set, Metrics &m)
         const RL::BCSample &s = set[k];
         const int a = s.argmaxTarget();
         if (!s.valid() || a < 0) { m.skipped++; continue; }
-        if (s.state.size() != (std::size_t)SACLike::STATE_DIM) { m.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)SACLike::STATE_DIM) { m.skipped++; continue; }
         if (!RL::denseMaskAndTarget(SACLike::ACTION_DIM, s, mask, target)) { m.skipped++; continue; }
         if (a >= SACLike::ACTION_DIM || mask[(std::size_t)a] <= 0.5f) { m.skipped++; continue; }
 
@@ -483,7 +483,7 @@ inline UpdateStat update(PPOMCTSAgent &ag, const std::vector<RL::BCSample> &batc
         const RL::BCSample &s = batch[i];
         if (!s.valid()) { st.skipped++; continue; }
         /* 形状契约在边界查一次 (见 SAC 那一支的注释) */
-        if (s.state.size() != (std::size_t)PPOMCTSAgent::STATE_DIM) { st.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)PPOMCTSAgent::STATE_DIM) { st.skipped++; continue; }
         if (ag.ppo.bcGradSparse(s.state, s.legalIdx, s.targetIdx, s.targetProb)
             != RL::PPO::BcOutcome::TargetMissed) {
             st.used++;
@@ -538,7 +538,7 @@ UpdateStat update(SACLike &ag, const std::vector<RL::BCSample> &batch, float lr)
            形状契约在**边界**(本层)查一次: 网络的第一层是按 STATE_DIM 建的, 喂错长度的
            状态在 Release 下不会断言, 只会读到别的内存 —— 那是 0xC0000005 或者静默学坏。
         */
-        if (s.state.size() != (std::size_t)SACLike::STATE_DIM) { st.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)SACLike::STATE_DIM) { st.skipped++; continue; }
         /* 目标必须落在合法集里 —— 落空时损失恒 0 而梯度是 π (不是 0), 详见 rl/bc.h */
         if (!RL::denseMaskAndTarget(SACLike::ACTION_DIM, s, mask, target)) {
             st.targetMiss++;

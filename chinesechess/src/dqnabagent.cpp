@@ -51,10 +51,10 @@ void scaleLayerInit(RL::Net &net)
         }
         const float fanIn = (float)(fc->inputDim > 1 ? fc->inputDim : 1);
         const float s = 1.0f / std::sqrt(fanIn);
-        for (std::size_t k = 0; k < fc->w.size(); k++) {
+        for (std::size_t k = 0; k < fc->w.numel(); k++) {
             fc->w[k] *= s;
         }
-        for (std::size_t k = 0; k < fc->b.size(); k++) {
+        for (std::size_t k = 0; k < fc->b.numel(); k++) {
             fc->b[k] *= s;
         }
     }
@@ -367,10 +367,10 @@ void DQNABAgent::encodeStateFor(int color, RL::Tensor &state)
        而且不报错 —— 实测这么做把测试进程直接打崩过一次)。这里按需重建, 代价是一次
        几乎不会发生的分配。
     */
-    if (state.size() != (std::size_t)STATE_DIM) {
+    if (state.numel() != (std::size_t)STATE_DIM) {
         state = RL::Tensor(STATE_DIM, 1);
     }
-    state.zero();
+    state.fill(0.0f);
     /*
        平面布局: 14 个棋子平面 (规范视角) + 5 个规则/阶段平面, 全部由 chessstate.h 里的
        公共实现写出 —— 本 agent 与其它 agent 的区别只剩"平面数量与顺序", 不再各写一份
@@ -407,7 +407,7 @@ void DQNABAgent::getLegalActions(int color, std::vector<Step*> &steps,
                                     std::vector<int> &actionIndices,
                                     RL::Tensor &actionMask)
 {
-    actionMask.zero();
+    actionMask.fill(0.0f);
     legalMoves(color, steps, actionIndices);
     for (std::size_t i = 0; i < actionIndices.size(); i++) {
         actionMask[(std::size_t)actionIndices[i]] = 1.0f;
@@ -683,7 +683,7 @@ Step DQNABAgent::selectMove(int color, float temperature,
     int chosen = bestLocal;
     if (temperature > 1e-6f && n > 1) {
         RL::Tensor dist(ACTION_DIM, 1);
-        dist.zero();
+        dist.fill(0.0f);
         double mx = prev[0];
         for (std::size_t i = 1; i < n; i++) { mx = std::max(mx, prev[i]); }
         const double invT = 1.0 / (double)temperature;
@@ -1225,7 +1225,7 @@ void DQNABAgent::accumulateGrad(const Sample &s)
     yv[0] = (float)y;
     const float dQ = RL::Loss::MSE::df(qv, yv)[0];
     m_dV[0] = dQ;
-    m_dA.zero();
+    m_dA.fill(0.0f);
     const float invN = 1.0f / (float)n;
     for (std::size_t i = 0; i < n; i++) {
         m_dA[(std::size_t)legal[i]] = -dQ * invN;
@@ -1236,8 +1236,8 @@ void DQNABAgent::accumulateGrad(const Sample &s)
     m_vHead.backward(h, m_dV);
     m_aHead.backward(h, m_dA);
 
-    RL::Tensor dh = m_vHead.inputGrad;
-    for (std::size_t k = 0; k < dh.size() && k < m_aHead.inputGrad.size(); k++) {
+    RL::Tensor dh = m_vHead.inputGrad.clone();   /* v1 深拷贝；v2 只共享 Storage（陷阱 B） */
+    for (std::size_t k = 0; k < dh.numel() && k < m_aHead.inputGrad.numel(); k++) {
         dh[k] += m_aHead.inputGrad[k];
     }
     m_trunk.backward(s.state, dh);
@@ -1462,7 +1462,7 @@ bool DQNABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPoli
             Steps::instance().put(legal);
             /* softmax(Q/T): 线上探索只要"分布", 不需要展开 (3.6 ms/节点太贵) */
             RL::Tensor dist(ACTION_DIM, 1);
-            dist.zero();
+            dist.fill(0.0f);
             double mx = q.empty() ? 0.0 : q[0];
             for (std::size_t i = 1; i < q.size(); i++) { mx = std::max(mx, q[i]); }
             for (std::size_t i = 0; i < q.size(); i++) {

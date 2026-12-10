@@ -61,7 +61,7 @@ std::string DQNAgent::getName() const
 /* ------------------------------------------------------------------ */
 void DQNAgent::encodeState(RL::Tensor &state)
 {
-    state.zero();
+    state.fill(0.0f);
     for (int i = 0; i < 32; i++) {
         Stone *s = chess.stones[i];
         if (s == nullptr || !s->alive) continue;
@@ -85,7 +85,7 @@ void DQNAgent::getLegalActions(int color,
                                std::vector<int> &actionIndices,
                                RL::Tensor &actionMask)
 {
-    actionMask.zero();
+    actionMask.fill(0.0f);
     chess.sample(color, steps);
     actionIndices.clear();
     actionIndices.reserve(steps.size());
@@ -115,7 +115,7 @@ int DQNAgent::stepToActionIdx(const Step &s) const
 /* ------------------------------------------------------------------ */
 void DQNAgent::stepToOneHot(const Step &s, RL::Tensor &onehot)
 {
-    onehot.zero();
+    onehot.fill(0.0f);
     int idx = stepToActionIdx(s);
     onehot[idx] = 1.0f;
 }
@@ -159,7 +159,7 @@ Step DQNAgent::selectMove(int color, bool training)
     std::vector<Step*> steps;
     std::vector<int> actionIndices;
     RL::Tensor actionMask(ACTION_DIM, 1);
-    actionMask.zero();
+    actionMask.fill(0.0f);
     getLegalActions(color, steps, actionIndices, actionMask);
 
     if (steps.empty()) {
@@ -208,14 +208,14 @@ void DQNAgent::trainVsRandom(int episodes, int maxMoves, bool verbose)
                 std::vector<Step*> steps;
                 std::vector<int> actionIndices;
                 RL::Tensor actionMask(ACTION_DIM, 1);
-                actionMask.zero();
+                actionMask.fill(0.0f);
                 getLegalActions(currentColor, steps, actionIndices, actionMask);
 
                 if (steps.empty()) {
                     RL::Tensor dummyAction(ACTION_DIM, 1);
-                    dummyAction.zero();
+                    dummyAction.fill(0.0f);
                     RL::Tensor zeroState(STATE_DIM, 1);
-                    zeroState.zero();
+                    zeroState.fill(0.0f);
                     dqn.perceive(state, dummyAction, zeroState, -1.0f, true);
                     Steps::instance().put(steps);
                     totalEpisodes++;
@@ -253,7 +253,7 @@ void DQNAgent::trainVsRandom(int episodes, int maxMoves, bool verbose)
                 }
 
                 RL::Tensor oneHotAction(ACTION_DIM, 1);
-                oneHotAction.zero();
+                oneHotAction.fill(0.0f);
                 oneHotAction[selectedAction] = 1.0f;
                 float reward = computeReward(*chosenStep, currentColor);
 
@@ -313,9 +313,9 @@ void DQNAgent::trainVsRandom(int episodes, int maxMoves, bool verbose)
 
                 if (redSteps.empty()) {
                     RL::Tensor dummyAction(ACTION_DIM, 1);
-                    dummyAction.zero();
+                    dummyAction.fill(0.0f);
                     RL::Tensor zeroState(STATE_DIM, 1);
-                    zeroState.zero();
+                    zeroState.fill(0.0f);
                     dqn.perceive(state, dummyAction, zeroState, 1.0f, true);
                     Steps::instance().put(redSteps);
                     totalEpisodes++;
@@ -387,7 +387,7 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
             std::vector<Step*> steps;
             std::vector<int> actionIndices;
             RL::Tensor actionMask(ACTION_DIM, 1);
-            actionMask.zero();
+            actionMask.fill(0.0f);
             getLegalActions(currentColor, steps, actionIndices, actionMask);
 
             if (steps.empty()) {
@@ -395,9 +395,9 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
                                  ? Stone::COLOR_BLACK
                                  : Stone::COLOR_RED;
                 RL::Tensor dummyAction(ACTION_DIM, 1);
-                dummyAction.zero();
+                dummyAction.fill(0.0f);
                 RL::Tensor zeroState(STATE_DIM, 1);
-                zeroState.zero();
+                zeroState.fill(0.0f);
                 float terminalReward = (winner == Stone::COLOR_BLACK) ? 1.0f : -1.0f;
                 dqn.perceive(state, dummyAction, zeroState, terminalReward, true);
                 Steps::instance().put(steps);
@@ -438,7 +438,7 @@ void DQNAgent::trainSelfPlay(int episodes, int maxMoves, bool verbose)
             }
 
             RL::Tensor oneHotAction(ACTION_DIM, 1);
-            oneHotAction.zero();
+            oneHotAction.fill(0.0f);
             oneHotAction[selectedAction] = 1.0f;
             float reward = computeReward(*chosenStep, currentColor);
             /*
@@ -563,16 +563,16 @@ void DQNAgent::warmupFromCurrent(int episodes, int maxMoves)
             std::vector<Step*> steps;
             std::vector<int> actionIndices;
             RL::Tensor actionMask(ACTION_DIM, 1);
-            actionMask.zero();
+            actionMask.fill(0.0f);
             getLegalActions(currentColor, steps, actionIndices, actionMask);
 
             if (steps.empty()) {
                 int winner = (currentColor == Stone::COLOR_RED)
                                  ? Stone::COLOR_BLACK : Stone::COLOR_RED;
                 RL::Tensor dummyAction(ACTION_DIM, 1);
-                dummyAction.zero();
+                dummyAction.fill(0.0f);
                 RL::Tensor zeroState(STATE_DIM, 1);
-                zeroState.zero();
+                zeroState.fill(0.0f);
                 float terminalReward = (winner == Stone::COLOR_BLACK) ? 1.0f : -1.0f;
                 dqn.perceive(state, dummyAction, zeroState, terminalReward, true);
                 Steps::instance().put(steps);
@@ -607,7 +607,7 @@ void DQNAgent::warmupFromCurrent(int episodes, int maxMoves)
             }
 
             RL::Tensor oneHotAction(ACTION_DIM, 1);
-            oneHotAction.zero();
+            oneHotAction.fill(0.0f);
             oneHotAction[selectedAction] = 1.0f;
             float reward = computeReward(*chosenStep, currentColor);
             /* 视角换算 (2026-09, 同 trainSelfPlay): 走子方视角 -> 黑方视角,
@@ -720,7 +720,7 @@ bool DQNAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolicy
     /* 探索策略: snakeAI 的 dqnAction 用的是 noiseAction() */
     auto pick = [this](const RL::Tensor &state, int /*turn*/) -> int {
         RL::Tensor &q = dqn.noiseAction(state);
-        return q.argmax();
+        return (int)RL::linalg::argmax(q);
     };
     /* 每收集一条转移, 就把它放进回放池 (perceive) */
     /* 视角换算 (2026-09): rolloutFromCurrent 给的 r 是**走子方视角**的, 而本 agent
@@ -729,7 +729,7 @@ bool DQNAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolicy
                           const RL::Tensor &s, const RL::Tensor &ns,
                           float r, bool done) {
         RL::Tensor oneHot(ACTION_DIM, 1);
-        oneHot.zero();
+        oneHot.fill(0.0f);
         oneHot[actionIdx] = 1.0f;
         dqn.perceive(s, oneHot, ns, moverRewardToBlackFrame(r, chosen), done);
     };
@@ -759,7 +759,7 @@ void DQNAgent::trainAfterMove(const RL::Tensor& stateBefore,
 {
     /* Build one-hot action */
     RL::Tensor oneHotAction(ACTION_DIM, 1);
-    oneHotAction.zero();
+    oneHotAction.fill(0.0f);
     int aidx = stepToActionIdx(chosenStep);
     oneHotAction[aidx] = 1.0f;
 

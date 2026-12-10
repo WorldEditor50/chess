@@ -46,7 +46,7 @@ std::string PGEagent::getName() const
 /* ------------------------------------------------------------------ */
 void PGEagent::encodeState(RL::Tensor &state)
 {
-    state.zero();
+    state.fill(0.0f);
     for (int i = 0; i < 32; i++) {
         Stone *s = chess.stones[i];
         if (s == nullptr || s->alive == false) continue;
@@ -68,7 +68,7 @@ void PGEagent::getLegalActions(int color,
                                std::vector<int> &actionIndices,
                                RL::Tensor &actionMask)
 {
-    actionMask.zero();          /* all illegal initially */
+    actionMask.fill(0.0f);          /* all illegal initially */
     chess.sample(color, steps);
     actionIndices.clear();
     actionIndices.reserve(steps.size());
@@ -143,7 +143,7 @@ Step PGEagent::selectMove(int color, bool training)
     std::vector<Step*> steps;
     std::vector<int> actionIndices;
     RL::Tensor actionMask(ACTION_DIM, 1);
-    actionMask.zero();
+    actionMask.fill(0.0f);
     getLegalActions(color, steps, actionIndices, actionMask);
 
     if (steps.empty()) {
@@ -260,7 +260,7 @@ void PGEagent::train(int episodes, int maxMoves,
             std::vector<Step*> steps;
             std::vector<int> actionIndices;
             RL::Tensor actionMask(ACTION_DIM, 1);
-            actionMask.zero();
+            actionMask.fill(0.0f);
             getLegalActions(currentColor, steps, actionIndices, actionMask);
 
             if (steps.empty()) {
@@ -335,7 +335,7 @@ void PGEagent::train(int episodes, int maxMoves,
 
             /* 4. Create one-hot action tensor */
             RL::Tensor oneHotAction(ACTION_DIM, 1);
-            oneHotAction.zero();
+            oneHotAction.fill(0.0f);
             oneHotAction[selectedAction] = 1.0f;
 
             /* 5. Execute the move */
@@ -554,7 +554,7 @@ void PGEagent::beginOnline()
 void PGEagent::recordOnline(const Step& s, int color, const RL::Tensor& stateBefore)
 {
     RL::Tensor oneHotAction(ACTION_DIM, 1);
-    oneHotAction.zero();
+    oneHotAction.fill(0.0f);
     int aidx = stepToActionIdx(s);
     oneHotAction[aidx] = 1.0f;
     float reward = computeReward(s, color);
@@ -603,7 +603,7 @@ bool PGEagent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolicy
     /* 探索策略: snakeAI 的 dpgAction 用 gumbelMax() 采样 */
     auto pick = [this](const RL::Tensor &state, int /*turn*/) -> int {
         RL::Tensor &a = dpg.gumbelMax(state);
-        return a.argmax();
+        return (int)RL::linalg::argmax(a);
     };
 
     std::vector<RL::Step> traj;
@@ -615,7 +615,7 @@ bool PGEagent::exploreAndTrain(int color, int rolloutSteps, const OpponentPolicy
                            const RL::Tensor &s, const RL::Tensor &/*ns*/,
                            float r, bool /*done*/) {
         RL::Tensor oneHot(ACTION_DIM, 1);
-        oneHot.zero();
+        oneHot.fill(0.0f);
         oneHot[actionIdx] = 1.0f;
         traj.emplace_back(s, oneHot, moverRewardToBlackFrame(r, chosen));
     };
