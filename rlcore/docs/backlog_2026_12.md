@@ -130,11 +130,16 @@
 6. ~~G1–G4 梯度校验与推广~~ —— **✅ 已完成**（`ctest` **44/44**；新增 `facilities/grad_check.h`
    + 自检闸门 41 项 + 棋侧闸门 130 项；实测修正 `rl/loss.h` 的 `BCE::df` 符号错）。
    **G5** 仍卡 D1：`net.hpp` 的 16 条 v1→v2 错误清掉后，才能把闸门扩到 dqn/ppo 等算法层。
-7. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
-   `ppo.cpp`/`seq_transformer.hpp` **只做最小改动**（不再有 A5 重写这条路）。
-8. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
-9. **B4/B5/B6 设备侧补齐**、**量化路径（`DType::F16` 有类型无内核）**、**批环境**。
-10. **E2 编码闸门**、**D3（把 `ActionSpace` 接进两个游戏）**、**D5**、**D4（⏸ 等指示）**。
+7. ~~D1 的**库层**~~ —— **✅ 已完成**：`RL_CORE`（17.1 MB）、`CHESS_CORE`（26.7 MB）、
+   `CHESS_CORE_SEQ`（28.0 MB）三个静态库 **0 error C**，`XIANGQI_ENV` 也随之产出。
+   逐轮读数见 D1 行（991 → 0）。
+8. **D1 的 test/bench/probe 层**（当前 496 条 / 37 个目标）。其中 4 类**必须先定口径**：
+   `alignedTo`/`dataAlignment`/`inlineCapacity`（v1 内存布局内部量，v2 无对应物）、
+   `begin()/end()`、`kijk`（≠`kikj`）、`concat` 成员形式 / `max` / `normalize`。
+   打通后才能跑棋侧既有测试（`test_grad_main` 等），"行为不变"也才有对拍读数（规则 4）。
+9. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
+10. **B4/B5/B6 设备侧补齐**、**量化路径（`DType::F16` 有类型无内核）**、**批环境**。
+11. **E2 编码闸门**、**D3（把 `ActionSpace` 接进两个游戏）**、**D5**、**D4（⏸ 等指示）**。
 
 ## 本轮已验证的锚点（供后续对照，别退化）
 
