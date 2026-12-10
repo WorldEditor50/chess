@@ -142,10 +142,10 @@ inline bool policyFromQLegal(std::size_t actionDim, const std::vector<int> &lega
                              const std::vector<double> &qLegal, RL::Tensor &pi,
                              int *aliasDroppedOut = nullptr)
 {
-    if (pi.size() != actionDim) {
+    if (pi.numel() != actionDim) {
         pi = RL::Tensor(actionDim, 1);
     }
-    pi.zero();
+    pi.fill(0.0f);
     if (legalIdx.empty() || qLegal.size() != legalIdx.size()) {
         return false;
     }
@@ -204,7 +204,7 @@ inline void accumulateMetrics(const RL::BCSample &s, int a, const RL::Tensor &pi
 {
     double mass = 0.0;
     for (std::size_t i = 0; i < actionDim; i++) {
-        if (i < mask.size() && mask[i] > 0.5f) { mass += (double)pi[i]; }
+        if (i < mask.numel() && mask[i] > 0.5f) { mass += (double)pi[i]; }
         if (pi[i] > 0.0f) { m.entropy -= (double)pi[i] * std::log((double)pi[i]); }
     }
     if (std::fabs(mass - 1.0) > 1e-4) {
@@ -229,7 +229,7 @@ inline unsigned long long weightHash(RL::Net &net)
             continue;                        /* 非全连接层 (MoE 块等): 不进这份校验和 */
         }
         const float *wb[2] = { fc->w.data(), fc->b.data() };
-        const std::size_t wn[2] = { fc->w.size(), fc->b.size() };
+        const std::size_t wn[2] = { fc->w.numel(), fc->b.numel() };
         for (int t = 0; t < 2; t++) {
             for (std::size_t k = 0; k < wn[t]; k++) {
                 unsigned int bits = 0;
@@ -299,7 +299,7 @@ inline void evaluate(DQNABAgent &ag, const std::vector<RL::BCSample> &set, Metri
         const int a = s.argmaxTarget();
         if (!s.valid() || a < 0) { m.skipped++; continue; }
         /* 形状契约在边界查一次 (见 bcagent.hpp 那两条注释: Release 下不查就是越界读) */
-        if (s.state.size() != (std::size_t)DQNABAgent::STATE_DIM) { m.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)DQNABAgent::STATE_DIM) { m.skipped++; continue; }
         if (!RL::denseMaskAndTarget(DQNABAgent::ACTION_DIM, s, mask, target)) {
             m.skipped++; continue;
         }
@@ -345,7 +345,7 @@ inline UpdateStat update(DQNABAgent &ag, const std::vector<RL::BCSample> &batch,
     for (std::size_t k = 0; k < batch.size(); k++) {
         const RL::BCSample &s = batch[k];
         if (!s.valid()) { st.skipped++; continue; }
-        if (s.state.size() != (std::size_t)DQNABAgent::STATE_DIM) { st.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)DQNABAgent::STATE_DIM) { st.skipped++; continue; }
         const int a = s.argmaxTarget();
         if (a < 0) { st.skipped++; continue; }
         /* 目标必须落在合法集里 —— 落空时 L ≡ 0 而梯度是 π ≠ 0 (rl/bc.h 第 2 条) */
@@ -428,7 +428,7 @@ inline void evaluate(DQNMCTSMOETbAgent &ag, const std::vector<RL::BCSample> &set
         const RL::BCSample &s = set[k];
         const int a = s.argmaxTarget();
         if (!s.valid() || a < 0) { m.skipped++; continue; }
-        if (s.state.size() != (std::size_t)DQNMCTSMOETbAgent::STATE_DIM) { m.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)DQNMCTSMOETbAgent::STATE_DIM) { m.skipped++; continue; }
         if (!RL::denseMaskAndTarget(DQNMCTSMOETbAgent::ACTION_DIM, s, mask, target)) {
             m.skipped++; continue;
         }
@@ -438,7 +438,7 @@ inline void evaluate(DQNMCTSMOETbAgent &ag, const std::vector<RL::BCSample> &set
 
         /* 前向: 全量 Q (长度 = ACTION_DIM) —— 与搜索/训练同一个出口 qValuesFull */
         if (!ag.qValuesFull(s.state, qFull, nullptr)) { m.skipped++; continue; }
-        if (qFull.size() != (std::size_t)DQNMCTSMOETbAgent::ACTION_DIM) { m.skipped++; continue; }
+        if (qFull.numel() != (std::size_t)DQNMCTSMOETbAgent::ACTION_DIM) { m.skipped++; continue; }
         q.assign(s.legalIdx.size(), 0.0);
         for (std::size_t i = 0; i < s.legalIdx.size(); i++) {
             const int c = s.legalIdx[i];
@@ -474,7 +474,7 @@ inline UpdateStat update(DQNMCTSMOETbAgent &ag, const std::vector<RL::BCSample> 
     for (std::size_t k = 0; k < batch.size(); k++) {
         const RL::BCSample &s = batch[k];
         if (!s.valid()) { st.skipped++; continue; }
-        if (s.state.size() != (std::size_t)DQNMCTSMOETbAgent::STATE_DIM) { st.skipped++; continue; }
+        if (s.state.numel() != (std::size_t)DQNMCTSMOETbAgent::STATE_DIM) { st.skipped++; continue; }
         const int a = s.argmaxTarget();
         if (a < 0) { st.skipped++; continue; }
         if (!RL::denseMaskAndTarget(DQNMCTSMOETbAgent::ACTION_DIM, s, mask, target)
@@ -489,7 +489,7 @@ inline UpdateStat update(DQNMCTSMOETbAgent &ag, const std::vector<RL::BCSample> 
            所以紧接着的反向拿到的就是这一次的缓存。
         */
         if (!ag.qValuesFull(s.state, qFull, nullptr)) { st.skipped++; continue; }
-        if (qFull.size() != (std::size_t)DQNMCTSMOETbAgent::ACTION_DIM) { st.skipped++; continue; }
+        if (qFull.numel() != (std::size_t)DQNMCTSMOETbAgent::ACTION_DIM) { st.skipped++; continue; }
         q.assign(s.legalIdx.size(), 0.0);
         for (std::size_t i = 0; i < s.legalIdx.size(); i++) {
             const int c = s.legalIdx[i];

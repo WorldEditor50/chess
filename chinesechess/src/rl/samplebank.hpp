@@ -124,7 +124,7 @@ inline bool save(const std::string &path,
         /* 1) state (稀疏) */
         nzIdx.clear();
         nzVal.clear();
-        for (std::size_t i = 0; i < s.state.size(); i++) {
+        for (std::size_t i = 0; i < s.state.numel(); i++) {
             const float v = s.state[i];
             if (v != 0.0f) {
                 if (i > 0xFFFFu) {         /* 下标用 u16: 1440/1710 都够; 超了就不写, 报错 */
@@ -244,7 +244,7 @@ inline bool load(const std::string &path,
             if (std::fread(&val[i], sizeof(float), 1, f) != 1) { break; }
         }
         for (std::uint16_t i = 0; i < nz; i++) {
-            if ((std::size_t)idx[i] < s.state.size()) {
+            if ((std::size_t)idx[i] < s.state.numel()) {
                 s.state[(std::size_t)idx[i]] = val[i];
             }
         }
