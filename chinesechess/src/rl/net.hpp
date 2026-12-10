@@ -315,7 +315,9 @@ public:
                  preLayer->type == iLayer::LAYER_MAXPOOLING ||
                  preLayer->type == iLayer::LAYER_AVGPOOLING)&&
                     layer->type == iLayer::LAYER_FC) {
+                /* ⚠ backward 是累加语义（内部 matmulTnAcc）⇒ 出参必须先清零（v1 零填充，v2 不清零） */
                 Tensor e(preLayer->e.numel(), 1);
+                if (e.numel() > 0) { e.fill(0.0f); }
                 layer->backward(RL::flatten(preLayer->o), e);
                 /* [2026-10 P3 / C1] 原写法是 `preLayer->e.val = e.val;` —— 直接赋值缓冲
                    (会把长度也一起换掉)。C1 把 `val` 私有化之后走语义明确的入口:
@@ -324,17 +326,23 @@ public:
                 RL::copyValuesFrom(preLayer->e, e);
             } else if (preLayer->type == iLayer::LAYER_LSTM) {
                 /* LSTM uses BPTT via cacheError/cacheX cache */
+                /* ⚠ 同上：backward 累加 ⇒ 出参先清零 */
                 Tensor e(preLayer->o.numel(), 1);
+                if (e.numel() > 0) { e.fill(0.0f); }
                 layer->backward(preLayer->o, e);
                 preLayer->cacheError(e);
             } else if (preLayer->type == iLayer::LAYER_SSM) {
                 /* SSM uses the same BPTT pattern as LSTM */
+                /* ⚠ 同上：backward 累加 ⇒ 出参先清零 */
                 Tensor e(preLayer->o.numel(), 1);
+                if (e.numel() > 0) { e.fill(0.0f); }
                 layer->backward(preLayer->o, e);
                 preLayer->cacheError(e);
             } else if (preLayer->type == iLayer::LAYER_MAMBA) {
                 /* MambaLayer uses the same BPTT pattern as SSM/LSTM */
+                /* ⚠ 同上：backward 累加 ⇒ 出参先清零 */
                 Tensor e(preLayer->o.numel(), 1);
+                if (e.numel() > 0) { e.fill(0.0f); }
                 layer->backward(preLayer->o, e);
                 preLayer->cacheError(e);
             }
@@ -365,7 +373,8 @@ public:
                read past the end of the shape vector (AddressSanitizer:
                heap-buffer-overflow at conv2d.hpp:223).
            The result is kept in inputGrad rather than discarded. */
-        inputGrad = Tensor(x.shape());
+        /* ⚠ backward 是累加语义 ⇒ inputGrad 必须先清零（v1 的 Tensor(shape) 零填充，v2 不清零） */
+        inputGrad = Tensor::zeros(x.shape());
         layers[0]->backward(x, inputGrad);
         return;
     }
