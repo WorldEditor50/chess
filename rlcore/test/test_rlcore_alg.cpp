@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "alg/selfplay.h"
-#include "nn/legacy/nn_net.h"   /* 老棋 Net（deprecated）；C3 迁 PPO 后替换 */
+#include "nn/nn_net.h"   /* D2': INet 已是 layers/composite 的适配层 */
 
 static int g_pass = 0;
 static int g_fail = 0;

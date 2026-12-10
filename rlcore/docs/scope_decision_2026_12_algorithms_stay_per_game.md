@@ -57,13 +57,11 @@
 
 ## 4. 剩余工作的落点（按"阻塞面 × 成本"重排）
 
-1. **C9 循环单元**（本轮已做第一切片）：GRU + LSTM 的单元与序列层已落地
-   （`layers/recurrent/gru.h`、`lstm.h`，76 项闸门）。后续：Mamba / SSM。
-2. **国际象棋保留集的"去 legacy"**（原 C8 + 新 D2'）：把 MLP / Transformer(+MoE) /
-   SeqTransformer 三种骨干从 `nn/legacy` 迁到 `layers/composite` + `nn/LayerGraph`
-   装配，逐位对拍后再删 legacy；**同时**补 evab agent（学习评估 + alpha-beta，
-   `chinesechess/docs/agent_evab_design.md` 的设计可搬）。
-3. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` →
+0. **D2' 已完成**（2026-12 本轮之后）：三骨干迁到 `layers/composite` 并逐项对拍、`nn/legacy`
+   删除（C8）、国际象棋的 **evab agent** 补齐（推理侧；训练侧 TD-leaf 另立条目）。
+   读数见 `backlog_2026_12.md` 的 C8 / D2' 行。
+1. ~~C9 循环单元~~ **✅ 已收口**：GRU + LSTM + SSM + Mamba（139 项闸门）。
+2. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` →
    `attention.hpp`；`ppo.cpp` / `seq_transformer.hpp` 只在"编译不过"时做最小改动。
 4. **B4/B5/B6**（设备侧对应物补齐）、**C5/C6**（策略标签）、**C11**（诊断读数）。
 5. **E2**（编码闸门放过双编码文件）、**D5**（文档台账同步）。

@@ -36,8 +36,7 @@
 #include <vector>
 
 #include "env/ienv.h"
-/* ⚠ 老棋 Net 已移入 nn/legacy（标记 deprecated）；C3 把 PPO 迁进 alg/ 时一起替换 */
-#include "nn/legacy/nn_net.h"
+#include "nn/nn_net.h"   /* D2': INet 已是 layers/composite 的适配层（nn/legacy 已删除） */
 
 namespace RL {
 

@@ -48,9 +48,9 @@ option(RLCORE_ENABLE_OPENCL "编译 OpenCL 设备后端 (运行期加载; 无需
 add_library(rlcore STATIC
     src/nn/nn_tensor.cpp
     src/nn/nn_simd.cpp
-    # 老棋 Net 的迁移物：已移入 nn/legacy 并标 deprecated（规则 9 清理，见 docs §4 R1）
-    src/nn/legacy/nn_layers.cpp
-    src/nn/legacy/nn_net.cpp
+    # INet（MLP / Transformer / MoE 三种骨干）: D2' 起只是"配置 -> layers/composite 组装 +
+    # 扁平参数桥 + 序列化"的适配层；旧的 nn/legacy/（自带一份 Linear/MHA/FFN 与手写反向）已删除。
+    src/nn/nn_net.cpp
     src/nn/layer_graph.cpp
     src/data/tensor.cpp
     src/evaluate/eval_plan.cpp
@@ -283,12 +283,14 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_ssm_mamba PRIVATE rlcore)
     add_test(NAME rlcore_ssm_mamba COMMAND test_rlcore_ssm_mamba)
 
-    # 骨干组装类 (D2' 第一步): `layers::MlpPolicyValue` 与 `nn/legacy` 的 MLPNet 逐项对拍。
-    # 闸门: 参数表(数量/形状/按序拷贝逐字节) / 前向三头(含 aux=nullptr 的生产路径) /
-    #      整张扁平梯度 / 反例(搅动权重必须明显不等) / 无升变头配置。
-    # 对拍对象是 deprecated 的 nn/legacy —— 这正是 D2' 要拆掉的那一块(C8 的前置)。
+    # 骨干组装类 (D2'): `layers::composite` 三骨干 + `nn::INet` 适配层，回归对拍用**夹具**
+    # （test/data/golden_*.dat/.txt，删除 legacy 之前从旧实现生成并提交）。
+    # 闸门: 旧 checkpoint 可读 / 前向与旧实现一致(policy rel<=2e-4) / MoE 的 L_aux 与路由直方图 /
+    #      反向对中心差分 / 反例(搅权重必须明显不等) / save-load 往返。
     add_executable(test_rlcore_composite test/test_rlcore_composite.cpp)
     target_link_libraries(test_rlcore_composite PRIVATE rlcore)
+    target_compile_definitions(test_rlcore_composite PRIVATE
+        RLCORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME rlcore_composite COMMAND test_rlcore_composite)
 
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时

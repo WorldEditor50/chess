@@ -49,7 +49,7 @@
 | C5 | `layers/` 全面切 `policies/` 标签 | ⬜ | 切换点：`activation.h:31/113/123`、`transformer.h:56/110/134`（`m_act` 需模板化）、`token_moe.h:62`、`transformer_encoder.h:65`、`seq_transformer.h:77`、`moe.h:70/71`+8 处 switch、`optim/optimizer.h:131`；生产侧 `makeActivation` 只有 2 个调用点。**改完必须重跑 GPU 四条对拍闸门** |
 | C6 | `loss` 的归约标签接入 | ⬜ | `template<class Reduction> ...` 会动 6 个 loss 头；原本建议与 C3 同轮做，C3 作废后**单独排期** |
 | C7 | `EvalPlan` 偏移打包 / 分支合并建模 | ⬜ | 同 A5 |
-| C8 | 删除 `nn/legacy/`（老棋 Net） | 🟡 **前置条件变了** | `nn/legacy` 现在是**国际象棋在用的网络**（`intlchess/CMakeLists.txt:60-63` 接 rlcore；`intl_rl_player.h` 用 `rlcore::nn::INet`）。要删它必须先把国际象棋保留集（MLP / Transformer(+MoE) / SeqTransformer）迁到 `layers/composite` + `nn::{LayerGraph,EvalPlan}` 装配并逐位对拍。**不能直接删**（旧方案"A5 完成即可删"已不成立） |
+| C8 | 删除 `nn/legacy/`（老棋 Net） | ✅ **已删除** | `nn/legacy/` 4 个文件（2 163 行）已删；`nn::INet` 改成**适配层**（`src/nn/nn_net.{h,cpp}`：配置 → `layers/composite` 组装 + 扁平参数桥 + 序列化），对外 API（`NetConfig`/`NetOut`/`INet`/`makeNet`/`masked*`/二进制存盘格式）**逐项不变** ⇒ intlchess / mcts / selfplay 一行未改。副作用：**intlchess 现在能编了**（此前它 include 的 `nn/nn_net.h` 根本不存在 —— 那次文件搬迁漏改了 intlchess 的 include，`intlchess` 已停编多时）。 |
 | C9 | 循环单元 `layers/recurrent/` | ✅ **四个单元全部落地** | `gru.h`（`GRUCell`+`GRU`）、`lstm.h`（`LSTMCell`+`LSTM`）、`ssm.h`（`SSMCell`+`SSM`，完整 A）、`mamba.h`（`MambaCell`+`Mamba`，对角 A + 输入相关 B/Δ），序列布局 **(T,B,in)**。闸门 **139 项**（`test_rlcore_recurrent` 76 + `test_rlcore_ssm_mamba` 63）：前向对独立 double 标量参考（GRU 2.95e-03 / LSTM 1.77e-03 / SSM 2.04e-05 / Mamba 1.12e-02 tol）、FD 覆盖输入与**全部**参数张量（GRU 1.68e-03 / LSTM 7.65e-04 / SSM 3.71e-06 / Mamba 2.65e-03 tol）、T=1 与单元单步逐位、批各行独立、状态延续、`Ā` 纯衰减与"零输入零初态"不变量、6 路响亮失败。**与旧实现的差异**：SSM/Mamba 补了 dX（旧实现只算参数梯度）、Mamba 门控用标准 logistic（旧码是 1.702 斜率）、softplus 数值稳定、初始化确定性 |
 | C10 | 回放池与 PER | ⏸ | 随 C3-pre 作废（PER 属算法侧能力，游戏自持） |
 | C11 | 诊断读数迁移 | ⬜ | 旧 `diag.h` 884 行（熵/CE/KL/覆盖率/负载 CV）尚未有 rlcore 对应物；`BatchStats` 只覆盖了很小一部分。**注意**：算法留在游戏后，诊断的"算法项"（熵/ratio/KL）也留在游戏；rlcore 只该收"与算法无关的统计" |
@@ -62,7 +62,7 @@
 | D1a | v1→v2 的两条语义断裂 | ✅ 口径已定 | ①构造：v1 零填充、新 Tensor 的 `init()` **不填零** ⇒ 一律 `zeros`；②拷贝：v1 深拷贝、新 Tensor 共享 Storage ⇒ 一律 `clone()`。7 条具体陷阱见 `tensor_v1_to_v2_semantic_breaks_2026_12.md`（最狠：`convdqn.cpp:97` 的 TD 目标写进前向输出 ⇒ **梯度恒 0 且不报错**） |
 | D1b | D1 的推进策略 | 🟡 改写 | `ppo.cpp`(2782 行) 与 `seq_transformer.hpp`(2070 行) 原来打算"随 A5 重写"，**A5 作废后这条路没了** ⇒ 改成：只在"编译不过"处做**最小改动**（不追求迁到新 API 的整洁度），其余按"≤26 条的小文件 → `net.hpp`（codec 前缀）→ `conv2d.hpp` → `attention.hpp`（需单独设计，v1 就地 reshape）"清 |
 | D2 | `intlchess` 未接 rlcore | ✅ **原描述过期（实测已接）** | `intlchess/CMakeLists.txt:60-63` 已 `add_subdirectory(../rlcore)` 并链接；`intl_rl_player.h` / `nn_encode.h` 用 `rlcore::nn::INet`、`rlcore::searchPuct`、`rlcore::NetEvaluator`；`alg/selfplay.cpp` 的 `PpoTrainer`/`AzTrainer` 就是它的训练入口（`intlchess_train --trainer ppo|az`）。**剩下的是范围收窄** → 见 D2' |
-| D2' | 国际象棋保留集"去 legacy" + 补 evab | 🟡 **第 1–2 步已完成** | 口径：保留 PPO / MCTS / AlphaZero / MoE / SeqTransformer / MLP / mcts / alpha-beta / **evab**。已完成：`layers/composite/policy_value.h`（`iPolicyValueNet` + `MlpPolicyValue` + 扁平参数桥）与 `transformer_policy_value.h`（`TransformerPolicyValue`，pre-LN、双向注意力、**只吃前 tokFeat 个平面**），并各与 legacy 对拍（`test_rlcore_composite` **29 项**）：MLP 参数逐字节、前向 policy rel **1.16e-9**、梯度 rel **1.19e-7**；Transformer 参数逐字节、前向 policy rel **1.40e-9**、value/promo 1.19e-7，反向**对中心差分**最坏 **1.01e-4**（抽查 25 个下标 × 全部分段）。**剩余**：MoE 骨干（路由**重归一化** + aux 损失**逐 token 精确**两处口径要先处理）、删 legacy（C8）、补 evab agent（`chinesechess/docs/agent_evab_design.md`） |
+| D2' | 国际象棋保留集"去 legacy" + 补 evab | ✅ **完成** | 三骨干 + evab 全部落地。`layers/composite/`：`policy_value.h`（`iPolicyValueNet` + `MlpPolicyValue`）、`seq_policy_value.h`（`SeqPolicyValueBase<Block>` + `TransformerBlockGeluErf` / `MoeBlockGeluErf` + `FfnGeluErf` / `MoeFfnGeluErf` + `TransformerPolicyValue` / `MoePolicyValue`）；`nn::INet` 变成适配层（C8）。**对拍读数**（夹具 `test/data/golden_*.{dat,txt}`，在删除 legacy **之前**从旧实现生成并提交）：三骨干参数表**逐字节相同**、前向 policy rel **≤1.9e-9**、value/promo ≤1.2e-7、MoE 路由直方图逐项相同、aux 梯度 vs legacy **5.96e-8**；反向对中心差分 MLP **≤1e-4** / TF **6.6e-4** / MoE **4.7e-4**（MoE 只对"不进 router 的参数"做 FD，见注释）。**evab agent**：`intlchess` 的 `EvabPlayer`（搜索 = `intl::Engine` 迭代加深 alpha-beta；叶子 = `blend·(value×600) + (1−blend)·手工评估`）+ spec `evab:<path>:<骨干>[:blend=][:depth=][:time=]`，`test_intl_evab` **21 项**闸门（含"blend=0 与纯 AB 同着法同分同节点数"）。**训练侧（TD-leaf）仍未实现**，按 `docs/agent_evab_design.md` 另立条目 |
 | D2'' | **口径差异清单（D2' 的对拍前置）** | 🟡 一部分已解决 | ①**GELU**：legacy 精确 `erf` vs rlcore tanh 近似（差 4.73e-4 @x=2.7）→ ✅ 已补 `layers::GeluErf`；②legacy MoE 的 top-k **重归一化** `g/Σg`（`nn_net.cpp:133`）vs 框架 `Moe`/`TokenMoEFFN` **不归一**（差 20–40% 不报错）→ ⬜ MoE 阶段处理；③MoE 辅助损失 legacy 逐 token 精确 vs 框架批均值平均场且不给损失值 → ⬜；④参数顺序两处相反（block 的 LN2/FFN、MoE 的专家与 gate）→ ✅ 已在 composite 里按 legacy 顺序登记（对拍逐字节通过）；⑤legacy Transformer/MoE 只吃前 **13** 个平面 → ✅ 已按构造参数 `tokFeat` 复刻；⑥生产恒传 `aux=nullptr` → ✅ 已覆盖 |
 | D3 | 棋侧接线试点 | ⬜ | `SparseMoE` → `layers::Moe`、`ConvResNetExpert` → `layers::ConvResNet` 的薄包装与对拍 |
 | D4 | P-A3 稀疏状态 | ⏸ | 按用户指示延后评估 |
@@ -80,7 +80,7 @@
 | E6 | 工程陷阱：`layers::Linear` 的 bias **零初始化** | ✅ 已记录 | 配 tanh 时"把全部参数取反"输出完全不变（`W₂·tanh(−W₁x) − b₂ = Q`，b₂=0）。构造"目标 ≠ 在线"的闸门时必须抬偏置，否则得到"两份恒等"的假绿 |
 | E7 | 构建环境依赖 vcvars | ✅ 已记录 | 无 vcvars 时 `cmake --build` 报"找不到 cmath"；所有构建命令都必须包在 `cmd /c 'call vcvars64.bat >nul && …'` 里 |
 | E8 | 迭代器/便捷糖的归属 | ✅ 已定 | rlcore 的 `Tensor` **不加**数值/便捷成员（规则 9 成员边界）；棋侧只允许**纯转发**糖（现仅 `RL::flatten`、`RL::copyValuesFrom` 两个） |
-| E9 | **legacy Transformer 的反向本身是错的** | 🔴 已量到，待定位根因 | D2' 第 2 步对拍时发现：把同一组权重装进 `layers::TransformerPolicyValue` 与 `nn/legacy` 的 `TransformerNet<false>`，**前向一致到 1.4e-9**，但**反向与中心差分不符**——legacy 的偏差最坏 **2.899e-01**（抽查 25 个下标，覆盖三类嵌入 + 两层 block + 收尾 + 三头），而新实现同批抽查最坏 **1.007e-04**（FD 噪声量级）。同一套测试下 legacy 的 **MLP 骨干**梯度与新实现一致到 **1.19e-07** ⇒ 这不是对拍口径问题，是 legacy Transformer 路径的**真 bug**。已定位的边界：`finalNorm` 自己的 γ/β 梯度与差分**相符**，所以 dXf 与最终 LayerNorm 的 backward 输出是对的；错在其上游（block 链与嵌入组装）。**影响**：`intlchess --backbone transformer` 与 `moe`（共用同一 block 结构）迄今训练用的梯度有偏差 |
+| E9 | **legacy Transformer 的反向本身是错的** | ✅ 已随 legacy 删除而消失（根因未定位） | D2' 第 2 步对拍时发现：同一组权重下 legacy `TransformerNet` 前向与 composite **一致到 1.4e-9**，但反向与中心差分不符（最坏 **2.899e-01**，抽查 25 个下标覆盖三类嵌入 + 两层 block + 收尾 + 三头），而同一批抽查下新实现是 **1.007e-04**；legacy 的 MLP 骨干则与新实现一致到 **1.19e-07** ⇒ 序列骨干路径的反向 bug 确凿。已定位边界：`finalNorm` 自己的 γ/β 梯度与差分相符（dXf 与最终 LN backward 正确），错在其上游（block 链/嵌入组装）。**现在 legacy 已删除（C8），该路径不存在，根因不再有可复现体**；保留读数是为了说明"为什么值得迁"以及"新实现的反向要用 FD 而不是旧实现来验"。 |
 
 ---
 
@@ -88,10 +88,10 @@
 
 1. ~~C3-pre / C3 的 A3 → A4 → A5~~ —— **⏸ 作废**（RL 算法留各游戏，见范围决策文档）。
 2. ~~C9 第二切片（Mamba / SSM）~~ —— **✅ 已完成**（见 C9 行：139 项闸门）。
-3. **D2' 剩余步**（= C8 的前置）：按 `composite_backbones_spec_2026_12.md` 的顺序继续：
-   `GeluErf`（✅ 本轮）+ MLP（✅ 本轮）→ **Transformer**（要处理"只取 13 平面"与 block 参数顺序）
-   → **MoE**（路由重归一化 + aux 损失值/梯度两处口径）→ 删 legacy → 补 **evab agent**。
-   每步一个可提交结论（当前 21 项对拍闸门就是 MLP 那一步的读数）。
+3. ~~D2'（三骨干迁移 + 删 legacy + 补 evab）~~ —— **✅ 已完成**（见 D2' 与 C8 行：
+   `layers/composite` 三骨干 + `nn::INet` 适配层 + `intlchess` 的 EVAB agent；rlcore 36/36、
+   intlchess 7/7）。**剩下的只有 EVAB 的训练侧（TD-leaf）**，按
+   `chinesechess/docs/agent_evab_design.md` 另立条目。
 4. **D1 剩余 13 文件**（chinesechess 编译）：小文件 → `net.hpp` → `conv2d.hpp` → `attention.hpp`；
    `ppo.cpp`/`seq_transformer.hpp` **只做最小改动**（不再有 A5 重写这条路）。
 5. **C5 切标签 + C6 归约标签**（同一轮做，改完必跑 GPU 四条对拍）。
@@ -100,8 +100,8 @@
 
 ## 本轮已验证的锚点（供后续对照，别退化）
 
-- `ctest`：**36/36**（连跑 3 轮全绿，2026-12 D2' 第 1 步后）；编码闸门 **752 文件 OK**
+- `ctest`：rlcore **36/36**（连跑 3 轮全绿）、intlchess **7/7**（新增 `intl_evab`）；编码闸门 **767 文件 OK**
 - 设备直通：Transformer 38 / MoE 230 / TokenMoE 162 / ConvResNet 143 项闸门全绿
 - 框架：EvalPlan 22 / LayerGraph 49 / loss 50 / policies 67 / select 152 / td 147 / bc 89 / dqn 154 /
-  **recurrent 76 / ssm_mamba 63 / composite 21**
+  **recurrent 76 / ssm_mamba 63 / composite 47**；intlchess：规则/搜索/训练/EVAB 共 **7 套**
 - 未接入设备侧的性能结论：**全部比 CPU 慢**（详见 A4、B1–B3 行）

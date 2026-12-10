@@ -1,4 +1,6 @@
 build/
+# 临时验证构建目录（D2' 迁移 / EVAB 验证时 `cmake -B build_now` 用）
+build_now/
 *.exe
 *.obj
 *.pdb

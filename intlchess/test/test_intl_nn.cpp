@@ -314,13 +314,24 @@ static void testGradCheck(Backbone bb, int sampleParams)
     size_t worstIdx = 0;
     double worstNum = 0.0, worstAna = 0.0;
     size_t skippedDead = 0;
+    size_t skippedRouting = 0;
     for (size_t idx : picks) {
         const float orig = params[idx];
         params[idx] = orig + (float)eps;
         const double fp = scalarObjective(*net, feat, aux, dlogits, dvalue, dpromo);
+        /* ⚠ MoE 的 top-k 路由是**离散**的：只要微扰让某个 token 换了专家，标量目标就跳变，
+           这一点的"数值梯度"不再等于导数。判据用路由直方图（+eps 与 −eps 两侧是否一致），
+           不一致就跳过并计数 —— 与 rlcore 台账 E9 记录的是同一件事。
+           非 MoE 骨干的 lastRoutingHistogram() 恒为空，两侧相等，不会触发这条。 */
+        const std::vector<int> rhPlus = net->lastRoutingHistogram();
         params[idx] = orig - (float)eps;
         const double fm = scalarObjective(*net, feat, aux, dlogits, dvalue, dpromo);
+        const std::vector<int> rhMinus = net->lastRoutingHistogram();
         params[idx] = orig;
+        if (rhPlus != rhMinus) {
+            skippedRouting++;
+            continue;
+        }
         const double numeric = (fp - fm) / (2.0 * eps);
         const double ana = (double)analytic[idx];
         /*
@@ -350,13 +361,15 @@ static void testGradCheck(Backbone bb, int sampleParams)
     const double relTol = (bb == Backbone::MoE) ? 5e-2 : 2e-2;
     if (maxAbsErr > absTol || maxRelErr > relTol) {
         std::printf("  [FAIL] %s 数值梯度: maxAbsErr=%.3e maxRelErr=%.3e "
-                    "(worst idx=%zu numeric=%.6f analytic=%.6f, 样本 %zu/%zu, 跳过死参数 %zu)\n",
+                    "(worst idx=%zu numeric=%.6f analytic=%.6f, 样本 %zu/%zu, 跳过死参数 %zu, "
+                    "跳过路由翻转 %zu)\n",
                     name, maxAbsErr, maxRelErr, worstIdx, worstNum, worstAna,
-                    picks.size(), P, skippedDead);
+                    picks.size(), P, skippedDead, skippedRouting);
         g_fail++;
     } else {
-        std::printf("  ok   %s: maxAbsErr=%.3e maxRelErr=%.3e (样本 %zu/%zu, 跳过死参数 %zu)\n",
-                    name, maxAbsErr, maxRelErr, picks.size(), P, skippedDead);
+        std::printf("  ok   %s: maxAbsErr=%.3e maxRelErr=%.3e (样本 %zu/%zu, 跳过死参数 %zu, "
+                    "跳过路由翻转 %zu)\n",
+                    name, maxAbsErr, maxRelErr, picks.size(), P, skippedDead, skippedRouting);
         g_pass++;
     }
 

@@ -12,7 +12,7 @@
 #include <vector>
 #include <memory>
 
-#include "nn/legacy/nn_net.h"   /* 老棋 Net（deprecated）；C3 迁 PPO 后替换 */
+#include "nn/nn_net.h"   /* D2': INet 已是 layers/composite 的适配层 */
 #include "nn/nn_simd.h"
 #include "nn/nn_tensor.h"
 

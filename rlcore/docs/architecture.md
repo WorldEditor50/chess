@@ -52,7 +52,7 @@ rlcore/
 │   ├── tensor/                  #   Concat / ScaledConcat / Attention / MultiHeadAttention / PositionalEncoder
 │   ├── conv/                    #   Conv2d / MaxPool2d / AvgPool2d / ConvResNet 块
 │   ├── moe/                     #   SparseMoE / TokenMoE / 专家池
-│   ├── composite/               #   骨干组装: `policy_value.h`（iPolicyValueNet + MlpPolicyValue，D2' 第 1 步）
+│   ├── composite/               # ✅ 骨干组装: policy_value.h（MLP）+ seq_policy_value.h（Transformer/MoE）
 │   └── recurrent/               # ✅ C9: GRU / LSTM / Mamba / SSM（单元 + 序列层 + BPTT）
 ├── model/                       # 参数与训练状态 (MetaNN: model/)
 │   ├── param_initializer/       #   constant / uniform / gaussian / var_scale 初始化器
@@ -259,23 +259,29 @@ GRU/LSTM 的 `b` 用一维 (H,) 且 Xavier 初始化、forward 无隐式状态�
    `∂pre/∂h = U`。写成 `matmulNtAcc` 在 H=1 时与 `matmulAcc` 完全相同（标量），
    H>1 才分叉 —— 单步 H=1 的探针全绿、H=2 立刻错。**FD 闸门必须至少有一个 H>1 的配置**。
 
-### 6.0b 骨干组装类（`layers/composite/`，D2' 第一步，2026-12）
+### 6.0b 骨干组装类（`layers/composite/`，D2' 完成，2026-12）
 
-国际象棋保留的 8 个 agent 里有 4 种走 `nn/legacy` 的 `INet`（deprecated）。要删 legacy（C8）
-必须先在对的框架类上重建同样的网络并对拍。规格见 `composite_backbones_spec_2026_12.md`
-（939 行，含三骨干的层表 / 参数顺序 / 存盘格式 / 风险 R1–R18）。
+国际象棋保留的 8 个 agent 里有 4 种曾走 `nn/legacy` 的 `INet`（deprecated，**已删除** —— 见 C8）。
+`nn::INet` 现在是**适配层**：配置 → 组装 + 扁平参数桥 + 序列化，数值全在 composite 类里。
+规格见 `composite_backbones_spec_2026_12.md`（939 行，含三骨干的层表 / 参数顺序 / 存盘格式 / 风险）。
 
-| 新增 | 契约 | 读数 |
+| 新增 | 契约 | 读数（夹具 `test/data/golden_*` 由旧实现在删除前生成） |
 |---|---|---|
 | `layers::iPolicyValueNet` | 多输出网络契约（policy logits / value / promo）；**不用 `iLayer`**：它的 forward 是单输入单输出，装不下三头 | — |
-| `layers::MlpPolicyValue` | 与 legacy `MLPNet` 同构：`Linear+GeluErf ×2 → 三头`，参数顺序 = l1,l2,policy,value,[promo]（与旧 checkpoint 一致） | 与 legacy 对拍 **21 项**：参数 6729 float 按序搬入**逐字节相同**；前向 policy rel **1.16e-09**、value 4.66e-08、promo 5.96e-08；`aux=nullptr`（生产路径）同；整张扁平梯度 rel **1.19e-07**；反例（扰 policy.W[0]）rel 8.5e-02 证明闸门非恒真 |
-| `layers::TransformerPolicyValue`（+`FfnGeluErf` / `TransformerBlockGeluErf`） | 与 legacy `TransformerNet<false>` 同构：token 嵌入（**只吃前 tokFeat 个平面**）→ +位置 → ⊕CLS → N 层 pre-LN（双向注意力、erf-GELU FFN）→ 最终 LN → 池化 CLS 行 → 三头 | 参数 1325 float **逐字节相同**；前向 policy rel **1.40e-09**、value/promo 1.19e-07；反向**对中心差分**最坏 **1.01e-04**（25 个抽查下标覆盖全部分段）。**同一批抽查里 legacy 的反向最坏 2.90e-01 ⇒ legacy Transformer 梯度本身是错的**（MLP 骨干则对得上），见台账 E9 |
-| `layers::GeluErf`（+`linalg::{geluErfF,geluErfDeriv}`） | legacy 用**精确 erf** GELU（`nn_tensor.cpp:190`），框架原有的是 tanh 近似 —— 两者差 **4.73e-4 @x=2.7**，直接复用会把对拍容差撑到 1e-3 | 与 legacy 口径同源（同常数），对拍容差因此能压在 2e-5 |
-| 扁平参数桥 `flattenParamsInto` / `loadParamsFromFlat` / `flatParamCount` | 老 checkpoint 与 `INet` 的 `parameters()` 是**裸 float 串**（无张量名）⇒ 只能靠顺序搬 | 往返 memcmp 相同即通过 |
+| `layers::MlpPolicyValue` | `Linear+GeluErf ×2 → 三头`，参数顺序 = l1,l2,policy,value,[promo] | 参数 6729 float **逐字节相同**；前向 policy rel **6.99e-10**；反向对 FD **≤1e-4** |
+| `layers::TransformerPolicyValue`（`SeqPolicyValueBase<TransformerBlockGeluErf>`） | token 嵌入（**只吃前 tokFeat=13 个平面**）→ +位置 → ⊕CLS → N 层 pre-LN（双向注意力、erf-GELU FFN）→ 最终 LN → 池化 CLS 行 → 三头 | 参数 1325 float **逐字节相同**；前向 rel **1.40e-09**；反向对 FD **6.6e-4** |
+| `layers::MoePolicyValue`（`SeqPolicyValueBase<MoeBlockGeluErf>`） | 同上，但 FFN 是 top-k 路由：**门控权重按 legacy 重归一化** `g/Σg`；带 `moeAuxLoss()` 与**逐 token 精确**的 `backwardMoeAux(w)` | 参数 1851 float **逐字节相同**；前向 rel **1.86e-09**；路由直方图**逐项相同**；L_aux 与旧实现同值；aux 梯度 vs 旧实现 **5.96e-8**；专家路径反向对 FD **4.7e-4** |
+| `layers::GeluErf`（+`linalg::{geluErfF,geluErfDeriv}`） | legacy 用**精确 erf** GELU，框架原有的是 tanh 近似 —— 两者差 **4.73e-4 @x=2.7**，直接复用会把对拍容差撑到 1e-3 | 与旧实现口径同源（同常数） |
+| 扁平参数桥 `flattenParamsInto` / `loadParamsFromFlat` / `flatParamCount` | 旧 checkpoint 与 `INet::parameters()` 是**裸 float 串**（无张量名）⇒ 只能靠顺序搬 | 往返 memcmp 相同；`INet::save` 的二进制格式**逐字节兼容旧文件** |
 
-**为什么不能要求逐位**（规格 §5.2）：legacy 的 `dotF` 是 **double 累加**（AVX2 4 路）、rlcore 全
+**为什么不能要求逐位**（规格 §5.2）：旧实现的 `dotF` 是 **double 累加**（AVX2 4 路）、rlcore 全
 float；三个头都是 1 行输入会命中 `gemv_ikkj` 快路径；LayerNorm 是"乘倒数"vs"除"；softmax 分母
 double vs float。⇒ 可逐位的只有：参数字节、`paramCount`、路由集合/直方图、`maskedArgmax` 下标。
+
+**MoE 的两条 FD 例外**（写进测试注释，免得后人误判成 bug）：①路由是**离散**的 ⇒ 任何"能影响
+门控输入"的参数（attention / LN / 前面各层的专家权重）微扰后可能翻转路由，中心差分不成立；
+②L_aux 本身经路由直方图离散依赖 gate 权重 ⇒ 它的梯度改用"与旧实现逐项对拍"来验（旧实现的
+aux 梯度是逐 token 解析式，且与实现无关）。
 
 ### 6.1 设备侧对应物（`backends/gpu/`）设备直通**不在** `layers/` 里实现（规则 9：GPU/SIMD 只进 `backends/`），而是与层一一对应的
 平行类，由测试逐项对拍：
@@ -321,14 +327,13 @@ double vs float。⇒ 可逐位的只有：参数字节、`paramCount`、路由�
 在 float 张量上扰动时，log 类损失会因 `(eps/p)²/3` 截断给出 2e-3 假差、eps 再小时 softmax 的
 float 舍入又给出 1.3e-3 假差 —— 两次都是**差分的错**，不是实现的错；换口径后同一批梯度降到 1e-8 量级。
 
-**仍未做（待决策）**：`nn/nn_net.*`、`nn/nn_layers.*` 是老棋 Net 的迁移物（含 `4096/1280/64`
-硬编码与一套重复的 `Linear/MHA`）。处置方式（移入 `nn/legacy/` 标 deprecated / 直接删 / 保留）
-需要拍板，本轮一行未动，见评估文档 §4 R1。
+**仍未做（待决策）**：~~`nn/nn_net.*`、`nn/nn_layers.*` 的处置~~ —— 已定并执行：`nn/legacy/`
+**整体删除**（2 163 行），`nn::INet` 改为 `layers/composite` 的适配层（见 §6.0b 与台账 C8）。
 
 **范围裁定（2026-12，用户口径）**：`alg/` 不再追求"唯一权威算法实现" —— **RL 算法留在各游戏**
 （深度绑定场景），rlcore 只做共用框架；国际象棋只保留 PPO / MCTS / AlphaZero / MoE /
-SeqTransformer 与 MLP / mcts / alpha-beta / **evab**（evab 尚待补）。由此
-`nn/legacy` 的处置前提也变了：它是**国际象棋在用的网络**，删除必须先完成"三种骨干迁到
-`layers/composite` + `LayerGraph` 并逐位对拍"。全部依据与重排见
+SeqTransformer 与 MLP / mcts / alpha-beta / **evab**。**这 9 项现在全部就位**：前 6 项走
+`nn::INet`（composite 三骨干），`mcts`/`alpha-beta` 走 `intl::Engine` 与 `MctsPlayer`，
+`evab` 走 `EvabPlayer`（搜索 + 学到的叶子评估，`test_intl_evab` 21 项闸门）。全部依据与重排见
 `docs/scope_decision_2026_12_algorithms_stay_per_game.md`。
 
