@@ -292,9 +292,19 @@ public:
            带常驻形状契约检查 (Release 也生效), 给大了会在前向/反向当场 abort,
            而不是"算出一堆看起来合理的数字"。head 是 1x1 ⇒ K = chans, 所以它单独一份。
         */
-        col1 = Tensor((std::size_t)inCh * 9, (std::size_t)CELLS);
-        colB = Tensor((std::size_t)chans * 9, (std::size_t)CELLS);
-        colH = Tensor((std::size_t)chans, (std::size_t)CELLS);
+        /*
+           ⚠ [2026-12 迁移修正] 这里必须用 `Tensor::zeros` 而**不是** `Tensor(shape)`：
+           `im2col` 对卷积核越界的格子是 `continue`（**跳过不写**）。v1 的构造是零填充，
+           所以那些格子天然是 0 —— 也就是正确的那一圈零 padding；v2 的 `init()` 只分配
+           不清零，于是边界格子留着堆垃圾 ⇒ 前向结果**不确定**（实测：同一组权重、同一
+           输入，两次运行分别给出 0 / 3.6e-7 / 2.4 的差；`test_conv_resnet` 的
+           "往返后逐位相同"判据当场抓到）。
+           `im2col` 只写合法格子、**永不回写** padding，所以构造时清一次就够，
+           不必每次前向清。
+        */
+        col1 = Tensor::zeros(Shape({inCh * 9, CELLS}));
+        colB = Tensor::zeros(Shape({chans * 9, CELLS}));
+        colH = Tensor::zeros(Shape({chans, CELLS}));
 
         o = Tensor((std::size_t)dIn, 1);
         e = Tensor((std::size_t)dIn, 1);
