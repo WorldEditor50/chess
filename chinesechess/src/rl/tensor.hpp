@@ -37,6 +37,7 @@
  *  都没有；构造/拷贝/op= 三类语义**不在**这里偷渡，必须在调用点写清楚。
  * ============================================================================ */
 #include "data/tensor.h"
+#include "data/tensor_io.h"   /* codec::encodeTensorLine / decodeTensorLine（v1 toString/fromString） */
 #include "linalg/elementwise.h"
 
 namespace RL {
@@ -66,6 +67,27 @@ inline Tensor flatten(const Tensor &t)
 inline void copyValuesFrom(Tensor &dst, const Tensor &src)
 {
     linalg::copyTo(dst, src);
+}
+
+/*
+   对应 v1 `Tensor_::toString()` / `Tensor_::fromString(s)`：权重文件的一行一元素。
+   转发目标：rlcore 的 `codec::encodeTensorLine` / `codec::decodeTensorLine`
+   （rlcore/data/tensor_io.h；与 `Net::load` 的预校验共用同一套解析）。
+
+   为什么要这两个薄包装：v1 的调用点写的是 `file << w.toString()` 与
+   `x = Tensor::fromString(s)`，而新 API 里编码是自由函数、解码是**写出参**。
+   包装一层能让上百个调用点保持原样（少改一处就少一次静默错的机会）。
+*/
+inline std::string tensorToString(const Tensor &t)
+{
+    return codec::encodeTensorLine(t);
+}
+
+inline Tensor tensorFromString(const std::string &s)
+{
+    Tensor t;
+    codec::decodeTensorLine(s.data(), s.size(), t);
+    return t;
 }
 
 }  // namespace RL

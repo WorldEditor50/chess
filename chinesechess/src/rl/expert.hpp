@@ -46,10 +46,10 @@ inline void scaleFcInit(iFcLayer &fc)
 {
     const float fanIn = (float)(fc.inputDim > 1 ? fc.inputDim : 1);
     const float s = 1.0f / std::sqrt(fanIn);
-    for (std::size_t k = 0; k < fc.w.size(); k++) {
+    for (std::size_t k = 0; k < fc.w.numel(); k++) {
         fc.w[k] *= s;
     }
-    for (std::size_t k = 0; k < fc.b.size(); k++) {
+    for (std::size_t k = 0; k < fc.b.numel(); k++) {
         fc.b[k] *= s;
     }
 }
@@ -105,12 +105,9 @@ public:
         Tensor &h1 = l1.o;   /* 引用: 前向缓存 */
         Tensor &h2 = l2.o;
 
-        Tensor e2((std::size_t)dHidden, 1);
-        Tensor e1((std::size_t)dHidden, 1);
-        Tensor e0((std::size_t)dIn, 1);
-        e2.zero();
-        e1.zero();
-        e0.zero();
+        Tensor e2 = Tensor::zeros(Shape({dHidden, 1}));
+        Tensor e1 = Tensor::zeros(Shape({dHidden, 1}));
+        Tensor e0 = Tensor::zeros(Shape({dIn, 1}));
 
         l3.e = e;                 /* 上一层注入的 dL/do 拷进来 */
         l3.backward(h2, e2);      /* e2 = dL/dh2 */
@@ -124,8 +121,8 @@ public:
             ei[j] += e0[j];
         }
 
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 

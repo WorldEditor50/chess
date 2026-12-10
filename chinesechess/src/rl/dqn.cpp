@@ -98,19 +98,19 @@ void RL::DQN::perceive(const Tensor& state,
     memories.push_back(Transition(state, action, nextState, reward, done));
     /* [2026-12 P0-2 后半] 把"下一个局面的合法掩码"随样本带走: TD 目标的 max 只在
      * 合法后继上取 (Transition 里本来就有 nextLegalMask 这个字段, SAC 在用)。 */
-    if (nextMask != nullptr && nextMask->size() == actionDim) {
+    if (nextMask != nullptr && nextMask->numel() == actionDim) {
         memories.back().nextLegalMask = *nextMask;
     }
     return;
 }
 
 int RL::argmaxMasked(const Tensor &q, const Tensor *mask)
-{    const std::size_t n = q.size();
+{    const std::size_t n = q.numel();
     if (n == 0) {
         return -1;
     }
-    if (mask == nullptr || mask->size() != n) {
-        return q.argmax();   /* 没给掩码 = 旧行为 (全量口径) */
+    if (mask == nullptr || mask->numel() != n) {
+        return (int)linalg::argmax(q);   /* 没给掩码 = 旧行为 (全量口径) */
     }
     int best = -1;
     float bestV = 0.0f;
@@ -128,8 +128,8 @@ int RL::argmaxMasked(const Tensor &q, const Tensor *mask)
 
 double RL::leafValueInMoverFrame(const Tensor &q, const Tensor &mask, int moverColor)
 {
-    const std::size_t n = q.size();
-    if (n == 0 || mask.size() != n) {
+    const std::size_t n = q.numel();
+    if (n == 0 || mask.numel() != n) {
         return 0.0;
     }
     /* 黑方视角 = max_a Q; 红方视角 = max_a(-Q) = **-min_a Q**。
@@ -186,8 +186,8 @@ RL::Tensor &RL::DQN::action(const Tensor &state)
  * ------------------------------------------------------------------------- */
 int RL::bestActionInFrame(const Tensor &q, const Tensor &mask, int moverColor)
 {
-    const std::size_t n = q.size();
-    if (n == 0 || mask.size() != n) {
+    const std::size_t n = q.numel();
+    if (n == 0 || mask.numel() != n) {
         return -1;
     }
     const bool redMoves = (moverColor == 0 /* Stone::COLOR_RED */);
@@ -223,7 +223,7 @@ void RL::DQN::experienceReplay(const Transition& x)
      *   3. Call forward(x.nextState) only on QTargetNet (separate network)
      *   4. Backward on QMainNet with x.state → uses correctly cached state
      */
-    int i = x.action.argmax();
+    int i = (int)linalg::argmax(x.action);
 
     if (x.done) {
         /* Terminal state: Q-target = reward directly */
@@ -253,7 +253,7 @@ void RL::DQN::experienceReplay(const Transition& x)
            to avoid overwriting the cached x.state forward in QMainNet */
         /*
            [2026-12 P0-2 后半] 原来的写法是在**全部 actionDim 个槽位**上取 max:
-              int k = QTargetNet.forward(x.nextState).argmax();
+              int k = (int)linalg::argmax(QTargetNet.forward(x.nextState));
            128 槽位哈希在标准开局只覆盖 38 个 (DQN+MCTS 的自检报告), 于是 TD 目标
            可能取自一个**走不出去的着法**的估值 —— 不崩不报错, 只是 Q 朝空气收敛。
            现在按样本带来的 nextLegalMask 只在合法后继上取; 没有掩码(旧样本)时

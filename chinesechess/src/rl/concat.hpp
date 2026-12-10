@@ -3,6 +3,8 @@
 #include <functional>
 #include <memory>
 #include <iostream>
+#include "tensor.hpp"
+#include "linalg/gemm.h"   /* matmulAcc / matmulNtAcc / matmulTnAcc (v1 的 Tensor::MM::*) */
 #include "util.hpp"
 #include "optimize.h"
 #include "activate.h"
@@ -248,7 +250,7 @@ public:
     {
         /* ---- 门控: z = gateScale · (Wg·x + bg), 然后逐单元 softmax ---- */
         gate.zero();
-        Tensor::MM::ikkj(gate, wg, x);
+        linalg::matmulAcc(gate, wg, x);
         gate += bg;
         if (gateScale != 1.0f) {
             gate *= gateScale;
@@ -275,8 +277,8 @@ public:
 
         /* ---- 输出 ---- */
         o.zero();
-        Tensor::MM::ikkj(o, w1, gated);
-        Tensor::MM::ikkj(o, w2, x);
+        linalg::matmulAcc(o, w1, gated);
+        linalg::matmulAcc(o, w2, x);
         o += b;
         if (useResidual && Out == dIn) {
             o += x;
@@ -314,12 +316,12 @@ public:
         for (int k = 0; k < Out; k++) {
             dz[k] = Tanh::df(o[k]) * e[k];
         }
-        Tensor::MM::ikjk(g.w1, dz, gated);
-        Tensor::MM::ikjk(g.w2, dz, x);
+        linalg::matmulNtAcc(g.w1, dz, gated);
+        linalg::matmulNtAcc(g.w2, dz, x);
         g.b += dz;
 
         dzGated.zero();
-        Tensor::MM::kikj(dzGated, w1, dz);
+        linalg::matmulTnAcc(dzGated, w1, dz);
         for (int k = 0; k < Units; k++) {
             dGate[k] = dzGated[k] * feat[k];
             dFeat[k] = dzGated[k] * gate[k];
@@ -330,9 +332,9 @@ public:
         if (gateScale != 1.0f) {
             dLogit *= gateScale;      /* logits = gateScale·(Wg·x+bg) */
         }
-        Tensor::MM::ikjk(g.wg, dLogit, x);
+        linalg::matmulNtAcc(g.wg, dLogit, x);
         g.bg += dLogit;
-        Tensor::MM::kikj(ei, wg, dLogit);        /* ei += Wgᵀ·dlogit */
+        linalg::matmulTnAcc(ei, wg, dLogit);        /* ei += Wgᵀ·dlogit */
 
         /* 输入通路 */
         if (useResidual && Out == dIn) {
@@ -340,7 +342,7 @@ public:
                 ei[k] += dz[k];
             }
         }
-        Tensor::MM::kikj(ei, w2, dz);            /* ei += W2ᵀ·dz */
+        linalg::matmulTnAcc(ei, w2, dz);            /* ei += W2ᵀ·dz */
 
         /* 专家路径: feat 的每一段 -> proj_i -> expert_i */
         for (int i = 0; i < NumExperts; i++) {
@@ -495,11 +497,11 @@ public:
         dqn.cpp 一棵 #elif 0 的分支里, 见该文件的说明。) */
     void write(std::ostream &file) override
     {
-        file << wg.toString() << std::endl;
-        file << bg.toString() << std::endl;
-        file << w1.toString() << std::endl;
-        file << w2.toString() << std::endl;
-        file << b.toString()  << std::endl;
+        file << tensorToString(wg) << std::endl;
+        file << tensorToString(bg) << std::endl;
+        file << tensorToString(w1) << std::endl;
+        file << tensorToString(w2) << std::endl;
+        file << tensorToString(b)  << std::endl;
         for (int i = 0; i < NumExperts; i++) {
             experts[i].write(file);
         }
@@ -511,11 +513,11 @@ public:
     void read(std::istream &file) override
     {
         std::string s;
-        std::getline(file, s); wg = Tensor::fromString(s);
-        std::getline(file, s); bg = Tensor::fromString(s);
-        std::getline(file, s); w1 = Tensor::fromString(s);
-        std::getline(file, s); w2 = Tensor::fromString(s);
-        std::getline(file, s); b  = Tensor::fromString(s);
+        std::getline(file, s); wg = tensorFromString(s);
+        std::getline(file, s); bg = tensorFromString(s);
+        std::getline(file, s); w1 = tensorFromString(s);
+        std::getline(file, s); w2 = tensorFromString(s);
+        std::getline(file, s); b  = tensorFromString(s);
         for (int i = 0; i < NumExperts; i++) {
             experts[i].read(file);
         }
@@ -617,8 +619,8 @@ public:
         }
         softmax(a);
         o.zero();
-        Tensor::MM::ikkj(o, w1, a);
-        Tensor::MM::ikkj(o, w2, x);
+        linalg::matmulAcc(o, w1, a);
+        linalg::matmulAcc(o, w2, x);
         o += b;
         for (std::size_t i = 0; i < o.size(); i++) {
             o[i] = Tanh::f(o[i]);
@@ -636,17 +638,17 @@ public:
         /* a-path: dL/da_softmax = w1^T·dz, then through softmax: J^T·(w1^T·dz).
            The per-sublayer error is a slice of THAT, not a slice of e. */
         Tensor dzSoft(outputDim, 1);
-        Tensor::MM::kikj(dzSoft, w1, dz);
+        linalg::matmulTnAcc(dzSoft, w1, dz);
         Tensor da(outputDim, 1);
         Softmax::jacobian_transpose_mul(a, dzSoft, da);
         for (int i = 0; i < N; i++) {
             layers[i].e = da.block({unitDim*i, 0}, {unitDim, 1});
         }
         /* x-path: dL/dx += w2^T·dz */
-        Tensor::MM::kikj(ei, w2, dz);
+        linalg::matmulTnAcc(ei, w2, dz);
 
-        Tensor::MM::ikjk(g.w1, dz, a);
-        Tensor::MM::ikjk(g.w2, dz, x);
+        linalg::matmulNtAcc(g.w1, dz, a);
+        linalg::matmulNtAcc(g.w2, dz, x);
         g.b += dz;
         for (int i = 0; i < N; i++) {
             layers[i].backward(x, ei);
@@ -738,10 +740,10 @@ public:
      virtual void write(std::ostream &file) override
      {
          /* w */
-         file<<w1.toString()<<std::endl;
-         file<<w2.toString()<<std::endl;
+         file<<tensorToString(w1)<<std::endl;
+         file<<tensorToString(w2)<<std::endl;
          /* b */
-         file<<b.toString()<<std::endl;
+         file<<tensorToString(b)<<std::endl;
          for (int i = 0; i < N; i++) {
              layers[i].write(file);
          }
@@ -753,13 +755,13 @@ public:
          /* w */
          std::string w1s;
          std::getline(file, w1s);
-         w1 = Tensor::fromString(w1s);
+         w1 = tensorFromString(w1s);
          std::string w2s;
          std::getline(file, w2s);
-         w2 = Tensor::fromString(w2s);
+         w2 = tensorFromString(w2s);
          std::string bs;
          std::getline(file, bs);
-         b = Tensor::fromString(bs);
+         b = tensorFromString(bs);
          for (int i = 0; i < N; i++) {
              layers[i].read(file);
          }
@@ -854,14 +856,14 @@ public:
             a.embedding({i*unitDim, 0}, out);
         }
         z1.zero();
-        Tensor::MM::ikkj(z1, w0, a);
+        linalg::matmulAcc(z1, w0, a);
         for (std::size_t i = 0; i < z1.size(); i++) {
             z1[i] = Tanh::f(z1[i]);
         }
         z2 = Softmax::f(z1);
         o.zero();
-        Tensor::MM::ikkj(o, w1, z2);
-        Tensor::MM::ikkj(o, w2, x);
+        linalg::matmulAcc(o, w1, z2);
+        linalg::matmulAcc(o, w2, x);
         o += b;
         for (std::size_t i = 0; i < o.size(); i++) {
             o[i] = Tanh::f(o[i]);
@@ -877,8 +879,8 @@ public:
             dz[i] = Tanh::df(o[i])*e[i];
         }
 
-        Tensor::MM::ikjk(g.w1, dz, z2);
-        Tensor::MM::ikjk(g.w2, dz, x);
+        linalg::matmulNtAcc(g.w1, dz, z2);
+        linalg::matmulNtAcc(g.w2, dz, x);
         g.b += dz;
         /*
             z1   = tanh(w0·a)
@@ -892,20 +894,20 @@ public:
             da    = w0^T · dpre1           (fed to the sublayers)
         */
         Tensor dz2(outputDim, 1);
-        Tensor::MM::kikj(dz2, w1, dz);
+        linalg::matmulTnAcc(dz2, w1, dz);
         Tensor dpre1(outputDim, 1);
         Softmax::jacobian_transpose_mul(z2, dz2, dpre1);
         for (std::size_t i = 0; i < outputDim; i++) {
             dpre1[i] *= Tanh::df(z1[i]);
         }
-        Tensor::MM::ikjk(g.w0, dpre1, a);
+        linalg::matmulNtAcc(g.w0, dpre1, a);
         Tensor da(outputDim, 1);
-        Tensor::MM::kikj(da, w0, dpre1);
+        linalg::matmulTnAcc(da, w0, dpre1);
         for (int i = 0; i < N; i++) {
             layers[i].e = da.block({unitDim*i, 0}, {unitDim, 1});
         }
         /* x-path: dL/dx += w2^T·dz */
-        Tensor::MM::kikj(ei, w2, dz);
+        linalg::matmulTnAcc(ei, w2, dz);
         for (int i = 0; i < N; i++) {
             layers[i].backward(x, ei);
         }
@@ -1005,11 +1007,11 @@ public:
      virtual void write(std::ostream &file) override
      {
          /* w */
-         file<<w0.toString()<<std::endl;
-         file<<w1.toString()<<std::endl;
-         file<<w2.toString()<<std::endl;
+         file<<tensorToString(w0)<<std::endl;
+         file<<tensorToString(w1)<<std::endl;
+         file<<tensorToString(w2)<<std::endl;
          /* b */
-         file<<b.toString()<<std::endl;
+         file<<tensorToString(b)<<std::endl;
          for (int i = 0; i < N; i++) {
              layers[i].write(file);
          }
@@ -1021,16 +1023,16 @@ public:
          /* w */
          std::string w0s;
          std::getline(file, w0s);
-         w0 = Tensor::fromString(w0s);
+         w0 = tensorFromString(w0s);
          std::string w1s;
          std::getline(file, w1s);
-         w1 = Tensor::fromString(w1s);
+         w1 = tensorFromString(w1s);
          std::string w2s;
          std::getline(file, w2s);
-         w2 = Tensor::fromString(w2s);
+         w2 = tensorFromString(w2s);
          std::string bs;
          std::getline(file, bs);
-         b = Tensor::fromString(bs);
+         b = tensorFromString(bs);
          for (int i = 0; i < N; i++) {
              layers[i].read(file);
          }
@@ -1115,8 +1117,8 @@ public:
         }
         softmax(a);
         o.zero();
-        Tensor::MM::ikkj(o, w1, a);
-        Tensor::MM::ikkj(o, w2, x);
+        linalg::matmulAcc(o, w1, a);
+        linalg::matmulAcc(o, w2, x);
         o += b;
         for (std::size_t i = 0; i < o.size(); i++) {
             o[i] = Tanh::f(o[i]);
@@ -1133,7 +1135,7 @@ public:
         }
         /* a-path: dL/da_softmax = w1^T·dz, then through softmax: J^T·(w1^T·dz) */
         Tensor dzSoft(outputDim, 1);
-        Tensor::MM::kikj(dzSoft, w1, dz);
+        linalg::matmulTnAcc(dzSoft, w1, dz);
         Tensor da(outputDim, 1);
         Softmax::jacobian_transpose_mul(a, dzSoft, da);
         int offset = 0;
@@ -1143,11 +1145,11 @@ public:
             offset += unitDim;
         }
 
-        Tensor::MM::ikjk(g.w1, dz, a);
-        Tensor::MM::ikjk(g.w2, dz, x);
+        linalg::matmulNtAcc(g.w1, dz, a);
+        linalg::matmulNtAcc(g.w2, dz, x);
         g.b += dz;
         /* x-path: dL/dx += w2^T·dz */
-        Tensor::MM::kikj(ei, w2, dz);
+        linalg::matmulTnAcc(ei, w2, dz);
         for (int i = 0; i < layers.size(); i++) {
             layers[i]->backward(x, ei);
         }
@@ -1238,10 +1240,10 @@ public:
      virtual void write(std::ostream &file) override
      {
          /* w */
-         file<<w1.toString()<<std::endl;
-         file<<w2.toString()<<std::endl;
+         file<<tensorToString(w1)<<std::endl;
+         file<<tensorToString(w2)<<std::endl;
          /* b */
-         file<<b.toString()<<std::endl;
+         file<<tensorToString(b)<<std::endl;
          for (int i = 0; i < layers.size(); i++) {
              layers[i]->write(file);
          }
@@ -1253,13 +1255,13 @@ public:
          /* w */
          std::string w1s;
          std::getline(file, w1s);
-         w1 = Tensor::fromString(w1s);
+         w1 = tensorFromString(w1s);
          std::string w2s;
          std::getline(file, w2s);
-         w2 = Tensor::fromString(w2s);
+         w2 = tensorFromString(w2s);
          std::string bs;
          std::getline(file, bs);
-         b = Tensor::fromString(bs);
+         b = tensorFromString(bs);
          for (int i = 0; i < layers.size(); i++) {
              layers[i]->read(file);
          }

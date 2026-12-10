@@ -5,6 +5,8 @@
 #include <fstream>
 #include <cstring>
 #include "tensor.hpp"
+#include "data/tensor_io.h"   /* codec::encodeTensorLine/decodeTensorLine (v1 的 toString/fromString) */
+#include "linalg/gemm.h"   /* matmulAcc / matmulNtAcc / matmulTnAcc (v1 的 Tensor::MM::*) */
 #include "ilayer.h"
 #include "activate.h"
 #include "optimize.h"
@@ -30,8 +32,8 @@ inline void buildHalfOf(const Tensor &w, std::vector<std::uint16_t> &wh)
 {
     wh.clear();
     if (!Random::fp16Resident()) { return; }
-    if (w.shape.size() != 2) { return; }
-    const std::size_t n = w.size();
+    if (w.shape().rank() != 2) { return; }
+    const std::size_t n = w.numel();
     if (n == 0) { return; }
     wh.resize(n);
     if (!simdops::toHalf(w.data(), wh.data(), n)) { wh.clear(); }
@@ -52,9 +54,9 @@ inline void buildQ8Of(const Tensor &w, std::vector<unsigned char> &buf,
     buf.clear(); kpadOut = 0; strideOut = 0;
     if (!Random::q8Resident()) { return; }
     if (!simdops::q8KernelAvailable()) { return; }
-    if (w.shape.size() != 2) { return; }
-    const std::size_t rows = (std::size_t)w.shape[0];
-    const std::size_t k = (std::size_t)w.shape[1];
+    if (w.shape().rank() != 2) { return; }
+    const std::size_t rows = (std::size_t)w.shape()[0];
+    const std::size_t k = (std::size_t)w.shape()[1];
     const std::size_t kpad = (k + 31) / 32 * 32;
     const std::size_t stride = simdops::q8RowStride(kpad);
     if (rows == 0 || kpad < 32 || stride == 0) { return; }
@@ -84,10 +86,10 @@ inline bool gemvQ8Acc(Tensor &z, const std::vector<unsigned char> &buf, std::siz
                       std::vector<float> &ts)
 {
     if (buf.empty() || kpad == 0) { return false; }
-    if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
-    if ((std::size_t)x.shape[0] != (std::size_t)kdim) { return false; }
-    if (z.shape.size() != 2 || z.shape[1] != 1 || z.strideOf(0) != 1) { return false; }
-    if ((std::size_t)z.shape[0] != (std::size_t)rows) { return false; }
+    if (x.shape().rank() != 2 || x.shape()[1] != 1 || x.stride()[0] != 1) { return false; }
+    if ((std::size_t)x.shape()[0] != (std::size_t)kdim) { return false; }
+    if (z.shape().rank() != 2 || z.shape()[1] != 1 || z.stride()[0] != 1) { return false; }
+    if ((std::size_t)z.shape()[0] != (std::size_t)rows) { return false; }
     pad.assign(kpad, 0.0f);
     std::memcpy(pad.data(), x.data(), (std::size_t)kdim * sizeof(float));
     tq.assign(kpad, 0);
@@ -102,10 +104,10 @@ inline bool gemvHalfAcc(Tensor &z, const std::vector<std::uint16_t> &wh,
 {
     if (wh.empty()) { return false; }
     if (kdim < 8) { return false; }
-    if (x.shape.size() != 2 || x.shape[1] != 1 || x.strideOf(0) != 1) { return false; }
-    if ((std::size_t)x.shape[0] != (std::size_t)kdim) { return false; }
-    if (z.shape.size() != 2 || z.shape[1] != 1 || z.strideOf(0) != 1) { return false; }
-    if ((std::size_t)z.shape[0] != (std::size_t)rows) { return false; }
+    if (x.shape().rank() != 2 || x.shape()[1] != 1 || x.stride()[0] != 1) { return false; }
+    if ((std::size_t)x.shape()[0] != (std::size_t)kdim) { return false; }
+    if (z.shape().rank() != 2 || z.shape()[1] != 1 || z.stride()[0] != 1) { return false; }
+    if ((std::size_t)z.shape()[0] != (std::size_t)rows) { return false; }
     return simdops::gemv_half(z.data(), (std::size_t)rows, wh.data(),
                               (std::size_t)kdim, x.data());
 }
@@ -122,16 +124,16 @@ public:
         :inputDim(inputDim_), pos(0)
     {
         /* pe must be allocated: it was previously written out of bounds. */
-        pe = Tensor(inputDim, 1);
-        o = Tensor(inputDim, 1);
-        e = Tensor(inputDim, 1);
+        pe = Tensor::zeros(Shape({inputDim, 1}));
+        o = Tensor::zeros(Shape({inputDim, 1}));
+        e = Tensor::zeros(Shape({inputDim, 1}));
     }
 
     Tensor& forward(const Tensor& x, bool inference=false) override
     {
         requireWired("PositionalEncoder");     /* 死代码守卫: 见 ilayer.h */
-        float d = float(x.size());
-        for (std::size_t i = 0; i < x.size(); i++) {
+        float d = float(x.numel());
+        for (std::size_t i = 0; i < x.numel(); i++) {
             if (i%2 == 0) {
                 pe[i] = std::sin(float(pos)/std::pow(10000.0f, float(i)/d));
             } else {
@@ -146,11 +148,11 @@ public:
     void backward(const Tensor& x, Tensor &ei) override
     {
         /* o = x + pe with pe a constant, so dL/dx = dL/do = e */
-        for (std::size_t i = 0; i < e.size(); i++) {
+        for (std::size_t i = 0; i < e.numel(); i++) {
             ei[i] += e[i];
         }
-        e.zero();
-        o.zero();
+        e.fill(0.0f);
+        o.fill(0.0f);
         return;
     }
     void SGD(float lr) override
@@ -195,9 +197,9 @@ public:
         ScaledDotProductGrad(){}
         void zero()
         {
-            wq.zero();
-            wk.zero();
-            wv.zero();
+            wq.fill(0.0f);
+            wk.fill(0.0f);
+            wv.fill(0.0f);
             return;
         }
     };
@@ -233,28 +235,28 @@ public:
         :inputDim(inputDim_),outputDim(outputDim_)
     {
         type = LAYER_SCALEDDOTPRODUCT;
-        wq = Tensor(outputDim, inputDim);
-        wk = Tensor(outputDim, inputDim);
-        wv = Tensor(outputDim, inputDim);
+        wq = Tensor::zeros(Shape({outputDim, inputDim}));
+        wk = Tensor::zeros(Shape({outputDim, inputDim}));
+        wv = Tensor::zeros(Shape({outputDim, inputDim}));
         Random::uniform(wq, -1, 1);
         Random::uniform(wk, -1, 1);
         Random::uniform(wv, -1, 1);
-        q = Tensor(outputDim, 1);
-        k = Tensor(outputDim, 1);
-        v = Tensor(outputDim, 1);
-        o = Tensor(outputDim, 1);
-        e = Tensor(outputDim, 1);
-        z = Tensor(outputDim, outputDim);
+        q = Tensor::zeros(Shape({outputDim, 1}));
+        k = Tensor::zeros(Shape({outputDim, 1}));
+        v = Tensor::zeros(Shape({outputDim, 1}));
+        o = Tensor::zeros(Shape({outputDim, 1}));
+        e = Tensor::zeros(Shape({outputDim, 1}));
+        z = Tensor::zeros(Shape({outputDim, outputDim}));
         if (withGrad_) {
-            g.wq = Tensor(outputDim, inputDim);
-            g.wk = Tensor(outputDim, inputDim);
-            g.wv = Tensor(outputDim, inputDim);
-            gv.wq = Tensor(outputDim, inputDim);
-            gv.wk = Tensor(outputDim, inputDim);
-            gv.wv = Tensor(outputDim, inputDim);
-            gm.wq = Tensor(outputDim, inputDim);
-            gm.wk = Tensor(outputDim, inputDim);
-            gm.wv = Tensor(outputDim, inputDim);
+            g.wq = Tensor::zeros(Shape({outputDim, inputDim}));
+            g.wk = Tensor::zeros(Shape({outputDim, inputDim}));
+            g.wv = Tensor::zeros(Shape({outputDim, inputDim}));
+            gv.wq = Tensor::zeros(Shape({outputDim, inputDim}));
+            gv.wk = Tensor::zeros(Shape({outputDim, inputDim}));
+            gv.wv = Tensor::zeros(Shape({outputDim, inputDim}));
+            gm.wq = Tensor::zeros(Shape({outputDim, inputDim}));
+            gm.wk = Tensor::zeros(Shape({outputDim, inputDim}));
+            gm.wv = Tensor::zeros(Shape({outputDim, inputDim}));
         }
         d = std::sqrt(outputDim);
     }
@@ -265,21 +267,21 @@ public:
     }
     Tensor& forward(const RL::Tensor &x, bool inference=false) override
     {
-        q.zero();
-        k.zero();
-        v.zero();
-        z.zero();
-        o.zero();
+        q.fill(0.0f);
+        k.fill(0.0f);
+        v.fill(0.0f);
+        z.fill(0.0f);
+        o.fill(0.0f);
         if (!gemvQ8Acc(q, wqQ, wqQk, x, outputDim, inputDim, q8pad, q8xq, q8xs) &&
-            !gemvHalfAcc(q, wqH, x, outputDim, inputDim)) { Tensor::MM::ikkj(q, wq, x); }
+            !gemvHalfAcc(q, wqH, x, outputDim, inputDim)) { linalg::matmulAcc(q, wq, x); }
         if (!gemvQ8Acc(k, wkQ, wkQk, x, outputDim, inputDim, q8pad, q8xq, q8xs) &&
-            !gemvHalfAcc(k, wkH, x, outputDim, inputDim)) { Tensor::MM::ikkj(k, wk, x); }
+            !gemvHalfAcc(k, wkH, x, outputDim, inputDim)) { linalg::matmulAcc(k, wk, x); }
         if (!gemvQ8Acc(v, wvQ, wvQk, x, outputDim, inputDim, q8pad, q8xq, q8xs) &&
-            !gemvHalfAcc(v, wvH, x, outputDim, inputDim)) { Tensor::MM::ikkj(v, wv, x); }
-        Tensor::MM::ikjk(z, q, k);
-        z /= d;
+            !gemvHalfAcc(v, wvH, x, outputDim, inputDim)) { linalg::matmulAcc(v, wv, x); }
+        linalg::matmulNtAcc(z, q, k);
+        simdops::div(z.data(), z.data(), d, (std::size_t)z.numel());   /* v1: z /= d */
         softmax(z);
-        Tensor::MM::ikkj(o, z, v);
+        linalg::matmulAcc(o, z, v);
         return o;
     }
 
@@ -294,32 +296,32 @@ public:
     */
     void backward_jacobian(Tensor &ei)
     {
-        Tensor dv(outputDim, 1);
-        Tensor::MM::kikj(dv, z, e);
+        Tensor dv = Tensor::zeros(Shape({outputDim, 1}));
+        linalg::matmulTnAcc(dv, z, e);
 
-        Tensor dz_hat(outputDim, outputDim);
-        Tensor::MM::ikjk(dz_hat, e, v);
+        Tensor dz_hat = Tensor::zeros(Shape({outputDim, outputDim}));
+        linalg::matmulNtAcc(dz_hat, e, v);
 
         /* Explicit N²×N² Jacobian matrix construction (O(N⁴) memory + time) */
         Tensor J = Softmax::jacobian(z);           // N² × N² matrix!
         Tensor dz_hat_vec = dz_hat;
-        dz_hat_vec.reshape(outputDim*outputDim, 1);
-        Tensor dz_vec(outputDim*outputDim, 1);
-        Tensor::MM::kikj(dz_vec, J, dz_hat_vec);   // J^T · vec(dz_hat)
-        dz_vec.reshape(outputDim, outputDim);
+        dz_hat_vec = dz_hat_vec.reshape(Shape({outputDim*outputDim, 1}));
+        Tensor dz_vec = Tensor::zeros(Shape({outputDim*outputDim, 1}));
+        linalg::matmulTnAcc(dz_vec, J, dz_hat_vec);   // J^T · vec(dz_hat)
+        dz_vec = dz_vec.reshape(Shape({outputDim, outputDim}));
 
-        Tensor dq(outputDim, 1);
-        Tensor::MM::ikkj(dq, dz_vec, k);
-        dq /= d;
+        Tensor dq = Tensor::zeros(Shape({outputDim, 1}));
+        linalg::matmulAcc(dq, dz_vec, k);
+        simdops::div(dq.data(), dq.data(), d, (std::size_t)dq.numel());   /* v1: dq /= d */
 
-        Tensor dk(outputDim, 1);
-        Tensor dz_t = dz_vec.tr();
-        Tensor::MM::ikkj(dk, dz_t, q);
-        dk /= d;
+        Tensor dk = Tensor::zeros(Shape({outputDim, 1}));
+        Tensor dz_t = dz_vec.transpose(0, 1);
+        linalg::matmulAcc(dk, dz_t, q);
+        simdops::div(dk.data(), dk.data(), d, (std::size_t)dk.numel());   /* v1: dk /= d */
 
-        Tensor::MM::kikj(ei, wq, dq);
-        Tensor::MM::kikj(ei, wk, dk);
-        Tensor::MM::kikj(ei, wv, dv);
+        linalg::matmulTnAcc(ei, wq, dq);
+        linalg::matmulTnAcc(ei, wk, dk);
+        linalg::matmulTnAcc(ei, wv, dv);
         return;
     }
 
@@ -340,47 +342,47 @@ public:
         */
 
         /* Step 1: ∂L/∂v = z^T · e  (kikj: result(i) = Σ_k z(k,i)·e(k)) */
-        Tensor dv(outputDim, 1);
-        Tensor::MM::kikj(dv, z, e);
+        Tensor dv = Tensor::zeros(Shape({outputDim, 1}));
+        linalg::matmulTnAcc(dv, z, e);
 
         /* Step 2: ∂L/∂ẑ = e · v^T  (ikjk: dz_hat(i,j) = e(i)·v(j)) */
-        Tensor dz_hat(outputDim, outputDim);
-        Tensor::MM::ikjk(dz_hat, e, v);
+        Tensor dz_hat = Tensor::zeros(Shape({outputDim, outputDim}));
+        linalg::matmulNtAcc(dz_hat, e, v);
 
         /* Step 3: ∂L/∂z = J^T · ∂L/∂ẑ  (O(N²) softmax Jacobian-vector product) */
-        Tensor dz(outputDim, outputDim);
+        Tensor dz = Tensor::zeros(Shape({outputDim, outputDim}));
         Softmax::jacobian_transpose_mul(z, dz_hat, dz);
 
         /* Step 4: ∂L/∂q = dz · k / d  */
-        Tensor dq(outputDim, 1);
-        Tensor::MM::ikkj(dq, dz, k);
-        dq /= d;
+        Tensor dq = Tensor::zeros(Shape({outputDim, 1}));
+        linalg::matmulAcc(dq, dz, k);
+        simdops::div(dq.data(), dq.data(), d, (std::size_t)dq.numel());   /* v1: dq /= d */
 
         /* ∂L/∂k = dz^T · q / d */
-        Tensor dk(outputDim, 1);
-        Tensor dz_t = dz.tr();
-        Tensor::MM::ikkj(dk, dz_t, q);
-        dk /= d;
+        Tensor dk = Tensor::zeros(Shape({outputDim, 1}));
+        Tensor dz_t = dz.transpose(0, 1);
+        linalg::matmulAcc(dk, dz_t, q);
+        simdops::div(dk.data(), dk.data(), d, (std::size_t)dk.numel());   /* v1: dk /= d */
 
         /* Step 5: ∂L/∂x = Wq^T·dq + Wk^T·dk + Wv^T·dv
            NOTE: DO NOT zero ei here! May be called from multi-head attention
            which accumulates all heads' gradients. */
-        Tensor::MM::kikj(ei, wq, dq);
-        Tensor::MM::kikj(ei, wk, dk);
-        Tensor::MM::kikj(ei, wv, dv);
+        linalg::matmulTnAcc(ei, wq, dq);
+        linalg::matmulTnAcc(ei, wk, dk);
+        linalg::matmulTnAcc(ei, wv, dv);
 
         /* Step 6: Parameter gradients */
-        Tensor::MM::ikjk(g.wq, dq, x);    // g.wq += dq · x^T
-        Tensor::MM::ikjk(g.wk, dk, x);    // g.wk += dk · x^T
-        Tensor::MM::ikjk(g.wv, dv, x);    // g.wv += dv · x^T
+        linalg::matmulNtAcc(g.wq, dq, x);    // g.wq += dq · x^T
+        linalg::matmulNtAcc(g.wk, dk, x);    // g.wk += dk · x^T
+        linalg::matmulNtAcc(g.wv, dv, x);    // g.wv += dv · x^T
 
         /* Clear cached state */
-        q.zero();
-        k.zero();
-        v.zero();
-        z.zero();
-        o.zero();
-        e.zero();
+        q.fill(0.0f);
+        k.fill(0.0f);
+        v.fill(0.0f);
+        z.fill(0.0f);
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
@@ -459,9 +461,9 @@ public:
      virtual void write(std::ostream &file) override
      {
          /* w */
-         file<<wq.toString()<<std::endl;
-         file<<wk.toString()<<std::endl;
-         file<<wv.toString()<<std::endl;
+         file<<codec::encodeTensorLine(wq)<<std::endl;
+         file<<codec::encodeTensorLine(wk)<<std::endl;
+         file<<codec::encodeTensorLine(wv)<<std::endl;
          return;
      }
 
@@ -470,13 +472,13 @@ public:
          /* w */
          std::string wqs;
          std::getline(file, wqs);
-         wq = Tensor::fromString(wqs);
+         codec::decodeTensorLine(wqs.c_str(), wqs.size(), wq);
          std::string wks;
          std::getline(file, wks);
-         wk = Tensor::fromString(wks);
+         codec::decodeTensorLine(wks.c_str(), wks.size(), wk);
          std::string wvs;
          std::getline(file, wvs);
-         wv = Tensor::fromString(wvs);
+         codec::decodeTensorLine(wvs.c_str(), wvs.size(), wv);
          /* [2026-12 R1.11] fp16 常驻副本（开关默认关 => 空操作） */
          buildHalfOf(wq, wqH);
          buildHalfOf(wk, wkH);
@@ -502,9 +504,9 @@ public:
         AttentionGrad(){}
         void zero()
         {
-            w1.zero();
-            w2.zero();
-            b.zero();
+            w1.fill(0.0f);
+            w2.fill(0.0f);
+            b.fill(0.0f);
         }
     };
 public:
@@ -526,28 +528,28 @@ public:
     {
         type = LAYER_ATTENTION;
         outputDim = unitDim*N;
-        w1 = Tensor(outputDim, outputDim);
-        w2 = Tensor(outputDim, inputDim);
-        b = Tensor(outputDim, 1);
+        w1 = Tensor::zeros(Shape({outputDim, outputDim}));
+        w2 = Tensor::zeros(Shape({outputDim, inputDim}));
+        b = Tensor::zeros(Shape({outputDim, 1}));
         Random::uniform(w1, -1, 1);
         Random::uniform(w2, -1, 1);
         Random::uniform(b, -1, 1);
         for (int i = 0; i < N; i++) {
             dotProduct[i] = ScaledDotProduct(inputDim, unitDim, withGrad);
         }
-        a = Tensor(outputDim, 1);
-        o = Tensor(outputDim, 1);
-        e = Tensor(outputDim, 1);
+        a = Tensor::zeros(Shape({outputDim, 1}));
+        o = Tensor::zeros(Shape({outputDim, 1}));
+        e = Tensor::zeros(Shape({outputDim, 1}));
         if (withGrad) {
-            g.w1 = Tensor(outputDim, outputDim);
-            v.w1 = Tensor(outputDim, outputDim);
-            m.w1 = Tensor(outputDim, outputDim);
-            g.w2 = Tensor(outputDim, inputDim);
-            v.w2 = Tensor(outputDim, inputDim);
-            m.w2 = Tensor(outputDim, inputDim);
-            g.b = Tensor(outputDim, 1);
-            v.b = Tensor(outputDim, 1);
-            m.b = Tensor(outputDim, 1);
+            g.w1 = Tensor::zeros(Shape({outputDim, outputDim}));
+            v.w1 = Tensor::zeros(Shape({outputDim, outputDim}));
+            m.w1 = Tensor::zeros(Shape({outputDim, outputDim}));
+            g.w2 = Tensor::zeros(Shape({outputDim, inputDim}));
+            v.w2 = Tensor::zeros(Shape({outputDim, inputDim}));
+            m.w2 = Tensor::zeros(Shape({outputDim, inputDim}));
+            g.b = Tensor::zeros(Shape({outputDim, 1}));
+            v.b = Tensor::zeros(Shape({outputDim, 1}));
+            m.b = Tensor::zeros(Shape({outputDim, 1}));
         }
     }
     static std::shared_ptr<Attention> _(int inputDim, int outputDim, bool withGrad)
@@ -561,11 +563,11 @@ public:
             Tensor &out = dotProduct[i].forward(x, inference);
             a.embedding({i*unitDim, 0}, out);
         }
-        o.zero();
-        Tensor::MM::ikkj(o, w1, a);
-        Tensor::MM::ikkj(o, w2, x);
-        o += b;
-        for (std::size_t i = 0; i < o.size(); i++) {
+        o.fill(0.0f);
+        linalg::matmulAcc(o, w1, a);
+        linalg::matmulAcc(o, w2, x);
+        simdops::add(o.data(), o.data(), b.data(), (std::size_t)o.numel());   /* v1: o += b */
+        for (std::size_t i = 0; i < o.numel(); i++) {
             o[i] = Tanh::f(o[i]);
         }
         return o;
@@ -587,18 +589,18 @@ public:
         */
 
         /* ∂L/∂z = e ⊙ tanh'(o) */
-        Tensor dy(outputDim, 1);
+        Tensor dy = Tensor::zeros(Shape({outputDim, 1}));
         for (std::size_t i = 0; i < outputDim; i++) {
             dy[i] = Tanh::df(o[i])*e[i];
         }
         /* w2 residual path: ∂L/∂x += w2^T · dy  */
-        Tensor::MM::kikj(ei, w2, dy);
+        linalg::matmulTnAcc(ei, w2, dy);
 
         /* w1 attention path through heads:
            ∂L/∂a = w1^T · dy
            then backprop through each head */
-        Tensor da(outputDim, 1);
-        Tensor::MM::kikj(da, w1, dy);
+        Tensor da = Tensor::zeros(Shape({outputDim, 1}));
+        linalg::matmulTnAcc(da, w1, dy);
         for (int i = 0; i < N; i++) {
             /*
                 Broadcast the correct gradient to each ScaledDotProduct head.
@@ -618,11 +620,11 @@ public:
             g.b  += dy
             For each head: da_i = block_of(w1^T·dy), gradient(da_i)
         */
-        Tensor::MM::ikjk(g.w1, dy, a);
-        Tensor::MM::ikjk(g.w2, dy, x);
+        linalg::matmulNtAcc(g.w1, dy, a);
+        linalg::matmulNtAcc(g.w2, dy, x);
         g.b += dy;
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
@@ -817,7 +819,7 @@ public:
         Tensor wo;
     public:
         MHAGrad(){}
-        void zero() { wo.zero(); }
+        void zero() { wo.fill(0.0f); }
     };
 public:
     int inputDim;
@@ -888,7 +890,7 @@ public:
             }
         }
 
-        wo = Tensor(d_model, d_model);
+        wo = Tensor::zeros(Shape({d_model, d_model}));
         Random::uniform(wo, -1, 1);
         /*
            仍然构造 NumHeads 个 (而不是 numHeads 个): 每个 ScaledDotProduct 的构造
@@ -904,13 +906,13 @@ public:
                 heads[(std::size_t)i] = h;
             }
         }
-        a = Tensor(d_model, 1);
-        o = Tensor(d_model, 1);
-        e = Tensor(d_model, 1);
+        a = Tensor::zeros(Shape({d_model, 1}));
+        o = Tensor::zeros(Shape({d_model, 1}));
+        e = Tensor::zeros(Shape({d_model, 1}));
         if (withGrad) {
-            g.wo = Tensor(d_model, d_model);
-            v.wo = Tensor(d_model, d_model);
-            m.wo = Tensor(d_model, d_model);
+            g.wo = Tensor::zeros(Shape({d_model, d_model}));
+            v.wo = Tensor::zeros(Shape({d_model, d_model}));
+            m.wo = Tensor::zeros(Shape({d_model, d_model}));
         }
     }
 
@@ -948,11 +950,11 @@ public:
     */
     long long paramCount() const override
     {
-        long long t = (long long)wo.size();
+        long long t = (long long)wo.numel();
         for (std::size_t i = 0; i < heads.size(); i++) {
-            t += (long long)heads[i].wq.size()
-               + (long long)heads[i].wk.size()
-               + (long long)heads[i].wv.size();
+            t += (long long)heads[i].wq.numel()
+               + (long long)heads[i].wk.numel()
+               + (long long)heads[i].wv.numel();
         }
         return t;
     }
@@ -977,9 +979,9 @@ public:
             a.embedding({i*d_k, 0}, head_out);
         }
         /* o = Wo · a */
-        o.zero();
+        o.fill(0.0f);
         if (!gemvQ8Acc(o, woQ, woQk, a, d_model, d_model, o8pad, o8xq, o8xs) &&
-            !gemvHalfAcc(o, woH, a, d_model, d_model)) { Tensor::MM::ikkj(o, wo, a); }
+            !gemvHalfAcc(o, woH, a, d_model, d_model)) { linalg::matmulAcc(o, wo, a); }
         return o;
     }
 
@@ -992,8 +994,8 @@ public:
                 head_i.backward(ei)  (accumulates ∂L/∂x_head_i into ei)
         */
         /* ∂L/∂all_heads = Wo^T · e */
-        Tensor da(d_model, 1);
-        Tensor::MM::kikj(da, wo, e);
+        Tensor da = Tensor::zeros(Shape({d_model, 1}));
+        linalg::matmulTnAcc(da, wo, e);
         /* NOTE: da is ∂L/∂all_heads, i.e. the gradient w.r.t. the CONCATENATED
            HEAD OUTPUTS — it is not ∂L/∂x. MHA has no residual path, so adding
            it to ei would double-count / corrupt the input gradient. The input
@@ -1012,10 +1014,10 @@ public:
             g.Wo += e · a^T
             For each head i: head_i.gradient(x, y)
         */
-        Tensor::MM::ikjk(g.wo, e, a);
+        linalg::matmulNtAcc(g.wo, e, a);
 
-        o.zero();
-        e.zero();
+        o.fill(0.0f);
+        e.fill(0.0f);
         return;
     }
 
