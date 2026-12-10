@@ -37,6 +37,15 @@ namespace intl {
 /* 将杀分值: 与正常评估 (最多几百分) 拉得很开, 保证"将杀优先于一切" */
 constexpr int kMateScore = 30000;
 
+/*
+ *  叶子评估钩子（EVAB = "学出来的 Alpha-Beta" 用）: 留空就用手工评估
+ *  `Board::evaluateForSideToMove()`。签名必须按**轮走方视角、兵 = 100**返回，
+ *  与手工评估同量纲 —— 否则搜索的替换表/裁剪阈值全都会错位。
+ *  用函数指针 + ctx 而不是 std::function：这是热路径（每个叶子一次），
+ *  避免每次调用都走一次间接 + 可能的小对象分配。
+ */
+using LeafEvaluator = int (*)(const Board &board, void *ctx);
+
 struct SearchOptions {
     int depth = 6;              /* 最大深度 (半回合) */
     int maxTimeMs = 3000;       /* 时间上限 (毫秒); 0 = 不限 */
@@ -44,6 +53,9 @@ struct SearchOptions {
     bool useQuiescence = true;  /* 静态搜索开关 */
     bool useLmr = true;         /* late move reduction 开关 */
     int ttMegaBytes = 16;       /* 置换表大小 */
+    /* 可选叶子评估（EVAB）; 非空时**替代**手工评估, ctx 原样透传 */
+    LeafEvaluator leafEval = nullptr;
+    void *leafEvalCtx = nullptr;
 };
 
 struct SearchResult {

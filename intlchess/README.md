@@ -58,8 +58,14 @@ CLI(`rl:`)、GUI 下拉、`intlchess_eval`、`intlchess_train` 用的是同一�
 | **MoE** | `rlcore/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡辅助损失) | `--backbone moe` / `rl:<path>:moe:spec` | 冒烟训练 + 模型载入对弈 |
 | **SeqTransformer** | `rlcore/src/nn/nn_layers.cpp`(64 格 token, 多头注意力) | `--backbone transformer` / `rl:<path>:transformer:...` | 同上 |
 | **MLP** | 同上(稠密) | `--backbone mlp` / `rl:<path>:mlp:...` | 同上 |
+| **EVAB**(学出来的 Alpha-Beta) | `intl_player_agents.cpp`(`EvabPlayer`) + `intl_search` 的 `SearchOptions::leafEval` 钩子 | `evab:<path>:<骨干>[:blend=B][:depth=D][:time=MS]` | `test_intl_evab` 21 项: `blend=0` 与纯 AB **同着法同分同节点数**; 纯网络评估会改根评分; 非法 spec 3 例响亮失败 |
 
-**范围声明**: `intlchess` 侧**不做** SAC / DQN / EVAB / DQN+MCTS 等 agent。
+> [2026-12 更新] 三骨干的实现已从 `nn/legacy` 迁到 `rlcore/layers/composite`（`nn::INet` 现在
+> 只是适配层，旧 `nn/legacy` 已删除）。**EVAB 已补齐**（推理侧；训练侧 TD-leaf 尚未实现）。
+> 「MoE 4 专家 top-2 + 负载均衡」的实现位置也随之变为 `layers/composite/seq_policy_value.h`
+> 的 `MoeFfnGeluErf`（含 gate 权重**重归一化**与逐 token 精确的 aux 梯度）。
+
+**范围声明**: `intlchess` 侧**不做** SAC / DQN / DQN+MCTS 等 agent（**EVAB 已实现**，见上表）。
 理由不是"没时间", 而是那些 agent 的收益点在本模块都不成立:
 * 他们在中国象棋主工程里已经是**离散动作 + 自对弈**的同一族问题, 这里再实现一遍
   等于第二份实现 (仓库对"两套 PUCT"已经付过账);

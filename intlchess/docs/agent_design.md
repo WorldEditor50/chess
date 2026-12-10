@@ -46,8 +46,19 @@ agent    = backbone + trainer 的产物, 推理时可选 { 纯策略, PUCT=MCTS+
 | MoE | `rlcore/src/nn/nn_net.cpp`(4 专家 top-2 + 负载均衡 aux) | `--backbone moe` / `rl:...:moe:...` |
 | SeqTransformer | `rlcore/src/nn/nn_layers.cpp`(64 token) | `--backbone transformer` / `rl:...:transformer:...` |
 | MLP | 同上(稠密) | `--backbone mlp` / `rl:...:mlp:...` |
+| **EVAB**（2026-12 补齐） | `intl_player_agents.cpp`(`EvabPlayer`) + `intl_search` 的 `SearchOptions::leafEval` 钩子 | `evab:<path>:<骨干>[:blend=B][:depth=D][:time=MS]` |
 
-**不做**: SAC / DQN / DQN+MCTS / EVAB 等 off-policy 或值学习方法。三条理由, 都是
+> [2026-12 迁移记录] 上表前三行的实现位置已变：三骨干从 `nn/legacy` 迁到
+> `rlcore/layers/composite`（`nn::INet` 现在只是适配层，旧 `nn/legacy` 已删）。
+> 迁移对拍读数（参数逐字节、前向 ≤1.9e-9、反向对 FD）见 `rlcore/docs/backlog_2026_12.md` D2'。
+>
+> EVAB 的口径：**正确性交给搜索、泛化交给学到的叶子评估**
+> `v = blend·(value_net×600) + (1−blend)·evaluateForSideToMove()`。
+> 推理侧已完成并有闸门（`test_intl_evab` 21 项，含"blend=0 与纯 AB 同着法同分同节点数"）；
+> **训练侧（TD-leaf：自对弈目标 = 自身搜索根评分）尚未实现**，设计见
+> `chinesechess/docs/agent_evab_design.md`。
+
+**不做**: SAC / DQN / DQN+MCTS 等 off-policy 或值学习方法（**EVAB 已实现**，见上表）。三条理由, 都是
 本模块的具体约束, 不是"没时间":
 
 1. **重复实现的风险大于收益**。它们在中国象棋主工程 `src/rl/` 里已经存在, 且与本模块

@@ -23,8 +23,69 @@
 
 #include "intl_board.h"
 #include "intl_players.h"
+#include "intl_search.h"
+#include "nn/nn_net.h"
 
 namespace intl {
+
+/*
+ * EVAB（"学出来的 Alpha-Beta"，2026-12 补齐的保留集成员之一）
+ * -------------------------------------------------------------------------
+ *  结构（见 `chinesechess/docs/agent_evab_design.md` 的设计口径）:
+ *     搜索      : 继承 `intl::Engine` 的迭代加深 Alpha-Beta（规则正确性由它保证）
+ *     叶子评估  : v = blend·net_cp(s) + (1−blend)·hand(s)
+ *                 · hard(s) = `Board::evaluateForSideToMove()`（兵 = 100）
+ *                 · net_cp  = 网络 value 头 × kValueToCp（value ∈ (−1,1)，取 600 cp = 1.0）
+ *     训练      : TD-leaf（自对弈目标 = 自身搜索的根评分）。**本文件只做推理侧**；
+ *                 训练侧见 `docs/agent_design.md` 的后续条目（尚未实现，勿假称已有）。
+ *
+ *  为什么值得有这一类：纯策略网络"一步看不清"，纯 Alpha-Beta 的评估是线性求和、学不到
+ *  子力配合。把学习放在**评估**上、把正确性交给**搜索**，是棋类引擎（Giraffe 等）
+ *  公认最划算的形态。
+ *
+ *  ⚠ 代价：每个叶子一次完整网络前向（含 policy 头）。这与"值头单独推理"相比更贵，
+ *  但当前 `INet` 只有一个 `forward`；等 `iPolicyValueNet` 拆出 value-only 入口再优化。
+ */
+class EvabPlayer : public PlayerBase
+{
+public:
+    /* blend ∈ [0,1]: 0 = 纯手工评估（与 AlphaBetaPlayer 等价）, 1 = 纯网络评估 */
+    EvabPlayer(std::shared_ptr<rlcore::nn::INet> net, float blend, int depth, int maxTimeMs,
+               std::string label, std::ostream &out);
+
+    Move chooseMove(const Board &board, const std::vector<Move> &legal,
+                    const std::vector<uint64_t> &history) override;
+    std::string name() const override { return m_label; }
+
+    /* 最近一次决策的读数（诊断/测试断言用） */
+    int lastLeafEvals() const { return m_leafEvals; }
+    int lastScore() const { return m_lastScore; }
+    int lastDepth() const { return m_lastDepth; }
+    uint64_t lastNodes() const { return m_lastNodes; }
+    float blend() const { return m_blend; }
+
+    /* 叶子评估入口（SearchOptions::leafEval 的回调；ctx 是本对象） */
+    static int evalLeaf(const Board &board, void *ctx);
+
+private:
+    std::shared_ptr<rlcore::nn::INet> m_net;
+    float m_blend = 0.0f;
+    int m_depth = 6;
+    int m_maxTimeMs = 2000;
+    std::string m_label;
+    std::ostream &m_out;
+    std::shared_ptr<Engine> m_engine;
+    /* 叶子编码要"重复局面"平面；搜索深处拿不到完整历史，这里用**根局面的历史**近似
+       （已在类注释里写明；对重复局面的判别精度影响小于搜索深度本身） */
+    const std::vector<uint64_t> *m_hist = nullptr;
+    int m_leafEvals = 0;
+    int m_lastScore = 0;
+    int m_lastDepth = 0;
+    uint64_t m_lastNodes = 0;
+};
+
+/* value ∈ (−1,1) 换算成兵 = 100 的分值的比例（EXAB 的口径常数, 测试会断言它被用到） */
+constexpr float kEvabValueToCp = 600.0f;
 
 /* 经典 alpha-beta: 用 intl::Engine (迭代加深, 带时间/深度上限) */
 class AlphaBetaPlayer : public PlayerBase

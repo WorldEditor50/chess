@@ -73,7 +73,13 @@ struct SearchState {
 
 int evaluateForSearch(SearchState &S)
 {
-    const int eval = S.board->evaluateForSideToMove();
+    int eval = 0;
+    if (S.opt.leafEval != nullptr) {
+        /* EVAB: 叶子评估换成调用方给的函数（网络 ⊕ 手工）。它已按"轮走方视角、兵=100"返回。 */
+        eval = S.opt.leafEval(*S.board, S.opt.leafEvalCtx);
+    } else {
+        eval = S.board->evaluateForSideToMove();
+    }
     return eval + 8;   /* 很小的先手补偿: 同分局面里轮走方略优 */
 }
 

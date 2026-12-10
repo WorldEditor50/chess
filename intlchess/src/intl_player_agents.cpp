@@ -262,6 +262,147 @@ std::unique_ptr<PlayerBase> makeRlPlayerFromSpec(const std::string &spec,
 
 } // namespace
 
+/* =========================================================================
+ *  EvabPlayer —— 学出来的 Alpha-Beta（保留集成员）
+ * ========================================================================= */
+
+EvabPlayer::EvabPlayer(std::shared_ptr<rlcore::nn::INet> net, float blend, int depth,
+                       int maxTimeMs, std::string label, std::ostream &out)
+    : m_net(std::move(net)),
+      m_blend(std::min(1.0f, std::max(0.0f, blend))),
+      m_depth(depth > 0 ? depth : 4),
+      m_maxTimeMs(maxTimeMs > 0 ? maxTimeMs : 0),
+      m_label(std::move(label)),
+      m_out(out)
+{
+    if (!m_net) {
+        throw std::invalid_argument("EvabPlayer: 网络不能为空");
+    }
+    m_engine = std::make_shared<Engine>();
+}
+
+int EvabPlayer::evalLeaf(const Board &board, void *ctx)
+{
+    EvabPlayer *self = static_cast<EvabPlayer *>(ctx);
+    const int hand = board.evaluateForSideToMove();
+    if (self->m_blend <= 0.0f) {
+        /* blend = 0：完全不碰网络 ⇒ 与纯 Alpha-Beta **逐位相同**（测试里有这条闸门） */
+        return hand;
+    }
+    static const std::vector<uint64_t> kEmpty;
+    const std::vector<uint64_t> &hist = self->m_hist ? *self->m_hist : kEmpty;
+    const rlcore::nn::NetOut o = nn::forwardPosition(*self->m_net, board, hist);
+    self->m_leafEvals++;
+    const float netCp = o.value * kEvabValueToCp;
+    const float blended = self->m_blend * netCp + (1.0f - self->m_blend) * (float)hand;
+    return (int)std::lround(blended);
+}
+
+Move EvabPlayer::chooseMove(const Board &board, const std::vector<Move> &legal,
+                            const std::vector<uint64_t> &history)
+{
+    if (legal.empty()) {
+        return Move();
+    }
+    m_hist = &history;
+    m_leafEvals = 0;
+    SearchOptions opt;
+    opt.depth = m_depth;
+    opt.maxTimeMs = m_maxTimeMs;
+    opt.leafEval = &EvabPlayer::evalLeaf;
+    opt.leafEvalCtx = this;
+    const SearchResult r = m_engine->search(board, history, opt);
+    m_lastScore = r.score;
+    m_lastDepth = r.depth;
+    m_lastNodes = r.nodes;
+    m_hist = nullptr;
+    if (r.move.from == 0 && r.move.to == 0) {
+        return legal.front();   /* 搜索没给走法（极端情况）: 退回第一个合法着 */
+    }
+    return r.move;
+}
+
+namespace {
+
+/* `evab:<path>:<骨干>[:blend=B][:depth=D][:time=MS]`
+ * 骨干名称与 rl: 一致（mlp / transformer / moe），尺寸默认值也与训练 CLI 一致。 */
+std::unique_ptr<PlayerBase> makeEvabPlayerFromSpec(const std::string &spec, std::string *error)
+{
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (;;) {
+        const size_t pos = spec.find(':', start);
+        if (pos == std::string::npos) {
+            parts.push_back(spec.substr(start));
+            break;
+        }
+        parts.push_back(spec.substr(start, pos - start));
+        start = pos + 1;
+    }
+    if (parts.size() < 3) {
+        if (error) {
+            *error = "evab spec 至少要有 evab:<path>:<骨干> —— 实得: " + spec;
+        }
+        return nullptr;
+    }
+    rlcore::nn::NetConfig cfg;
+    cfg.actionDim = nn::kActionDim;
+    const std::string &backbone = parts[2];
+    if (backbone == "mlp") {
+        cfg.backbone = rlcore::nn::Backbone::MLP;
+        cfg.hidden = 128;
+    } else if (backbone == "transformer") {
+        cfg.backbone = rlcore::nn::Backbone::Transformer;
+        cfg.dim = 32;
+        cfg.layers = 2;
+        cfg.heads = 4;
+        cfg.ffnHidden = 48;
+    } else if (backbone == "moe") {
+        cfg.backbone = rlcore::nn::Backbone::MoE;
+        cfg.dim = 32;
+        cfg.layers = 2;
+        cfg.heads = 4;
+        cfg.ffnHidden = 48;
+        cfg.experts = 4;
+        cfg.topK = 2;
+    } else {
+        if (error) {
+            *error = "evab spec 的骨干不认识: " + backbone + "（支持 mlp / transformer / moe）";
+        }
+        return nullptr;
+    }
+    float blend = 0.5f;
+    int depth = 6;
+    int timeMs = 2000;
+    for (size_t i = 3; i < parts.size(); i++) {
+        const std::string &p = parts[i];
+        if (p.rfind("blend=", 0) == 0) {
+            blend = (float)std::atof(p.c_str() + 6);
+        } else if (p.rfind("depth=", 0) == 0) {
+            depth = std::atoi(p.c_str() + 6);
+        } else if (p.rfind("time=", 0) == 0) {
+            timeMs = std::atoi(p.c_str() + 5);
+        } else if (!p.empty()) {
+            if (error) {
+                *error = "evab spec 里不认识的选项: " + p +
+                         "（支持 blend=B / depth=D / time=MS）";
+            }
+            return nullptr;
+        }
+    }
+    std::shared_ptr<rlcore::nn::INet> net = RlPlayer::loadModel(parts[1], cfg, error);
+    if (!net) {
+        return nullptr;
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "@blend%.2f@d%d", (double)blend, depth);
+    const std::string label = "EVAB:" + parts[1] + buf;
+    return std::unique_ptr<PlayerBase>(new EvabPlayer(net, blend, depth, timeMs, label,
+                                                      std::cout));
+}
+
+}  // namespace
+
 std::unique_ptr<PlayerBase> makeAgentFromSpec(const std::string &spec,
                                               std::string *error)
 {
@@ -279,9 +420,13 @@ std::unique_ptr<PlayerBase> makeAgentFromSpec(const std::string &spec,
     if (spec.rfind("rl:", 0) == 0) {
         return makeRlPlayerFromSpec(spec, error);
     }
+    if (spec.rfind("evab:", 0) == 0) {
+        return makeEvabPlayerFromSpec(spec, error);
+    }
     if (error) {
         *error = "无法识别的 spec: " + spec +
-                 " (支持 ab:N / random / mcts:<sims> / rl:<path>:<骨干>:sims=N)";
+                 " (支持 ab:N / random / mcts:<sims> / rl:<path>:<骨干>:sims=N / "
+                 "evab:<path>:<骨干>[:blend=B][:depth=D][:time=MS])";
     }
     return nullptr;
 }
