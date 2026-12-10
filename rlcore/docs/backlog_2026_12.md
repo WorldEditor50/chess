@@ -54,6 +54,8 @@
 | C10 | 回放池与 PER | ⏸ | 随 C3-pre 作废（PER 属算法侧能力，游戏自持） |
 | C11 | 诊断读数迁移 | ✅ **完成** | `diagnostics/{metrics,diagnostics}.h`（≈940 行，搬自 `chinesechess/src/rl/diag.h` 并去掉游戏语义）。`test_rlcore_diagnostics` **2734 项**，其中**与旧 `diag.h` 逐位对拍 2651 个读数全部相等**（旧头只依赖标准库，测试直接 include 它当参考；旧头缺失时自动 SKIP）。内容：熵/CE/KL/方差/EV/CV/校准/pearson/zFrom\* 三口径/qForParent/ValueDiag/RootDiag/MoveBehavior/TrainDiag/GameStat/Aggregates/CSV（宽表 + TB 长表） |
 
+| C12 | **算法归属判据重评**（"RL 算法只留游戏"是否成立） | ✅ **评估完成，判据待拍板** | 实测证伪了粗口径：`rlcore/src/alg/` 2 448 行里 **772 行（`selfplay.h/.cpp`）就是 PPO/AZ 算法本体**，且是 intlchess 唯一生产训练入口（`intl_train_main.cpp`），象棋 test 侧 `XiangqiEnv : rlcore::IGameEnv` 也在跑它；耦合计数的差别不在算法而在 adapter —— 象棋 `ppo.h/.cpp` 走法符号 **57 处** + 硬编码维度 **21 处**，rlcore `selfplay` **0 处**（契约 `ienv.h` 86 + `action_space.h` 93 = **179 行**，adapter 230 行/游戏）。建议改写成**三层判据**（骨架→rlcore / 装配→游戏 / 特化变体→游戏）+ 硬约束"rlcore 算法类必须有 ≥1 生产调用点"。按此条，`bc/dqn/double_dqn/td/batch/sample` **1 676 行零生产消费者**（只有自家 243 项闸门）⇒ 待拍板 R1。全文与 R1–R5 见 `algorithm_scope_reassessment_2026_12.md` |
+
 ## D. 工程接线与遗留破损
 
 | # | 项 | 状态 | 读数 / 说明 |
