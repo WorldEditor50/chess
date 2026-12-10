@@ -467,7 +467,9 @@ static void partD()
     for (std::size_t i = 0; i < kdim; i++) {
         ref[i] = 0.25f;      /* 非零初值: 覆盖型实现会把它抹掉 */
     }
-    ei = ref;
+    /* ⚠ v1 的赋值是深拷贝；v2 只共享 Storage ⇒ 不 clone 的话 `ref` 与 `ei` 是同一块
+       缓冲，下面拿 ref 当参考值就等于"自己跟自己比"（实测最大偏差 4.218e+00）。 */
+    ei = ref.clone();
     RL::linalg::matmulTnAcc(ei, w, e);
     double worst = 0.0;
     for (std::size_t i = 0; i < kdim; i++) {
