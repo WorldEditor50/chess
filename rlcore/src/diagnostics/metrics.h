@@ -387,6 +387,31 @@ inline void appendWindow(std::vector<double> &vWin, std::vector<double> &zWin,
     }
 }
 
+/* ============================================================================
+ *  逐"点"的熵/KL 项（2026-12，搬自 `chinesechess/src/rl/util.hpp` 的
+ *  `RL::entropy` / `Metrics::KL` / `Metrics::JS`）
+ * ============================================================================
+ *  与上面的**向量版**（`entropy(p)` / `crossEntropy` / `klDivergence`）区别：
+ *    * 向量版：把整个分布一次算完（内部先归一）；
+ *    * 下面这三个是**单点项**，调用方自己求和/平均 —— PPO 的熵奖励、逐动作 KL 都是这么用的。
+ *  口径逐位照抄旧实现（`1e-7` 兜底、`log` 是 `std::log`），测试里逐位对拍。
+ * ============================================================================ */
+
+/* 单点的熵项：−p·ln(p + 1e-7)。
+   ⚠ 旧实现里的 `1e-7` 是 **double** 字面量 ⇒ `p + 1e-7` 走 double、`std::log` 也是
+   double 重载，最后才收回 float。这里是**逐位对拍**要求，不是笔误（用 `1e-7f` 会差 1 ulp）。 */
+inline float entropyTerm(float p) { return (float)(-(double)p * std::log((double)p + 1e-7)); }
+
+/* 单点的 KL 项：p·ln(p/q)（旧 `Metrics::KL`） */
+inline float klTerm(float p, float q) { return p * std::log(p / q); }
+
+/* Jensen-Shannon 散度（旧 `Metrics::JS`）：(KL(p‖r) + KL(q‖r))/2, r = (p+q)/2 */
+inline float jensenShannon(float p, float q)
+{
+    const float r = (p + q) / 2.0f;
+    return (klTerm(p, r) + klTerm(q, r)) / 2.0f;
+}
+
 }  // namespace diagnostics
 }  // namespace RL
 

@@ -23,6 +23,7 @@
 
 #include "backends/simd/simd_ops.hpp"
 #include "data/tensor.h"
+#include "linalg/reduce.h"   /* mean()：covariance 与旧实现用同一个均值口径 */
 
 namespace RL {
 namespace linalg {
@@ -166,6 +167,140 @@ inline double distL2(const Tensor &a, const Tensor &b)
         acc += d * d;
     }
     return std::sqrt(acc);
+}
+
+/* ============================================================================
+ *  2026-12：从 `chinesechess/src/rl/util.hpp` 挑过来的**算法无关**统计量
+ * ============================================================================
+ *  挑选原则（见 `docs/utility_port_2026_12.md`）：
+ *    * 纯标量数学、与场景无关 → 进 rlcore；
+ *    * 探索/采样策略（ε-greedy、Gumbel-softmax、noise）→ **留游戏**（算法口径，
+ *      使用点全在 dqn/convdqn/sac/dpg/ddpg/drpg/mpg/convpg/qlstm 里）。
+ *
+ *  ⚠ 逐位口径（与旧实现完全相同，`test_rlcore_util.cpp` 里逐位对拍）：
+ *    * 全部用 **float 顺序累加**（旧实现如此，不要"顺手"改成 double）；
+ *    * `covariance` **不除以 n** —— 旧实现就如此，它是"未归一化协方差"。改成除以 n
+ *      会让调用点量级整体缩小 n 倍，而且不报错；
+ *    * `gmean` 的 `1/n` 指数是 **double**（旧实现 `1.0/numel`），结果再收回 float；
+ *    * 空张量：旧实现返回 NaN（0/0）。框架侧**响亮失败** —— 有意的口径差异。
+ * ============================================================================ */
+
+namespace detail {
+
+inline void requireStatsInput(const Tensor &t, const char *what)
+{
+    if (!t.valid()) { throw std::logic_error(std::string("RL::linalg: ") + what + " 是空张量"); }
+    if (t.device() != Device::CPU) {
+        throw std::runtime_error(std::string("RL::linalg: ") + what + " 在设备侧");
+    }
+    if (!t.isContiguous()) {
+        throw std::logic_error(std::string("RL::linalg: ") + what + " 必须连续");
+    }
+    if (t.numel() <= 0) {
+        throw std::invalid_argument(std::string("RL::linalg: ") + what +
+                                    " 的元素数为 0（该统计量在 n=0 时无定义）");
+    }
+}
+
+}  // namespace detail
+
+/* 围绕给定均值的总体方差：Σ(x_i − u)² / n（float 累加，与旧 `RL::variance` 逐位相同） */
+inline float varianceAround(const Tensor &x, float u)
+{
+    detail::requireStatsInput(x, "varianceAround");
+    const float *p = x.data();
+    const int64_t n = x.numel();
+    float sigma = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        const float d = p[i] - u;
+        sigma += d * d;
+    }
+    return sigma / (float)n;
+}
+
+/* 未归一化协方差：Σ(x1−E x1)(x2−E x2)（**不除以 n**，与旧实现一致） */
+inline float covariance(const Tensor &x1, const Tensor &x2)
+{
+    detail::requireStatsInput(x1, "covariance(x1)");
+    detail::requireStatsInput(x2, "covariance(x2)");
+    if (x1.numel() != x2.numel()) {
+        throw std::invalid_argument("RL::linalg::covariance: 两个张量元素数不符");
+    }
+    const float u = mean(x1);
+    const float v = mean(x2);
+    const float *p1 = x1.data();
+    const float *p2 = x2.data();
+    const int64_t n = x1.numel();
+    float covar = 0.0f;
+    for (int64_t i = 0; i < n; ++i) { covar += (p1[i] - u) * (p2[i] - v); }
+    return covar;
+}
+
+/* 调和平均：n / Σ(1/x_i)（float 累加；含 0 时按 IEEE 得 inf/NaN，不静默改语义） */
+inline float hmean(const Tensor &x)
+{
+    detail::requireStatsInput(x, "hmean");
+    const float *p = x.data();
+    const int64_t n = x.numel();
+    float s = 0.0f;
+    for (int64_t i = 0; i < n; ++i) { s += 1.0f / p[i]; }
+    return (float)n / s;
+}
+
+/* 几何平均：pow(Π x_i, 1/n)（指数用 double，与旧实现一致） */
+inline float gmean(const Tensor &x)
+{
+    detail::requireStatsInput(x, "gmean");
+    const float *p = x.data();
+    const int64_t n = x.numel();
+    float s = 1.0f;
+    for (int64_t i = 0; i < n; ++i) { s *= p[i]; }
+    return (float)std::pow((double)s, 1.0 / (double)n);
+}
+
+/* 三阶中心矩 Σ(x−u)³/n（偏度用；旧名 `RL::M3`） */
+inline float moment3(const Tensor &x, float u)
+{
+    detail::requireStatsInput(x, "moment3");
+    const float *p = x.data();
+    const int64_t n = x.numel();
+    float s = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        const float d = p[i] - u;
+        s += d * d * d;
+    }
+    return s / (float)n;
+}
+
+/* 四阶中心矩 Σ(x−u)⁴/n（峰度用；旧名 `RL::M4`） */
+inline float moment4(const Tensor &x, float u)
+{
+    detail::requireStatsInput(x, "moment4");
+    const float *p = x.data();
+    const int64_t n = x.numel();
+    float s = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        const float d = p[i] - u;
+        s += d * d * d * d;
+    }
+    return s / (float)n;
+}
+
+/* 正态密度：exp(−(x−u)²/(2σ²)) / sqrt(2πσ²)（与旧 `RL::gaussian` 逐位相同） */
+inline float gaussianPdf(float x, float u, float sigma)
+{
+    const float s2 = sigma * sigma;
+    return std::exp(-0.5f * (x - u) * (x - u) / s2) / std::sqrt(2.0f * 3.1415926535898f * s2);
+}
+
+/* 标量夹紧到 [lo, hi]（旧 `RL::clip`）。
+   ⚠ 旧文件里的 `clamp(Tensor&, lo, hi)` **有 bug**（第二行用的是未夹紧的 `xi`，
+   于是下界被丢掉），这里只搬标量版，不搬那个原地版。 */
+inline float clipScalar(float x, float lo, float hi)
+{
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
 }
 
 }  // namespace linalg

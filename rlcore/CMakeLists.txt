@@ -321,6 +321,41 @@ if (RLCORE_BUILD_TESTS)
         RLCORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME rlcore_model COMMAND test_rlcore_model)
 
+    # facilities/cpuinfo.h：运行期指令集探测（搬自 chinesechess/src/rl/cpuinfo.hpp）。
+    # 闸门: 与旧实现同机同二进制一致（avx2/sse2/compiledSet/activeIsUsable/describe 逐字，
+    #      唯一允许差异=重建命令里的宏名）+ compiledSet 取值域 + 环境变量改名兼容。
+    add_executable(test_rlcore_cpuinfo test/test_rlcore_cpuinfo.cpp)
+    target_link_libraries(test_rlcore_cpuinfo PRIVATE rlcore)
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl/cpuinfo.hpp")
+        target_include_directories(test_rlcore_cpuinfo PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl")
+        target_compile_definitions(test_rlcore_cpuinfo PRIVATE RLCORE_HAS_LEGACY_CPUINFO=1)
+    endif()
+    add_test(NAME rlcore_cpuinfo COMMAND test_rlcore_cpuinfo)
+
+    # backends/gpu/device_info.h：设备探测的一行读数（替代各游戏自己写的 gpudevice 胶水）。
+    # 闸门: enumerable()==probe().available、usable()==data_copy::available()、摘要文本
+    #      逐字等于独立参考实现；没编设备后端时那套文案单独核对（本机走不到那条分支）。
+    add_executable(test_rlcore_deviceinfo test/test_rlcore_deviceinfo.cpp)
+    target_link_libraries(test_rlcore_deviceinfo PRIVATE rlcore)
+    add_test(NAME rlcore_deviceinfo COMMAND test_rlcore_deviceinfo)
+
+    # util.hpp 里"算法无关"的那部分（统计/one-hot/逐点熵项）。见 docs/utility_port_2026_12.md。
+    # 闸门: 与旧 util.{hpp,cpp} **逐位对拍**（旧头/旧 TU 存在时；CMake 探测）+ 手算钉子 +
+    #      空张量的"旧给 NaN / 新响亮失败"这条有意差异。
+    add_executable(test_rlcore_util test/test_rlcore_util.cpp)
+    target_link_libraries(test_rlcore_util PRIVATE rlcore)
+    set(RLCORE_LEGACY_UTIL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../chinesechess/src/rl")
+    if (EXISTS "${RLCORE_LEGACY_UTIL_DIR}/util.hpp" AND EXISTS "${RLCORE_LEGACY_UTIL_DIR}/util.cpp")
+        target_include_directories(test_rlcore_util PRIVATE "${RLCORE_LEGACY_UTIL_DIR}")
+        target_sources(test_rlcore_util PRIVATE "${RLCORE_LEGACY_UTIL_DIR}/util.cpp")
+        target_compile_definitions(test_rlcore_util PRIVATE RLCORE_HAS_LEGACY_UTIL=1)
+        message(STATUS "rlcore: util 逐位对拍启用（找到 chinesechess/src/rl/util.{hpp,cpp}）")
+    else()
+        message(STATUS "rlcore: 未找到 chinesechess/src/rl/util.{hpp,cpp}，util 跳过逐位对拍")
+    endif()
+    add_test(NAME rlcore_util COMMAND test_rlcore_util)
+
     # 骨干组装类 (D2'): `layers::composite` 三骨干 + `nn::INet` 适配层，回归对拍用**夹具**
     # （test/data/golden_*.dat/.txt，删除 legacy 之前从旧实现生成并提交）。
     # 闸门: 旧 checkpoint 可读 / 前向与旧实现一致(policy rel<=2e-4) / MoE 的 L_aux 与路由直方图 /

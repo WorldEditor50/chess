@@ -37,6 +37,22 @@ namespace RL {
 namespace simdops {
 
 /*
+ *  读一个"开关型"环境变量（`0` 表示关）。返回 1/0/-1（未设置）。
+ *
+ *  为什么要这个薄封装（2026-12）：此前 rlcore 的 SIMD 开关直接读 `CHESS_SOFTMAX_VEC` /
+ *  `CHESS_DOT4` —— 框架层带着**棋项目的名字**（从 chinesechess 迁过来时没改名）。
+ *  现在**规范名是 `RLCORE_*`**，旧的 `CHESS_*` 仍然认（一次迁移期内两边都能用，
+ *  且旧名优先被读，方便 bisect 老脚本），两者都设置时以 `RLCORE_*` 为准。
+ */
+inline int envFlag(const char *canonical, const char *legacy)
+{
+    const char *s = std::getenv(canonical);
+    if (s == nullptr && legacy != nullptr) { s = std::getenv(legacy); }
+    if (s == nullptr) { return -1; }
+    return (s[0] == '0') ? 0 : 1;
+}
+
+/*
  * 本翻译单元实际启用的指令集。
  *
  * 注意 SSE2 的判据: MSVC 在 x64 下**不定义** __SSE2__ (它只定义 _M_X64 /
@@ -268,14 +284,14 @@ inline bool& softmaxVecRef()
        * 真实权重上 max|dp| = 5.96e-08、max|dv| = 0，argmax 12/12、MCTS 选点 12/12；
        * 全套 ctest 在开/关两种取值下都是 **40/40**（1455 s / 1489 s）⇒
          存量 golden 指纹**不需要重刷**，C3 的重基线要求被经验性地排除。
-       关掉（回到 libm exp + 顺序累加的老位）: `CHESS_SOFTMAX_VEC=0` 或
-       `simdops::setSoftmaxVec(false)`。这条退路用于 bisect 与"要对老读数"。 */
+       关掉（回到 libm exp + 顺序累加的老位）: `RLCORE_SOFTMAX_VEC=0`（旧名
+       `CHESS_SOFTMAX_VEC` 仍认，见 `envFlag`）或 `simdops::setSoftmaxVec(false)`。
+       这条退路用于 bisect 与"要对老读数"。 */
     static bool on = true;
     static bool inited = false;
     if (!inited) {
         inited = true;
-        const char *s = std::getenv("CHESS_SOFTMAX_VEC");
-        if (s != nullptr && s[0] == '0') { on = false; }
+        if (envFlag("RLCORE_SOFTMAX_VEC", "CHESS_SOFTMAX_VEC") == 0) { on = false; }
     }
     return on;
 }
@@ -428,7 +444,7 @@ inline T minValue(const T *x, std::size_t n)
 
 /* [2026-12 R1.26 / Part 25 C1a] `dot` 的 4 累加器开关。**默认关** ——
    它改累加的**分组顺序** ⇒ 结果与单累加器不逐位相同, 属于 C3 的情形
-   (存量 golden 指纹会变)。打开方式: `CHESS_DOT4=1` 或 `simdops::setDot4(true)`。
+   (存量 golden 指纹会变)。打开方式: `RLCORE_DOT4=1` 或 `simdops::setDot4(true)`。
    判据见 Part 25: 只有**缓存驻留**的小 n 有收益; 整网范数(52M 元素)是带宽受限,
    4 累加器拿不到东西。 */
 inline bool& dot4Ref()
@@ -437,14 +453,14 @@ inline bool& dot4Ref()
        * 逐张量裁剪的真实形状下 1.82x (一趟 1786.5 -> 981.2 us, Part 27);
        * 全套 ctest 在开/关两种取值下都是 40/40 (1477.61 s / 1490.33 s) =>
          存量 golden 指纹**不需要重刷**, C3 的重基线要求被经验性地排除 (Part 28)。
-       退路: `CHESS_DOT4=0` 或 `simdops::setDot4(false)`。
+       退路: `RLCORE_DOT4=0`（旧名 `CHESS_DOT4` 仍认，见 `envFlag`）或
+       `simdops::setDot4(false)`。
        ⚠ 它改累加分组顺序 => 训练曲线与 R1.26 之前**不可逐位对比**。 */
     static bool on = true;
     static bool inited = false;
     if (!inited) {
         inited = true;
-        const char *s = std::getenv("CHESS_DOT4");
-        if (s != nullptr && s[0] == '0') { on = false; }
+        if (envFlag("RLCORE_DOT4", "CHESS_DOT4") == 0) { on = false; }
     }
     return on;
 }

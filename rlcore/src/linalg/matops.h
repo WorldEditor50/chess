@@ -19,6 +19,7 @@
 #include <string>
 
 #include "data/tensor.h"
+#include "linalg/reduce.h"   /* argmax()：one-hot 的位置来源，语义 = 首个最大值 */
 
 namespace RL {
 namespace linalg {
@@ -166,6 +167,39 @@ inline void copyRowInto(Tensor &x, int i, const Tensor &row)
         throw std::logic_error("RL::linalg::copyRowInto: x 必须是连续的 CPU 张量");
     }
     for (int j = 0; j < cols; ++j) { x.at(i, j) = row.flat()[j]; }
+}
+
+/* ============================================================================
+ *  2026-12：one-hot（搬自 `chinesechess/src/rl/util.hpp` 的 `RL::onehot`）
+ * ============================================================================
+ *  旧口径：`Tensor xo = zeros(xi.shape()); int k = argmax(xi); xo[k] = 1;`
+ *  —— "**argmax 位置置 1**"，不是"把 xi 当概率再采样"。并列时 `argmax` 取**首个**
+ *  最大值（见 `reduce.h`），所以 one-hot 位也取首个。
+ * ============================================================================ */
+
+/* 返回与 xi 同形状的 one-hot 张量（argmax 位置为 1） */
+inline Tensor onehotOf(const Tensor &xi)
+{
+    if (!xi.valid()) { throw std::logic_error("RL::linalg::onehotOf: 空张量"); }
+    if (!xi.isContiguous()) { throw std::logic_error("RL::linalg::onehotOf: xi 必须连续"); }
+    Tensor xo = Tensor::zeros(xi.shape());
+    xo.flat()[argmax(xi)] = 1.0f;
+    return xo;
+}
+
+/* 出参版：把 one-hot 写进 out（形状必须与 xi 相同；覆盖写） */
+inline void onehotTo(Tensor &out, const Tensor &xi)
+{
+    if (!xi.valid()) { throw std::logic_error("RL::linalg::onehotTo: 空张量"); }
+    if (!xi.isContiguous()) { throw std::logic_error("RL::linalg::onehotTo: xi 必须连续"); }
+    if (!out.valid() || !out.isContiguous()) {
+        throw std::logic_error("RL::linalg::onehotTo: out 必须连续");
+    }
+    if (out.numel() != xi.numel()) {
+        throw std::invalid_argument("RL::linalg::onehotTo: out 与 xi 元素数不符");
+    }
+    out.fill(0.0f);
+    out.flat()[argmax(xi)] = 1.0f;
 }
 
 }  // namespace linalg
