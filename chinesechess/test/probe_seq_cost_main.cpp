@@ -140,7 +140,7 @@ static void fcBwdToken(RL::Layer<RL::Linear> &l, const std::vector<float> &X, in
         l.forward(xi, true);
         for (int j = 0; j < outD; j++) { de[(std::size_t)j] = dYv[(std::size_t)(t * outD + j)]; }
         l.e = de;
-        ei.zero();
+        ei.fill(0.0f);
         l.backward(xi, ei);
         for (int j = 0; j < inD; j++) { dX[(std::size_t)(t * inD + j)] = ei[(std::size_t)j]; }
     }
@@ -322,7 +322,7 @@ static void lnBwdPtr(const float *X, const float *dYv, float *dX, const float *g
 /* FC: 整批 MM::ikjk (Tensor 2-D) 与 手写三重循环 (纯 vector) */
 static void fcBatchMM(Tensor &Y, const Tensor &X, const Tensor &W, const Tensor &b, int outD)
 {
-    Y.zero();
+    Y.fill(0.0f);
     Tensor::MM::ikjk(Y, X, W);
     for (int t = 0; t < T; t++) {
         for (int j = 0; j < outD; j++) { Y[(std::size_t)(t * outD + j)] += b[(std::size_t)j]; }
@@ -362,11 +362,11 @@ int main(int argc, char **argv)
     SeqExp ex(D_IN, TOK, true);
     RL::scaleExpertInit(ex);
     Tensor xs((std::size_t)D_IN, 1);
-    xs.zero();
+    xs.fill(0.0f);
     std::uniform_int_distribution<int> pick(0, D_IN - 1);
     for (int k = 0; k < 140; k++) { xs[(std::size_t)pick(rng)] = (rng() % 2u) ? 1.0f : -1.0f; }
     Tensor ei((std::size_t)D_IN, 1);
-    ei.zero();
+    ei.fill(0.0f);
     ex.e.fill(1.0f);
     ex.forward(xs, false);
 
@@ -404,8 +404,8 @@ int main(int argc, char **argv)
 
     /* MM 版本的权重 */
     Tensor mX(T, TOK), mY(T, TOK), mW(TOK, TOK), mB(TOK, 1);
-    for (std::size_t i = 0; i < mX.size(); i++) { mX[i] = X64[i]; }
-    for (std::size_t i = 0; i < mW.size(); i++) { mW[i] = nrm(rng) * 0.1f; }
+    for (std::size_t i = 0; i < mX.numel(); i++) { mX[i] = X64[i]; }
+    for (std::size_t i = 0; i < mW.numel(); i++) { mW[i] = nrm(rng) * 0.1f; }
     for (int i = 0; i < TOK; i++) { mB[i] = nrm(rng) * 0.1f; }
     std::vector<float> Wn((std::size_t)TOK * TOK), bn((std::size_t)TOK);
     for (std::size_t i = 0; i < Wn.size(); i++) { Wn[i] = nrm(rng) * 0.1f; }
@@ -633,10 +633,10 @@ int main(int argc, char **argv)
             }
             gCopy.push_back(nowMs() - t0);
             t0 = nowMs(); for (int t = 0; t < T; t++) { l.forward(xi64, true); } gFwd.push_back(nowMs() - t0);
-            t0 = nowMs(); for (int t = 0; t < T; t++) { ei64.zero(); l.backward(xi64, ei64); } gBwd.push_back(nowMs() - t0);
+            t0 = nowMs(); for (int t = 0; t < T; t++) { ei64.fill(0.0f); l.backward(xi64, ei64); } gBwd.push_back(nowMs() - t0);
             t0 = nowMs(); for (int t = 0; t < T; t++) { Tensor::MM::kikj(ei64, l.w, l.e); } gKikj.push_back(nowMs() - t0);
             t0 = nowMs(); for (int t = 0; t < T; t++) { Tensor::MM::ikjk(l.g.w, l.e, xi64); } gIkjk.push_back(nowMs() - t0);
-            t0 = nowMs(); for (int t = 0; t < T; t++) { l.e.zero(); l.o.zero(); } gZero.push_back(nowMs() - t0);
+            t0 = nowMs(); for (int t = 0; t < T; t++) { l.e.fill(0.0f); l.o.zero(); } gZero.push_back(nowMs() - t0);
             t0 = nowMs(); fcBwdToken(l, X64, TOK, TOK, Y64, dX64, xi64, ei64, de64); gAll.push_back(nowMs() - t0);
             control();
         }
@@ -673,13 +673,13 @@ int main(int argc, char **argv)
         const int Rr = 64, Cc = 64, NH = 500;
         Tensor hz(std::vector<int>{ Rr, Cc });
         Tensor hx1(std::vector<int>{ Rr, 1 }), hx2(std::vector<int>{ Cc, 1 });
-        for (std::size_t i = 0; i < hz.size(); i++) { hz[i] = nrm(rng); }
-        for (std::size_t i = 0; i < hx1.size(); i++) { hx1[i] = nrm(rng); }
-        for (std::size_t i = 0; i < hx2.size(); i++) { hx2[i] = nrm(rng); }
+        for (std::size_t i = 0; i < hz.numel(); i++) { hz[i] = nrm(rng); }
+        for (std::size_t i = 0; i < hx1.numel(); i++) { hx1[i] = nrm(rng); }
+        for (std::size_t i = 0; i < hx2.numel(); i++) { hx2[i] = nrm(rng); }
         std::vector<float> ref((std::size_t)Rr * Cc);
-        hz.zero();
+        hz.fill(0.0f);
         Tensor::MM::ikjk(hz, hx1, hx2);
-        for (std::size_t i = 0; i < hz.size(); i++) { ref[i] = hz[i]; }
+        for (std::size_t i = 0; i < hz.numel(); i++) { ref[i] = hz[i]; }
 
         double t0 = nowMs();
         for (int r = 0; r < NH; r++) { Tensor::MM::ikjk(hz, hx1, hx2); }
@@ -696,7 +696,7 @@ int main(int argc, char **argv)
         const double hHand = (nowMs() - t0) / NH;
         /* 逐位等价检查: 手写版跑出来的值与真 ikjk 的差应为 0 (同一累加顺序) */
         Tensor hz2(std::vector<int>{ Rr, Cc });
-        for (std::size_t i = 0; i < hz2.size(); i++) { hz2[i] = 0.0f; }
+        for (std::size_t i = 0; i < hz2.numel(); i++) { hz2[i] = 0.0f; }
         {
             const float *h1 = hx1.ptr(); const float *h2 = hx2.ptr(); float *zd = hz2.ptr();
             for (int i = 0; i < Rr; i++) {
@@ -706,14 +706,14 @@ int main(int argc, char **argv)
             }
         }
         double hDiff = 0, hRel = 0;
-        for (std::size_t i = 0; i < hz.size(); i++) {
+        for (std::size_t i = 0; i < hz.numel(); i++) {
             hDiff = std::max(hDiff, (double)std::fabs(hz2[i] - ref[i]));
             hRel = std::max(hRel, (double)std::fabs(hz2[i] - ref[i]) / (std::fabs((double)ref[i]) + 1e-30));
         }
         /* 仓库 FC 反向的真实形状量级 */
         Tensor bg(std::vector<int>{ 360, 1710 }), b1(std::vector<int>{ 360, 1 }), b2(std::vector<int>{ 1710, 1 });
-        for (std::size_t i = 0; i < b1.size(); i++) { b1[i] = nrm(rng); }
-        for (std::size_t i = 0; i < b2.size(); i++) { b2[i] = nrm(rng); }
+        for (std::size_t i = 0; i < b1.numel(); i++) { b1[i] = nrm(rng); }
+        for (std::size_t i = 0; i < b2.numel(); i++) { b2[i] = nrm(rng); }
         t0 = nowMs(); for (int r = 0; r < 5; r++) { Tensor::MM::ikjk(bg, b1, b2); } const double bigReal = (nowMs() - t0) / 5;
         t0 = nowMs();
         for (int r = 0; r < 5; r++) {
@@ -783,8 +783,8 @@ int main(int argc, char **argv)
         Tensor yBig((std::size_t)T, (std::size_t)DFT);
         Tensor xMid((std::size_t)T, (std::size_t)TOK);
         Tensor wGelT((std::size_t)DFT, (std::size_t)TOK);
-        for (std::size_t i = 0; i < xMid.size(); i++) { xMid[i] = nrm(rng); }
-        for (std::size_t i = 0; i < wGelT.size(); i++) { wGelT[i] = nrm(rng) * 0.1f; }
+        for (std::size_t i = 0; i < xMid.numel(); i++) { xMid[i] = nrm(rng); }
+        for (std::size_t i = 0; i < wGelT.numel(); i++) { wGelT[i] = nrm(rng) * 0.1f; }
         const double msMatmul = bestOf([&] {
             yBig.zero();
             Tensor::MM::ikjk(yBig, xMid, wGelT);

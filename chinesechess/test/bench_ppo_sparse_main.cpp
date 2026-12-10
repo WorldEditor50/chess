@@ -86,7 +86,7 @@ int main(int argc, char **argv)
         RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(
             agent.ppo.actorP[agent.ppo.actorP.size() - 1]);
         if (head != nullptr) {
-            denseBytes = (double)head->w.size() * (double)sizeof(float);
+            denseBytes = (double)head->w.numel() * (double)sizeof(float);
         }
         Chess c;
         c.reset();

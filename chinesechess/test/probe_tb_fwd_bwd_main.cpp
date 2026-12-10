@@ -61,9 +61,9 @@ int main()
     std::mt19937 rng(12345u);
     std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
     Tensor state(stateDim, 1);
-    for (std::size_t i = 0; i < state.size(); i++) { state[i] = uni(rng); }
+    for (std::size_t i = 0; i < state.numel(); i++) { state[i] = uni(rng); }
     Tensor eActor(actionDim, 1);
-    for (std::size_t i = 0; i < eActor.size(); i++) { eActor[i] = 1.0f / (float)actionDim; }
+    for (std::size_t i = 0; i < eActor.numel(); i++) { eActor[i] = 1.0f / (float)actionDim; }
     Tensor eCritic(1, 1);
     eCritic[0] = 0.01f;
 
@@ -118,7 +118,7 @@ int main()
         const std::vector<float> aProb(5, 0.2f);
         const std::vector<float> oldProb(20, 0.05f);
         Tensor s(stateDim, 1);
-        for (std::size_t j = 0; j < s.size(); j++) { s[j] = uni(rng); }
+        for (std::size_t j = 0; j < s.numel(); j++) { s[j] = uni(rng); }
         ppo.addReplay(s, aIdx, aProb, u01(rng) * 2.0f - 1.0f, legal, oldProb);
     }
     std::printf("  回放池: %zu 条（合成样本；只用于计时，不对数）\n", ppo.replaySize());

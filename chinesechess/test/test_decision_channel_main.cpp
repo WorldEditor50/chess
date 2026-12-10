@@ -198,7 +198,7 @@ int main()
             for (std::size_t k = 0; k < n; k++) {
                 const RL::PPO::ReplaySample &a = ag.ppo.replay[k];
                 const RL::PPO::ReplaySample &b = back[k];
-                for (std::size_t i = 0; i < a.state.size(); i++) {
+                for (std::size_t i = 0; i < a.state.numel(); i++) {
                     maxStateDiff = std::max(maxStateDiff,
                                             (double)std::fabs(a.state[i] - b.state[i]));
                 }

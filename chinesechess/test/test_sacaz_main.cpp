@@ -104,7 +104,7 @@ static std::string digest(Chess &c)
 static void setMaskBits(SACAZAgent &agent, RL::Tensor &mask, const std::vector<int> &acts)
 {
     (void)agent;
-    mask.zero();
+    mask.fill(0.0f);
     for (int a : acts) {
         mask[a] = 1.0f;
     }
@@ -120,8 +120,8 @@ static void testMaskedSoftmax()
     const int D = SACAZAgent::ACTION_DIM;
     RL::Tensor logits(D, 1);
     RL::Tensor mask(D, 1);
-    logits.zero();
-    mask.zero();
+    logits.fill(0.0f);
+    mask.fill(0.0f);
     const int legal[5] = {3, 17, 42, 99, 120};
     for (int i = 0; i < 5; i++) {
         mask[legal[i]] = 1.0f;
@@ -350,7 +350,7 @@ static void testSoftValue()
 
     /* 构造一个人工掩码 (只开放前 4 个动作), 便于手算 */
     RL::Tensor mask(SACAZAgent::ACTION_DIM, 1);
-    mask.zero();
+    mask.fill(0.0f);
     mask[0] = mask[1] = mask[2] = mask[3] = 1.0f;
 
     RL::Tensor pi(SACAZAgent::ACTION_DIM, 1);
@@ -1008,7 +1008,7 @@ static void testPpoPort()
     if (head == nullptr) {
         return;
     }
-    const std::size_t rowStride = (std::size_t)head->w.strideOf(0);
+    const std::size_t rowStride = (std::size_t)head->w.stride()[0];
 
     std::vector<int> illegal;
     for (int a = 0; a < SACAZAgent::ACTION_DIM; a++) {
@@ -1091,7 +1091,7 @@ static void testPpoPort()
         RL::iFcLayer *h2 = dynamic_cast<RL::iFcLayer*>(g2.actor[g2.actor.size() - 1]);
         CHECK(h2 != nullptr, "隔离实验: 策略头是 iFcLayer");
         if (h2 != nullptr) {
-            const std::size_t rs2 = (std::size_t)h2->w.strideOf(0);
+            const std::size_t rs2 = (std::size_t)h2->w.stride()[0];
             std::vector<float> b2;
             for (std::size_t i = 0; i < illegal.size(); i++) {
                 const float *row = h2->w.data() + (std::size_t)illegal[i] * rs2;
@@ -3003,7 +3003,7 @@ static void testLearnFromSearch()
         RL::Tensor after(SACAZAgent::STATE_DIM, 1);
         agent.encodeStateFor(Stone::COLOR_RED, after);
         double diff = 0.0;
-        for (std::size_t i = 0; i < before.size(); i++) {
+        for (std::size_t i = 0; i < before.numel(); i++) {
             diff = std::max(diff, std::fabs((double)after[i] - (double)before[i]));
         }
         CHECK(diff == 0.0, "**决策/学习全程没有改动真棋局** (试走全部回退, 逐位相同)");
@@ -3381,7 +3381,7 @@ static void testSharedTrunkAndTbHeads()
                                 t1 - t0).count() / 1e6 / 3.0;
                 RL::Tensor h1 = sh.trunk.forward(state);
                 double dh = 0.0;
-                for (std::size_t i = 0; i < h0.size(); i++) {
+                for (std::size_t i = 0; i < h0.numel(); i++) {
                     dh = std::fmax(dh, std::fabs((double)h0[i] - (double)h1[i]));
                 }
                 trunkMoved = (dh > 0.0);

@@ -180,10 +180,10 @@ int main()
         for (std::size_t i = 0; i < DF; i++) { gOut[i] = eh[i]; }
         L.e = gOut;
         Tensor ei((int)D, 1);
-        ei.zero();
+        ei.fill(0.0f);
         L.backward(xs, ei);
         Tensor pre((int)DF, 1);
-        pre.zero();
+        pre.fill(0.0f);
         Tensor::MM::ikkj(pre, L.w, xs);
         pre += L.b;
         double dA = 0.0, dB = 0.0;
@@ -203,7 +203,7 @@ int main()
         Tensor probe_e((int)DF, 1);
         L.e = gOut;
         Tensor ei2((int)D, 1);
-        ei2.zero();
+        ei2.fill(0.0f);
         /* 重新跑一次，但这次在 backward 之后立刻读 L.e 已经来不及（末尾 zero），
            所以用 ei2 = Wᵀ·dPre 反推：与两种候选的 Wᵀ·dPre 比。 */
         L.g.zero();

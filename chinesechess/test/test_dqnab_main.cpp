@@ -267,7 +267,7 @@ static void testEncoding()
             ag.encodeStateFor(Stone::COLOR_BLACK, mirrored);
 
             double maxDiff = 0.0;
-            for (std::size_t i = 0; i < orig.size(); i++) {
+            for (std::size_t i = 0; i < orig.numel(); i++) {
                 maxDiff = std::max(maxDiff, std::fabs((double)orig[i] - (double)mirrored[i]));
             }
             std::printf("  局面 %c: 镜像后编码最大逐元素差 = %.3e "
@@ -427,7 +427,7 @@ static void testDuelingGradient()
         if (row < 0 || (std::size_t)row >= (std::size_t)layer->w.strideOf(1)) { return; }
         if (col < 0 || (std::size_t)col >= rowStride) { return; }
         const std::size_t k = (std::size_t)row * rowStride + (std::size_t)col;
-        if (k >= layer->w.size() || k >= layer->g.w.size()) { return; }
+        if (k >= layer->w.numel() || k >= layer->g.w.size()) { return; }
         const float orig = layer->w[k];
         layer->w[k] = orig + (float)eps;
         const double lp = loss();
@@ -465,7 +465,7 @@ static void testDuelingGradient()
        (这是 DQN 那条"未掩码 argmax 取未训练槽位"缺陷的对偶面)。
     */
     {
-        const std::size_t rowStride = (std::size_t)aOut->w.strideOf(0);
+        const std::size_t rowStride = (std::size_t)aOut->w.stride()[0];
         const int illegalAction = (taken + 4001) % DQNABAgent::ACTION_DIM;
         bool isLegalAction = false;
         for (int v : idx) {
@@ -1027,8 +1027,8 @@ static void testHandAnchor()
         RL::iFcLayer *vOut = dynamic_cast<RL::iFcLayer*>(a.m_vHead[a.m_vHead.size() - 1]);
         CHECK(vOut != nullptr, "V 头输出层是 iFcLayer (可以清零做对照)");
         if (vOut != nullptr) {
-            for (std::size_t k = 0; k < vOut->w.size(); k++) { vOut->w[k] = 0.0f; }
-            for (std::size_t k = 0; k < vOut->b.size(); k++) { vOut->b[k] = 0.0f; }
+            for (std::size_t k = 0; k < vOut->w.numel(); k++) { vOut->w[k] = 0.0f; }
+            for (std::size_t k = 0; k < vOut->b.numel(); k++) { vOut->b[k] = 0.0f; }
             const DQNABAgent::HandStats hsZero = a.netHandStats(0);
             std::printf("  常数 V (V 头清零): gap %.4f (看起来还行), corr %.3f (真话)\n",
                         hsZero.gap, hsZero.corr);

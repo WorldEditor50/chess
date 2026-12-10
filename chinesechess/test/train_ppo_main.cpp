@@ -868,7 +868,7 @@ int main(int argc, char **argv)
        所以 V 的差值只反映权重变了多少。
     */
     RL::Tensor probeState(PPOMCTSAgent::STATE_DIM, 1);
-    for (std::size_t i = 0; i < probeState.size(); i++) {
+    for (std::size_t i = 0; i < probeState.numel(); i++) {
         probeState[i] = (float)(((i * 37u) % 101u) / 101.0);
     }
     const double vBefore = ag.ppo.value(probeState);

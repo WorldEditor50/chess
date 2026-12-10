@@ -331,7 +331,7 @@ int runSacVsMcts(A &sac, Chess &board, const Cfg &g)
         std::printf("[dump-forward] 状态维=%d 动作维=%d 合法=%zu\n",
                     A::STATE_DIM, A::ACTION_DIM, li.size());
         double ssum = 0.0, psum = 0.0, qsum = 0.0;
-        for (std::size_t i = 0; i < st.size(); i++) {
+        for (std::size_t i = 0; i < st.numel(); i++) {
             ssum += std::fabs((double)st[i]) * (double)((i % 89) + 1);
         }
         for (int a = 0; a < A::ACTION_DIM; a++) {

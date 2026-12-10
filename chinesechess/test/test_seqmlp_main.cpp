@@ -64,7 +64,7 @@ static Tensor randTensor(std::size_t r, std::size_t c, unsigned seed, float amp 
 {
     Tensor t(r, c);
     unsigned s = seed;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         s = s * 1664525u + 1013904223u;
         t[i] = (float)((double)(s >> 8) / (double)(1u << 24) * 2.0 - 1.0) * amp;
     }
@@ -87,7 +87,7 @@ static Tensor makeState()
 static double dotWith(const Tensor &o, const Tensor &w)
 {
     double s = 0.0;
-    for (std::size_t i = 0; i < w.size(); i++) { s += (double)o[i] * (double)w[i]; }
+    for (std::size_t i = 0; i < w.numel(); i++) { s += (double)o[i] * (double)w[i]; }
     return s;
 }
 
@@ -99,7 +99,7 @@ static FdResult fdCheckAdapterParam(SeqSummaryAdapter &ad, Tensor &w, Tensor &gw
                                     float eps, int stride)
 {
     FdResult r; r.worst = 0; r.maxNum = 0; r.maxAna = 0; r.n = 0;
-    for (std::size_t i = 0; i < w.size(); i += (std::size_t)stride) {
+    for (std::size_t i = 0; i < w.numel(); i += (std::size_t)stride) {
         const float save = w[i];
         w[i] = save + eps;
         const double lp = dotWith(ad.forward(x, true), e);
@@ -126,7 +126,7 @@ static FdResult fdCheckAdapterInput(SeqSummaryAdapter &ad, const Tensor &x,
     ad.forward(xCopy, true);   /* 契约: 反向用的是最近一次前向的缓存 */
     ad.e = e;
     Tensor eiT((std::size_t)D, 1);
-    eiT.zero();
+    eiT.fill(0.0f);
     ad.backward(xCopy, eiT);
     for (std::size_t k = 0; k < coords.size(); k++) {
         const int j = coords[k];
@@ -214,7 +214,7 @@ static void part2()
     */
     const float eps = 1e-2f;
     Tensor ei((std::size_t)D, 1);
-    ei.zero();
+    ei.fill(0.0f);
     ad.forward(x, true);
     ad.e = e;
     ad.backward(x, ei);
@@ -260,14 +260,14 @@ static void part3()
 
     Tensor o1 = src.forward(x, true);
     std::vector<float> v1(o1.size());
-    for (std::size_t i = 0; i < o1.size(); i++) { v1[i] = o1[i]; }
+    for (std::size_t i = 0; i < o1.numel(); i++) { v1[i] = o1[i]; }
 
     /* copyTo(layer) 的语义: 把 **this** 复制到 layer (与 iFcLayer 一致) */
     SeqSummaryAdapter dst(D, true);
     src.copyTo(&dst);
     Tensor o2 = dst.forward(x, true);
     double maxd = 0.0;
-    for (std::size_t i = 0; i < o2.size(); i++) {
+    for (std::size_t i = 0; i < o2.numel(); i++) {
         maxd = std::fmax(maxd, std::fabs((double)o2[i] - (double)v1[i]));
     }
     std::printf("    copyTo 后同输入输出最大差 = %.3e\n", maxd);
@@ -278,7 +278,7 @@ static void part3()
     src.softUpdateTo(&dst2, 1.0f);
     Tensor o3 = dst2.forward(x, true);
     maxd = 0.0;
-    for (std::size_t i = 0; i < o3.size(); i++) {
+    for (std::size_t i = 0; i < o3.numel(); i++) {
         maxd = std::fmax(maxd, std::fabs((double)o3[i] - (double)v1[i]));
     }
     CHECK(maxd == 0.0, "softUpdateTo(alpha=1) 逐位等于源");
@@ -292,7 +292,7 @@ static void part3()
     dst3.read(is);
     Tensor o4 = dst3.forward(x, true);
     maxd = 0.0;
-    for (std::size_t i = 0; i < o4.size(); i++) {
+    for (std::size_t i = 0; i < o4.numel(); i++) {
         maxd = std::fmax(maxd, std::fabs((double)o4[i] - (double)v1[i]));
     }
     std::printf("    write->read 同输入输出最大差 = %.3e\n", maxd);
@@ -333,13 +333,13 @@ static void part4()
         CHECK(dynamic_cast<SeqSummaryAdapter*>(p.actorP[1]) != nullptr && p.actorP[1]->type == iLayer::LAYER_SEQADAPTER,
               "第 1 层是 SeqSummaryAdapter (LAYER_SEQADAPTER)");
         CHECK(dynamic_cast<ISparseMoE*>(p.actorP[2]) != nullptr, "第 2 层是 SparseMoE");
-        CHECK(p.action(makeState()).size() == (std::size_t)A, "actor 输出 8100 维");
+        CHECK(p.action(makeState()).numel() == (std::size_t)A, "actor 输出 8100 维");
 
         Tensor st = makeState();
         Tensor &pol = p.action(st);
         double sum = 0.0;
         bool finite = true;
-        for (std::size_t i = 0; i < pol.size(); i++) {
+        for (std::size_t i = 0; i < pol.numel(); i++) {
             sum += (double)pol[i];
             if (!std::isfinite((double)pol[i])) { finite = false; }
         }
@@ -348,7 +348,7 @@ static void part4()
         CHECK(std::fabs(sum - 1.0) < 1e-4, "策略概率和为 1 (Softmax 头正常)");
         Tensor &pol2 = p.action(st);
         double d2 = 0.0;
-        for (std::size_t i = 0; i < pol.size(); i++) {
+        for (std::size_t i = 0; i < pol.numel(); i++) {
             d2 = std::fmax(d2, std::fabs((double)pol[i] - (double)pol2[i]));
         }
         CHECK(d2 == 0.0, "同输入两次前向逐位相同");
@@ -382,7 +382,7 @@ static std::vector<float> actorOut(PPO &p, const Tensor &st)
 {
     Tensor &o = p.action(st);
     std::vector<float> v(o.size());
-    for (std::size_t i = 0; i < o.size(); i++) { v[i] = o[i]; }
+    for (std::size_t i = 0; i < o.numel(); i++) { v[i] = o[i]; }
     return v;
 }
 
@@ -503,15 +503,15 @@ static void part7()
     ex.forward(x, true);
     ex.e.fill(0.25f);
     Tensor ei((std::size_t)D, 1);
-    ei.zero();
+    ei.fill(0.0f);
     ex.backward(x, ei);
     bool eZero = true, oZero = true;
     float eMax = 0.0f, oMax = 0.0f;
-    for (std::size_t i = 0; i < ex.e.size(); i++) {
+    for (std::size_t i = 0; i < ex.e.numel(); i++) {
         eMax = std::fmax(eMax, std::fabs(ex.e[i]));
         if (ex.e[i] != 0.0f) { eZero = false; }
     }
-    for (std::size_t i = 0; i < ex.o.size(); i++) {
+    for (std::size_t i = 0; i < ex.o.numel(); i++) {
         oMax = std::fmax(oMax, std::fabs(ex.o[i]));
         if (ex.o[i] != 0.0f) { oZero = false; }
     }

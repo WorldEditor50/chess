@@ -73,11 +73,11 @@ CaseStats runCase(float wscale, const char *label)
     /* 权重整体缩放（模长口径，不改变任何结构；头铺满 15×114 = 1710） */
     for (int h = 0; h < kHeads; h++) {
         ScaledDotProduct &hd = mha.heads[(std::size_t)h];
-        for (std::size_t i = 0; i < hd.wq.size(); i++) { hd.wq[i] *= wscale; }
-        for (std::size_t i = 0; i < hd.wk.size(); i++) { hd.wk[i] *= wscale; }
-        for (std::size_t i = 0; i < hd.wv.size(); i++) { hd.wv[i] *= wscale; }
+        for (std::size_t i = 0; i < hd.wq.numel(); i++) { hd.wq[i] *= wscale; }
+        for (std::size_t i = 0; i < hd.wk.numel(); i++) { hd.wk[i] *= wscale; }
+        for (std::size_t i = 0; i < hd.wv.numel(); i++) { hd.wv[i] *= wscale; }
     }
-    for (std::size_t i = 0; i < mha.wo.size(); i++) { mha.wo[i] *= wscale; }
+    for (std::size_t i = 0; i < mha.wo.numel(); i++) { mha.wo[i] *= wscale; }
 
     std::mt19937 rng(31337u);
     std::uniform_real_distribution<float> uni(-1.0f, 1.0f);

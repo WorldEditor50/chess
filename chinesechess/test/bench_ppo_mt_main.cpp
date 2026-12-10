@@ -99,7 +99,7 @@ RL::Tensor makeProbeState()
     PPOMCTSAgent encoder(probeEnv, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f,
                          /*withGrad=*/false);
     RL::Tensor s(PPOMCTSAgent::STATE_DIM, 1);
-    s.zero();
+    s.fill(0.0f);
     encoder.encodeState(s);
     return s;
 }
@@ -219,7 +219,7 @@ MtPoint runMtOnce(int workers, const RL::Tensor &probe)
     /* ---- 训练前: 固定局面的 V(s) 与策略 top-1 ---- */
     RL::Tensor piBefore = mt.master().ppo.action(probe);
     p.valueBefore = mt.master().ppo.value(probe);
-    p.topBefore   = piBefore.argmax();
+    p.topBefore   = (int)::RL::linalg::argmax(piBefore);
 
     mt.master().resetMoeUsage();
 
@@ -227,7 +227,7 @@ MtPoint runMtOnce(int workers, const RL::Tensor &probe)
 
     RL::Tensor piAfter = mt.master().ppo.action(probe);
     p.valueAfter = mt.master().ppo.value(probe);
-    p.topAfter   = piAfter.argmax();
+    p.topAfter   = (int)::RL::linalg::argmax(piAfter);
     p.policyL1   = RL::Norm::l1(piBefore, piAfter);
     p.probeValid = true;
 

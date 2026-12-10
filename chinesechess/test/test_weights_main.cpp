@@ -93,10 +93,10 @@ static Tensor makeInput()
 /* 逐比特比较两个张量 (权重无损检查用) */
 static bool sameBits(const Tensor &a, const Tensor &b)
 {
-    if (a.size() != b.size()) {
+    if (a.numel() != b.size()) {
         return false;
     }
-    return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    return std::memcmp(a.data(), b.data(), a.numel() * sizeof(float)) == 0;
 }
 
 /* 把网络里所有 iFcLayer 的 w/b 收集起来 (逐比特比较用) */
@@ -145,7 +145,7 @@ static void part1()
 
     /* 前向输出 */
     double dOut = 0;
-    for (std::size_t i = 0; i < y0.size(); i++) {
+    for (std::size_t i = 0; i < y0.numel(); i++) {
         dOut = std::fmax(dOut, std::fabs((double)y0[i] - (double)y1[i]));
     }
     /* 参数本身 (比输出更严格: 输出可能被饱和的激活掩盖差异) */
@@ -256,7 +256,7 @@ static void part3()
     CHECK(rc == 0, "老格式的文件载入成功 (没有 CHWGT2 头时走兼容分支)");
     Tensor y1 = other.forward(x, true);
     double d = 0;
-    for (std::size_t i = 0; i < y0.size(); i++) {
+    for (std::size_t i = 0; i < y0.numel(); i++) {
         d = std::fmax(d, std::fabs((double)y0[i] - (double)y1[i]));
     }
     std::printf("    老格式载入后前向输出最大差 = %.3e (v1 是有损的, 所以不是 0)\n", d);
@@ -444,7 +444,7 @@ static void part4()
         CHECK(rc != 0, "坏文件载入失败");
         Tensor after = other.forward(x, true);
         double d = 0;
-        for (std::size_t i = 0; i < before.size(); i++) {
+        for (std::size_t i = 0; i < before.numel(); i++) {
             d = std::fmax(d, std::fabs((double)before[i] - (double)after[i]));
         }
         std::printf("    载入失败后网络的变化 = %.3e (必须是 0)\n", d);

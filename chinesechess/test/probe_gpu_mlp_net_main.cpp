@@ -100,8 +100,8 @@ CaseResult runCpu(const Case &c, const std::vector<float> &x, const std::vector<
         for (std::size_t k = 0; k < init[i].b.size(); k++) { fc->b[k] = init[i].b[k]; }
         /* 播种二阶矩：RMSProp 冷启动(v=0)时更新量是 lr·sign(g)，g≈0 的格子会因末位差异
            翻转符号（V13 记过）。两边都播 v0=1e4 ⇒ 权重更新变成可比的确定量。 */
-        for (std::size_t k = 0; k < fc->v.w.size(); k++) { fc->v.w[k] = 1e4f; }
-        for (std::size_t k = 0; k < fc->v.b.size(); k++) { fc->v.b[k] = 1e4f; }
+        for (std::size_t k = 0; k < fc->v.w.numel(); k++) { fc->v.w[k] = 1e4f; }
+        for (std::size_t k = 0; k < fc->v.b.numel(); k++) { fc->v.b[k] = 1e4f; }
     }
     CaseResult r;
     r.out.assign(S * c.dims.back(), 0.0f);
@@ -136,7 +136,7 @@ CaseResult runCpu(const Case &c, const std::vector<float> &x, const std::vector<
             for (std::size_t i = L; i-- > 0;) {
                 layers[i]->e = d;
                 Tensor dIn((int)c.dims[i], 1);
-                dIn.zero();
+                dIn.fill(0.0f);
                 layers[i]->backward(inputs[i], dIn);
                 d = std::move(dIn);
             }

@@ -58,7 +58,7 @@ static double lossOf(Net &net, const Tensor &x, const Tensor &t)
     Tensor &o = net.forward(x, true);
     Tensor l = Loss::MSE::f(o, t);
     double s = 0;
-    for (std::size_t i = 0; i < l.size(); i++) {
+    for (std::size_t i = 0; i < l.numel(); i++) {
         s += (double)l[i];
     }
     return s;
@@ -68,7 +68,7 @@ static Tensor randTensor(std::size_t r, std::size_t c, unsigned seed)
 {
     Tensor t(r, c);
     unsigned s = seed;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         s = s*1664525u + 1013904223u;
         t[i] = (float)((double)(s >> 8) / (double)(1u << 24) * 2.0 - 1.0) * 0.5f;
     }
@@ -87,7 +87,7 @@ static double checkParam(Net &net, const char *tag, Tensor &w, Tensor &gw,
     double maxNum = 0, maxAna = 0;
     int wi = -1;
     double wnum = 0, wana = 0;
-    const std::size_t n = w.size();
+    const std::size_t n = w.numel();
     for (std::size_t i = 0; i < n; i += (std::size_t)stride) {
         const float save = w[i];
         w[i] = save + eps;
@@ -185,8 +185,8 @@ static void partA()
     Tensor &o = net.forward(x, false);
     net.backward(x, Loss::MSE::df(o, t));
 
-    std::printf("  eps = 1e-2 (全部 %zu 个权重/偏置):\n", l1->w.size() + l1->b.size()
-                + l2->w.size() + l2->b.size() + l3->w.size() + l3->b.size());
+    std::printf("  eps = 1e-2 (全部 %zu 个权重/偏置):\n", l1->w.numel() + l1->b.size()
+                + l2->w.numel() + l2->b.size() + l3->w.size() + l3->b.size());
     const double coarse = mlpWorst(net, *l1, *l2, *l3, x, t, 1e-2f);
     std::printf("  eps = 1e-3:\n");
     const double fine = mlpWorst(net, *l1, *l2, *l3, x, t, 1e-3f);
@@ -295,14 +295,14 @@ static void probeIkjk(const char *tag, std::size_t r, std::size_t c, std::size_t
     Tensor a = randTensor(r, k, 11);
     Tensor b = randTensor(c, k, 22);
     Tensor z(r, c);
-    z.zero();
+    z.fill(0.0f);
 
     /* 两次 ikjk: 期望 = 2 × A·Bᵀ (标量语义是累加) */
     Tensor::MM::ikjk(z, a, b);
     Tensor::MM::ikjk(z, a, b);
 
     double got = 0;
-    for (std::size_t i = 0; i < z.size(); i++) {
+    for (std::size_t i = 0; i < z.numel(); i++) {
         got += (double)z[i];
     }
     const double once = naiveIkjkAcc(a, b, r, c, k);
@@ -330,13 +330,13 @@ static void probeKijk(const char *tag, std::size_t r, std::size_t c, std::size_t
     Tensor a = randTensor(k, r, 33);
     Tensor b = randTensor(c, k, 44);
     Tensor z(r, c);
-    z.zero();
+    z.fill(0.0f);
 
     Tensor::MM::kijk(z, a, b);
     Tensor::MM::kijk(z, a, b);
 
     double got = 0;
-    for (std::size_t i = 0; i < z.size(); i++) {
+    for (std::size_t i = 0; i < z.numel(); i++) {
         got += (double)z[i];
     }
     double once = 0;
@@ -642,7 +642,7 @@ static void partE()
         const std::size_t in = trunk->inputDim;
         std::size_t bestIdx[4] = { 0, 0, 0, 0 };
         double bestAbs[4] = { -1.0, -1.0, -1.0, -1.0 };
-        for (std::size_t i = 0; i < trunk->g.w.size(); i++) {
+        for (std::size_t i = 0; i < trunk->g.w.numel(); i++) {
             const double g = std::fabs((double)trunk->g.w[i]);
             for (int s = 0; s < 4; s++) {
                 if (g > bestAbs[s]) {

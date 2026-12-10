@@ -303,7 +303,7 @@ int main(int argc, char *argv[])
         envPpo = pos;
         {
             RL::Tensor zState(PPOMCTSAgent::STATE_DIM, 1);
-            zState.zero();
+            zState.fill(0.0f);
             ppo.encodeState(zState);
             RL::Tensor zPolicy = ppo.ppo.action(zState);   /* 深拷贝 */
             double z = 0.0;

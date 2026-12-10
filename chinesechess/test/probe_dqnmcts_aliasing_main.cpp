@@ -81,8 +81,8 @@ int probeActionIdx(const Step &s, int actionDim)
 std::string fingerprint(const RL::Tensor &t)
 {
     std::string out;
-    out.reserve(t.size() * 4);
-    for (std::size_t i = 0; i < t.size(); i++) {
+    out.reserve(t.numel() * 4);
+    for (std::size_t i = 0; i < t.numel(); i++) {
         const float v = t[i];
         const unsigned char *p = reinterpret_cast<const unsigned char *>(&v);
         out.append(reinterpret_cast<const char *>(p), sizeof(float));
@@ -137,7 +137,7 @@ std::string sparseFingerprint(const RL::Tensor &t)
 {
     char buf[64];
     std::string out;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         if (t[i] == 0.0f) { continue; }
         std::snprintf(buf, sizeof(buf), "%d:%.3f ", (int)i, (double)t[i]);
         out += buf;

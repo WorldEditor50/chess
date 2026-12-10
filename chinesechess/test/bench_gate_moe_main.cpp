@@ -78,7 +78,7 @@ RL::Tensor randTensor(int r, int c, unsigned seed, float amp = 0.5f)
     /* 与 test_sparse_moe 同一个生成器: 均匀 [-amp, amp] (不是正态) */
     RL::Tensor t((std::size_t)r, (std::size_t)c);
     unsigned s = seed;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         s = s * 1664525u + 1013904223u;
         t[i] = (float)((double)(s >> 8) / (double)(1u << 24) * 2.0 - 1.0) * amp;
     }
@@ -91,7 +91,7 @@ double lossOf(RL::Net &net, const RL::Tensor &x, const RL::Tensor &t)
     RL::Tensor &o = net.forward(x, true);
     RL::Tensor l = RL::Loss::MSE::f(o, t);
     double s = 0.0;
-    for (std::size_t i = 0; i < l.size(); i++) {
+    for (std::size_t i = 0; i < l.numel(); i++) {
         s += (double)l[i];
     }
     return s;
@@ -110,7 +110,7 @@ void fillExpert(RL::MlpExpert &ex, unsigned seed)
 
 bool allFinite(const RL::Tensor &t)
 {
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         if (!std::isfinite((double)t[i])) {
             return false;
         }
@@ -121,7 +121,7 @@ bool allFinite(const RL::Tensor &t)
 double maxAbs(const RL::Tensor &t)
 {
     double m = 0.0;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         m = std::fmax(m, std::fabs((double)t[i]));
     }
     return m;
@@ -638,7 +638,7 @@ double meanNorm(const std::vector<RL::Tensor> &xs)
     double s = 0.0;
     for (const RL::Tensor &x : xs) {
         double n = 0.0;
-        for (std::size_t j = 0; j < x.size(); j++) {
+        for (std::size_t j = 0; j < x.numel(); j++) {
             n += (double)x[j] * (double)x[j];
         }
         s += std::sqrt(n);
@@ -655,7 +655,7 @@ double meanCosine(const std::vector<RL::Tensor> &xs)
         const RL::Tensor &a = xs[rng() % xs.size()];
         const RL::Tensor &b = xs[rng() % xs.size()];
         double dot = 0.0, na = 0.0, nb = 0.0;
-        for (std::size_t j = 0; j < a.size(); j++) {
+        for (std::size_t j = 0; j < a.numel(); j++) {
             dot += (double)a[j] * (double)b[j];
             na += (double)a[j] * (double)a[j];
             nb += (double)b[j] * (double)b[j];

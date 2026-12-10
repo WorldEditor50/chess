@@ -58,8 +58,8 @@ static const int D_IN = 1710, TOK = 64;
 
 static void makeState(Tensor &x, std::mt19937 &rng, int nonzero)
 {
-    std::uniform_int_distribution<int> pick(0, (int)x.size() - 1);
-    for (std::size_t i = 0; i < x.size(); i++) { x[i] = 0.0f; }
+    std::uniform_int_distribution<int> pick(0, (int)x.numel() - 1);
+    for (std::size_t i = 0; i < x.numel(); i++) { x[i] = 0.0f; }
     for (int k = 0; k < nonzero; k++) {
         x[(std::size_t)pick(rng)] = (rng() % 2u) ? 1.0f : -1.0f;
     }
@@ -109,9 +109,9 @@ int main(int argc, char **argv)
         const std::string early = (argc > 1) ? std::string(argv[1]) : std::string();
         if (early == "--mm-shape-guard") {
             RL::Tensor z(90, 90), w(90, 360), x(360, 90);
-            z.zero(); w.zero(); x.zero();
+            z.fill(0.0f); w.zero(); x.zero();
             RL::Tensor wrong(89, 1);              /* 与 w 的第 1 维 (90) 对不上 */
-            wrong.zero();
+            wrong.fill(0.0f);
             RL::Tensor::MM::ikkj(z, w, wrong);    /* 形状契约失守 */
             std::printf("!! MM 形状契约失守竟然没停\n");
             return 0;
@@ -121,33 +121,33 @@ int main(int argc, char **argv)
                真正要模拟的是"缓冲短于形状": 形状元数据说 (90,90), 缓冲只有 100 个元素。
                `val` 是 public 的 ⇒ 这条路径在仓库里是真能发生的 (谁 resize 错就有了)。 */
             RL::Tensor z(90, 90), w(90, 90), x(90, 90);
-            z.zero(); w.zero(); x.zero();
+            z.fill(0.0f); w.zero(); x.zero();
             z.shrinkBufferUncheckedForTest(100);                    /* 100 < 90*90 = 8100 */
             RL::Tensor::MM::ikkj(z, w, x);        /* 常驻检查必须拦下来 */
             std::printf("!! 缓冲长度 < 形状乘积竟然没停 (val=%llu, shape=%d x %d)\n",
-                        (unsigned long long)z.size(), z.shape[0], z.shape[1]);
+                        (unsigned long long)z.numel(), z.shape[0], z.shape[1]);
             return 0;
         }
         if (early == "--index-range-guard") {
             const int big = 46341;                /* 46341^2 = 2,147,488,281 > INT_MAX */
             RL::Tensor t(big, big);
             std::printf("!! 32 位下标契约失守竟然没停 (totalSize=%llu)\n",
-                        (unsigned long long)t.size());
+                        (unsigned long long)t.numel());
             return 0;
         }
         if (early == "--reshape-guard") {
             RL::Tensor t(2, 2);
-            t.zero();
+            t.fill(0.0f);
             t.reshape(1000, 1);                   /* 元素总数不守恒 */
             /* [2026-10 P3 / C1] 消息里原来印 (totalSize, val.size()) 两个数 —— A9 之后
                长度只有一个来源, 两个数恒等, 所以只印一个。 */
             std::printf("!! reshape 元素数不守恒竟然没停 (size=%llu)\n",
-                        (unsigned long long)t.size());
+                        (unsigned long long)t.numel());
             return 0;
         }
         if (early == "--empty-stat-guard") {
             RL::Tensor e;
-            const float m = e.mean();             /* 空张量: 0/0 */
+            const float m = ::RL::linalg::mean(e);             /* 空张量: 0/0 */
             std::printf("!! 空张量 mean 竟然给出了 %g\n", (double)m);
             return 0;
         }
@@ -184,7 +184,7 @@ int main(int argc, char **argv)
         };
         const double L0 = loss();
         Tensor ei((std::size_t)D_IN, 1);
-        ei.zero();
+        ei.fill(0.0f);
         ex.e = c;
         ex.backward(x, ei);
 
@@ -317,7 +317,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < 90; i++) { perm[(std::size_t)i] = i; }
         std::shuffle(perm.begin(), perm.end(), rng);
         Tensor xp((std::size_t)D_IN, 1);
-        xp.zero();
+        xp.fill(0.0f);
         for (int f = 0; f < 19; f++) {
             for (int t = 0; t < 90; t++) {
                 xp[(std::size_t)(f * 90 + perm[(std::size_t)t])] = x[(std::size_t)(f * 90 + t)];
@@ -451,9 +451,9 @@ int main(int argc, char **argv)
         const float sc = 1.0f / std::sqrt((float)d);
         for (int h = 0; h < mha.headsUsed(); h++) {
             ScaledDotProduct &hd = mha.heads[(std::size_t)h];
-            for (std::size_t i = 0; i < hd.wq.size(); i++) { hd.wq[i] *= sc; hd.wk[i] *= sc; hd.wv[i] *= sc; }
+            for (std::size_t i = 0; i < hd.wq.numel(); i++) { hd.wq[i] *= sc; hd.wk[i] *= sc; hd.wv[i] *= sc; }
         }
-        for (std::size_t i = 0; i < mha.wo.size(); i++) { mha.wo[i] *= sc; }
+        for (std::size_t i = 0; i < mha.wo.numel(); i++) { mha.wo[i] *= sc; }
 
         std::mt19937 rng(20240901u);
         std::vector<double> xd((std::size_t)d, 0.0);
@@ -575,7 +575,7 @@ int main(int argc, char **argv)
 
         /* 解析梯度 (库) */
         Tensor ei((std::size_t)d, 1);
-        ei.zero();
+        ei.fill(0.0f);
         for (int i = 0; i < d; i++) { mha.e[(std::size_t)i] = (float)cd[(std::size_t)i]; }
         mha.backward(x, ei);
 
@@ -893,7 +893,7 @@ int main(int argc, char **argv)
                 return s;
             };
             Tensor ei((std::size_t)D_IN, 1);
-            ei.zero();
+            ei.fill(0.0f);
             /*
                ⚠ 顺序是硬约束 (第一版就是在这里写错的): `setPosMode` 刚刚**换过参数**,
                而缓存是「最近一次前向」的 ⇒ 必须先跑一次前向再反向, 否则反传回来的是
@@ -1041,7 +1041,7 @@ int main(int argc, char **argv)
             const int DELTA = 3, LO = 12, HI = 70;
             const int FEAT = D_IN / 90;
             Tensor xa((std::size_t)D_IN, 1), xb((std::size_t)D_IN, 1);
-            xa.zero(); xb.zero();
+            xa.fill(0.0f); xb.zero();
             for (int t = LO; t < HI; t++) {
                 for (int f = 0; f < FEAT; f++) {
                     /* 确定性的"图案": 与位置有关, 但平移后图案跟着走 */
@@ -1072,7 +1072,7 @@ int main(int argc, char **argv)
                "绝对位置对平移敏感"这件事会淹没在噪声里 (第一版就这么放过了 3.9e-2
                这种只差 5 倍的弱对照)。 */
             ex.setPosMode(SeqPosEnc::LEARN_1D);
-            for (std::size_t i = 0; i < ex.pos.emb[0].val.size(); i++) { ex.pos.emb[0].val[i] *= 100.0f; }
+            for (std::size_t i = 0; i < ex.pos.emb[0].val.numel(); i++) { ex.pos.emb[0].val[i] *= 100.0f; }
             run(ex, xa, oa);
             run(ex, xb, ob);
             double worstAbs = 0;
@@ -1103,7 +1103,7 @@ int main(int argc, char **argv)
                 return s;
             };
             Tensor ei((std::size_t)D_IN, 1);
-            ei.zero();
+            ei.fill(0.0f);
             loss();                      /* 先前向: 换过模式/参数之后缓存必须刷新 */
             zeroGrads();               /* 反向是累加的: 读之前必须清零 */
             ex.e = cvec;
@@ -1155,7 +1155,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < 90; i++) { perm[(std::size_t)i] = i; }
             std::shuffle(perm.begin(), perm.end(), rng);
             Tensor xp((std::size_t)D_IN, 1);
-            xp.zero();
+            xp.fill(0.0f);
             for (int f = 0; f < 19; f++) {
                 for (int t = 0; t < 90; t++) { xp[(std::size_t)(f * 90 + perm[(std::size_t)t])] = x[(std::size_t)(f * 90 + t)]; }
             }
@@ -1218,7 +1218,7 @@ int main(int argc, char **argv)
                 bool sameParams = (ex.posGroupCount() == ex2.posGroupCount());
                 if (sameParams) {
                     for (int gg = 0; gg < ex.posGroupCount() && sameParams; gg++) {
-                        if (ex2.pos.emb[(std::size_t)gg].val.size() != ex.pos.emb[(std::size_t)gg].val.size()) {
+                        if (ex2.pos.emb[(std::size_t)gg].val.numel() != ex.pos.emb[(std::size_t)gg].val.numel()) {
                             sameParams = false;
                         }
                     }
@@ -1361,7 +1361,7 @@ int main(int argc, char **argv)
             zeroExpertGrads(ex);
             ex.e = cvec2;
             Tensor ei((std::size_t)D_IN, 1);
-            ei.zero();
+            ei.fill(0.0f);
             ex.backward(x, ei);
             auto argmaxAbsD = [](const Tensor &t) {
                 int best = 0;
@@ -1412,12 +1412,12 @@ int main(int argc, char **argv)
             ex.forward(x, false);
             zeroExpertGrads(ex); ex.e = cvec2; ex.backward(x, ei);
             double gNoDrop = 0;
-            for (std::size_t i = 0; i < ex.ffnDown[0].g.w.size(); i++) { gNoDrop += std::fabs((double)ex.ffnDown[0].g.w[i]); }
+            for (std::size_t i = 0; i < ex.ffnDown[0].g.w.numel(); i++) { gNoDrop += std::fabs((double)ex.ffnDown[0].g.w[i]); }
             ex.setDropout(0.3f); ex.setDropoutFreezeMask(true);
             ex.forward(x, false);
             zeroExpertGrads(ex); ex.e = cvec2; ex.backward(x, ei);
             double gDrop = 0;
-            for (std::size_t i = 0; i < ex.ffnDown[0].g.w.size(); i++) { gDrop += std::fabs((double)ex.ffnDown[0].g.w[i]); }
+            for (std::size_t i = 0; i < ex.ffnDown[0].g.w.numel(); i++) { gDrop += std::fabs((double)ex.ffnDown[0].g.w[i]); }
             std::printf("    (e) Σ|g(ffnDown[0])|: p=0 → %.4e, p=0.3 → %.4e (倒置式 ⇒ 不保证更小, 只要求非零)\n", gNoDrop, gDrop);
             CHECK(gDrop > 0.0, "(e) dropout 之后 FFN 仍然拿到非零梯度");
             ex.setDropoutFreezeMask(false);
@@ -1451,7 +1451,7 @@ int main(int argc, char **argv)
         /* 子进程: 默认不许跑 ⇒ 期望 abort */
         PositionalEncoder pe(8, false);
         Tensor x8((std::size_t)8, 1);
-        x8.zero();
+        x8.fill(0.0f);
         pe.forward(x8, true);
         std::printf("!! 未接线层竟然跑起来了 (守卫失效)\n");
         return 0;
@@ -1484,9 +1484,9 @@ int main(int argc, char **argv)
             }
             std::printf("    (8b) PositionalEncoder: o = x + pe(用 pos=1) 的最大差 = %.3e, 之后 pos = %d\n", worst, pe.pos);
             CHECK(worst < 1e-6, "(8b) PositionalEncoder 的语义 = x + 正弦位置编码 (打开守卫后可跑且正确)");
-            pe.o.zero();
+            pe.o.fill(0.0f);
             Tensor ei8((std::size_t)8, 1);
-            ei8.zero();
+            ei8.fill(0.0f);
             pe.e.fill(1.0f);
             pe.backward(x8, ei8);
             double bad = 0;
@@ -1502,7 +1502,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < 240; i++) { xa[(std::size_t)i] = (i % 7) * 0.1f; }
             attn.forward(xa, false);
             double finite = 0, mx = 0;
-            for (std::size_t i = 0; i < attn.o.size(); i++) {
+            for (std::size_t i = 0; i < attn.o.numel(); i++) {
                 if (!std::isfinite((double)attn.o[i])) { finite += 1.0; }
                 mx = std::max(mx, std::fabs((double)attn.o[i]));
             }
@@ -1630,7 +1630,7 @@ int main(int argc, char **argv)
         {
             RL::Tensor z(90, 90), w(90, 360), x(360, 90);
             RL::Tensor v(360, 1), ww(360, 1710), u(1710, 1);
-            z.zero(); w.zero(); x.zero(); v.zero(); ww.zero(); u.zero();
+            z.fill(0.0f); w.zero(); x.zero(); v.zero(); ww.zero(); u.zero();
             RL::Tensor::MM::ikkj(z, w, x);        /* (90,90) = (90,360) * (360,90) ✓ */
             RL::Tensor::MM::ikkj(v, ww, u);       /* (360,1) = (360,1710) * (1710,1) ✓ */
             const float s = z.sum() + v.sum();

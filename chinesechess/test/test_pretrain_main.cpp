@@ -161,14 +161,14 @@ struct RolloutStub
     explicit RolloutStub(Chess &b) : board(b) {}
 
     /* 状态编码: 桩不需要真实编码 (断言只看"记了几条/轨迹变没变"), 填零即可 */
-    void encodeState(RL::Tensor &t) const { t.zero(); }
+    void encodeState(RL::Tensor &t) const { t.fill(0.0f); }
 
     void getLegalActions(int turn, std::vector<Step*> &legal, std::vector<int> &idx,
                          RL::Tensor &mask)
     {
         board.sample(turn, legal);
         idx.clear();
-        mask.zero();
+        mask.fill(0.0f);
         for (std::size_t i = 0; i < legal.size(); i++) {
             idx.push_back((int)i);      /* 桩的动作索引 = 合法列表下标 */
             mask[i] = 1.0f;

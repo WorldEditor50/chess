@@ -63,8 +63,8 @@ static const long long PCOUNT_A3 = 91731;   /* 2 块: test_transformer [3] 的�
 
 static void makeState(Tensor &x, std::mt19937 &rng, int nonzero)
 {
-    std::uniform_int_distribution<int> pick(0, (int)x.size() - 1);
-    for (std::size_t i = 0; i < x.size(); i++) { x[i] = 0.0f; }
+    std::uniform_int_distribution<int> pick(0, (int)x.numel() - 1);
+    for (std::size_t i = 0; i < x.numel(); i++) { x[i] = 0.0f; }
     for (int k = 0; k < nonzero; k++) {
         x[(std::size_t)pick(rng)] = (rng() % 2u) ? 1.0f : -1.0f;
     }
@@ -307,7 +307,7 @@ int main(int argc, char **argv)
         CHECK(bitEqualBuf(base.o, loop.o), "前向输出逐位相同 (loopK=1 vs 堆叠)");
 
         Tensor ei0((std::size_t)D_IN, 1), ei1((std::size_t)D_IN, 1);
-        ei0.zero(); ei1.zero();
+        ei0.fill(0.0f); ei1.zero();
         zeroGrads(base); zeroGrads(loop);
         base.e = c; loop.e = c;
         base.backward(x, ei0);
@@ -444,9 +444,9 @@ int main(int argc, char **argv)
         Tensor x((std::size_t)D_IN, 1);
         makeState(x, rng, 140);
         Tensor &y = w.forward(x, true);
-        CHECK(y.size() == (std::size_t)D_IN, "前向输出形状正确");
-        CHECK(w.wq[0].g.w.size() == 0, "withGrad=false 不分配 wq 的梯度");
-        CHECK(w.ln1[0].gG.size() == 0, "withGrad=false 不分配 LN 的梯度");
+        CHECK(y.numel() == (std::size_t)D_IN, "前向输出形状正确");
+        CHECK(w.wq[0].g.w.numel() == 0, "withGrad=false 不分配 wq 的梯度");
+        CHECK(w.ln1[0].gG.numel() == 0, "withGrad=false 不分配 LN 的梯度");
     }
 
     /* ============================================================

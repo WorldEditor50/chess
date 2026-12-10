@@ -63,7 +63,7 @@ const int A = 8100;
 double weightL2(const RL::iFcLayer &fc)
 {
     double s = 0;
-    for (std::size_t i = 0; i < fc.w.size(); i++) { const double v = fc.w[i]; s += v * v; }
+    for (std::size_t i = 0; i < fc.w.numel(); i++) { const double v = fc.w[i]; s += v * v; }
     return std::sqrt(s);
 }
 

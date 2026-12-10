@@ -77,7 +77,7 @@ struct Snap
 Snap takeSnap(const ProdMoE &moe)
 {
     Snap s;
-    s.wg.resize(moe.wg.size());
+    s.wg.resize(moe.wg.numel());
     for (std::size_t i = 0; i < s.wg.size(); i++) { s.wg[i] = moe.wg[i]; }
     s.bg.resize(E);
     for (std::size_t i = 0; i < E; i++) { s.bg[i] = moe.bg[i]; }
@@ -389,8 +389,8 @@ int main()
         for (std::size_t i = 0; i < DF; i++) { tb.ffn_up.v.b[i] = kV0; }
         for (std::size_t i = 0; i < D; i++) { tb.ffn_down.v.b[i] = kV0; }
     }
-    for (std::size_t i = 0; i < moe.v_wg.size(); i++) { moe.v_wg[i] = kV0; }
-    for (std::size_t i = 0; i < moe.v_bg.size(); i++) { moe.v_bg[i] = kV0; }
+    for (std::size_t i = 0; i < moe.v_wg.numel(); i++) { moe.v_wg[i] = kV0; }
+    for (std::size_t i = 0; i < moe.v_bg.numel(); i++) { moe.v_bg[i] = kV0; }
     moe.RMSProp(kLr, kRho, 0.0f, false);
     ok = dev.update(kLr, kRho, kEps, kV0);
     std::vector<float> g1CAll, g1GAll, ubCAll, ubGAll, g1Tmp(D), ubTmp(DF);

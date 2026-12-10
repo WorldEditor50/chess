@@ -102,10 +102,10 @@ void analyticGrad(RL::ConvResNetExpert &ex, const RL::Tensor &x, const std::vect
 {
     ex.zeroGrad();
     ex.forward(x);
-    ex.e.zero();
+    ex.e.fill(0.0f);
     for (int i = 0; i < D; i++) { ex.e[(std::size_t)i] = e[(std::size_t)i]; }
     RL::Tensor ei((std::size_t)D, 1);
-    ei.zero();
+    ei.fill(0.0f);
     ex.backward(x, ei);
 }
 
@@ -120,7 +120,7 @@ FdResult finiteDiff(RL::ConvResNetExpert &ex, const RL::Tensor &x, const std::ve
                     RL::Tensor &param, RL::Tensor &grad, int samples)
 {
     FdResult r;
-    const std::size_t n = param.size();
+    const std::size_t n = param.numel();
     if (n == 0) { return r; }
     /* 取 |梯度| 最大的若干坐标: 随机取点会让多数坐标落在"解析梯度≈0"的地方, 那里的
        "相对误差"量的是 float 差分的噪声地板, 不是实现 (见 seq_transformer_design §8)。
@@ -232,8 +232,8 @@ int main()
         /* 输入梯度: 同样中心差分 (只查 |ei| 最大的 8 个坐标 —— 其余是噪声地板, 见 §8) */
         {
             RL::Tensor ei((std::size_t)D, 1);
-            ei.zero();
-            ex.e.zero();
+            ei.fill(0.0f);
+            ex.e.fill(0.0f);
             for (int i = 0; i < D; i++) { ex.e[(std::size_t)i] = e[(std::size_t)i]; }
             ex.forward(x);
             ex.backward(x, ei);
@@ -360,7 +360,7 @@ int main()
             std::printf("    PPO actor 参数量 (ConvExperts) = %lld\n", src2.actorParamCount());
             RL::Tensor &oa = src2.actorP.forward(x);
             std::vector<float> before(oa.size());
-            for (std::size_t i = 0; i < oa.size(); i++) { before[i] = oa[i]; }
+            for (std::size_t i = 0; i < oa.numel(); i++) { before[i] = oa[i]; }
             CHECK(src2.save(ap, cp), "PPO(ConvExperts) save 成功");
 
             RL::PPO dst2(D, 64, 8100, RL::PPO::CONV_CHANNELS, 0.1f, false,
@@ -369,8 +369,8 @@ int main()
             CHECK(loaded, "PPO(ConvExperts) **Net 级载入成功**");
             RL::Tensor &ob = dst2.actorP.forward(x);
             double d2 = 0.0;
-            if (ob.size() == before.size()) {
-                for (std::size_t i = 0; i < ob.size(); i++) {
+            if (ob.numel() == before.size()) {
+                for (std::size_t i = 0; i < ob.numel(); i++) {
                     d2 = std::max(d2, std::fabs((double)before[i] - (double)ob[i]));
                 }
             } else {
@@ -398,8 +398,8 @@ int main()
         auto t1 = clock::now();
         for (int r = 0; r < reps; r++) {
             ex.forward(x);
-            ei.zero();
-            ex.e.zero();
+            ei.fill(0.0f);
+            ex.e.fill(0.0f);
             for (int i = 0; i < D; i++) { ex.e[(std::size_t)i] = e[(std::size_t)i]; }
             ex.backward(x, ei);
         }

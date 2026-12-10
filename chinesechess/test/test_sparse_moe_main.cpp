@@ -68,7 +68,7 @@ static double lossOf(Net &net, const Tensor &x, const Tensor &t)
     Tensor &o = net.forward(x, true);
     Tensor l = Loss::MSE::f(o, t);
     double s = 0;
-    for (std::size_t i = 0; i < l.size(); i++) {
+    for (std::size_t i = 0; i < l.numel(); i++) {
         s += (double)l[i];
     }
     return s;
@@ -78,7 +78,7 @@ static Tensor randTensor(std::size_t r, std::size_t c, unsigned seed, float amp 
 {
     Tensor t(r, c);
     unsigned s = seed;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         s = s * 1664525u + 1013904223u;
         t[i] = (float)((double)(s >> 8) / (double)(1u << 24) * 2.0 - 1.0) * amp;
     }
@@ -87,7 +87,7 @@ static Tensor randTensor(std::size_t r, std::size_t c, unsigned seed, float amp 
 
 static bool allFinite(const Tensor &t)
 {
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         const double v = (double)t[i];
         if (!(v == v) || std::fabs(v) > 1e30) {
             return false;
@@ -119,7 +119,7 @@ static FdResult checkParam(Net &net, Tensor &w, Tensor &gw,
     r.maxNum = 0;
     r.maxAna = 0;
     r.n = 0;
-    const std::size_t n = w.size();
+    const std::size_t n = w.numel();
     for (std::size_t i = 0; i < n; i += (std::size_t)stride) {
         const float save = w[i];
         w[i] = save + eps;
@@ -374,12 +374,12 @@ static void part3()
     netMine.backward(x, Loss::MSE::df(outMine, t));
     double dW = 0;
     double wScale = 0;
-    for (std::size_t i = 0; i < moe->g.wg.size(); i++) {
+    for (std::size_t i = 0; i < moe->g.wg.numel(); i++) {
         dW = std::fmax(dW, std::fabs((double)moe->g.wg[i] - (double)my->g_wg[i]));
         wScale = std::fmax(wScale, std::fabs((double)moe->g.wg[i]));
     }
     double dB = 0;
-    for (std::size_t i = 0; i < moe->g.b.size(); i++) {
+    for (std::size_t i = 0; i < moe->g.b.numel(); i++) {
         dB = std::fmax(dB, std::fabs((double)moe->g.b[i] - (double)my->g_bg[i]));
     }
     std::printf("    反向: |dL/dwg|~%.3e, wg 最大差 = %.3e, bg 最大差 = %.3e\n",
@@ -668,14 +668,14 @@ static void part6()
         net2.forward(x, true);
         double before = 0;
         for (int i = 0; i < E; i++) {
-            for (std::size_t k = 0; k < l2->experts[i].l1.g.w.size(); k++) {
+            for (std::size_t k = 0; k < l2->experts[i].l1.g.w.numel(); k++) {
                 before += std::fabs((double)l2->experts[i].l1.g.w[k]);
             }
         }
         l2->addAuxGradient(coef);
         double after = 0;
         for (int i = 0; i < E; i++) {
-            for (std::size_t k = 0; k < l2->experts[i].l1.g.w.size(); k++) {
+            for (std::size_t k = 0; k < l2->experts[i].l1.g.w.numel(); k++) {
                 after += std::fabs((double)l2->experts[i].l1.g.w[k]);
             }
         }
@@ -871,7 +871,7 @@ static void part8()
         SparseMoE<TransformerBlock<4, 16>, 2, 1> *lt2 =
             dynamic_cast<SparseMoE<TransformerBlock<4, 16>, 2, 1>*>(tb2[0]);
         double dg = 0;
-        for (std::size_t i = 0; i < lt1->wg.size(); i++) {
+        for (std::size_t i = 0; i < lt1->wg.numel(); i++) {
             dg = std::fmax(dg, std::fabs((double)lt1->wg[i] - (double)lt2->wg[i]));
         }
         std::printf("    TB 专家往返: 输出最大差 = %.3e, 门控 wg 最大差 = %.3e\n", d2, dg);
@@ -884,7 +884,7 @@ static void part8()
     {
         SparseMoE<MlpExpert, 2, 1> raw(1260, true, 64);
         double m = 0;
-        for (std::size_t i = 0; i < raw.experts[0].l1.w.size(); i++) {
+        for (std::size_t i = 0; i < raw.experts[0].l1.w.numel(); i++) {
             m = std::fmax(m, std::fabs((double)raw.experts[0].l1.w[i]));
         }
         std::printf("    scaleInit 之后 |w|max = %.4f (未缩放应是 ~1.0, 1/sqrt(1260)=%.4f)\n",
@@ -997,11 +997,11 @@ static void part10()
         auto m = dynamic_cast<MOE<3, 4>*>(net[0]);
         CHECK(m != nullptr, "MOE<3,4> 这个类型仍然存在 (老写法不受影响)");
         Tensor &o = net.forward(x, true);
-        CHECK((int)o.size() == D, "MOE<3,4> 输出宽度 = d_model");
+        CHECK((int)o.numel() == D, "MOE<3,4> 输出宽度 = d_model");
         net.backward(x, Loss::MSE::df(o, t));
         CHECK(allFinite(m->g.wg), "MOE<3,4> 门控梯度有限");
         const long long p = net.paramCount();
-        const long long gate = (long long)m->wg.size() + (long long)m->b.size();
+        const long long gate = (long long)m->wg.numel() + (long long)m->b.size();
         std::printf("    MOE<3,4> 参数 = %lld (门控 %lld + 专家 %lld)\n", p, gate, p - gate);
         CHECK(p > gate * 10, "paramCount 把专家数进去了 (以前 MOE 没实现, 恒返回 0)");
         CHECK(m->paramCount() == p, "MOE::paramCount 与 Net::paramCount 一致");
@@ -1040,7 +1040,7 @@ static void part10()
         auto plain = MOE<2, 4>::_(D, false);
         auto scaled = MOE<2, 4>::_(D, false, 0, true);
         double mp = 0, ms = 0;
-        for (std::size_t i = 0; i < plain->experts[0].ffn_up.w.size(); i++) {
+        for (std::size_t i = 0; i < plain->experts[0].ffn_up.w.numel(); i++) {
             mp = std::fmax(mp, std::fabs((double)plain->experts[0].ffn_up.w[i]));
             ms = std::fmax(ms, std::fabs((double)scaled->experts[0].ffn_up.w[i]));
         }
@@ -1067,20 +1067,20 @@ static void part10()
         auto src = SparseMoE<MlpExpert, 3, 2>(D, true, 8);
         auto dst = SparseMoE<MlpExpert, 3, 2>(D, true, 8);
         /* 让源和目标明显不同 */
-        for (std::size_t k = 0; k < src.experts[0].l1.w.size(); k++) {
+        for (std::size_t k = 0; k < src.experts[0].l1.w.numel(); k++) {
             src.experts[0].l1.w[k] += 0.5f;
         }
-        for (std::size_t k = 0; k < src.experts[1].l3.b.size(); k++) {
+        for (std::size_t k = 0; k < src.experts[1].l3.b.numel(); k++) {
             src.experts[1].l3.b[k] += 0.25f;
         }
         double before = 0;
-        for (std::size_t k = 0; k < src.experts[0].l1.w.size(); k++) {
+        for (std::size_t k = 0; k < src.experts[0].l1.w.numel(); k++) {
             before = std::fmax(before, std::fabs((double)src.experts[0].l1.w[k]
                                                  - (double)dst.experts[0].l1.w[k]));
         }
         src.copyTo(&dst);
         double after = 0;
-        for (std::size_t k = 0; k < src.experts[0].l1.w.size(); k++) {
+        for (std::size_t k = 0; k < src.experts[0].l1.w.numel(); k++) {
             after = std::fmax(after, std::fabs((double)src.experts[0].l1.w[k]
                                                - (double)dst.experts[0].l1.w[k]));
         }
@@ -1091,13 +1091,13 @@ static void part10()
         /* softUpdateTo: 目标是 0, 软更新之后必须非 0 (源的一半) */
         SparseMoE<MlpExpert, 3, 2> zero(D, true, 8);
         for (int i = 0; i < 3; i++) {
-            zero.experts[i].l1.w.zero();
-            zero.experts[i].l2.w.zero();
-            zero.experts[i].l3.w.zero();
+            zero.experts[i].l1.w.fill(0.0f);
+            zero.experts[i].l2.w.fill(0.0f);
+            zero.experts[i].l3.w.fill(0.0f);
         }
         src.softUpdateTo(&zero, 0.5f);
         double m = 0, d = 0;
-        for (std::size_t k = 0; k < zero.experts[0].l1.w.size(); k++) {
+        for (std::size_t k = 0; k < zero.experts[0].l1.w.numel(); k++) {
             m = std::fmax(m, std::fabs((double)zero.experts[0].l1.w[k]));
             d = std::fmax(d, std::fabs((double)zero.experts[0].l1.w[k]
                                        - 0.5*(double)src.experts[0].l1.w[k]));

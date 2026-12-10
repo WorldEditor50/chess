@@ -124,7 +124,7 @@ int main()
 
     /* ============================ [A] encodeStateFor ============================ */
     RL::Tensor state((std::size_t)kStateDim, 1);
-    state.zero();
+    state.fill(0.0f);
     ag.encodeStateFor(turn, state);
     const double tEnc = bench_ms([&] { ag.encodeStateFor(turn, state); }, 200);
     std::printf("[A] encodeStateFor            %9.1f us/次\n", tEnc * 1000.0);
@@ -153,7 +153,7 @@ int main()
 
     /* ============================ [C] evaluateLeaf（encodeState + critic）======== */
     RL::Tensor leafScratch((std::size_t)kStateDim, 1);
-    leafScratch.zero();
+    leafScratch.fill(0.0f);
     const double vLeaf = ag.evaluateLeaf(leafScratch);
     const double tLeaf = bench_ms([&] { (void)ag.evaluateLeaf(leafScratch); }, 50);
     std::printf("[C] evaluateLeaf (=enc+critic) %8.1f us/次   (v=%+.4f)\n", tLeaf * 1000.0, vLeaf);

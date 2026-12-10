@@ -301,7 +301,7 @@ static void testComputeBudget()
     RL::Tensor state(PPOMCTSAgent::STATE_DIM, 1);
     agent.encodeState(state);
     RL::Tensor target(PPOMCTSAgent::ACTION_DIM, 1);
-    target.zero();
+    target.fill(0.0f);
     target[0] = 1.0f;   /* 只关心成本, 目标是哪个动作不影响计时 */
 
     const int trainSteps = 300;
@@ -425,8 +425,8 @@ static bool testValueTargetSign()
 
     RL::Tensor s(PPOMCTSAgent::STATE_DIM, 1);
     RL::Tensor a(PPOMCTSAgent::ACTION_DIM, 1);
-    s.zero();
-    a.zero();
+    s.fill(0.0f);
+    a.fill(0.0f);
     a[1] = 1.0f;
 
     auto makeTraj = [&](const std::vector<float> &rewards) {
@@ -675,7 +675,7 @@ static bool testLoadModelReportsFailure()
     envC.reset();
 
     RL::Tensor st(PPOMCTSAgent::STATE_DIM, 1);
-    st.zero();
+    st.fill(0.0f);
 
     /*
        刻意用**小网络** (hiddenDim 16, withGrad=false): 当前默认构造的 actor 有
@@ -696,7 +696,7 @@ static bool testLoadModelReportsFailure()
     RL::Tensor pB = b.ppo.action(st);
 
     float diffInit = 0.0f;
-    const std::size_t nOut = std::min(pA.size(), pB.size());
+    const std::size_t nOut = std::min(pA.numel(), pB.size());
     for (std::size_t i = 0; i < nOut; i++) {
         diffInit = std::max(diffInit, std::fabs(pA[i] - pB[i]));
     }
@@ -1140,7 +1140,7 @@ static bool testReplayPath()
     /* ---- [c] 成本: 批量路径 vs 逐样本路径 (改动前的做法) ---- */
     {
         RL::Tensor target(PPOMCTSAgent::ACTION_DIM, 1);
-        target.zero();
+        target.fill(0.0f);
         target[target0] = 1.0f;
 
         /*
@@ -1241,10 +1241,10 @@ static bool testMirrorAugmentation()
         const int colors[2] = { Stone::COLOR_RED, Stone::COLOR_BLACK };
         for (int i = 0; i < 2; i++) {
             RL::Tensor s(A::STATE_DIM, 1), m(A::STATE_DIM, 1);
-            s.zero();
+            s.fill(0.0f);
             enc.encodeStateFor(colors[i], s);
             A::mirrorPlanes(s, m);
-            for (std::size_t k = 0; k < s.size(); k++) {
+            for (std::size_t k = 0; k < s.numel(); k++) {
                 if (std::fabs(s[k] - m[k]) > 1e-6f) { invariant[i] = false; break; }
             }
         }
@@ -1356,14 +1356,14 @@ static bool testMirrorAugmentation()
         PPOMCTSAgent encA(a, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false);
         PPOMCTSAgent encB(b, 32, 0.99f, 0.001f, 1.414f, 32, 0.1f, false);
         RL::Tensor sa(A::STATE_DIM, 1), sb(A::STATE_DIM, 1), sbM(A::STATE_DIM, 1);
-        sa.zero(); sb.zero();
+        sa.fill(0.0f); sb.zero();
         encA.encodeStateFor(a.sideToMove, sa);
         encB.encodeStateFor(b.sideToMove, sb);
         A::mirrorPlanes(sb, sbM);
 
         int diff = 0;
         float worst = 0.0f;
-        for (std::size_t k = 0; k < sa.size(); k++) {
+        for (std::size_t k = 0; k < sa.numel(); k++) {
             const float d = std::fabs(sa[k] - sbM[k]);
             if (d > 1e-6f) { diff++; }
             if (d > worst) { worst = d; }
@@ -1372,7 +1372,7 @@ static bool testMirrorAugmentation()
         RL::Tensor saM(A::STATE_DIM, 1);
         A::mirrorPlanes(sa, saM);
         int asym = 0;
-        for (std::size_t k = 0; k < sa.size(); k++) {
+        for (std::size_t k = 0; k < sa.numel(); k++) {
             if (std::fabs(sa[k] - saM[k]) > 1e-6f) { asym++; }
         }
 
@@ -1405,11 +1405,11 @@ static bool testMirrorAugmentation()
 
         env.sideToMove = Stone::COLOR_RED;
         RL::Tensor state(A::STATE_DIM, 1);
-        state.zero();
+        state.fill(0.0f);
         agent.encodeState(state);
 
         RL::Tensor target(A::ACTION_DIM, 1);
-        target.zero();
+        target.fill(0.0f);
         target[a0] = 0.7f;
         target[a1] = 0.3f;
 
@@ -1428,7 +1428,7 @@ static bool testMirrorAugmentation()
             RL::Tensor expectState(A::STATE_DIM, 1);
             A::mirrorPlanes(s0.state, expectState);
             bool stateOk = true;
-            for (std::size_t k = 0; k < expectState.size(); k++) {
+            for (std::size_t k = 0; k < expectState.numel(); k++) {
                 if (std::fabs(expectState[k] - s1.state[k]) > 1e-6f) { stateOk = false; break; }
             }
             bool idxOk = (s1.actionIdx.size() == s0.actionIdx.size()) &&
@@ -1539,13 +1539,13 @@ static bool testSparsePolicyHead()
             std::vector<Step *> legal;
             std::vector<int> idx;
             RL::Tensor mask(A::ACTION_DIM, 1);
-            mask.zero();
+            mask.fill(0.0f);
             agent.getLegalActions(color, legal, idx, mask);
             Steps::instance().put(legal);
             if (idx.empty()) { continue; }
 
             RL::Tensor state(A::STATE_DIM, 1);
-            state.zero();
+            state.fill(0.0f);
             agent.encodeState(state);
 
             /* 参照: 全量策略 -> 只在合法集上归一 (这就是改动前搜索里用的那个数) */
@@ -1622,7 +1622,7 @@ static bool testSparsePolicyHead()
     /* ---------- [b] forwardTrunk == 全量前向的倒数第二层 ---------- */
     {
         RL::Tensor state(A::STATE_DIM, 1);
-        state.zero();
+        state.fill(0.0f);
         env.sideToMove = Stone::COLOR_RED;
         agent.encodeState(state);
 
@@ -1631,16 +1631,16 @@ static bool testSparsePolicyHead()
         RL::Tensor &trunk = agent.ppo.actorP.forwardTrunk(state);
 
         float d = 0.0f;
-        bool same = (ref.size() == trunk.size());
+        bool same = (ref.numel() == trunk.size());
         if (same) {
-            for (std::size_t k = 0; k < ref.size(); k++) {
+            for (std::size_t k = 0; k < ref.numel(); k++) {
                 d = std::max(d, std::fabs(ref[k] - trunk[k]));
             }
         }
         const bool trunkOk = same && (d <= 1e-9f);
         printf("  [b] forwardTrunk vs \xe5\x85\xa8\xe9\x87\x8f\xe5\x89\x8d\xe5\x90\x91\xe7\x9a\x84\xe5\x80\x92\xe6\x95\xb0\xe7\xac\xac\xe4\xba\x8c\xe5\xb1\x82: "
                "\xe7\xbb\xb4\xe6\x95\xb0 %llu, \xe6\x9c\x80\xe5\xa4\xa7\xe5\xb7\xae %.3e %s\n",
-               (unsigned long long)trunk.size(), (double)d, trunkOk ? "ok" : "**FAIL**");
+               (unsigned long long)trunk.numel(), (double)d, trunkOk ? "ok" : "**FAIL**");
         ok = ok && trunkOk;
     }
 
@@ -1649,13 +1649,13 @@ static bool testSparsePolicyHead()
         env.reset();
         env.sideToMove = Stone::COLOR_RED;
         RL::Tensor state(A::STATE_DIM, 1);
-        state.zero();
+        state.fill(0.0f);
         agent.encodeState(state);
 
         std::vector<Step *> legal;
         std::vector<int> legalIdx;
         RL::Tensor mask(A::ACTION_DIM, 1);
-        mask.zero();
+        mask.fill(0.0f);
         agent.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
         Steps::instance().put(legal);
 
@@ -1722,13 +1722,13 @@ static bool testSparsePolicyHead()
         env.reset();
         env.sideToMove = Stone::COLOR_RED;
         RL::Tensor state(A::STATE_DIM, 1);
-        state.zero();
+        state.fill(0.0f);
         agent.encodeState(state);
 
         std::vector<Step *> legal;
         std::vector<int> legalIdx;
         RL::Tensor mask(A::ACTION_DIM, 1);
-        mask.zero();
+        mask.fill(0.0f);
         agent.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
         Steps::instance().put(legal);
 
@@ -1753,7 +1753,7 @@ static bool testSparsePolicyHead()
         RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(
             agent.ppo.actorP[agent.ppo.actorP.size() - 1]);
         if (head != nullptr) {
-            headBytes = (double)head->w.size() * (double)sizeof(float);
+            headBytes = (double)head->w.numel() * (double)sizeof(float);
             sparseBytes = (double)legalIdx.size() * (double)head->inputDim
                           * (double)sizeof(float);
         }
@@ -1812,7 +1812,7 @@ static bool testSparsePolicyHead()
             std::vector<Step*> lg2;
             std::vector<int> li2;
             RL::Tensor mk2(A::ACTION_DIM, 1);
-            mk2.zero();
+            mk2.fill(0.0f);
             agent.getLegalActions(cc.sideToMove, lg2, li2, mk2);
             Steps::instance().put(lg2);
             if (!li2.empty()) { sizes.push_back((int)li2.size()); }
@@ -1898,7 +1898,7 @@ static bool testTreeReuse()
         std::vector<Step*> legal;
         std::vector<int> legalIdx;
         RL::Tensor mask(A::ACTION_DIM, 1);
-        mask.zero();
+        mask.fill(0.0f);
         agent.getLegalActions(Stone::COLOR_BLACK, legal, legalIdx, mask);
         Steps::instance().put(legal);
 
@@ -2617,8 +2617,8 @@ static bool testPpoMoeLoadBalance()
         for (std::size_t i = 0; i < ag.ppo.actorP.size(); i++) {
             RL::iFcLayer *fc = dynamic_cast<RL::iFcLayer *>(ag.ppo.actorP[i]);
             if (fc == nullptr) { continue; }
-            for (std::size_t k = 0; k < fc->w.size(); k++) { before.push_back(fc->w[k]); }
-            for (std::size_t k = 0; k < fc->b.size(); k++) { before.push_back(fc->b[k]); }
+            for (std::size_t k = 0; k < fc->w.numel(); k++) { before.push_back(fc->w[k]); }
+            for (std::size_t k = 0; k < fc->b.numel(); k++) { before.push_back(fc->b[k]); }
         }
         ag.enableMlpGate(8);   /* 同一个 hidden: 必须是空操作 */
         std::size_t p = 0;
@@ -2626,10 +2626,10 @@ static bool testPpoMoeLoadBalance()
         for (std::size_t i = 0; i < ag.ppo.actorP.size(); i++) {
             RL::iFcLayer *fc = dynamic_cast<RL::iFcLayer *>(ag.ppo.actorP[i]);
             if (fc == nullptr) { continue; }
-            for (std::size_t k = 0; k < fc->w.size() && p < before.size(); k++) {
+            for (std::size_t k = 0; k < fc->w.numel() && p < before.size(); k++) {
                 diff = std::fmax(diff, std::fabs((double)fc->w[k] - (double)before[p++]));
             }
-            for (std::size_t k = 0; k < fc->b.size() && p < before.size(); k++) {
+            for (std::size_t k = 0; k < fc->b.numel() && p < before.size(); k++) {
                 diff = std::fmax(diff, std::fabs((double)fc->b[k] - (double)before[p++]));
             }
         }

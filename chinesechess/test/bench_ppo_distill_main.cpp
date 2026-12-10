@@ -147,8 +147,8 @@ void actorMetrics(RL::PPO &ppo, const std::vector<Sample> &set,
     for (std::size_t i = 0; i < set.size(); i++) {
         RL::Tensor &p = ppo.actorP.forward(set[i].state);
         const int a = set[i].actionIdx;
-        if (a >= 0 && (std::size_t)a < p.size()) {
-            if (p.argmax() == a) hit++;
+        if (a >= 0 && (std::size_t)a < p.numel()) {
+            if ((int)::RL::linalg::argmax(p) == a) hit++;
             probOnAb += (double)p[(std::size_t)a];
             ce -= std::log((double)p[(std::size_t)a] + 1e-8);
         }
@@ -226,7 +226,7 @@ int main(int argc, char *argv[])
 
         Sample s;
         s.state = RL::Tensor(PPOMCTSAgent::STATE_DIM, 1);
-        s.state.zero();
+        s.state.fill(0.0f);
         /* 用待蒸馏的网络自己的编码器 (与训练/推理一致) */
         ppo.chess = pos;
         ppo.encodeStateFor(color, s.state);
@@ -321,8 +321,8 @@ int main(int argc, char *argv[])
                  i += (std::size_t)g_batch) {
                 for (int b = 0; b < g_batch; b++) {
                     const Sample &s = trainSet[i + (std::size_t)b];
-                    oneHot.zero();
-                    if (s.actionIdx >= 0 && (std::size_t)s.actionIdx < oneHot.size()) {
+                    oneHot.fill(0.0f);
+                    if (s.actionIdx >= 0 && (std::size_t)s.actionIdx < oneHot.numel()) {
                         oneHot[(std::size_t)s.actionIdx] = 1.0f;
                     }
                     RL::Tensor &p = ppo.ppo.actorP.forward(s.state);

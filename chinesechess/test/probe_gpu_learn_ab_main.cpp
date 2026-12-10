@@ -99,10 +99,10 @@ void zeroMoeGrads(ProdMoE &m)
     for (auto &tb : m.experts) {
         for (auto &hd : tb.attn.heads) { hd.g.zero(); }
         tb.attn.g.zero();
-        tb.ffn_up.g.w.zero();
-        tb.ffn_up.g.b.zero();
-        tb.ffn_down.g.w.zero();
-        tb.ffn_down.g.b.zero();
+        tb.ffn_up.g.w.fill(0.0f);
+        tb.ffn_up.g.b.fill(0.0f);
+        tb.ffn_down.g.w.fill(0.0f);
+        tb.ffn_down.g.b.fill(0.0f);
         tb.g1.zero();
         tb.g2.zero();
     }
@@ -116,8 +116,8 @@ void zeroNetGrads(Net::Layers &layers)
             continue;
         }
         if (auto *fc = dynamic_cast<iFcLayer *>(l.get())) {
-            fc->g.w.zero();
-            fc->g.b.zero();
+            fc->g.w.fill(0.0f);
+            fc->g.b.fill(0.0f);
         }
     }
 }
@@ -227,25 +227,25 @@ bool transferAndCompareMoeGrads(const gpu::DeviceMoE &dev, ProdMoE &gpuMoe,
 /* 权重漂移：两边逐张量比，返回 L2 相对误差（累加账本）。 */
 void compareMoeWeights(const ProdMoE &a, const ProdMoE &b, Stats &st)
 {
-    st.add(a.wg.data(), b.wg.data(), a.wg.size());
-    st.add(a.bg.data(), b.bg.data(), a.bg.size());
+    st.add(a.wg.data(), b.wg.data(), a.wg.numel());
+    st.add(a.bg.data(), b.bg.data(), a.bg.numel());
     for (std::size_t k = 0; k < E; k++) {
         const auto &x = a.experts[k];
         const auto &y = b.experts[k];
         for (std::size_t h = 0; h < x.attn.heads.size(); h++) {
-            st.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.size());
-            st.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.size());
-            st.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.size());
+            st.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.numel());
+            st.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.numel());
+            st.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.numel());
         }
-        st.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.size());
-        st.add(x.ffn_up.w.data(), y.ffn_up.w.data(), x.ffn_up.w.size());
-        st.add(x.ffn_down.w.data(), y.ffn_down.w.data(), x.ffn_down.w.size());
-        st.add(x.gamma1.data(), y.gamma1.data(), x.gamma1.size());
-        st.add(x.beta1.data(), y.beta1.data(), x.beta1.size());
-        st.add(x.gamma2.data(), y.gamma2.data(), x.gamma2.size());
-        st.add(x.beta2.data(), y.beta2.data(), x.beta2.size());
-        st.add(x.ffn_up.b.data(), y.ffn_up.b.data(), x.ffn_up.b.size());
-        st.add(x.ffn_down.b.data(), y.ffn_down.b.data(), x.ffn_down.b.size());
+        st.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.numel());
+        st.add(x.ffn_up.w.data(), y.ffn_up.w.data(), x.ffn_up.w.numel());
+        st.add(x.ffn_down.w.data(), y.ffn_down.w.data(), x.ffn_down.w.numel());
+        st.add(x.gamma1.data(), y.gamma1.data(), x.gamma1.numel());
+        st.add(x.beta1.data(), y.beta1.data(), x.beta1.numel());
+        st.add(x.gamma2.data(), y.gamma2.data(), x.gamma2.numel());
+        st.add(x.beta2.data(), y.beta2.data(), x.beta2.numel());
+        st.add(x.ffn_up.b.data(), y.ffn_up.b.data(), x.ffn_up.b.numel());
+        st.add(x.ffn_down.b.data(), y.ffn_down.b.data(), x.ffn_down.b.numel());
     }
 }
 
@@ -298,7 +298,7 @@ double cpuAccumulate(Net &net, const Batch &bt, double *ceSumOut)
     for (std::size_t s = 0; s < B; s++) {
         for (std::size_t i = 0; i < D; i++) { state[i] = bt.states[s * D + i]; }
         Tensor &policy = net.forward(state);
-        target.zero();
+        target.fill(0.0f);
         for (std::size_t k = 0; k < bt.idx[s].size(); k++) {
             target[(std::size_t)bt.idx[s][k]] = bt.prob[s][k];
         }
@@ -417,10 +417,10 @@ int runResident(std::size_t seed, int steps, float lr)
             if (okP) {
                 Stats st;
                 compareMoeWeights(*moeR, *moeG, st);
-                st.add(r1->w.data(), w1.data(), r1->w.size());
-                st.add(r1->b.data(), b1.data(), r1->b.size());
-                st.add(r2->w.data(), w2.data(), r2->w.size());
-                st.add(r2->b.data(), b2.data(), r2->b.size());
+                st.add(r1->w.data(), w1.data(), r1->w.numel());
+                st.add(r1->b.data(), b1.data(), r1->b.numel());
+                st.add(r2->w.data(), w2.data(), r2->w.numel());
+                st.add(r2->b.data(), b2.data(), r2->b.numel());
                 optL2 = st.l2rel();
                 std::printf("  [优化器保真度] 同一份梯度、同一份 RMSPropMode：权重 L2rel = %.3e"
                             "（超标 %zu 个张量）\n", optL2, st.bad);
@@ -517,8 +517,8 @@ int runResident(std::size_t seed, int steps, float lr)
     {
         iFcLayer *c1 = dynamic_cast<iFcLayer *>(layersC[1].get());
         iFcLayer *c2 = dynamic_cast<iFcLayer *>(layersC[2].get());
-        stW.add(c1->w.data(), g1->w.data(), c1->w.size());
-        stW.add(c2->w.data(), g2->w.data(), c2->w.size());
+        stW.add(c1->w.data(), g1->w.data(), c1->w.numel());
+        stW.add(c2->w.data(), g2->w.data(), c2->w.numel());
     }
     std::printf("\n  汇总（%d 步，B=%zu）：\n", steps, B);
     std::printf("    CPU %.1f ms（%.1f ms/步） | 设备 %.1f ms（%.1f ms/步） ⇒ 加速 %.2fx\n", tCpu,
@@ -840,12 +840,12 @@ int runPpoAb(std::size_t seed, int steps)
     for (std::size_t li = 1; li < cpuPpo.actorP.size(); li++) {
         auto *x = dynamic_cast<iFcLayer *>(cpuPpo.actorP[li]);
         auto *y = dynamic_cast<iFcLayer *>(gpuPpo.actorP[li]);
-        if (x != nullptr && y != nullptr) { st.add(x->w.data(), y->w.data(), x->w.size()); }
+        if (x != nullptr && y != nullptr) { st.add(x->w.data(), y->w.data(), x->w.numel()); }
     }
     for (std::size_t li = 1; li < cpuPpo.critic.size(); li++) {
         auto *x = dynamic_cast<iFcLayer *>(cpuPpo.critic[li]);
         auto *y = dynamic_cast<iFcLayer *>(gpuPpo.critic[li]);
-        if (x != nullptr && y != nullptr) { st.add(x->w.data(), y->w.data(), x->w.size()); }
+        if (x != nullptr && y != nullptr) { st.add(x->w.data(), y->w.data(), x->w.numel()); }
     }
     /* 设备权重是权威副本 ⇒ 先显式同步到主机再比（这正是调用方在"要用 CPU 推理/存档"时该做的） */
     const double s0 = nowMs();
@@ -857,33 +857,33 @@ int runPpoAb(std::size_t seed, int steps)
     /* 分块定位：wg / 专家 0 的 Wo / 专家 0 的 Wq[0] / 头层 —— 看差在哪一块 */
     if (ac != nullptr && ag != nullptr) {
         Stats s1, s2, s3;
-        s1.add(ac->wg.data(), ag->wg.data(), ac->wg.size());
-        s2.add(ac->experts[0].attn.wo.data(), ag->experts[0].attn.wo.data(), ac->experts[0].attn.wo.size());
+        s1.add(ac->wg.data(), ag->wg.data(), ac->wg.numel());
+        s2.add(ac->experts[0].attn.wo.data(), ag->experts[0].attn.wo.data(), ac->experts[0].attn.wo.numel());
         s3.add(ac->experts[0].attn.heads[0].wq.data(), ag->experts[0].attn.heads[0].wq.data(),
-               ac->experts[0].attn.heads[0].wq.size());
+               ac->experts[0].attn.heads[0].wq.numel());
         auto *h1c = dynamic_cast<iFcLayer *>(cpuPpo.actorP[1]);
         auto *h1g = dynamic_cast<iFcLayer *>(gpuPpo.actorP[1]);
         Stats s4;
-        if (h1c != nullptr && h1g != nullptr) { s4.add(h1c->w.data(), h1g->w.data(), h1c->w.size()); }
+        if (h1c != nullptr && h1g != nullptr) { s4.add(h1c->w.data(), h1g->w.data(), h1c->w.numel()); }
         auto *h2c = dynamic_cast<iFcLayer *>(cpuPpo.actorP[2]);
         auto *h2g = dynamic_cast<iFcLayer *>(gpuPpo.actorP[2]);
         Stats s5, s6;
         if (h2c != nullptr && h2g != nullptr) {
-            s5.add(h2c->w.data(), h2g->w.data(), h2c->w.size());
-            s6.add(h2c->b.data(), h2g->b.data(), h2c->b.size());
+            s5.add(h2c->w.data(), h2g->w.data(), h2c->w.numel());
+            s6.add(h2c->b.data(), h2g->b.data(), h2c->b.numel());
         }
         std::printf("  分块：gate %.2e | E1.Wo %.2e | E1.Wq[0] %.2e | tanh 层 %.2e | 输出头 w %.2e b %.2e\n",
                     s1.l2rel(), s2.l2rel(), s3.l2rel(), s4.l2rel(), s5.l2rel(), s6.l2rel());
         Stats sa, sc, sbg;
-        sa.add(ac->wg.data(), ag->wg.data(), ac->wg.size());
-        sa.add(ac->bg.data(), ag->bg.data(), ac->bg.size());
-        sbg.add(ac->bg.data(), ag->bg.data(), ac->bg.size());
+        sa.add(ac->wg.data(), ag->wg.data(), ac->wg.numel());
+        sa.add(ac->bg.data(), ag->bg.data(), ac->bg.numel());
+        sbg.add(ac->bg.data(), ag->bg.data(), ac->bg.numel());
         for (std::size_t k = 0; k < 4; k++) {
             const auto &x = ac->experts[k];
             const auto &y = ag->experts[k];
             for (std::size_t h = 0; h < x.attn.heads.size(); h++) {
-                sa.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.size());
-                sa.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.size());
+                sa.add(x.attn.heads[h].wq.data(), y.attn.heads[h].wq.data(), x.attn.heads[h].wq.numel());
+                sa.add(x.attn.heads[h].wk.data(), y.attn.heads[h].wk.data(), x.attn.heads[h].wk.numel());
                 sa.add(x.attn.heads[h].wv.data(), y.attn.heads[h].wv.data(), x.attn.heads[h].wv.size());
             }
             sa.add(x.attn.wo.data(), y.attn.wo.data(), x.attn.wo.size());

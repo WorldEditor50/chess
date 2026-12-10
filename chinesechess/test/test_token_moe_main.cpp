@@ -90,8 +90,8 @@ static double dotVec(const std::vector<float> &a, const std::vector<float> &b)
 
 static bool sameTensor(const Tensor &a, const Tensor &b)
 {
-    if (a.size() != b.size()) { return false; }
-    for (std::size_t i = 0; i < a.size(); i++) {
+    if (a.numel() != b.size()) { return false; }
+    for (std::size_t i = 0; i < a.numel(); i++) {
         if (a[i] != b[i]) { return false; }
     }
     return true;
@@ -204,7 +204,7 @@ static FdResult fdCheck(TokenMoEFFN &m, Tensor &w, Tensor &gw,
     FdResult r; r.worst = 0; r.maxNum = 0; r.maxAna = 0; r.n = 0; r.skipped = 0;
     const std::vector<int> sel0 = m.sel;
     std::vector<float> F((std::size_t)ST * SD, 0.0f);
-    for (std::size_t i = 0; i < w.size(); i += (std::size_t)stride) {
+    for (std::size_t i = 0; i < w.numel(); i += (std::size_t)stride) {
         const float save = w[i];
         /*
            ⚠ 这里是**直接写权重张量**, 所以必须显式 invalidateCaches(): 前向用的是
@@ -244,7 +244,7 @@ static void part2()
     const int E = 3, K = 1;
     TokenMoEFFN m(SD, SDFF, ST, E, K, true);
     /* 门控放大 4 倍: 让 argmax 远离边界, 大部分元素的 FD 不会被路由跳变打断 */
-    for (std::size_t i = 0; i < m.Wg.size(); i++) { m.Wg[i] *= 4.0f; }
+    for (std::size_t i = 0; i < m.Wg.numel(); i++) { m.Wg[i] *= 4.0f; }
 
     const std::vector<float> h = randVec((std::size_t)ST * SD, 11u, 0.7f);
     const std::vector<float> e = randVec((std::size_t)ST * SD, 13u, 0.2f);
@@ -271,7 +271,7 @@ static void part2()
        而 K=1 时 softmax 的 jacobian 会让**未选中**专家也拿到非零梯度, 这是正确行为。
     */
     double gWgNorm = 0.0;
-    for (std::size_t i = 0; i < m.gWg.size(); i++) {
+    for (std::size_t i = 0; i < m.gWg.numel(); i++) {
         gWgNorm += (double)m.gWg[i] * (double)m.gWg[i];
     }
     CHECK(gWgNorm > 0.0, "门控梯度非零 (路由会被训到)");
@@ -287,7 +287,7 @@ static void part2()
         if (!used) {
             double n2 = 0.0;
             const Tensor &g1 = m.gW1[(std::size_t)i];
-            for (std::size_t k = 0; k < g1.size(); k++) {
+            for (std::size_t k = 0; k < g1.numel(); k++) {
                 n2 += (double)g1[k] * (double)g1[k];
             }
             CHECK(n2 == 0.0, "未被选中的专家其 W1 梯度为 0 (稀疏性)");
@@ -363,7 +363,7 @@ static void part3()
     const int E = 4, K = 1;
     TokenMoEFFN m(SD, SDFF, ST, E, K, true);
     /* 把路由钉死在 0 号专家: 门控权重清零 + 偏置 +50 / -50 ⇒ 与输入完全无关的强 argmax */
-    m.Wg.zero();
+    m.Wg.fill(0.0f);
     m.bg[0] = 50.0f;
     for (int i = 1; i < E; i++) { m.bg[(std::size_t)i] = -50.0f; }
     const std::vector<float> h = randVec((std::size_t)ST * SD, 17u, 0.5f);
@@ -410,7 +410,7 @@ static void part3()
 
     /* 软路由: 门控权重只缩到 0.2 倍 ⇒ p 分散在几个专家上, 辅助梯度才可测 */
     TokenMoEFFN soft(SD, SDFF, ST, E, K, true);
-    for (std::size_t i = 0; i < soft.Wg.size(); i++) { soft.Wg[i] *= 0.2f; }
+    for (std::size_t i = 0; i < soft.Wg.numel(); i++) { soft.Wg[i] *= 0.2f; }
     soft.SGDClear();
     soft.resetBatchStats();
     for (int rep = 0; rep < 2; rep++) { soft.forward(h, F, true); }
@@ -494,7 +494,7 @@ static void part5()
     const Tensor cBefore = c.Wg;
     a.softUpdateTo(&c, 0.25f);
     double worst = 0.0;
-    for (std::size_t i = 0; i < c.Wg.size(); i++) {
+    for (std::size_t i = 0; i < c.Wg.numel(); i++) {
         const double want = 0.75 * (double)cBefore[i] + 0.25 * (double)a.Wg[i];
         worst = std::fmax(worst, std::fabs(want - (double)c.Wg[i]));
     }
@@ -571,7 +571,7 @@ static void part6()
     const Tensor x = stateVec();
     Tensor &y1 = lastOnly->forward(x, true);
     Tensor &y2 = all->forward(x, true);
-    CHECK(y1.size() == (std::size_t)D && y2.size() == (std::size_t)D, "前向输出维数 == dIn");
+    CHECK(y1.numel() == (std::size_t)D && y2.size() == (std::size_t)D, "前向输出维数 == dIn");
 
     /* ---- 权重往返 + 标记 ---- */
     std::ostringstream os;
@@ -648,7 +648,7 @@ static void part7()
     a.tokenMoeUsage(u0);
     const Tensor x = stateVec();
     Tensor &p = a.action(x);
-    CHECK(p.size() == (std::size_t)A, "actor 输出维度 == ACTION_DIM");
+    CHECK(p.numel() == (std::size_t)A, "actor 输出维度 == ACTION_DIM");
     a.tokenMoeUsage(u1);
     long long sum0 = 0, sum1 = 0;
     for (std::size_t i = 0; i < u0.size(); i++) { sum0 += u0[i]; }
@@ -709,16 +709,16 @@ static void part7()
     const Tensor s0 = stateVec();
     Tensor &before = a.action(s0);
     std::vector<float> probs0(before.size(), 0.0f);
-    for (std::size_t i = 0; i < before.size(); i++) { probs0[i] = before[i]; }
+    for (std::size_t i = 0; i < before.numel(); i++) { probs0[i] = before[i]; }
 
     Tensor target((std::size_t)A, 1);
-    target.zero();
+    target.fill(0.0f);
     for (int i = 0; i < 40; i++) { target[(std::size_t)((i * 137) % A)] = 1.0f / 40.0f; }
     a.trainStep(s0, target, 0.5f, 0.01f);
 
     Tensor &after = a.action(s0);
     double maxDelta = 0.0;
-    for (std::size_t i = 0; i < after.size() && i < probs0.size(); i++) {
+    for (std::size_t i = 0; i < after.numel() && i < probs0.size(); i++) {
         maxDelta = std::fmax(maxDelta, std::fabs((double)after[i] - (double)probs0[i]));
     }
     std::printf("    一次 BC 步后策略最大变化 %.3e\n", maxDelta);
@@ -749,7 +749,7 @@ static void part9()
 
     TokenMoEFFN gem(BD, BDFF, BT, 2, 1, true);
     /* 门控放大: 让 top-k 远离边界 (FD 时不能因为 eps 扰动就换专家) */
-    for (std::size_t i = 0; i < gem.Wg.size(); i++) { gem.Wg[i] *= 4.0f; }
+    for (std::size_t i = 0; i < gem.Wg.numel(); i++) { gem.Wg[i] *= 4.0f; }
     TokenMoEFFN scal(BD, BDFF, BT, 2, 1, true);
     gem.copyTo(&scal);
     scal.batchKernel = false;                 /* 同一份权重, 另一条内核 */
@@ -799,13 +799,13 @@ static void part9()
         }
     };
     cmpVec(dHg.data(), dHs.data(), dHg.size());
-    cmpVec(gem.gWg.data(), scal.gWg.data(), gem.gWg.size());
-    cmpVec(gem.gbg.data(), scal.gbg.data(), gem.gbg.size());
+    cmpVec(gem.gWg.data(), scal.gWg.data(), gem.gWg.numel());
+    cmpVec(gem.gbg.data(), scal.gbg.data(), gem.gbg.numel());
     for (int i = 0; i < 2; i++) {
-        cmpVec(gem.gW1[(std::size_t)i].data(), scal.gW1[(std::size_t)i].data(), gem.gW1[(std::size_t)i].size());
-        cmpVec(gem.gb1[(std::size_t)i].data(), scal.gb1[(std::size_t)i].data(), gem.gb1[(std::size_t)i].size());
-        cmpVec(gem.gW2[(std::size_t)i].data(), scal.gW2[(std::size_t)i].data(), gem.gW2[(std::size_t)i].size());
-        cmpVec(gem.gb2[(std::size_t)i].data(), scal.gb2[(std::size_t)i].data(), gem.gb2[(std::size_t)i].size());
+        cmpVec(gem.gW1[(std::size_t)i].data(), scal.gW1[(std::size_t)i].data(), gem.gW1[(std::size_t)i].numel());
+        cmpVec(gem.gb1[(std::size_t)i].data(), scal.gb1[(std::size_t)i].data(), gem.gb1[(std::size_t)i].numel());
+        cmpVec(gem.gW2[(std::size_t)i].data(), scal.gW2[(std::size_t)i].data(), gem.gW2[(std::size_t)i].numel());
+        cmpVec(gem.gb2[(std::size_t)i].data(), scal.gb2[(std::size_t)i].data(), gem.gb2[(std::size_t)i].numel());
     }
     std::printf("    [c] 反向: max_rel=%.2e (|g|max=%.3e)\n", worstB, maxB);
     CHECK(maxB > 0.0, "反向梯度非零 (比的是一个真实梯度)");
@@ -879,7 +879,7 @@ static void part10()
     CHECK(m.routePurity() < 0.0f, "复位之后纯度 = -1 (还没有前向)");
 
     /* 钉死路由: 0 号专家的偏置 +50, 其它 -50 ⇒ 与输入无关的强 argmax */
-    m.Wg.zero();
+    m.Wg.fill(0.0f);
     m.bg[0] = 50.0f;
     for (int i = 1; i < E; i++) { m.bg[(std::size_t)i] = -50.0f; }
     m.invalidateCaches();

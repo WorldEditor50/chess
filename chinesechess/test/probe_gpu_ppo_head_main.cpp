@@ -78,7 +78,7 @@ struct Snap
 Snap takeSnap(const ProdMoE &moe)
 {
     Snap s;
-    s.wg.resize(moe.wg.size());
+    s.wg.resize(moe.wg.numel());
     for (std::size_t i = 0; i < s.wg.size(); i++) { s.wg[i] = moe.wg[i]; }
     s.bg.resize(E);
     for (std::size_t i = 0; i < E; i++) { s.bg[i] = moe.bg[i]; }
@@ -219,11 +219,11 @@ int runCase(const Case &c, int &fails)
         for (std::size_t i = 0; i < OUT; i++) { outC[s * OUT + i] = o[i]; }
         /* 反向：头 → tanh → MoE */
         Tensor dH(HID, 1);
-        dH.zero();
+        dH.fill(0.0f);
         head->e = ds;
         head->backward(hTanh, dH);
         Tensor dMoe(D, 1);
-        dMoe.zero();
+        dMoe.fill(0.0f);
         tanh->e = dH;
         tanh->backward(hMoe, dMoe);
         moe.e = dMoe;

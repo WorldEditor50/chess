@@ -750,7 +750,7 @@ static void probeAgent(Agent &ag, int samples, int sims, ProbeStat &out)
                掩码仍由 agent 的 getLegalActions 给出, 与搜索内部同一口径。 */
             ag.ppo->getLegalActions(turn, legal, idx, mask);
             ag.ppo->encodeStateFor(turn, state);
-            pi.zero();
+            pi.fill(0.0f);
             std::vector<float> probs;
             if (ag.ppo->ppo.actionMasked(state, idx, probs)) {
                 for (std::size_t k = 0; k < idx.size() && k < probs.size(); k++) {

@@ -57,7 +57,7 @@ RL::Tensor softmaxF_scalar(const RL::Tensor &x)      /* activate.h 的旧 Softma
     float s = 0;
     float maxValue = x.max();
     y -= maxValue;
-    for (std::size_t i = 0; i < y.size(); i++) {
+    for (std::size_t i = 0; i < y.numel(); i++) {
         y[i] = std::exp(y[i]);
         s += y[i];
     }
@@ -71,7 +71,7 @@ RL::Tensor softmaxInPlace_scalar(const RL::Tensor &x) /* util.hpp 的旧 RL::sof
     float s = 0;
     float maxValue = x.max();
     y -= maxValue;
-    for (std::size_t i = 0; i < y.size(); i++) {
+    for (std::size_t i = 0; i < y.numel(); i++) {
         y[i] = std::exp(y[i]);
         s += y[i];
     }
@@ -117,7 +117,7 @@ struct Lcg {
 void fillGauss(RL::Tensor &t, Lcg &rng, float scale)
 {
     float *p = t.data();
-    const std::size_t n = t.size();
+    const std::size_t n = t.numel();
     for (std::size_t i = 0; i < n; i++) { p[i] = rng.gauss() * scale; }
 }
 
@@ -142,7 +142,7 @@ int argmaxOf(const RL::Tensor &t)
 {
     int best = 0;
     float bv = t[0];
-    for (std::size_t i = 1; i < t.size(); i++) {
+    for (std::size_t i = 1; i < t.numel(); i++) {
         if (bv < t[i]) { bv = t[i]; best = (int)i; }
     }
     return best;
@@ -189,7 +189,7 @@ int main(int argc, char **argv)
 
             double maxAbs = 0.0, maxRel = 0.0;
             double sumA = 0.0, sumB = 0.0;
-            for (std::size_t i = 0; i < a.size(); i++) {
+            for (std::size_t i = 0; i < a.numel(); i++) {
                 const double d = std::fabs((double)a[i] - (double)b[i]);
                 if (d > maxAbs) { maxAbs = d; }
                 const double den = std::fabs((double)a[i]);

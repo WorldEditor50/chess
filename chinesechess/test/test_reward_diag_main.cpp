@@ -330,7 +330,7 @@ void section4And5(Chess &env)
         batch.resetMoeBatchStats();
         for (std::size_t i = 0; i < take; i++) {
             const RL::PPO::ReplaySample &s = agent.ppo.replay[i];
-            dense.zero();
+            dense.fill(0.0f);
             for (std::size_t j = 0; j < s.actionIdx.size(); j++) {
                 dense[(std::size_t)s.actionIdx[j]] = s.actionProb[j];
             }
@@ -503,7 +503,7 @@ void section6(Chess &env)
                 (float)((env.sideToMove == Stone::COLOR_BLACK) ? env.evaluate() : -env.evaluate()));
 
             RL::Tensor oneHot(PPOMCTSAgent::ACTION_DIM, 1);
-            oneHot.zero();
+            oneHot.fill(0.0f);
             oneHot[0] = 1.0f;   /* 这里只关心数值, 策略目标不影响回报 */
             traj.emplace_back(RL::Tensor(PPOMCTSAgent::STATE_DIM, 1), oneHot, base);
             traj.back().potential = phiAfter;
@@ -596,9 +596,9 @@ void section8(Chess &env)
         std::vector<RL::Step> traj;
         for (int i = 0; i < 3; i++) {
             RL::Tensor st(PPOMCTSAgent::STATE_DIM, 1);
-            st.zero();
+            st.fill(0.0f);
             RL::Tensor act(PPOMCTSAgent::ACTION_DIM, 1);
-            act.zero();
+            act.fill(0.0f);
             act[0] = 1.0f;
             traj.emplace_back(st, act, 0.25f);
             traj.back().potential = 0.5f;   /* 故意给一个非零势能 */

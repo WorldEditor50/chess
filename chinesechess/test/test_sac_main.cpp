@@ -95,7 +95,7 @@ static void testMaskedPolicy()
     for (int i = 0; i < 24; i++) { state[(std::size_t)i] = (float)((i * 7) % 5) * 0.25f - 0.5f; }
 
     RL::Tensor mask((std::size_t)A, 1);
-    mask.zero();
+    mask.fill(0.0f);
     const int legal[3] = {1, 3, 5};
     for (int i = 0; i < 3; i++) { mask[(std::size_t)legal[i]] = 1.0f; }
 
@@ -164,10 +164,10 @@ static void testIllegalColumnGradient()
     for (int i = 0; i < S; i++) { state[(std::size_t)i] = 0.1f * (float)(i % 4) - 0.15f; }
     RL::Tensor nextState = state;
     RL::Tensor action((std::size_t)A, 1);
-    action.zero();
+    action.fill(0.0f);
     action[2] = 1.0f;
     RL::Tensor mask((std::size_t)A, 1);
-    mask.zero();
+    mask.fill(0.0f);
     mask[0] = 1.0f;
     mask[2] = 1.0f;   /* 合法: {0, 2}; 非法: {1, 3, 4} */
 
@@ -187,7 +187,7 @@ static void testIllegalColumnGradient()
         return;
     }
 
-    const std::size_t rowStride = (std::size_t)head->g.w.strideOf(0);
+    const std::size_t rowStride = (std::size_t)head->g.w.stride()[0];
     double maxIllegal = 0.0;
     double maxLegal = 0.0;
     for (int a = 0; a < A; a++) {
@@ -228,13 +228,13 @@ static void testCriticLearns()
     sac.maxMemorySize = 512;
 
     RL::Tensor state((std::size_t)S, 1);
-    state.zero();
+    state.fill(0.0f);
     for (int i = 0; i < S; i += 3) { state[(std::size_t)i] = 1.0f; }
     RL::Tensor nextState = state;
 
     const int actionIdx = 3;
     RL::Tensor action((std::size_t)A, 1);
-    action.zero();
+    action.fill(0.0f);
     action[(std::size_t)actionIdx] = 1.0f;
 
     /* 池里塞满"同一条"经验: reward = +0.5 且 done = true -> y ≡ 0.5 */
@@ -300,10 +300,10 @@ static void testGradientAccumulationAndEpochs()
     for (int i = 0; i < S; i++) { state[(std::size_t)i] = 0.05f * (float)(i % 5) - 0.1f; }
     RL::Tensor nextState = state;
     RL::Tensor action((std::size_t)A, 1);
-    action.zero();
+    action.fill(0.0f);
     action[1] = 1.0f;
     RL::Tensor mask((std::size_t)A, 1);
-    mask.zero();
+    mask.fill(0.0f);
     mask[0] = 1.0f;
     mask[1] = 1.0f;
     mask[2] = 1.0f;   /* 合法: {0,1,2}, 非法: {3} */
@@ -405,7 +405,7 @@ static void testMoeRouting()
     RL::Tensor state((std::size_t)S, 1);
     RL::Tensor nextState((std::size_t)S, 1);
     RL::Tensor action((std::size_t)A, 1);
-    action.zero();
+    action.fill(0.0f);
     action[2] = 1.0f;
 
     for (int i = 0; i < 64; i++) {
@@ -469,12 +469,12 @@ static void testBatchStatsBoundary()
                           RL::SAC::MOE_TOPK> MoeType;
 
     RL::Tensor action((std::size_t)A, 1);
-    action.zero();
+    action.fill(0.0f);
     action[1] = 1.0f;
 
     /* 训练样本用的局面 */
     RL::Tensor trainState((std::size_t)S, 1);
-    trainState.zero();
+    trainState.fill(0.0f);
     trainState[0] = 1.0f;
     RL::Transition tr(trainState, action, trainState, 0.1f, true);
 
@@ -546,22 +546,22 @@ static void testNextMaskIsUsed()
     for (int i = 0; i < S; i++) { state[(std::size_t)i] = 0.07f * (float)(i % 3) - 0.1f; }
     RL::Tensor nextState = state;
     RL::Tensor action((std::size_t)A, 1);
-    action.zero();
+    action.fill(0.0f);
     action[0] = 1.0f;
 
     RL::Tensor curMask((std::size_t)A, 1);
-    curMask.zero();
+    curMask.fill(0.0f);
     curMask[0] = 1.0f;
     curMask[1] = 1.0f;
     curMask[2] = 1.0f;
 
     RL::Tensor nextMaskA((std::size_t)A, 1);
-    nextMaskA.zero();
+    nextMaskA.fill(0.0f);
     nextMaskA[0] = 1.0f;
     nextMaskA[2] = 1.0f;      /* s' 的合法集 = {0,2} */
 
     RL::Tensor nextMaskB((std::size_t)A, 1);
-    nextMaskB.zero();
+    nextMaskB.fill(0.0f);
     nextMaskB[1] = 1.0f;
     nextMaskB[3] = 1.0f;      /* s' 的合法集 = {1,3}, 与 A 互不相交 */
 

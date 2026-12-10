@@ -26,7 +26,7 @@ static constexpr int kD = 1710, kF = 360;
 
 static double maxAbsDiff(const Tensor &a, const Tensor &b)
 {
-    const std::size_t n = std::min(a.size(), b.size());
+    const std::size_t n = std::min(a.numel(), b.size());
     double m = 0.0;
     for (std::size_t i = 0; i < n; i++) { m = std::max(m, (double)std::fabs(a[i] - b[i])); }
     return m;
@@ -35,8 +35,8 @@ static double maxAbsDiff(const Tensor &a, const Tensor &b)
 static double rmsOf(const Tensor &a)
 {
     double s = 0.0;
-    for (std::size_t i = 0; i < a.size(); i++) { s += (double)a[i] * a[i]; }
-    return std::sqrt(s / (double)std::max<std::size_t>(1, a.size()));
+    for (std::size_t i = 0; i < a.numel(); i++) { s += (double)a[i] * a[i]; }
+    return std::sqrt(s / (double)std::max<std::size_t>(1, a.numel()));
 }
 
 static void cmp(const char *name, const Tensor &ref, const Tensor &got)
@@ -74,7 +74,7 @@ int main()
     /* ---- [2] backward 之后再 forward ---- */
     tb.e = e;
     Tensor ei((int)kD, 1);
-    ei.zero();
+    ei.fill(0.0f);
     tb.backward(x, ei);
 
     const Tensor o3 = tb.forward(x);

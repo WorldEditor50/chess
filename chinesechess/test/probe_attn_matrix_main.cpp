@@ -212,7 +212,7 @@ public:
     void fwd(int h)
     {
         const float scale = 1.0f / std::sqrt((float)c.dk);
-        S.zero();
+        S.fill(0.0f);
         Tensor::MM::ikjk(S, Qh, Kh);                 /* S(i,j) += Σ_c Qh(i,c)·Kh(j,c) */
         for (int i = 0; i < c.T; i++) {
             float mx = -1e30f;
@@ -230,7 +230,7 @@ public:
             const float inv = 1.0f / (sum + 1e-30f);
             for (int j = 0; j < c.T; j++) { P[(std::size_t)(i * c.T + j)] *= inv; }
         }
-        Oh.zero();
+        Oh.fill(0.0f);
         Tensor::MM::ikkj(Oh, P, Vh);                 /* Oh(i,c) += Σ_j P(i,j)·Vh(j,c) */
     }
 
@@ -238,7 +238,7 @@ public:
     void bwd(int h)
     {
         const float scale = 1.0f / std::sqrt((float)c.dk);
-        dPh.zero();
+        dPh.fill(0.0f);
         Tensor::MM::ikjk(dPh, dOh, Vh);              /* dPh(i,j) += Σ_c dOh(i,c)·Vh(j,c) */
         for (int i = 0; i < c.T; i++) {
             float dot = 0;
@@ -250,13 +250,13 @@ public:
                 dSh[k] = P[k] * (dPh[k] - dot);
             }
         }
-        dVh.zero();
+        dVh.fill(0.0f);
         Tensor::MM::kikj(dVh, P, dOh);               /* dVh(j,c) += Σ_i P(i,j)·dOh(i,c) */
-        dQh.zero();
+        dQh.fill(0.0f);
         Tensor::MM::ikkj(dQh, dSh, Kh);              /* dQh(i,c) += Σ_j dSh(i,j)·Kh(j,c) */
-        dKh.zero();
+        dKh.fill(0.0f);
         Tensor::MM::kikj(dKh, dSh, Qh);              /* dKh(j,c) += Σ_i dSh(i,j)·Qh(i,c) */
-        for (std::size_t i = 0; i < dQh.size(); i++) { dQh[i] *= scale; dKh[i] *= scale; }
+        for (std::size_t i = 0; i < dQh.numel(); i++) { dQh[i] *= scale; dKh[i] *= scale; }
     }
 
     const Cfg &c;

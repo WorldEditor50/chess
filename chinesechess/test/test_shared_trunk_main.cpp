@@ -84,15 +84,15 @@ void copyLayer(RL::iLayer *src, RL::iLayer *dst)
 /* 逐元素相对误差 (用两边的最大绝对值做分母, 与小量的绝对误差取大者) */
 bool closeVec(const RL::Tensor &a, const RL::Tensor &b, double relTol)
 {
-    if (a.size() != b.size()) {
+    if (a.numel() != b.size()) {
         return false;
     }
     double scale = 1e-12;
-    for (std::size_t i = 0; i < a.size(); i++) {
+    for (std::size_t i = 0; i < a.numel(); i++) {
         scale = std::max(scale, std::fabs((double)a[i]));
         scale = std::max(scale, std::fabs((double)b[i]));
     }
-    for (std::size_t i = 0; i < a.size(); i++) {
+    for (std::size_t i = 0; i < a.numel(); i++) {
         const double d = std::fabs((double)a[i] - (double)b[i]);
         if (d > relTol * scale) {
             return false;
@@ -103,11 +103,11 @@ bool closeVec(const RL::Tensor &a, const RL::Tensor &b, double relTol)
 
 double maxAbsDiff(const RL::Tensor &a, const RL::Tensor &b)
 {
-    if (a.size() != b.size()) {
+    if (a.numel() != b.size()) {
         return 1e30;
     }
     double m = 0.0;
-    for (std::size_t i = 0; i < a.size(); i++) {
+    for (std::size_t i = 0; i < a.numel(); i++) {
         m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
     }
     return m;
@@ -396,11 +396,11 @@ int main()
             shared.accumulateGradSparse(st, legal, tgtIdx, tgtProb, 0.5f, std::vector<float>());
             shared.applyGradients(0.01f);
             double moved = 0.0;
-            for (std::size_t i = 0; i < before.size(); i++) {
+            for (std::size_t i = 0; i < before.numel(); i++) {
                 moved = std::max(moved, std::fabs((double)t0->w[i] - (double)before[i]));
             }
             double gsum = 0.0;
-            for (std::size_t i = 0; i < t0->g.w.size(); i++) { gsum += std::fabs((double)t0->g.w[i]); }
+            for (std::size_t i = 0; i < t0->g.w.numel(); i++) { gsum += std::fabs((double)t0->g.w[i]); }
             std::printf("    |Δw|max = %.3e, 优化器后 |g|sum = %.3e\n", moved, gsum);
             CHECK(moved > 0.0, "骨干权重确实被更新了 (不是空转)");
             CHECK(gsum == 0.0, "优化器之后骨干的梯度已被清零 (不会留到下一批)");
@@ -425,7 +425,7 @@ int main()
         RL::iFcLayer *bt = fc(b.sharedTrunk()->trunk[1]);
         CHECK(bt != nullptr, "共享 Tanh 层是 iFcLayer (能直接读/写权重)");
         if (bt != nullptr) {
-            for (std::size_t i = 0; i < bt->w.size(); i++) { bt->w[i] = 0.0f; }
+            for (std::size_t i = 0; i < bt->w.numel(); i++) { bt->w[i] = 0.0f; }
         }
         CHECK(b.load(ap, cp), "共享口径 load 成功");
         RL::iFcLayer *at = fc(a.sharedTrunk()->trunk[1]);
@@ -520,8 +520,8 @@ int main()
         RL::iFcLayer *fh = fc(hier.sharedTrunk()->fromHead[0]);
         RL::iFcLayer *ph = fc(hier.sharedTrunk()->policyHead[0]);
         double fromG = 0.0, polG = 0.0;
-        if (fh != nullptr) { for (std::size_t i = 0; i < fh->g.w.size(); i++) { fromG += std::fabs((double)fh->g.w[i]); } }
-        if (ph != nullptr) { for (std::size_t i = 0; i < ph->g.w.size(); i++) { polG += std::fabs((double)ph->g.w[i]); } }
+        if (fh != nullptr) { for (std::size_t i = 0; i < fh->g.w.numel(); i++) { fromG += std::fabs((double)fh->g.w[i]); } }
+        if (ph != nullptr) { for (std::size_t i = 0; i < ph->g.w.numel(); i++) { polG += std::fabs((double)ph->g.w[i]); } }
         std::printf("     from 头 |g|sum=%.3e, 策略头 |g|sum=%.3e, 骨干反向 %lld 次\n",
                     fromG, polG, hier.sharedTrunk()->trunkBackwards);
         CHECK(fh != nullptr && fromG > 0.0, "from 头拿到了梯度 (dL/du = π_from − t_f 不是空转)");
@@ -623,7 +623,7 @@ int main()
         think.accumulateGradSparse(st, legal, tgtIdx, tgtProb, 0.8f, std::vector<float>());
         RL::iFcLayer *th = fc(think.sharedTrunk()->thinkHead[0]);
         double thG = 0.0;
-        if (th != nullptr) { for (std::size_t i = 0; i < th->g.w.size(); i++) { thG += std::fabs((double)th->g.w[i]); } }
+        if (th != nullptr) { for (std::size_t i = 0; i < th->g.w.numel(); i++) { thG += std::fabs((double)th->g.w[i]); } }
         std::printf("     思考头 |g|sum=%.3e, 思考头反向 %lld 次, 骨干反向 %lld 次\n",
                     thG, think.sharedTrunk()->thinkBackwards, think.sharedTrunk()->trunkBackwards);
         CHECK(th != nullptr && thG > 0.0, "思考头拿到了自监督梯度 (不是随机头)");

@@ -64,7 +64,7 @@ static Tensor randTensor(std::size_t r, std::size_t c, unsigned seed, float amp 
 {
     Tensor t(r, c);
     unsigned s = seed;
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         s = s * 1664525u + 1013904223u;
         t[i] = (float)((double)(s >> 8) / (double)(1u << 24) * 2.0 - 1.0) * amp;
     }
@@ -73,7 +73,7 @@ static Tensor randTensor(std::size_t r, std::size_t c, unsigned seed, float amp 
 
 static bool allFinite(const Tensor &t)
 {
-    for (std::size_t i = 0; i < t.size(); i++) {
+    for (std::size_t i = 0; i < t.numel(); i++) {
         const double v = (double)t[i];
         if (!(v == v) || std::fabs(v) > 1e30) {
             return false;
@@ -84,11 +84,11 @@ static bool allFinite(const Tensor &t)
 
 static double maxAbsDiff(const Tensor &a, const Tensor &b)
 {
-    if (a.size() != b.size()) {
+    if (a.numel() != b.size()) {
         return 1e30;
     }
     double m = 0;
-    for (std::size_t i = 0; i < a.size(); i++) {
+    for (std::size_t i = 0; i < a.numel(); i++) {
         m = std::fmax(m, std::fabs((double)a[i] - (double)b[i]));
     }
     return m;
@@ -100,7 +100,7 @@ static double lossOf(Net &net, const Tensor &x, const Tensor &t)
     Tensor &o = net.forward(x, true);
     Tensor l = Loss::MSE::f(o, t);
     double s = 0;
-    for (std::size_t i = 0; i < l.size(); i++) {
+    for (std::size_t i = 0; i < l.numel(); i++) {
         s += (double)l[i];
     }
     return s;
@@ -122,7 +122,7 @@ static FdResult checkParam(Net &net, Tensor &w, Tensor &gw,
     r.maxNum = 0;
     r.maxAna = 0;
     r.n = 0;
-    for (std::size_t i = 0; i < w.size(); i += (std::size_t)stride) {
+    for (std::size_t i = 0; i < w.numel(); i += (std::size_t)stride) {
         const float save = w[i];
         w[i] = save + eps;
         const double lp = lossOf(net, x, t);
@@ -153,7 +153,7 @@ static FdResult checkInput(Net &net, Tensor &x, Tensor &ei,
     r.maxNum = 0;
     r.maxAna = 0;
     r.n = 0;
-    for (std::size_t j = 0; j < x.size(); j += (std::size_t)stride) {
+    for (std::size_t j = 0; j < x.numel(); j += (std::size_t)stride) {
         const float save = x[j];
         x[j] = save + eps;
         const double lp = lossOf(net, x, t);
@@ -193,7 +193,7 @@ static void report(const char *tag, const FdResult &r)
 static double gateRatio(const Tensor &gate)
 {
     double mx = -1e30, mn = 1e30;
-    for (std::size_t i = 0; i < gate.size(); i++) {
+    for (std::size_t i = 0; i < gate.numel(); i++) {
         const double v = (double)gate[i];
         mx = std::fmax(mx, v);
         mn = std::fmin(mn, v);
@@ -237,8 +237,8 @@ static void part1()
            门控比值虽然大但分布并不集中 (实测有效路数仍有 15/16) —— 这正是
            "看比值不如看有效路数"的例子, 所以两条断言都要有。
         */
-        lay->wg.zero();
-        lay->bg.zero();
+        lay->wg.fill(0.0f);
+        lay->bg.fill(0.0f);
         for (int j = 0; j < D; j++) {
             lay->wg(0, j) = 1.0f;
         }
@@ -323,10 +323,10 @@ static void part2()
     {
         /* 投影的 w 与 b 一起加倍: 只加倍 w 的话 b 还在, 输出不等于两倍
            (第一版就是这么写错的 —— 这条断言本身会失败, 而不是"没测到") */
-        for (std::size_t k = 0; k < lay->proj[1].w.size(); k++) {
+        for (std::size_t k = 0; k < lay->proj[1].w.numel(); k++) {
             lay->proj[1].w[k] *= 2.0f;
         }
-        for (std::size_t k = 0; k < lay->proj[1].b.size(); k++) {
+        for (std::size_t k = 0; k < lay->proj[1].b.numel(); k++) {
             lay->proj[1].b[k] *= 2.0f;
         }
         lay->forward(x, true);
@@ -346,7 +346,7 @@ static void part2()
             old->forward(x, true);
             return old->a;
         }();
-        for (std::size_t k = 0; k < old->layers[1].w.size(); k++) {
+        for (std::size_t k = 0; k < old->layers[1].w.numel(); k++) {
             old->layers[1].w[k] *= 2.0f;
         }
         old->forward(x, true);
@@ -358,7 +358,7 @@ static void part2()
     /* (d) 改门控权重 -> 特征逐位不变 */
     {
         Tensor feat1 = lay->feat;
-        for (std::size_t k = 0; k < lay->wg.size(); k++) {
+        for (std::size_t k = 0; k < lay->wg.numel(); k++) {
             lay->wg[k] *= 3.0f;
         }
         lay->forward(x, true);
@@ -451,15 +451,15 @@ static void part4()
         Net net(ScaledConcat<MlpExpert, N, U>::_(D, true, 4));
         auto lay = dynamic_cast<ScaledConcat<MlpExpert, N, U>*>(net[0]);
         if (modes[m].killW2) {
-            lay->w2.zero();
+            lay->w2.fill(0.0f);
         }
         if (modes[m].killGatePath) {
-            lay->wg.zero();          /* 门控变常数 -> Wgᵀ·dlogit = 0 */
+            lay->wg.fill(0.0f);          /* 门控变常数 -> Wgᵀ·dlogit = 0 */
         }
         if (modes[m].xFreeExperts) {
             for (int i = 0; i < N; i++) {
-                lay->experts[i].l1.w.zero();
-                for (std::size_t k = 0; k < lay->experts[i].l1.b.size(); k++) {
+                lay->experts[i].l1.w.fill(0.0f);
+                for (std::size_t k = 0; k < lay->experts[i].l1.b.numel(); k++) {
                     lay->experts[i].l1.b[k] = 1.0f;
                 }
             }
@@ -502,7 +502,7 @@ static void part5()
         /* LN 的 gamma 也要有梯度 (复合层最容易漏的就是这一路) */
         auto lay = dynamic_cast<ScaledConcat<TransformerBlock<2>, 2, 2>*>(net[0]);
         double g = 0;
-        for (std::size_t i = 0; i < lay->experts[0].g1.gamma.size(); i++) {
+        for (std::size_t i = 0; i < lay->experts[0].g1.gamma.numel(); i++) {
             g = std::fmax(g, std::fabs((double)lay->experts[0].g1.gamma[i]));
         }
         CHECK(g > 1e-9, "TransformerBlock 专家: LayerNorm gamma 拿到了梯度");
@@ -538,12 +538,12 @@ static void part6()
             Tensor x = randTensor(D, 1, 1000 + s, 1.0f);
             Tensor &o = lay->forward(x, true);
             double d = 0;
-            for (std::size_t i = 0; i < o.size(); i++) {
+            for (std::size_t i = 0; i < o.numel(); i++) {
                 const double deriv = 1.0 - (double)o[i]*(double)o[i];   /* tanh'(o) */
                 d += deriv;
                 worstDeriv = std::fmin(worstDeriv, deriv);
             }
-            meanDeriv += d / (double)o.size();
+            meanDeriv += d / (double)o.numel();
             samples++;
         }
         meanDeriv /= samples;
@@ -556,14 +556,14 @@ static void part6()
     {
         auto lay = ScaledConcat<MlpExpert, N, U>::_(D, true, 8);
         double m = 0;
-        for (std::size_t k = 0; k < lay->w2.size(); k++) {
+        for (std::size_t k = 0; k < lay->w2.numel(); k++) {
             m = std::fmax(m, std::fabs((double)lay->w2[k]));
         }
         CHECK(m == 0.0, "zeroSkip 默认: 跳连 W2 零初始化 (开局是纯门控混合)");
 
         auto lay2 = ScaledConcat<MlpExpert, N, U>::_(D, true, 8, false, 1.0f, false);
         double m2 = 0;
-        for (std::size_t k = 0; k < lay2->w2.size(); k++) {
+        for (std::size_t k = 0; k < lay2->w2.numel(); k++) {
             m2 = std::fmax(m2, std::fabs((double)lay2->w2[k]));
         }
         CHECK(m2 > 0.0, "zeroSkip=false 时 W2 不是 0");
@@ -577,12 +577,12 @@ static void part6()
         CHECK(lay->unitCount() == N*U, "unitCount = N·u");
         Tensor x = randTensor(D, 1, 4242, 1.0f);
         Tensor &o = lay->forward(x, true);
-        CHECK((int)o.size() == D, "OutDim=dIn 时输出宽度 == 输入宽度");
+        CHECK((int)o.numel() == D, "OutDim=dIn 时输出宽度 == 输入宽度");
 
         /* 关掉 W1 与 W2 -> 只剩残差 */
-        lay->w1.zero();
-        lay->w2.zero();
-        lay->b.zero();
+        lay->w1.fill(0.0f);
+        lay->w2.fill(0.0f);
+        lay->b.fill(0.0f);
         Tensor &o2 = lay->forward(x, true);
         double worst = 0;
         for (int i = 0; i < D; i++) {
@@ -593,9 +593,9 @@ static void part6()
 
         /* 不带残差时同样的清零 -> 输出恒 0 (对照组, 证明上面那条不是巧合) */
         auto lay2 = ScaledConcat<MlpExpert, N, U, D>::_(D, true, 8, false);
-        lay2->w1.zero();
-        lay2->w2.zero();
-        lay2->b.zero();
+        lay2->w1.fill(0.0f);
+        lay2->w2.fill(0.0f);
+        lay2->b.fill(0.0f);
         Tensor &o3 = lay2->forward(x, true);
         double m3 = 0;
         for (int i = 0; i < D; i++) {

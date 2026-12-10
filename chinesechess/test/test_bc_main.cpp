@@ -149,8 +149,8 @@ static void testMaskedGradient()
     z[0] = 0.4f;  z[1] = -0.7f; z[2] = 1.2f;
     z[3] = 0.1f;  z[4] = -1.5f; z[5] = 0.9f;
     /* 合法集 = {1, 2, 4}; 老师着法 = 2 */
-    mask.zero();       mask[1] = 1.0f; mask[2] = 1.0f; mask[4] = 1.0f;
-    target.zero();     target[2] = 1.0f;
+    mask.fill(0.0f);       mask[1] = 1.0f; mask[2] = 1.0f; mask[4] = 1.0f;
+    target.fill(0.0f);     target[2] = 1.0f;
 
     /* 掩码 softmax (与 agent 的 maskedSoftmax 同一公式, 这里自己写一遍以免依赖 agent) */
     const int legal[3] = { 1, 2, 4 };
@@ -846,7 +846,7 @@ static void testSoftTargets()
         const int A = 5;
         RL::Tensor pi(A, 1), target(A, 1);
         /* 合法集 = {0,1,2,3,4} 全用上 (掩码不影响这条等式), 目标是一个三项分布 */
-        target.zero();  pi.zero();
+        target.fill(0.0f);  pi.zero();
         target[0] = 0.5f; target[1] = 0.25f; target[2] = 0.25f;
         pi[0] = 0.2f; pi[1] = 0.3f; pi[2] = 0.1f; pi[3] = 0.35f; pi[4] = 0.05f;
 
@@ -862,12 +862,12 @@ static void testSoftTargets()
         CHECK(std::fabs(ce - (h + kl)) < 1e-6, "掩码 CE 与软目标一致: CE == H(t) + KL(t‖π)");
         /* π == t 时 CE 恰好落在下界上 (这条是"CE 不可能降到 0"的数值证据) */
         RL::Tensor piExact(A, 1);
-        piExact.zero();
+        piExact.fill(0.0f);
         for (int a = 0; a < A; a++) { piExact[a] = target[a]; }
         CHECK(std::fabs(RL::maskedCrossEntropy(piExact, target) - h) < 1e-6,
               "π == t 时 CE 恰好等于 H(t) (软目标的 CE 下界)");
         RL::Tensor oneHot(A, 1);
-        oneHot.zero(); oneHot[0] = 1.0f;
+        oneHot.fill(0.0f); oneHot[0] = 1.0f;
         /*
            "只看 argmax 那一项" 的口径会算成 −log π(argmax); 软目标是**整个支撑集**求和,
            所以它严格更大 (π 在支撑集上不是一个点)。这条盯的正是"评估口径换了一半" ——

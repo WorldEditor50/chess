@@ -51,20 +51,20 @@ static void probeQRange(DQNAgent &agent, Chess &chess, const char *tag)
     chess.reset();
     chess.sideToMove = Stone::COLOR_BLACK;
     RL::Tensor s(DQNAgent::STATE_DIM, 1);
-    s.zero();
+    s.fill(0.0f);
     agent.encodeState(s);
 
     RL::Tensor q = agent.dqn.action(s);   /* 深拷贝: 网络内部张量下次前向就被覆盖 */
     double mn = (double)q[0], mx = (double)q[0];
     int neg = 0;
-    for (std::size_t i = 0; i < q.size(); i++) {
+    for (std::size_t i = 0; i < q.numel(); i++) {
         const double v = (double)q[i];
         mn = std::min(mn, v);
         mx = std::max(mx, v);
         if (v < 0.0) { neg++; }
     }
     printf("  [Q 头值域] %-18s min=%+8.5f  max=%+8.5f  负值 %d/%llu  %s\n",
-           tag, mn, mx, neg, (unsigned long long)q.size(),
+           tag, mn, mx, neg, (unsigned long long)q.numel(),
            (neg > 0) ? "ok (线性头: 能表示负 Q)"
                      : "(本局面恰好没有负值)");
 }
@@ -118,14 +118,14 @@ static void runFrameUnitTest()
     FRAME_CHECK(redPick2 != 2, "红方选了非法位 2 (mask 没起作用)");
 
     RL::Tensor emptyMask(N, 1);
-    emptyMask.zero();
+    emptyMask.fill(0.0f);
     FRAME_CHECK(RL::bestActionInFrame(q, emptyMask, Stone::COLOR_BLACK) == -1,
                 "全非法时黑方没有返回 -1");
     FRAME_CHECK(RL::bestActionInFrame(q, emptyMask, Stone::COLOR_RED) == -1,
                 "全非法时红方没有返回 -1");
 
     RL::Tensor shortMask(3, 1);
-    shortMask.zero();
+    shortMask.fill(0.0f);
     FRAME_CHECK(RL::bestActionInFrame(q, shortMask, Stone::COLOR_BLACK) == -1,
                 "mask 尺寸不一致时没有返回 -1");
 
@@ -134,7 +134,7 @@ static void runFrameUnitTest()
     for (int i = 0; i < N; i++) {
         if (mask[i] < 0.5f) { maskedCopy[i] = -1e9f; }
     }
-    FRAME_CHECK(blackPick == maskedCopy.argmax(),
+    FRAME_CHECK(blackPick == (int)::RL::linalg::argmax(maskedCopy),
                 "黑方结果与旧写法不一致: %d vs %d", blackPick, maskedCopy.argmax());
 
     if (g_frameFails == 0) {
@@ -158,7 +158,7 @@ static void runFrameUnitTest()
                     "不带掩码时应等于旧 argmax (选了 %d)", RL::argmaxMasked(q2, nullptr));
 
         RL::Tensor emptyM2(5, 1);
-        emptyM2.zero();
+        emptyM2.fill(0.0f);
         FRAME_CHECK(RL::argmaxMasked(q2, &emptyM2) == -1,
                     "全非法时 bootstrap 应返回 -1 (返回了 %d)", RL::argmaxMasked(q2, &emptyM2));
         /* 空掩码张量 (旧样本没带掩码) -> 等于旧行为 */
@@ -167,7 +167,7 @@ static void runFrameUnitTest()
                     "空掩码张量应退化为旧 argmax");
         /* 掩码尺寸不符 -> 退化为旧行为, 不许越界 */
         RL::Tensor badM2(3, 1);
-        badM2.zero();
+        badM2.fill(0.0f);
         FRAME_CHECK(RL::argmaxMasked(q2, &badM2) == 1, "掩码尺寸不符时应退化为旧 argmax");
         if (g_frameFails == 0) {
             printf("  [OK] P0-2 bootstrap 掩码: 判据全过\n");
@@ -201,7 +201,7 @@ static void runFrameUnitTest()
                     "红方叶值没钳到 -1");
         /* 没有合法位: 该方输 -> -1 (与 evaluateLeaf 原来的约定一致) */
         RL::Tensor m5(2, 1);
-        m5.zero();
+        m5.fill(0.0f);
         FRAME_CHECK(RL::leafValueInMoverFrame(q4, m5, Stone::COLOR_BLACK) == -1.0,
                     "无合法位时叶值应为 -1");
         if (g_frameFails == 0) {
