@@ -10,11 +10,53 @@
 #include <system_error>
 #include <functional>
 #include "tensor.hpp"
+#include "tensor_codec.hpp"   /* rlcore 的 codec::parseLine/isMetaMarkerLine/decodeFailedRef */
 #include "ilayer.h"
 #include "weightio.hpp"
 #include "optimize.h"   /* GradClipMode (Net::RMSPropMode; 见 rl/optimize.h 顶部) */
 
 namespace RL {
+
+/*
+ * ============================================================================
+ *  validateEncodedCountLine —— 权重文件"单行预校验"（v1 的 `Tensor_::validateEncodedCount`
+ *  在 T4 把 tensor 实现迁进 rlcore 时随之消失，这里按 rlcore 的 codec 复刻一份）
+ * ============================================================================
+ *
+ *  为什么还要这一份：`Net::load` 的第一步是**只读一遍文件、不分配任何大缓冲**地
+ *  算出总元素数并与 `paramCount()` 比对 —— 这一步必须先于真载入发生，否则"维度不同"
+ *  的文件要在解完 146 MB 之后才被发现。语义与原实现逐字相同：
+ *    * 解析唯一入口是 rlcore 的 `codec::parseLine`（形状串与 `b64:<crc>:` 头只有一份解析）；
+ *    * v2 行（base64 + CRC32）：流式解一遍算长度/合法性/校验和，不落缓冲；
+ *    * v1 行（十进制）：元素个数 = 逗号数 + 1，必须等于形状乘积。
+ *  元素宽度取 `sizeof(float)`：本工程与 rlcore 的张量都只有 F32。
+ * ============================================================================
+ */
+inline bool validateEncodedCountLine(const char *s, std::size_t sLen, long long &elements)
+{
+    elements = 0;
+    codec::LineView li;
+    if (!codec::parseLine(s, sLen, li)) {
+        return false;
+    }
+    elements = li.shapeProduct;
+    if (li.v2) {
+        /* 流式校验: 不分配任何大缓冲, 一趟算完"长度 + 合法性 + 校验和" */
+        const bool ok = codec::base64DecodeInto(
+            codec::v2Payload(li), codec::v2PayloadLen(li), nullptr,
+            (std::size_t)(li.shapeProduct * (long long)sizeof(float)), li.crcWant);
+        if (!ok) {
+            elements = 0;
+        }
+        return ok;
+    }
+    /* v1 (十进制文本): 值的个数 = 逗号数 + 1 */
+    if ((long long)li.valueCount != li.shapeProduct) {
+        elements = 0;
+        return false;
+    }
+    return true;
+}
 
 /*
  * ---- 两个"内存当流"的小工具 (2026-10 对弈期间不落盘, 见 weightio.hpp) ----
@@ -164,7 +206,7 @@ public:
                  layers[i - 1]->type == iLayer::LAYER_MAXPOOLING ||
                  layers[i - 1]->type == iLayer::LAYER_AVGPOOLING)&&
                     layers[i]->type == iLayer::LAYER_FC) {
-                layers[i]->forward(out.flatten(), inference);
+                layers[i]->forward(RL::flatten(out), inference);
             } else {
                 layers[i]->forward(out, inference);
             }
@@ -202,7 +244,7 @@ public:
         for (std::size_t i = 1; i + 1 < layers.size(); i++) {
             Tensor &out = layers[i - 1]->o;
             if (needsFlatten(i - 1)) {
-                layers[i]->forward(out.flatten(), inference);
+                layers[i]->forward(RL::flatten(out), inference);
             } else {
                 layers[i]->forward(out, inference);
             }
@@ -225,7 +267,7 @@ public:
             return false;
         }
         if (layers.size() >= 2 && needsFlatten(layers.size() - 2)) {
-            Tensor flat = h.flatten();
+            Tensor flat = RL::flatten(h);
             return layers.back()->sparseLogits(flat, idx, out);
         }
         return layers.back()->sparseLogits(h, idx, out);
@@ -273,26 +315,26 @@ public:
                  preLayer->type == iLayer::LAYER_MAXPOOLING ||
                  preLayer->type == iLayer::LAYER_AVGPOOLING)&&
                     layer->type == iLayer::LAYER_FC) {
-                Tensor e(preLayer->e.size(), 1);
-                layer->backward(preLayer->o.flatten(), e);
+                Tensor e(preLayer->e.numel(), 1);
+                layer->backward(RL::flatten(preLayer->o), e);
                 /* [2026-10 P3 / C1] 原写法是 `preLayer->e.val = e.val;` —— 直接赋值缓冲
                    (会把长度也一起换掉)。C1 把 `val` 私有化之后走语义明确的入口:
                    只拷值、长度必须一致 (`copyValuesFrom` 内部就是 memcpy + 长度校验)。
                    这里 `e` 是按 `preLayer->e.size()` 建的, 所以长度天然一致。 */
-                preLayer->e.copyValuesFrom(e);
+                RL::copyValuesFrom(preLayer->e, e);
             } else if (preLayer->type == iLayer::LAYER_LSTM) {
                 /* LSTM uses BPTT via cacheError/cacheX cache */
-                Tensor e(preLayer->o.size(), 1);
+                Tensor e(preLayer->o.numel(), 1);
                 layer->backward(preLayer->o, e);
                 preLayer->cacheError(e);
             } else if (preLayer->type == iLayer::LAYER_SSM) {
                 /* SSM uses the same BPTT pattern as LSTM */
-                Tensor e(preLayer->o.size(), 1);
+                Tensor e(preLayer->o.numel(), 1);
                 layer->backward(preLayer->o, e);
                 preLayer->cacheError(e);
             } else if (preLayer->type == iLayer::LAYER_MAMBA) {
                 /* MambaLayer uses the same BPTT pattern as SSM/LSTM */
-                Tensor e(preLayer->o.size(), 1);
+                Tensor e(preLayer->o.numel(), 1);
                 layer->backward(preLayer->o, e);
                 preLayer->cacheError(e);
             }
@@ -323,7 +365,7 @@ public:
                read past the end of the shape vector (AddressSanitizer:
                heap-buffer-overflow at conv2d.hpp:223).
            The result is kept in inputGrad rather than discarded. */
-        inputGrad = Tensor(x.shape);
+        inputGrad = Tensor(x.shape());
         layers[0]->backward(x, inputGrad);
         return;
     }
@@ -816,7 +858,7 @@ public:
             }
             lineNo++;
             long long lineElements = 0;
-            if (!Tensor::validateEncodedCount(buffer.data() + lineStart, len, lineElements)) {
+            if (!validateEncodedCountLine(buffer.data() + lineStart, len, lineElements)) {
                 std::cerr << "[weights] " << fileName << ": 第 " << lineNo
                           << " 个张量校验失败 (文件被截断/损坏? ), "
                              "已放弃这次载入, 网络保持不变" << std::endl;
@@ -846,7 +888,7 @@ public:
         ConstMemBuf payloadBuf(buffer.data() + payloadStart,
                                buffer.size() - payloadStart);
         std::istream payload(&payloadBuf);
-        Tensor::clearDecodeFailed();
+        codec::decodeFailedRef() = false;
         for (std::size_t i = 0; i < layers.size(); i++) {
             layers[i]->read(payload);
         }
@@ -854,7 +896,7 @@ public:
            payload.fail() 用来抓"在行边界上被截断"的文件: 这种情况下每一行都是完整的
            (预校验会通过), 但行数不够, 最后几层的 getline 会失败。
         */
-        if (payload.fail() || Tensor::lastDecodeFailed()) {
+        if (payload.fail() || codec::decodeFailedRef()) {
             std::cerr << "[weights] " << fileName
                       << ": 张量数量不足 (文件被截断?), 这次载入不可信" << std::endl;
             return -1;
