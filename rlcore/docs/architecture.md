@@ -53,7 +53,7 @@ rlcore/
 │   ├── conv/                    #   Conv2d / MaxPool2d / AvgPool2d / ConvResNet 块
 │   ├── moe/                     #   SparseMoE / TokenMoE / 专家池
 │   ├── composite/               #   由上面几类拼出来的骨干: MLP / SeqTransformer / LoopTransformer / SharedTrunk
-│   └── recurrent/               # ✅ C9 第一切片: GRU / LSTM（单元 + 序列层 + BPTT）；Mamba / SSM 待补
+│   └── recurrent/               # ✅ C9: GRU / LSTM / Mamba / SSM（单元 + 序列层 + BPTT）
 ├── model/                       # 参数与训练状态 (MetaNN: model/)
 │   ├── param_initializer/       #   constant / uniform / gaussian / var_scale 初始化器
 │   ├── weight_cont/             #   grad_collector / load_buffer / weight_buffer (存盘与载入)
@@ -203,6 +203,8 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 | `layers::MultiHeadAttention` | x (B,T,D) → (B,T,D) | q/k/v Linear → 逐头 `matmulNtAcc` 打分/√dk → 行 softmax → `matmulAcc` p·v → 输出投影 | `dP=dOut·vᵀ`、`dV=pᵀ·dOut`、`dS=p·(dP−Σp·dP)`、`dQ=dS·k/√dk`、`dK=dSᵀ·q/√dk`，再穿 3 个 Linear + dX 求和 |
 | `layers::GRUCell` / `layers::GRU` | 单步 x (B,in)+h (B,H)；序列 **(T,B,in) → (T,B,H)** | 3 门（r/z/n）逐时刻递推，序列层一次 forward 内做完整 BPTT | `dz=dh⊙(h−n)⊙σ'(z)`、`dn=dh⊙(1−z)⊙(1−n²)`、`dr=(dn·Un)⊙h⊙σ'(r)`、`dh_prev=dh⊙z+(dn·Un)⊙r+dr·Ur+dz·Uz` |
 | `layers::LSTMCell` / `layers::LSTM` | 同上，状态是 (h,c) | i/f/g/o 四门 + cell 递推，`forwardFromState` 支持跨段续跑 | `dc=dc_next+dh⊙o⊙(1−tanh²(c))`，再分派到四门；`dh_prev=Σ di·U·` |
+| `layers::SSMCell` / `layers::SSM` | (T,B,in) → (T,B,out) | `h=A·h+B·x`、`y=tanh(C·h+b)`（A 是**完整矩阵**） | `δh=Cᵀδy+Aᵀδh_next`；`dA/dB/dC/db` + **dX=Bᵀδh**（旧实现缺 dX） |
+| `layers::MambaCell` / `layers::Mamba` | (T,B,in) → (T,B,out)，in≠H 时自带输入投影 | 对角 A + 输入相关 `B(x)=σ(W_B x)`、`Δ(x)=softplus(W_Δ x)`；`Ā=exp(−Δ(1−A))`、`B̄=Δ⊙B`、`h=Ā⊙h+B̄⊙x_proj`、`y=tanh(C·h+b)` | `dA=dĀ⊙Ā⊙Δ`、`dΔ=dĀ⊙(−Ā(1−A))+dB̄⊙B`，再经 `softplus'=标准 logistic` 与 `σ'`；dX 三路（投影 + W_B + W_Δ） |
 
 **验收方式**：`test/test_rlcore_layers.cpp` 对每一层做**有限差分闸门**
 （L=0.5·Σy²，中心差分 eps=1e-3，atol=2e-4 / rel=2e-2），输入梯度与首个参数梯度全量对拍，
@@ -222,13 +224,28 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 迭代器（UB，MSVC 下表现为 `0xC0000409` fastfail，且**与构建有关、时而复发**）；
 必须先绑局部变量再取 `begin/end`。MHA 构造器就是这个坑，现已修好并复跑 5 次稳定 24/24。
 
-### 6.0 循环单元（`layers/recurrent/`，C9 第一切片，2026-12）
+### 6.0 循环单元（`layers/recurrent/`，C9 已收口，2026-12）
 
-`test/test_rlcore_recurrent.cpp` 的 **76 项闸门**（不是只做差分，多了三类结构闸门）：
+四个单元各有独立测试文件；总 **139 项闸门**（76 + 63）：
+
+| 套件 | 覆盖 | 读数 |
+|---|---|---|
+| `test_rlcore_recurrent.cpp`（76） | GRU / LSTM（单元 + 序列 + BPTT） | 前向 vs 独立 double 参考 GRU 2.95e-03 tol / LSTM 1.77e-03 tol；FD 全参数 GRU 1.68e-03 / LSTM 7.65e-04 tol |
+| `test_rlcore_ssm_mamba.cpp`（63） | SSM（完整 A）/ Mamba（对角 A + 输入相关 B、Δ） | SSM 前向 2.04e-05 tol、FD 3.71e-06 tol；Mamba 前向 ≤1.12e-02 tol、FD ≤2.65e-03 tol；另加 `Ā` 纯衰减与"零输入零初态"不变量 |
+
+共性口径：序列布局 **(T,B,in)**（理由见 `gru.h` 文件头）；`forward` 恒从零状态开始、跨段用
+`forwardFromState`；状态对初态的梯度**不回传**（边界条件）。
+
+**与 `chinesechess/src/rl` 的有意差异**（每条都在对应文件头写明理由）：
+GRU/LSTM 的 `b` 用一维 (H,) 且 Xavier 初始化、forward 无隐式状态；SSM **补了 dX**（旧实现没有，
+只能当第一层）；Mamba **门控用标准 logistic**（旧实现是 1.702 斜率的 `Sigmoid::f`）、
+**补全 dX**、softplus 用数值稳定写法、初始化确定性（保留旧实现的分布比例，含"C 取 ±1.0"那条实测结论）。
+
+**GRU/LSTM 闸门的结构（76 项，SSM/Mamba 同构）**：
 
 | 闸门 | 内容 | 读数 |
 |---|---|---|
-| 前向 vs **独立 double 标量参考** | 测试里另写一份逐元素三循环的 GRU/LSTM 递推（与被测代码零共享） | GRU 最坏 **2.95e-03 tol**、LSTM **1.77e-03 tol**（含无 bias 两种） |
+| 前向 vs **独立 double 标量参考** | 测试里另写一份逐元素三循环递推（与被测代码零共享） | GRU 最坏 **2.95e-03 tol**、LSTM **1.77e-03 tol**（含无 bias 两种） |
 | 有限差分（含**全部**参数张量） | L=0.5·Σy²，eps=1e-3；输入梯度 + 9/12/6/8 个参数张量逐个元素 | GRU **1.68e-03 tol**、LSTM **7.65e-04 tol** |
 | 结构与退化 | T=1 序列与单元单步**逐位**相同；批各行独立（与逐行单跑逐位）；`forwardFromState` 与手工步进逐位；全零参数输出恒 0；6 路响亮失败 | 全绿 |
 

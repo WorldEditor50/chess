@@ -276,6 +276,13 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_recurrent PRIVATE rlcore)
     add_test(NAME rlcore_recurrent COMMAND test_rlcore_recurrent)
 
+    # 状态空间单元 (C9 第二切片): SSM（线性，完整 A）与 Mamba（选择性，对角 A + 输入相关 B/Δ）。
+    # 闸门同 recurrent 那一套: 独立 double 标量参考 / 全参数有限差分 / T=1 与单步逐位 /
+    # 批独立 / 状态延续 / 不变量(Ā 稳定性与纯衰减路径) / 六路响亮失败。
+    add_executable(test_rlcore_ssm_mamba test/test_rlcore_ssm_mamba.cpp)
+    target_link_libraries(test_rlcore_ssm_mamba PRIVATE rlcore)
+    add_test(NAME rlcore_ssm_mamba COMMAND test_rlcore_ssm_mamba)
+
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)

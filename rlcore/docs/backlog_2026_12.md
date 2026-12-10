@@ -50,7 +50,7 @@
 | C6 | `loss` 的归约标签接入 | ⬜ | `template<class Reduction> ...` 会动 6 个 loss 头；原本建议与 C3 同轮做，C3 作废后**单独排期** |
 | C7 | `EvalPlan` 偏移打包 / 分支合并建模 | ⬜ | 同 A5 |
 | C8 | 删除 `nn/legacy/`（老棋 Net） | 🟡 **前置条件变了** | `nn/legacy` 现在是**国际象棋在用的网络**（`intlchess/CMakeLists.txt:60-63` 接 rlcore；`intl_rl_player.h` 用 `rlcore::nn::INet`）。要删它必须先把国际象棋保留集（MLP / Transformer(+MoE) / SeqTransformer）迁到 `layers/composite` + `nn::{LayerGraph,EvalPlan}` 装配并逐位对拍。**不能直接删**（旧方案"A5 完成即可删"已不成立） |
-| C9 | 循环单元 `layers/recurrent/` | 🟡 **GRU/LSTM 已落地** | 规则 9 目录树里的 `recurrent/` 已补第一切片：`gru.h`（`GRUCell`+`GRU`）与 `lstm.h`（`LSTMCell`+`LSTM`），序列布局 **(T,B,in)→(T,B,H)**（理由见文件头：`Tensor::slice` 保留步长、`view` 要求连续）。闸门 **76 项**：前向对**独立 double 标量参考**（最坏 2.95e-03 tol）、FD 覆盖输入与**全部**参数张量（GRU 1.68e-03 / LSTM 7.65e-04 tol）、T=1 与单元单步逐位、批各行独立、状态延续、全零退化、6 路响亮失败。**剩**：Mamba / SSM（要 conv1d + 离散化） |
+| C9 | 循环单元 `layers/recurrent/` | ✅ **四个单元全部落地** | `gru.h`（`GRUCell`+`GRU`）、`lstm.h`（`LSTMCell`+`LSTM`）、`ssm.h`（`SSMCell`+`SSM`，完整 A）、`mamba.h`（`MambaCell`+`Mamba`，对角 A + 输入相关 B/Δ），序列布局 **(T,B,in)**。闸门 **139 项**（`test_rlcore_recurrent` 76 + `test_rlcore_ssm_mamba` 63）：前向对独立 double 标量参考（GRU 2.95e-03 / LSTM 1.77e-03 / SSM 2.04e-05 / Mamba 1.12e-02 tol）、FD 覆盖输入与**全部**参数张量（GRU 1.68e-03 / LSTM 7.65e-04 / SSM 3.71e-06 / Mamba 2.65e-03 tol）、T=1 与单元单步逐位、批各行独立、状态延续、`Ā` 纯衰减与"零输入零初态"不变量、6 路响亮失败。**与旧实现的差异**：SSM/Mamba 补了 dX（旧实现只算参数梯度）、Mamba 门控用标准 logistic（旧码是 1.702 斜率）、softplus 数值稳定、初始化确定性 |
 | C10 | 回放池与 PER | ⏸ | 随 C3-pre 作废（PER 属算法侧能力，游戏自持） |
 | C11 | 诊断读数迁移 | ⬜ | 旧 `diag.h` 884 行（熵/CE/KL/覆盖率/负载 CV）尚未有 rlcore 对应物；`BatchStats` 只覆盖了很小一部分。**注意**：算法留在游戏后，诊断的"算法项"（熵/ratio/KL）也留在游戏；rlcore 只该收"与算法无关的统计" |
 
@@ -85,8 +85,7 @@
 ## 建议顺序（按"阻塞面 × 成本"排；2026-12 范围决策后重排）
 
 1. ~~C3-pre / C3 的 A3 → A4 → A5~~ —— **⏸ 作废**（RL 算法留各游戏，见范围决策文档）。
-2. **C9 第二切片**：Mamba / SSM（`layers/recurrent/`）。前者要 conv1d + 离散化，后者是
-   选择性状态空间的骨架；两条都有现成的旧实现可抄口径（`mamba.cpp` 707 / `ssm.cpp` 470 行）。
+2. ~~C9 第二切片（Mamba / SSM）~~ —— **✅ 已完成**（见 C9 行：139 项闸门）。
 3. **D2'（= C8 的前置）**：把国际象棋保留集的三种骨干从 `nn/legacy` 迁到
    `layers/composite` + `nn::{LayerGraph,EvalPlan}` 并逐位对拍 → 删 legacy；随后补 **evab agent**。
    **这是唯一同时消掉 C8 与"国际象棋还在用 deprecated 头"两笔账的路径。**
@@ -98,7 +97,8 @@
 
 ## 本轮已验证的锚点（供后续对照，别退化）
 
-- `ctest`：**34/34**（连跑 3 轮全绿，2026-12 C9 切片后）；编码闸门 **752 文件 OK**
+- `ctest`：**35/35**（连跑 3 轮全绿，2026-12 C9 收口后）；编码闸门 **752 文件 OK**
 - 设备直通：Transformer 38 / MoE 230 / TokenMoE 162 / ConvResNet 143 项闸门全绿
-- 框架：EvalPlan 22 / LayerGraph 49 / loss 50 / policies 67 / select 152 / td 147 / bc 89 / dqn 154 / **recurrent 76**
+- 框架：EvalPlan 22 / LayerGraph 49 / loss 50 / policies 67 / select 152 / td 147 / bc 89 / dqn 154 /
+  **recurrent 76 / ssm_mamba 63**
 - 未接入设备侧的性能结论：**全部比 CPU 慢**（详见 A4、B1–B3 行）
