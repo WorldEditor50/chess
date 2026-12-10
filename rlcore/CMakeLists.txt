@@ -268,6 +268,14 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_dqn PRIVATE rlcore)
     add_test(NAME rlcore_dqn COMMAND test_rlcore_dqn)
 
+    # 循环单元 (C9 第一切片): GRU / LSTM 的单元 + 序列层。
+    # 闸门: 独立 double 标量参考前向逐点对拍 / BPTT 的**全部**参数张量有限差分 /
+    #      T=1 序列与单元单步逐位相同 / 批各行独立(与逐行单跑逐位)/ 状态延续 /
+    #      全零参数退化到 0 / 六路响亮失败。纯头文件实现 ⇒ 不必加 TU。
+    add_executable(test_rlcore_recurrent test/test_rlcore_recurrent.cpp)
+    target_link_libraries(test_rlcore_recurrent PRIVATE rlcore)
+    add_test(NAME rlcore_recurrent COMMAND test_rlcore_recurrent)
+
     # 设备侧 Transformer 直通 (G1): 与 layers::Transformer 对拍 + 同轮计时
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)

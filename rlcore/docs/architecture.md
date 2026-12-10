@@ -53,7 +53,7 @@ rlcore/
 │   ├── conv/                    #   Conv2d / MaxPool2d / AvgPool2d / ConvResNet 块
 │   ├── moe/                     #   SparseMoE / TokenMoE / 专家池
 │   ├── composite/               #   由上面几类拼出来的骨干: MLP / SeqTransformer / LoopTransformer / SharedTrunk
-│   └── recurrent/               #   GRU / LSTM / Mamba / SSM 步进单元
+│   └── recurrent/               # ✅ C9 第一切片: GRU / LSTM（单元 + 序列层 + BPTT）；Mamba / SSM 待补
 ├── model/                       # 参数与训练状态 (MetaNN: model/)
 │   ├── param_initializer/       #   constant / uniform / gaussian / var_scale 初始化器
 │   ├── weight_cont/             #   grad_collector / load_buffer / weight_buffer (存盘与载入)
@@ -201,11 +201,12 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 | `layers::Conv2d` | x (N,C,H,W) → (N,O,H−kh+1,W−kw+1) | 朴素四循环 | 同上 |
 | `layers::RoPE` | x (B,T,D)，D 偶数 | 相邻维对 (2i,2i+1) 旋转 | 转置旋转（逆）；paramCount=0 |
 | `layers::MultiHeadAttention` | x (B,T,D) → (B,T,D) | q/k/v Linear → 逐头 `matmulNtAcc` 打分/√dk → 行 softmax → `matmulAcc` p·v → 输出投影 | `dP=dOut·vᵀ`、`dV=pᵀ·dOut`、`dS=p·(dP−Σp·dP)`、`dQ=dS·k/√dk`、`dK=dSᵀ·q/√dk`，再穿 3 个 Linear + dX 求和 |
+| `layers::GRUCell` / `layers::GRU` | 单步 x (B,in)+h (B,H)；序列 **(T,B,in) → (T,B,H)** | 3 门（r/z/n）逐时刻递推，序列层一次 forward 内做完整 BPTT | `dz=dh⊙(h−n)⊙σ'(z)`、`dn=dh⊙(1−z)⊙(1−n²)`、`dr=(dn·Un)⊙h⊙σ'(r)`、`dh_prev=dh⊙z+(dn·Un)⊙r+dr·Ur+dz·Uz` |
+| `layers::LSTMCell` / `layers::LSTM` | 同上，状态是 (h,c) | i/f/g/o 四门 + cell 递推，`forwardFromState` 支持跨段续跑 | `dc=dc_next+dh⊙o⊙(1−tanh²(c))`，再分派到四门；`dh_prev=Σ di·U·` |
 
 **验收方式**：`test/test_rlcore_layers.cpp` 对每一层做**有限差分闸门**
 （L=0.5·Σy²，中心差分 eps=1e-3，atol=2e-4 / rel=2e-2），输入梯度与首个参数梯度全量对拍，
 按规则 4 打印最坏点的 idx / 解析值 / 差分值。当前读数（24 项全绿，最坏 err 均 ≤ 1 tol）：
-
 | 层 | 输入梯度 err | 参数梯度 err |
 |---|---|---|
 | Linear(3,5,bias) 20 参数 | 1.31e-03 tol | 9.49e-04 tol |
@@ -220,6 +221,26 @@ L0 后端内核   backends/{simd,gpu} —— 只认 float* + 显式形状 + 布�
 写 `v.insert(v.end(), l->params().begin(), l->params().end())` 会取到**两个不同临时对象**的
 迭代器（UB，MSVC 下表现为 `0xC0000409` fastfail，且**与构建有关、时而复发**）；
 必须先绑局部变量再取 `begin/end`。MHA 构造器就是这个坑，现已修好并复跑 5 次稳定 24/24。
+
+### 6.0 循环单元（`layers/recurrent/`，C9 第一切片，2026-12）
+
+`test/test_rlcore_recurrent.cpp` 的 **76 项闸门**（不是只做差分，多了三类结构闸门）：
+
+| 闸门 | 内容 | 读数 |
+|---|---|---|
+| 前向 vs **独立 double 标量参考** | 测试里另写一份逐元素三循环的 GRU/LSTM 递推（与被测代码零共享） | GRU 最坏 **2.95e-03 tol**、LSTM **1.77e-03 tol**（含无 bias 两种） |
+| 有限差分（含**全部**参数张量） | L=0.5·Σy²，eps=1e-3；输入梯度 + 9/12/6/8 个参数张量逐个元素 | GRU **1.68e-03 tol**、LSTM **7.65e-04 tol** |
+| 结构与退化 | T=1 序列与单元单步**逐位**相同；批各行独立（与逐行单跑逐位）；`forwardFromState` 与手工步进逐位；全零参数输出恒 0；6 路响亮失败 | 全绿 |
+
+**本轮踩到并写进代码注释的两个坑**（都是"看起来对、只有某维度大于 1 才炸"）：
+
+1. **`linalg::mulTo/subTo/addTo` 是累加语义**（`out += a op b`），拿它当"赋值"用会多叠一项：
+   `subTo(hNext, ones, z)` 之后 `mulTo(hNext, hNext, n)` 得到的是 `(1−z) + (1−z)⊙n`。
+   于是 `recurrent_detail` 里新增 **赋值语义** 的 `mulInto/subInto`（名字带 Into 的是赋值，
+   带 To 的是累加），H=1 的探针**绿着**、H>1 立刻 0.5 而不是 0 —— 全零参数退化闸门就是为此设的。
+2. **反向经过 `U` 一侧要乘 `U` 本身，不是 `Uᵀ`**：前向是 `pre = h·Uᵀ`，所以
+   `∂pre/∂h = U`。写成 `matmulNtAcc` 在 H=1 时与 `matmulAcc` 完全相同（标量），
+   H>1 才分叉 —— 单步 H=1 的探针全绿、H=2 立刻错。**FD 闸门必须至少有一个 H>1 的配置**。
 
 ### 6.1 设备侧对应物（`backends/gpu/`）
 设备直通**不在** `layers/` 里实现（规则 9：GPU/SIMD 只进 `backends/`），而是与层一一对应的
@@ -269,4 +290,11 @@ float 舍入又给出 1.3e-3 假差 —— 两次都是**差分的错**，不是
 **仍未做（待决策）**：`nn/nn_net.*`、`nn/nn_layers.*` 是老棋 Net 的迁移物（含 `4096/1280/64`
 硬编码与一套重复的 `Linear/MHA`）。处置方式（移入 `nn/legacy/` 标 deprecated / 直接删 / 保留）
 需要拍板，本轮一行未动，见评估文档 §4 R1。
+
+**范围裁定（2026-12，用户口径）**：`alg/` 不再追求"唯一权威算法实现" —— **RL 算法留在各游戏**
+（深度绑定场景），rlcore 只做共用框架；国际象棋只保留 PPO / MCTS / AlphaZero / MoE /
+SeqTransformer 与 MLP / mcts / alpha-beta / **evab**（evab 尚待补）。由此
+`nn/legacy` 的处置前提也变了：它是**国际象棋在用的网络**，删除必须先完成"三种骨干迁到
+`layers/composite` + `LayerGraph` 并逐位对拍"。全部依据与重排见
+`docs/scope_decision_2026_12_algorithms_stay_per_game.md`。
 
