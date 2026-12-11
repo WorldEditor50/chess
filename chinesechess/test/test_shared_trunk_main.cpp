@@ -344,7 +344,7 @@ int main()
         } else {
             const double dTrunk1 = maxAbsDiff(sh1->g.w, [&] {
                 RL::Tensor t = sa1->g.w;
-                for (std::size_t i = 0; i < t.size(); i++) { t[i] += sc1->g.w[i]; }
+                for (std::size_t i = 0; i < (std::size_t)t.numel(); i++) { t[i] += sc1->g.w[i]; }
                 return t;
             }());
             const double dPolicy = maxAbsDiff(shP->g.w, saP->g.w);

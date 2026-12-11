@@ -252,8 +252,8 @@ int main()
         auto fillGrad = [&](float scale) {
             for (std::size_t i = 0; i < net.size(); i++) {
                 RL::iFcLayer *fc = dynamic_cast<RL::iFcLayer *>(net[i]);
-                fc->g.w.zero();
-                fc->g.b.zero();
+                fc->g.w.fill(0.0f);
+                fc->g.b.fill(0.0f);
                 fc->g.w[0] = 1.0f * scale;
                 fc->g.w[1] = -0.5f * scale;
                 fc->g.w[2] = 0.25f * scale;
@@ -265,8 +265,8 @@ int main()
             for (std::size_t i = 0; i < net.size(); i++) {
                 RL::iFcLayer *fc = dynamic_cast<RL::iFcLayer *>(net[i]);
                 for (std::size_t k = 0; k < fc->w.numel(); k++) { fc->w[k] = 0.024f; }
-                fc->v.w.zero();
-                fc->v.b.zero();
+                fc->v.w.fill(0.0f);
+                fc->v.b.fill(0.0f);
             }
             fillGrad(scale);
             net.RMSPropMode(0.002f, 0.9f, 0.0f, mode, maxNorm);
@@ -389,7 +389,7 @@ int main()
         auto actorOut = [&](RL::PPO &p) {
             RL::Tensor &o = p.actorP.forward(state);
             std::vector<float> v(o.numel());
-            for (std::size_t k = 0; k < o.size(); k++) { v[k] = o[k]; }
+            for (std::size_t k = 0; k < (std::size_t)o.numel(); k++) { v[k] = o[k]; }
             return v;
         };
         auto maxAbsDiff = [](const std::vector<float> &a, const std::vector<float> &b) {

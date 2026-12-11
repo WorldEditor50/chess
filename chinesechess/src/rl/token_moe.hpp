@@ -253,6 +253,17 @@ public:
                 mb1.push_back(Tensor((std::size_t)dff, 1));
                 mW2.push_back(Tensor((std::size_t)D, (std::size_t)dff));
                 mb2.push_back(Tensor((std::size_t)D, 1));
+                /*
+                   ⚠ v1 的 `Tensor(rows, cols)` 零填充；rlcore 的不填充（迁移陷阱 A，台账 G13）。
+                   每个专家的梯度 + 两份动量状态都是**累加**目标（反向 `+=`、RMSProp/Adam
+                   就地更新）⇒ 初值必须是 0。上面门控那 6 个张量已经置零了，这 12 个漏了。
+                */
+                gW1.back().fill(0.0f);  gb1.back().fill(0.0f);
+                gW2.back().fill(0.0f);  gb2.back().fill(0.0f);
+                vW1.back().fill(0.0f);  vb1.back().fill(0.0f);
+                vW2.back().fill(0.0f);  vb2.back().fill(0.0f);
+                mW1.back().fill(0.0f);  mb1.back().fill(0.0f);
+                mW2.back().fill(0.0f);  mb2.back().fill(0.0f);
             }
         }
         gate.assign((std::size_t)T * E, 0.0f);

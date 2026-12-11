@@ -93,11 +93,19 @@ static void zeroGrads(EX &ex)
    逐位比较两个"类张量"缓冲 (Tensor 或 std::vector<float>)。
    ⚠ Tensor 的 `operator[]` 返回值 (不是引用) ⇒ 不能取地址, 先拷两个 float 再 memcmp。
 */
+/*
+   长度访问器: v2 把 v1 的 `Tensor::size()` 撤掉了（Tensor 用 numel()，std::vector 用
+   size()），而下面这个比较模板对两者都会实例化（调用点既有 Tensor 也有 vector<float>）。
+   写成两个重载，模板里统一走 elemCount。
+*/
+static std::size_t elemCount(const RL::Tensor &t) { return (std::size_t)t.numel(); }
+static std::size_t elemCount(const std::vector<float> &v) { return v.size(); }
+
 template <class A, class B>
 static bool bitEqualBuf(const A &a, const B &b)
 {
-    if (a.numel() != b.size()) { return false; }
-    for (std::size_t i = 0; i < a.numel(); i++) {
+    if (elemCount(a) != elemCount(b)) { return false; }
+    for (std::size_t i = 0; i < elemCount(a); i++) {
         float u = a[i];
         float v = b[i];
         if (std::memcmp(&u, &v, sizeof(float)) != 0) { return false; }

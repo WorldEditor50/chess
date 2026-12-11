@@ -345,6 +345,22 @@ public:
         v_bg = Tensor((std::size_t)NumExperts, 1);
         m_wg = Tensor((std::size_t)NumExperts, (std::size_t)d_model_);
         m_bg = Tensor((std::size_t)NumExperts, 1);
+        /*
+           ⚠ v1 的 `Tensor(rows, cols)` 是**零填充**；rlcore 的 `Tensor(shape)` 只分配不填充
+           （迁移陷阱 A，见台账 G13）。下面这 6 个张量（3 份门控梯度/动量状态 × wg/bg）在
+           `backward` 里一律按**累加**语义写（`matmulNtAcc` / `simdops::add`），RMSProp/Adam
+           也是就地更新 ⇒ 初值必须是 0，否则解析梯度带一笔常量垃圾。
+           实测（台账 G17，bench_gate_moe --only=1 的 [1] 节，当前代码）：
+             mlp+softmax 配置下线性门控 wg 本该**完全不起作用**（差分 |num|max = 0.000e+00），
+             而解析值读到 **1.250e-01** —— 那 0.125 就是这里的堆垃圾；同一份二进制换回
+             迁移前的 exe 时该闸门是通过的（说明这是迁移引入的，不是 v1 的老问题）。
+        */
+        g_wg.fill(0.0f);
+        g_bg.fill(0.0f);
+        v_wg.fill(0.0f);
+        v_bg.fill(0.0f);
+        m_wg.fill(0.0f);
+        m_bg.fill(0.0f);
 
         for (int i = 0; i < NumExperts; i++) {
             scaleExpertInit(experts[i]);
@@ -403,6 +419,15 @@ public:
         m_bg1 = Tensor((std::size_t)hidden, 1);
         m_wg2 = Tensor((std::size_t)NumExperts, (std::size_t)hidden);
         m_bg2 = Tensor((std::size_t)NumExperts, 1);
+        /* ⚠ 同上面 6 个张量的说明（迁移陷阱 A）：MLP 门控的梯度/动量状态也是累加目标，
+           初值必须为 0 —— 实测 bench_gate_moe 的 [1] 节里 `wg1` 的相对误差 3.563e-01
+           就是这里的堆垃圾带来的。 */
+        g_wg1.fill(0.0f); g_bg1.fill(0.0f);
+        g_wg2.fill(0.0f); g_bg2.fill(0.0f);
+        v_wg1.fill(0.0f); v_bg1.fill(0.0f);
+        v_wg2.fill(0.0f); v_bg2.fill(0.0f);
+        m_wg1.fill(0.0f); m_bg1.fill(0.0f);
+        m_wg2.fill(0.0f); m_bg2.fill(0.0f);
     }
 
     void setLossFreeBias(bool on, float rate) override

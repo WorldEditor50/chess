@@ -100,12 +100,12 @@ double lossOf(RL::Net &net, const RL::Tensor &x, const RL::Tensor &t)
 /* 把一个 MlpExpert 填成"条件良好"的随机值 (含偏置; 与 test_sparse_moe 同口径) */
 void fillExpert(RL::MlpExpert &ex, unsigned seed)
 {
-    ex.l1.w = randTensor((int)ex.l1.w.shape[0], (int)ex.l1.w.shape[1], seed + 1);
-    ex.l1.b = randTensor((int)ex.l1.b.shape[0], 1, seed + 2);
-    ex.l2.w = randTensor((int)ex.l2.w.shape[0], (int)ex.l2.w.shape[1], seed + 3);
-    ex.l2.b = randTensor((int)ex.l2.b.shape[0], 1, seed + 4);
-    ex.l3.w = randTensor((int)ex.l3.w.shape[0], (int)ex.l3.w.shape[1], seed + 5);
-    ex.l3.b = randTensor((int)ex.l3.b.shape[0], 1, seed + 6);
+    ex.l1.w = randTensor((int)ex.l1.w.shape()[0], (int)ex.l1.w.shape()[1], seed + 1);
+    ex.l1.b = randTensor((int)ex.l1.b.shape()[0], 1, seed + 2);
+    ex.l2.w = randTensor((int)ex.l2.w.shape()[0], (int)ex.l2.w.shape()[1], seed + 3);
+    ex.l2.b = randTensor((int)ex.l2.b.shape()[0], 1, seed + 4);
+    ex.l3.w = randTensor((int)ex.l3.w.shape()[0], (int)ex.l3.w.shape()[1], seed + 5);
+    ex.l3.b = randTensor((int)ex.l3.b.shape()[0], 1, seed + 6);
 }
 
 bool allFinite(const RL::Tensor &t)
@@ -828,7 +828,7 @@ void part3()
         }
         auto maxDiff = [](const RL::Tensor &a, const RL::Tensor &b) {
             double m = 0.0;
-            const std::size_t n = (a.numel() < b.numel()) ? a.numel() : b.size();
+            const std::size_t n = (a.numel() < b.numel()) ? a.numel() : b.numel();
             for (std::size_t k = 0; k < n; k++) {
                 m = std::fmax(m, std::fabs((double)a[k] - (double)b[k]));
             }

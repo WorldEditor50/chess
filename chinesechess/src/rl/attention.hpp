@@ -561,7 +561,10 @@ public:
         requireWired("Attention<N>");     /* 死代码守卫: 见 ilayer.h */
         for (int i = 0; i < N; i++) {
             Tensor &out = dotProduct[i].forward(x, inference);
-            a.embedding({i*unitDim, 0}, out);
+            /* v1 的 `a.embedding({i*unitDim, 0}, out)` 是就地写入（embedding 返回可写视图）；
+               v2 的 slice 返回新描述符 ⇒ 显式 copyTo（同 MHA::forward 的那个坑） */
+            Tensor dstHead = a.slice(0, i * unitDim, i * unitDim + unitDim);
+            linalg::copyTo(dstHead, out);
         }
         o.fill(0.0f);
         linalg::matmulAcc(o, w1, a);
@@ -609,7 +612,9 @@ public:
                 head_i.e = ∂L/∂(head_i_output)
                 = block_of(w1^T · (e ⊙ tanh'(o)), i*unitDim, unitDim)
             */
-            dotProduct[i].e = da.block({i*unitDim, 0}, {unitDim, 1});
+            /* v1 是 `da.block({i*unitDim, 0}, {unitDim, 1})`（返回可写视图，赋值即就地写入）；
+               v2 的 slice 返回新描述符 ⇒ 显式 copyTo（同 MultiHeadAttention::forward 的坑） */
+            dotProduct[i].e = da.slice(0, i * unitDim, i * unitDim + unitDim).clone();
             dotProduct[i].backward(x, ei);    /* accumulates ∂L/∂x_head into ei */
         }
 
@@ -622,7 +627,7 @@ public:
         */
         linalg::matmulNtAcc(g.w1, dy, a);
         linalg::matmulNtAcc(g.w2, dy, x);
-        g.b += dy;
+        simdops::add(g.b.data(), g.b.data(), dy.data(), (std::size_t)g.b.numel());   /* v1: g.b += dy */
         o.fill(0.0f);
         e.fill(0.0f);
         return;

@@ -427,7 +427,7 @@ static void testDuelingGradient()
         if (row < 0 || (std::size_t)row >= (std::size_t)layer->w.stride()[1]) { return; }
         if (col < 0 || (std::size_t)col >= rowStride) { return; }
         const std::size_t k = (std::size_t)row * rowStride + (std::size_t)col;
-        if (k >= layer->w.numel() || k >= layer->g.w.size()) { return; }
+        if (k >= layer->w.numel() || k >= layer->g.w.numel()) { return; }
         const float orig = layer->w[k];
         layer->w[k] = orig + (float)eps;
         const double lp = loss();
@@ -1081,7 +1081,10 @@ static void testHandAnchor()
     auto trunkW = [](DQNABAgent &ag) {
         std::vector<float> v;
         RL::iFcLayer *l0 = dynamic_cast<RL::iFcLayer*>(ag.m_trunk[0]);
-        if (l0 != nullptr) { v.assign(l0->w.begin(), l0->w.end()); }
+        if (l0 != nullptr) {
+            /* v1 的 begin()/end() 是裸指针区间；v2 只有 data()+numel() */
+            v.assign(l0->w.data(), l0->w.data() + (std::size_t)l0->w.numel());
+        }
         return v;
     };
     const std::vector<float> wBefore = trunkW(b);

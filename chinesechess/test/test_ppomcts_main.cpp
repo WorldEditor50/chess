@@ -1294,7 +1294,7 @@ static bool testMirrorAugmentation()
                 if (sa.empty()) {
                     break;
                 }
-                for (std::size_t j = 0; j < sa.numel(); j++) {
+                for (std::size_t j = 0; j < sa.size(); j++) {
                     aIdx.push_back(ea.stepToActionIdx(*sa[j], a.sideToMove));
                 }
                 chosenA = *sa[(std::size_t)(i * 7 + 3) % sa.size()];
@@ -2389,13 +2389,13 @@ static bool testMaskedTrainHead()
             env.reset();
             env.sideToMove = Stone::COLOR_RED;
             RL::Tensor s(A::STATE_DIM, 1);
-            s.zero();
+            s.fill(0.0f);
             agent.encodeState(s);
 
             std::vector<Step*> legal;
             std::vector<int> legalIdx;
             RL::Tensor mask(A::ACTION_DIM, 1);
-            mask.zero();
+            mask.fill(0.0f);
             agent.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
             Steps::instance().put(legal);
 
@@ -2496,13 +2496,13 @@ static bool testMaskedTrainHead()
             env.reset();
             env.sideToMove = Stone::COLOR_RED;
             RL::Tensor s(A::STATE_DIM, 1);
-            s.zero();
+            s.fill(0.0f);
             agent.encodeState(s);
 
             std::vector<Step*> legal;
             std::vector<int> legalIdx;
             RL::Tensor mask(A::ACTION_DIM, 1);
-            mask.zero();
+            mask.fill(0.0f);
             agent.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
             Steps::instance().put(legal);
             if (legalIdx.size() < 2) { return 0.0; }

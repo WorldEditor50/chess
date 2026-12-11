@@ -253,7 +253,8 @@ public:
         linalg::matmulAcc(gate, wg, x);
         simdops::add(gate.data(), gate.data(), bg.data(), (std::size_t)gate.numel());   /* v1: gate += bg */
         if (gateScale != 1.0f) {
-            gate *= gateScale;
+            /* v1 的 `gate *= gateScale`；v2 的 Tensor 不带算术运算符 ⇒ simdops */
+            simdops::mul(gate.data(), gate.data(), gateScale, (std::size_t)gate.numel());
         }
         softmax(gate);
 
@@ -330,7 +331,9 @@ public:
         /* 门控路径 */
         Softmax::jacobian_transpose_mul(gate, dGate, dLogit);
         if (gateScale != 1.0f) {
-            dLogit *= gateScale;      /* logits = gateScale·(Wg·x+bg) */
+            /* v1 的 `dLogit *= gateScale`（operator*=）；v2 的 Tensor 不带算术运算符 ⇒ simdops */
+            simdops::mul(dLogit.data(), dLogit.data(), gateScale, (std::size_t)dLogit.numel());
+            /* logits = gateScale·(Wg·x+bg) */
         }
         linalg::matmulNtAcc(g.wg, dLogit, x);
         simdops::add(g.bg.data(), g.bg.data(), dLogit.data(), (std::size_t)g.bg.numel());   /* v1: g.bg += dLogit */

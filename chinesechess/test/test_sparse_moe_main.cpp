@@ -154,7 +154,7 @@ static FdResult checkRow(Net &net, Tensor &w, Tensor &g, int row,
     r.maxNum = 0;
     r.maxAna = 0;
     r.n = 0;
-    const int cols = (int)w.shape[1];
+    const int cols = (int)w.shape()[1];
     for (int j = 0; j < cols; j += stride) {
         const float save = w.at(row, j);
         w.at(row, j) = save + eps;
@@ -194,12 +194,12 @@ static void report(const char *tag, const FdResult &r)
 /* 把一个 MlpExpert 的权重填成"条件良好"的随机值 (便于做有限差分) */
 static void fillExpert(MlpExpert &ex, unsigned seed)
 {
-    ex.l1.w = randTensor(ex.l1.w.shape[0], ex.l1.w.shape[1], seed + 1);
-    ex.l1.b = randTensor(ex.l1.b.shape[0], 1, seed + 2);
-    ex.l2.w = randTensor(ex.l2.w.shape[0], ex.l2.w.shape[1], seed + 3);
-    ex.l2.b = randTensor(ex.l2.b.shape[0], 1, seed + 4);
-    ex.l3.w = randTensor(ex.l3.w.shape[0], ex.l3.w.shape[1], seed + 5);
-    ex.l3.b = randTensor(ex.l3.b.shape[0], 1, seed + 6);
+    ex.l1.w = randTensor(ex.l1.w.shape()[0], ex.l1.w.shape()[1], seed + 1);
+    ex.l1.b = randTensor(ex.l1.b.shape()[0], 1, seed + 2);
+    ex.l2.w = randTensor(ex.l2.w.shape()[0], ex.l2.w.shape()[1], seed + 3);
+    ex.l2.b = randTensor(ex.l2.b.shape()[0], 1, seed + 4);
+    ex.l3.w = randTensor(ex.l3.w.shape()[0], ex.l3.w.shape()[1], seed + 5);
+    ex.l3.b = randTensor(ex.l3.b.shape()[0], 1, seed + 6);
 }
 
 /* ============================================================

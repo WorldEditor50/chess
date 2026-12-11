@@ -246,7 +246,7 @@ static void testCriticLearns()
     /* 起点 Q(s, a) */
     RL::Tensor pi, in;
     sac.policy(state, RL::Tensor(), pi);
-    in = RL::Tensor::concat(0, state, pi);
+    in = RL::concatTensor(0, state, pi);
     RL::Tensor &q0ref = sac.critics[0].forward(in);
     const double q0 = (double)q0ref[(std::size_t)actionIdx];
 
@@ -260,7 +260,7 @@ static void testCriticLearns()
     }
 
     sac.policy(state, RL::Tensor(), pi);
-    in = RL::Tensor::concat(0, state, pi);
+    in = RL::concatTensor(0, state, pi);
     RL::Tensor &q1ref = sac.critics[0].forward(in);
     const double q1 = (double)q1ref[(std::size_t)actionIdx];
 
@@ -317,7 +317,7 @@ static void testGradientAccumulationAndEpochs()
             dynamic_cast<RL::iFcLayer*>(s.actor[s.actor.size() - 1]);
         double sum = 0.0;
         if (head == nullptr) { return sum; }
-        for (std::size_t k = 0; k < head->g.w.size(); k++) {
+        for (std::size_t k = 0; k < head->g.w.numel(); k++) {
             sum += std::fabs((double)head->g.w[k]);
         }
         return sum;
@@ -570,7 +570,7 @@ static void testNextMaskIsUsed()
             dynamic_cast<RL::iFcLayer*>(s.critics[0][s.critics[0].size() - 1]);
         double sum = 0.0;
         if (head == nullptr) { return sum; }
-        for (std::size_t k = 0; k < head->g.w.size(); k++) {
+        for (std::size_t k = 0; k < head->g.w.numel(); k++) {
             sum += std::fabs((double)head->g.w[k]);
         }
         return sum;

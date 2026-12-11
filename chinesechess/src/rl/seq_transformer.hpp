@@ -308,9 +308,17 @@ struct SeqParam
     {
         val = Tensor((std::size_t)n, 1);
         if (withGrad) {
+            /*
+               ⚠ v1 的 `Tensor(n,1)` 零填充；rlcore 的 `Tensor(shape)` 不填充（迁移陷阱 A，
+               见台账 G13）。 `g` 是**累加**目标（反向一律 `+=`）、`v`/`m` 是 RMSProp/Adam
+               的动量状态（就地更新）⇒ 初值必须是 0，否则解析梯度与优化器步长都带常数垃圾。
+            */
             g = Tensor((std::size_t)n, 1);
             v = Tensor((std::size_t)n, 1);
             m = Tensor((std::size_t)n, 1);
+            g.fill(0.0f);
+            v.fill(0.0f);
+            m.fill(0.0f);
         }
     }
     void zeroGrad() { if (g.numel() > 0) { g.fill(0.0f); } }

@@ -83,7 +83,7 @@ static std::vector<float> randVec(std::size_t n, unsigned seed, float amp = 0.5f
 static double dotVec(const std::vector<float> &a, const std::vector<float> &b)
 {
     double s = 0.0;
-    const std::size_t n = (a.size() < b.numel()) ? a.size() : b.size();
+    const std::size_t n = (a.size() < b.size()) ? a.size() : b.size();
     for (std::size_t i = 0; i < n; i++) { s += (double)a[i] * (double)b[i]; }
     return s;
 }

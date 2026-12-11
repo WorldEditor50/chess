@@ -153,7 +153,7 @@ static void part1()
     std::vector<const Tensor *> b;
     collectFc(net, a);
     collectFc(net2, b);
-    CHECK(a.size() == b.numel() && !a.empty(), "收集到同样数量的张量");
+    CHECK(a.size() == b.size() && !a.empty(), "收集到同样数量的张量");
     bool allSame = true;
     long long total = 0;
     for (std::size_t i = 0; i < a.size() && i < b.size(); i++) {
@@ -161,7 +161,7 @@ static void part1()
             allSame = false;
             std::printf("      [差异] 第 %zu 个张量不是逐比特相同\n", i);
         }
-        total += (long long)a[i]->size();
+        total += (long long)a[i]->numel();
     }
     std::printf("    前向输出最大差 = %.3e; 逐比特比较了 %lld 个参数\n", dOut, total);
     CHECK(dOut == 0.0, "载入后前向输出逐位相同");
@@ -212,8 +212,8 @@ static void part2()
         if (fc == nullptr) {
             continue;
         }
-        v1Bytes += (long ::RL::tensorToString(long)fc->w).size() + 1;
-        v1Bytes += (long ::RL::tensorToString(long)fc->b).size() + 1;
+        v1Bytes += (long long)RL::tensorToString(fc->w).size() + 1;
+        v1Bytes += (long long)RL::tensorToString(fc->b).size() + 1;
     }
     std::printf("    v2 (base64+CRC32): %lld 字节, save %.1f ms, load %.1f ms\n",
                 v2Bytes, saveMs, loadMs);
@@ -454,7 +454,7 @@ static void part4()
         collectFc(other, ts);
         bool nonEmpty = !ts.empty();
         for (std::size_t i = 0; i < ts.size(); i++) {
-            if (ts[i]->size() == 0) {
+            if (ts[i]->numel() == 0) {
                 nonEmpty = false;
             }
         }

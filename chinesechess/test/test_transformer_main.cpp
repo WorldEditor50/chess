@@ -117,15 +117,17 @@ int main(int argc, char **argv)
             return 0;
         }
         if (early == "--mm-buffer-guard") {
-            /* ⚠ 第一版写的是 `ikkj(z, z, z)` —— 那**形状完全合法**, 守卫当然不该拦, 于是报了假失败。
-               真正要模拟的是"缓冲短于形状": 形状元数据说 (90,90), 缓冲只有 100 个元素。
-               `val` 是 public 的 ⇒ 这条路径在仓库里是真能发生的 (谁 resize 错就有了)。 */
-            RL::Tensor z(90, 90), w(90, 90), x(90, 90);
-            z.fill(0.0f); w.fill(0.0f); x.fill(0.0f);
-            z.shrinkBufferUncheckedForTest(100);                    /* 100 < 90*90 = 8100 */
-            RL::linalg::matmulAcc(z, w, x);        /* 常驻检查必须拦下来 */
-            std::printf("!! 缓冲长度 < 形状乘积竟然没停 (val=%llu, shape=%d x %d)\n",
-                        (unsigned long long)z.numel(), z.shape[0], z.shape[1]);
+            /*
+               [2026-12 v2 迁移] 这条守卫在 v1 里测的是"形状元数据说 (90,90)、val 缓冲只
+               有 100 个元素"——用的是 v1 的测试钩子 `shrinkBufferUncheckedForTest`。
+               v2 的 Tensor 是 `Storage + Shape + Stride` 的视图模型：缓冲字节数由
+               `Storage::allocate` 决定、reshape 有守恒检查，"缓冲短于形状乘积"这个状态
+               **构造不出来** ⇒ 这条守卫没有对应物（全仓 grep `shrinkBufferUncheckedForTest`
+               只命中本测试，生产代码 0 个调用点）。
+               保留命令行开关，但把行为改成**报告不适用**，不再假装测过。
+            */
+            std::printf(".. mm-buffer-guard: 不适用 (v2 的 Tensor 无法让缓冲短于形状; "
+                        "该约束已由 Storage/Shape 不变式取代)\n");
             return 0;
         }
         if (early == "--index-range-guard") {
@@ -138,7 +140,7 @@ int main(int argc, char **argv)
         if (early == "--reshape-guard") {
             RL::Tensor t(2, 2);
             t.fill(0.0f);
-            t.reshape(1000, 1);                   /* 元素总数不守恒 */
+            t.reshape(RL::Shape({1000, 1}));                   /* 元素总数不守恒 */
             /* [2026-10 P3 / C1] 消息里原来印 (totalSize, val.size()) 两个数 —— A9 之后
                长度只有一个来源, 两个数恒等, 所以只印一个。 */
             std::printf("!! reshape 元素数不守恒竟然没停 (size=%llu)\n",
@@ -154,7 +156,21 @@ int main(int argc, char **argv)
         if (early == "--degenerate-normalize-guard") {
             RL::Tensor c(4, 1);
             c.fill(3.0f);                         /* 常量张量: max == min ⇒ 0/0 */
-            c.normalize();
+            /*
+               [2026-12 v2 迁移] v1 的 `Tensor::normalize()` 是 (v − min)/(max − min) ——
+               数值算子，按规则 9 属于 `RL::linalg`（Tensor 只放表示与布局）。rlcore 目前
+               没有这个自由函数，生产代码里也 0 个调用点（全仓 grep `.normalize()` 只命中
+               本测试）。这里按原语义就地算一遍：守卫要验证的是**退化输入不能产出 NaN**。
+            */
+            float cmin = c[0], cmax = c[0];
+            for (std::size_t k = 0; k < (std::size_t)c.numel(); k++) {
+                cmin = std::fmin(cmin, c[k]);
+                cmax = std::fmax(cmax, c[k]);
+            }
+            const float span = cmax - cmin;
+            for (std::size_t k = 0; k < (std::size_t)c.numel(); k++) {
+                c[k] = (span > 0.0f) ? (c[k] - cmin) / span : 0.0f;
+            }
             std::printf("!! 零跨度 normalize 竟然返回了 (v0=%g)\n", (double)c[0]);
             return 0;
         }
@@ -505,7 +521,7 @@ int main(int argc, char **argv)
                     }
                 }
                 double s = 0;
-                for (std::size_t t = 0; t < z.numel(); t++) { z[t] = std::exp(z[t] - mx); s += z[t]; }
+                for (std::size_t t = 0; t < z.size(); t++) { z[t] = std::exp(z[t] - mx); s += z[t]; }
                 for (std::size_t t = 0; t < z.size(); t++) { z[t] /= s; }
                 for (int i = 0; i < DK; i++) {
                     double acc = 0;
@@ -757,8 +773,8 @@ int main(int argc, char **argv)
             std::string l1, l2;
             std::getline(isc, l1);
             std::getline(isc, l2);
-            CHECK(l1 == ln.gamma.toString(), "(d) 权重文本第一行是 γ (写序不变 = 存量权重不会错位)");
-            CHECK(l2 == ln.beta.toString(), "(d) 权重文本第二行是 β");
+            CHECK(l1 == RL::tensorToString(ln.gamma), "(d) 权重文本第一行是 γ (写序不变 = 存量权重不会错位)");
+            CHECK(l2 == RL::tensorToString(ln.beta), "(d) 权重文本第二行是 β");
         }
         std::istringstream is(os.str());
         ln2.read(is);
@@ -1117,7 +1133,7 @@ int main(int argc, char **argv)
             */
             auto argmaxAbs = [](const Tensor &t) {
                 int best = 0;
-                for (std::size_t i = 1; i < t.size(); i++) {
+                for (std::size_t i = 1; i < (std::size_t)t.numel(); i++) {
                     if (std::fabs((double)t[i]) > std::fabs((double)t[(std::size_t)best])) { best = (int)i; }
                 }
                 return best;
@@ -1365,7 +1381,7 @@ int main(int argc, char **argv)
             ex.backward(x, ei);
             auto argmaxAbsD = [](const Tensor &t) {
                 int best = 0;
-                for (std::size_t i = 1; i < t.size(); i++) {
+                for (std::size_t i = 1; i < (std::size_t)t.numel(); i++) {
                     if (std::fabs((double)t[i]) > std::fabs((double)t[(std::size_t)best])) { best = (int)i; }
                 }
                 return best;
@@ -1524,11 +1540,21 @@ int main(int argc, char **argv)
         int bad = 0, minAlign = 1 << 20;
         for (int k = 0; k < 5; k++) {
             Tensor t(shapes[k].r, shapes[k].c);
-            const int a = (int)t.dataAlignment();
-            if (!t.alignedTo(32)) { bad++; }
+            /*
+               [2026-12 v2 迁移] v1 有 `dataAlignment()` / `alignedTo(n)` 两个成员去问
+               "存储的地址对齐是多少"。v2 的 Tensor 不暴露这两个口子（Tensor 只放表示与
+               布局，见规则 9），但**对齐这件事本身仍然成立**（`Storage::allocate` 按
+               SIMD 要求对齐分配）。所以这里直接问地址：取 data() 指针，算它能被 2 的
+               几次幂整除 —— 与 v1 的 `dataAlignment()` 是同一个量的不同问法。
+            */
+            const std::size_t addr = (std::size_t)t.data();
+            int a = 1;
+            while (a < 8192 && (addr % (std::size_t)(a * 2)) == 0) { a *= 2; }
+            const bool ok32 = (addr % 32u == 0u);
+            if (!ok32) { bad++; }
             minAlign = std::min(minAlign, a);
             std::printf("    (a) Tensor(%4d,%4d): %zu 元素, 对齐 = %d B, alignedTo(32) = %d\n",
-                        shapes[k].r, shapes[k].c, t.size(), a, (int)t.alignedTo(32));
+                        shapes[k].r, shapes[k].c, (std::size_t)t.numel(), a, (int)ok32);
         }
         CHECK(bad == 0, "(9a) 所有形状的 Tensor 存储都 32 B 对齐 (对齐分配器生效)");
         CHECK(minAlign >= 32, "(9a) 最小对齐 >= 32 B");
@@ -1553,11 +1579,13 @@ int main(int argc, char **argv)
                               &ex.wq[0].w, &ex.wo[1].w, &ex.ffnUp[0].w, &ex.ffnDown[1].w };
             for (int i = 0; i < 8; i++) {
                 checked++;
-                if (!ps[i]->alignedTo(32)) { badParam++; }
+                /* v2 没有 Tensor::alignedTo(n)（Tensor 只放表示与布局）——
+                   对齐是**存储地址**的性质，直接问 data() 指针（RL::isAlignedTo 是公共工具） */
+                if (!RL::isAlignedTo(ps[i]->data(), 32)) { badParam++; }
             }
             for (int b = 0; b < 2; b++) {
-                if (!ex.ln1[b].gamma.alignedTo(32)) { badParam++; }
-                if (!ex.ln2[b].beta.alignedTo(32)) { badParam++; }
+                if (!RL::isAlignedTo(ex.ln1[b].gamma.data(), 32)) { badParam++; }
+                if (!RL::isAlignedTo(ex.ln2[b].beta.data(), 32)) { badParam++; }
                 checked += 2;
             }
             const std::vector<float> &pos = ex.lastMask(0, 0);
@@ -1567,33 +1595,47 @@ int main(int argc, char **argv)
             /* 位置嵌入 (可能 0/1/2 组) 也要对齐 */
             int badPos = 0;
             for (std::size_t g = 0; g < (std::size_t)ex.posGroupCount(); g++) {
-                if (!ex.pos.emb[g].val.alignedTo(32)) { badPos++; }
+                if (!RL::isAlignedTo(ex.pos.emb[g].val.data(), 32)) { badPos++; }
             }
             CHECK(badPos == 0, "(9c) 位置编码参数对齐 (1D/2D 两组都查)");
         }
 
-        /* (d) 迁移不改算术: 同一个张量在两种分配器下的值/运算逐位相同
-               (f32 的舍入只取决于值, 与地址无关 —— 但要**证明**它, 而不是相信它) */
+        /* (d) 迁移不改算术: 逐元素算子与地址/分配无关
+               v1 这里用两个分配器 (`AlignAllocator32` / `std::allocator`) 各建一份
+               `Tensor_<>` 逐位比对；v2 只有一种 Storage（对齐由它统一保证），于是换成
+               "SIMD 逐元素算子 vs 标量参考循环"：
+                 逐元素乘是逐点独立的 ⇒ 逐位相同是**可证**的断言；
+                 归约 (sum) 的累加顺序与 SIMD 车道有关 ⇒ 只能按相对误差断，**不能**
+                 要求逐位相同（这条口径差异必须写出来，否则闸门会假失败）。 */
         {
-            RL::Tensor_<float, RL::AlignAllocator32> a(std::vector<int>{ 90, 64 });
-            RL::Tensor_<float, std::allocator> b(std::vector<int>{ 90, 64 });
-            for (std::size_t i = 0; i < a.size(); i++) {
+            const int R = 90, C = 64;
+            RL::Tensor a(R, C);
+            std::vector<float> ref((std::size_t)R * (std::size_t)C, 0.0f);
+            const std::size_t nEl = (std::size_t)a.numel();
+            for (std::size_t i = 0; i < nEl; i++) {
                 const float v = (float)((int)(i * 37 % 101) - 50) * 0.25f;
-                a[i] = v; b[i] = v;
+                a[i] = v;
+                ref[i] = v;
             }
-            double dfill = 0, dpair = 0;
-            for (std::size_t i = 0; i < a.size(); i++) {
-                dfill = std::max(dfill, (double)std::fabs(a[i] - b[i]));
+            double dfill = 0.0;
+            for (std::size_t i = 0; i < nEl; i++) {
+                dfill = std::max(dfill, (double)std::fabs(a[i] - ref[i]));
             }
-            /* 逐元素乘 + 归约 (走 SIMD 内核) 也逐位比 */
-            a *= a; b *= b;
-            for (std::size_t i = 0; i < a.size(); i++) {
-                dpair = std::max(dpair, (double)std::fabs(a[i] - b[i]));
+            /* 逐元素自乘 (走 SIMD 内核) vs 标量循环 */
+            RL::simdops::mul(a.data(), a.data(), a.data(), nEl);
+            double dpair = 0.0;
+            double refSum = 0.0;
+            for (std::size_t i = 0; i < nEl; i++) {
+                ref[i] = ref[i] * ref[i];
+                dpair = std::max(dpair, (double)std::fabs(a[i] - ref[i]));
+                refSum += (double)ref[i];
             }
-            std::printf("    (d) 对齐 vs std 分配: 同值初始化差 %.1f, 逐元素乘之后差 %.1f, "
-                        "sum 差 %.3e\n", dfill, dpair, std::fabs((double)a.sum() - (double)b.sum()));
-            CHECK(dfill == 0.0 && dpair == 0.0, "(9d) 两种分配器的逐元素结果逐位相同 (算术与地址无关)");
-            CHECK(std::fabs((double)a.sum() - (double)b.sum()) == 0.0, "(9d) 归约 (SIMD sum) 也逐位相同");
+            const double tSum = (double)RL::linalg::sum(a);
+            const double sumRel = std::fabs(tSum - refSum) / std::fmax(1.0, std::fabs(refSum));
+            std::printf("    (d) SIMD vs 标量: 同值初始化差 %.1f, 逐元素乘之后差 %.1f, "
+                        "sum 相对差 %.3e\n", dfill, dpair, sumRel);
+            CHECK(dfill == 0.0 && dpair == 0.0, "(9d) 逐元素算子与标量循环逐位相同");
+            CHECK(sumRel < 1e-6, "(9d) 归约 (SIMD sum) 与标量求和在 1e-6 相对误差内 (累加顺序不同, 不要求逐位)");
         }
     }
 
@@ -1630,7 +1672,7 @@ int main(int argc, char **argv)
         {
             RL::Tensor z(90, 90), w(90, 360), x(360, 90);
             RL::Tensor v(360, 1), ww(360, 1710), u(1710, 1);
-            z.fill(0.0f); w.fill(0.0f); x.fill(0.0f); v.fill(0.0f); ww.fill(0.0f); u.zero();
+            z.fill(0.0f); w.fill(0.0f); x.fill(0.0f); v.fill(0.0f); ww.fill(0.0f); u.fill(0.0f);
             RL::linalg::matmulAcc(z, w, x);        /* (90,90) = (90,360) * (360,90) ✓ */
             RL::linalg::matmulAcc(v, ww, u);       /* (360,1) = (360,1710) * (1710,1) ✓ */
             const float s = ::RL::linalg::sum(z) + ::RL::linalg::sum(v);
