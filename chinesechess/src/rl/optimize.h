@@ -1,6 +1,9 @@
 #ifndef OPTIMIZER_H
 #define OPTIMIZER_H
 #include <cctype>
+#include <cstdlib>    /* std::getenv (RL_DEBUG_OPT 调试开关) */
+#include <cstdio>
+#include <cmath>
 #include <string>
 #include "tensor.hpp"
 #include "util.hpp"
@@ -152,9 +155,21 @@ inline void RMSProp(Tensor &w, Tensor &v, Tensor &dw,
         const float dwNorm = linalg::norm2(dw) + 1e-8f;
         simdops::div(dw.data(), dw.data(), dwNorm, (std::size_t)dw.numel());
     }
+    /*
+       [调试] `RL_DEBUG_OPT=1` 时逐元素检查：第一次算出非有限值就打印
+       `i / w / v / dw / dwNorm` 四件套再返回。零成本（环境变量未设时不进分支），
+       用来定位 `test_scaledconcat` 那条"输入全有限、输出 NaN"的 flaky。
+    */
+    const bool dbg = std::getenv("RL_DEBUG_OPT") != nullptr;
     for (std::size_t i = 0; i < w.numel(); i++) {
         v[i] = rho*v[i] + (1 - rho)*dw[i]*dw[i];
         w[i] = (1 - gamma)*w[i] - lr*dw[i]/(std::sqrt(v[i]) + 1e-9);
+        if (dbg && !std::isfinite((float)w[i])) {
+            std::printf("[RL_DEBUG_OPT] RMSProp 产出非有限: i=%zu n=%zu w=%.6g v=%.6g dw=%.6g\n",
+                        i, (std::size_t)w.numel(), (double)w[i], (double)v[i], (double)dw[i]);
+            std::fflush(stdout);
+            return;
+        }
     }
     return;
 }

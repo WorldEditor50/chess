@@ -227,6 +227,18 @@ public:
             g.bg = Tensor(Units, 1);
             v.bg = Tensor(Units, 1);
             m.bg = Tensor(Units, 1);
+            /*
+               ⚠ 迁移陷阱 A（台账 G13/G25）：v1 的 `Tensor(rows,cols)` 零填充，v2 不填充。
+               这三份是**累加目标 + 优化器动量**（`v[i] = rho*v[i] + (1-rho)*dw^2`），初值必须是 0。
+               不置零时 v 里是堆垃圾，一旦出现**负数**，`sqrt(v[i])` 就是 NaN，整条权重随后变 NaN。
+               实测（`RL_DEBUG_OPT=1` 的探针）：
+                 [RL_DEBUG_OPT] RMSProp 产出非有限: i=6 n=8 w=-nan v=-8.89065e+21 dw=-1
+               —— 正是 `v.b` 的垃圾负数把 `b` 打成 NaN，这是 `test_scaledconcat`
+               "clamp 之后输出 NaN" 那条 flaky 的根因。
+            */
+            g.zero();
+            v.zero();
+            m.zero();
         }
 
         gateSum.assign((std::size_t)Units, 0.0);

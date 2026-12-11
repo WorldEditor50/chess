@@ -430,12 +430,17 @@ int main()
     std::printf("\n[6] 权重往返 (三个文件 + 载回来前向一致)\n");
     {
         /*
-           文件名带开关后缀：`test_dqnmcts_moe` 与 `test_dqnmcts_moe_seq` 是**同一份源码的
-           两份构建**，共用前缀时 ctest -j 并行会互相覆盖文件、甚至抢文件句柄
-           （实测现象：`loadModel 成功` 偶发失败，而单独跑永远通过）。
+           文件名带**构建变体**后缀：`test_dqnmcts_moe` 与 `test_dqnmcts_moe_seq` 是同一份源码的
+           两份构建，共用前缀时 ctest -j 并行会互相覆盖文件、甚至抢文件句柄
+           （实测：`loadModel 成功` 偶发失败，而单独跑永远通过）。
+           ⚠ 后缀必须按"哪个目标在编"来分（`DQNMCTS_MOE_EXPERT_SEQ` 这个宏只有 _seq 目标定义），
+           不能按 `RL_DQNMCTS_MOE_SEQ_ON` 分 —— 那个开关在 2026-12 已默认打开，两份构建会撞在一起。
         */
-        const std::string prefix = RL_DQNMCTS_MOE_SEQ_ON ? "weights/_test_dqnmcts_moe_seq_tmp"
-                                                         : "weights/_test_dqnmcts_moe_tmp";
+#if defined(DQNMCTS_MOE_EXPERT_SEQ)
+        const std::string prefix = "weights/_test_dqnmcts_moe_seq_tmp";
+#else
+        const std::string prefix = "weights/_test_dqnmcts_moe_tmp";
+#endif
         CHECK(ag.saveModel(prefix), "saveModel 成功 (三个文件都写出来了)");
         RL::Tensor st(DQNMCTSMOETbAgent::STATE_DIM, 1);
         ag.encodeStateFor(Stone::COLOR_RED, st);
