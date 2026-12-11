@@ -526,7 +526,7 @@ static void partE()
     const std::size_t SDIM = 64;
     const std::size_t HID = 32;
     /* moeAuxCoef = 0: 关掉辅助损失, 免得它混进梯度 (它由 applyGradients 注入, 这里也不调) */
-    PPO ppo(SDIM, HID, ACT, 16, 0.0f, true);
+    PPO ppo(SDIM, HID, ACT, 16, 0.0f, true, RL::PPO::Backbone::MlpExperts);  /* 2026-12: PPO 默认骨干已切到 Seq(要求 stateDim%90==0), 本节用 SDIM=64 玩具维度 => 显式指定 MLP 专家 */
     /*
        熵奖励必须关掉 (2026-09): 本节的有限差分复算的是**纯交叉熵**那一项
        (`maskedCE`), 而 `accumulateGradSparse` 在 entropyCoef>0 时还会加一项熵奖励的

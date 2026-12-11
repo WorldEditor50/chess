@@ -48,7 +48,7 @@
    **只在开关打开时 include** —— 默认构建里这一支一个符号都不参与编译, 于是"关掉开关 =
    与改动前同一份代码"这件事不靠人守纪律, 而是编译期事实。
 */
-#if defined(DQNAB_MOE_EXPERT_SEQ) && DQNAB_MOE_EXPERT_SEQ
+#if !defined(DQNAB_MOE_EXPERT_SEQ) || (DQNAB_MOE_EXPERT_SEQ != 0)
 #include "rl/seq_transformer.hpp"
 #endif
 
@@ -217,7 +217,7 @@ public:
        ⚠ 前置条件 (`STATE_DIM % CELLS == 0` 且 `CELLS == 90`) 由下面那组 static_assert
          在**编译期**钉住: 本类 1710 = 19 x 90 满足, 换表示时若不满足会当场编译失败。
     */
-#if defined(DQNAB_MOE_EXPERT_SEQ) && DQNAB_MOE_EXPERT_SEQ
+#if !defined(DQNAB_MOE_EXPERT_SEQ) || (DQNAB_MOE_EXPERT_SEQ != 0)
     static constexpr bool MOE_EXPERT_SEQ = true;
 #else
     static constexpr bool MOE_EXPERT_SEQ = false;
@@ -236,7 +236,7 @@ public:
                   "(POS_ROWS*POS_COLS), 与 canonicalCell(x,y)=x*9+y 对齐");
     static_assert(MOE_SEQ_TOKDIM % MOE_SEQ_HEADS == 0,
                   "DQNAB_MOE_EXPERT_SEQ=1: tokDim 必须能被 MOE_SEQ_HEADS 整除");
-#if defined(DQNAB_MOE_EXPERT_SEQ) && DQNAB_MOE_EXPERT_SEQ
+#if !defined(DQNAB_MOE_EXPERT_SEQ) || (DQNAB_MOE_EXPERT_SEQ != 0)
     /*
        序列专家类型。**只在开关打开时存在**: 它依赖 rl/seq_transformer.hpp, 而那个头文件
        也只在这一支里被 include (见文件顶部)。
@@ -676,7 +676,7 @@ private:
        宏决定)。返回 `iLayer::sptr` 而不是具体类型, 是因为具体类型要 rl/sparse_moe.hpp
        —— 那只需要在 .cpp 里, 头文件不必多暴露一层。
     */
-#if defined(DQNAB_MOE_EXPERT_SEQ) && DQNAB_MOE_EXPERT_SEQ
+#if !defined(DQNAB_MOE_EXPERT_SEQ) || (DQNAB_MOE_EXPERT_SEQ != 0)
     RL::iLayer::sptr makeSeqExpertMoe(bool withGrad) const;
 #endif
     RL::Net buildValueHead(bool withGrad) const;
@@ -713,7 +713,7 @@ private:
     void applyGradients(float lr);
     void resetMoeBatchStats();
 
-#if defined(DQNAB_MOE_EXPERT_SEQ) && DQNAB_MOE_EXPERT_SEQ
+#if !defined(DQNAB_MOE_EXPERT_SEQ) || (DQNAB_MOE_EXPERT_SEQ != 0)
     /*
        权重前缀的**准入检查** (saveModel / loadModel 进门第一件事, 见实现里的说明)。
        两件事一起做:

@@ -25,14 +25,19 @@
    而不是等到运行时 construct 序列专家时 abort (那时已经建完网、进过 RL::Random 了)。
    真正的**算术**检查 (STATE_DIM % 90 == 0) 在类里那条 static_assert 上, 与兄弟类一致。
 */
+/*
+   [2026-12] 默认口径改为"**先用 SeqTransformer 专家、对齐表示**"（原先是默认 TB + 改前表示）：
+   三个开关都改成"未定义即视为开"，显式写 `=0` 才回到老的 TB 分支。
+*/
 #if (defined(SACAZ_ALIGNED_REPR) && SACAZ_ALIGNED_REPR) || \
-    (defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ)
+    (!defined(SACAZ_ALIGNED_REPR)) || \
+    (!defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) || (SACAZ_LEGACY_MOE_EXPERT_SEQ != 0))
 #define RL_SACAZ_LEGACY_ALIGNED_REPR 1
 #else
 #define RL_SACAZ_LEGACY_ALIGNED_REPR 0
 #endif
 
-#if defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ && \
+#if (!defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) || (SACAZ_LEGACY_MOE_EXPERT_SEQ != 0)) && \
     !RL_SACAZ_LEGACY_ALIGNED_REPR
 #error "SACAZ_LEGACY_MOE_EXPERT_SEQ=1 必须落在对齐表示上 (19 平面 x 90 格 = 1710): 序列专家按格子切 token, 要求 dIn % 90 == 0, 而改前表示的 STATE_DIM = 17*90 + 3 = 1263 (3 个规则标量是追加的尾巴) 不满足整除。本类已让这个开关自动带上对齐表示 (见 RL_SACAZ_LEGACY_ALIGNED_REPR); 出现这条 #error 说明有人把那个耦合改坏了。"
 #endif
@@ -61,7 +66,7 @@
 */
 #include "sacazagent.h"
 
-#if defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ
+#if !defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) || (SACAZ_LEGACY_MOE_EXPERT_SEQ != 0)
 /*
    [2026-10 第五轮] 只有"专家换成序列 Transformer"的那一支才需要这个头 —— 与
    sacazmoetbagent.cpp 里那条守卫 include 同一个纪律: 默认构建的**编译面**一个字节都
@@ -266,7 +271,7 @@ public:
        `SACAZ_LEGACY_MOE_EXPERT_SEQ`), 详细说明在 MOE_SEQ_* 那一段。
        ⚠ 它同时决定 `legacyHashAction` 的默认值 —— 两处共用同一个常量, 不各写一套 #if。
     */
-#if defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ
+#if !defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) || (SACAZ_LEGACY_MOE_EXPERT_SEQ != 0)
     static constexpr bool MOE_EXPERT_SEQ = true;
 #else
     static constexpr bool MOE_EXPERT_SEQ = false;
@@ -524,7 +529,7 @@ public:
     /* 位置编码模式: 与界面 PPO 支一致 —— 可学 2D (10 行 + 9 列) */
     static const char *moeSeqPosMode() { return "2d"; }
 
-#if defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ
+#if !defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) || (SACAZ_LEGACY_MOE_EXPERT_SEQ != 0)
     /*
        开关选中的那个专家类型。放在类里 (而不是各调用点各 typedef 一次) 的理由:
        "开关选了什么"是**类的一部分** —— 建网、报告、主参数断言读的必须是同一个类型,

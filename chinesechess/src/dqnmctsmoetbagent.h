@@ -40,7 +40,7 @@
    `chinesechess/docs/expert_search_optimization_plan_2026_10.md` §8 与
    `chinesechess/docs/encoding_optimization_plan_2026_10.md` §1.1/§1.4。
 */
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if !defined(DQNMCTS_MOE_EXPERT_SEQ) || (DQNMCTS_MOE_EXPERT_SEQ != 0)
 #define RL_DQNMCTS_MOE_SEQ_ON 1
 #else
 #define RL_DQNMCTS_MOE_SEQ_ON 0

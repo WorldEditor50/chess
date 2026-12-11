@@ -17,7 +17,7 @@
     `CMakeLists.txt` 里 `target_compile_definitions(chess ...)` 的四条宏统一打开 ——
     源码默认值仍然是"TB + 改前表示", 于是不带宏的 test/bench 构建一位不动。)
 */
-#if defined(SACAZ_MOE_EXPERT_SEQ) && SACAZ_MOE_EXPERT_SEQ
+#if !defined(SACAZ_MOE_EXPERT_SEQ) || (SACAZ_MOE_EXPERT_SEQ != 0)
 #define RL_SACAZ_MOE_SEQ_ON 1
 #else
 #define RL_SACAZ_MOE_SEQ_ON 0
@@ -469,7 +469,7 @@ public:
            宽度改由构造签名里的 `expertHidden` 决定 (tokDim; 默认 64, 必须能被
            `MOE_SEQ_HEADS` 整除 —— 不满足时序列专家自己会 abort)。
      */
-#if defined(SACAZ_MOE_EXPERT_SEQ) && SACAZ_MOE_EXPERT_SEQ
+#if !defined(SACAZ_MOE_EXPERT_SEQ) || (SACAZ_MOE_EXPERT_SEQ != 0)
     static constexpr bool MOE_EXPERT_SEQ = true;
 #else
     static constexpr bool MOE_EXPERT_SEQ = false;

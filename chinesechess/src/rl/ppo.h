@@ -556,7 +556,7 @@ public:
                  bool withGrad = true,
                  /* 骨干 (见上面的 Backbone)。**默认值 = 现役的 TB 专家**, 所以所有
                     既有调用方 (agent / 测试 / bench / train_ppo) 行为逐位不变。 */
-                 Backbone backbone = Backbone::TbExperts,
+                 Backbone backbone = Backbone::SeqExperts,   /* 2026-12: SeqTransformer 取代 TransformerBlock 作默认专家 */
                  /*
                     [2026-10-17] **只对 Backbone::ConvDense 生效**的两个旋钮:
                       convBlocks      : 残差块数 (0 = PPO_CONV_DENSE_BLOCKS);
@@ -1829,7 +1829,7 @@ public:
     }
     int expertHidden;      /* MLP 专家的隐层宽度 (只有 MlpExperts 骨干用它) */
     /* 本实例的骨干 (构造时定, 之后不要改: 网络结构已经按它建好了) */
-    Backbone backbone = Backbone::TbExperts;
+    Backbone backbone = Backbone::SeqExperts;   /* 2026-12: 默认已切到 Seq 专家 */
     /*
        [2026-10-17] 只有 Backbone::ConvDense 读这两个 (见构造函数那段说明):
          convBlocks      : 残差块数 (0 = PPO_CONV_DENSE_BLOCKS = 6);

@@ -123,7 +123,7 @@ static double maxAbsDiff(const RL::Tensor &a, const RL::Tensor &b)
 */
 static float ctxAt(const RL::Tensor &s, int i)
 {
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if RL_DQNMCTS_MOE_SEQ_ON   /* 2026-12: 代码默认已切到 Seq 专家, 断言跟着类的派生开关走 */
     return s[(DQNMCTSMOETbAgent::PIECE_PLANES + i) * DQNMCTSMOETbAgent::CELLS];
 #else
     return s[DQNMCTSMOETbAgent::CTX_BASE + i];
@@ -156,13 +156,13 @@ int main()
      *  两种配置的**形状读数本来就不同**, 所以断言必须按配置分开写死 —— 用同一个
      *  期望值去测两种配置, 只会得到"改一条就红一片"的假报警。
      * ============================================================ */
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if RL_DQNMCTS_MOE_SEQ_ON   /* 2026-12: 代码默认已切到 Seq 专家, 断言跟着类的派生开关走 */
     std::printf("\n[1] 骨干指纹 (稀疏 MoE + 序列 Transformer 专家, 对齐表示 19x90)\n");
 #else
     std::printf("\n[1] 骨干指纹 (稀疏 MoE + TB 专家)\n");
 #endif
     CHECK_EQ(DQNMCTSMOETbAgent::CELLS, 90, "CELLS = 10x9");
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if RL_DQNMCTS_MOE_SEQ_ON   /* 2026-12: 代码默认已切到 Seq 专家, 断言跟着类的派生开关走 */
     CHECK_EQ(DQNMCTSMOETbAgent::CTX_COUNT, 5, "对齐表示: 上下文 5 个 (子力/总手数/无吃子/重复/被将)");
     CHECK_EQ(DQNMCTSMOETbAgent::CTX_BASE, 1260, "上下文平面起点 = 14 平面 x 90");
     CHECK_EQ(DQNMCTSMOETbAgent::STATE_DIM, 1710, "STATE_DIM = 19 x 90 = 1710");
@@ -178,7 +178,7 @@ int main()
     CHECK_EQ(ag.moeTopK(), 1, "top-1 路由");
     CHECK(!ag.moeDenseNow(), "不是稠密对照 (TopK != E)");
     CHECK(strstr(ag.backboneName(), "\u7a00\u758f") != nullptr, "骨干名写着稀疏");
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if RL_DQNMCTS_MOE_SEQ_ON   /* 2026-12: 代码默认已切到 Seq 专家, 断言跟着类的派生开关走 */
     /* 序列专家: 头数/头宽由它自己的模板参数决定 (MOE_SEQ_HEADS=4, tokDim=64 -> d_k=16) */
     CHECK(strstr(ag.backboneName(), "\u5e8f\u5217") != nullptr, "骨干名写着序列 (不是 TB)");
     CHECK_EQ(ag.tbHeadsRequested(), 4, "序列专家的请求头数 = MOE_SEQ_HEADS(4)");
@@ -232,7 +232,7 @@ int main()
            `ctxAt()` 负责落点, 下面用 CTX_IDX_* 这两个"按配置定义的通道号"取顺序 ——
            与 `chessstate.h` 的 CTX_MATERIAL/TEMPO/HALFMOVE/REPEAT/CHECK 一一对应。
         */
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if RL_DQNMCTS_MOE_SEQ_ON   /* 2026-12: 代码默认已切到 Seq 专家, 断言跟着类的派生开关走 */
         const int CTX_IDX_MATERIAL = 0;   /* 子力阶段 (开局满子 = 1) */
         const int CTX_IDX_HALFMOVE = 2;   /* 无吃子进度 */
         const int CTX_IDX_REPEAT   = 3;
@@ -248,7 +248,7 @@ int main()
               "开局: 重复次数 = 0");
         CHECK(std::fabs((double)ctxAt(red, CTX_IDX_CHECK)) < 1e-6,
               "开局: 无将军 = 0");
-#if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
+#if RL_DQNMCTS_MOE_SEQ_ON   /* 2026-12: 代码默认已切到 Seq 专家, 断言跟着类的派生开关走 */
         CHECK(std::fabs((double)ctxAt(red, CTX_IDX_MATERIAL) - 1.0) < 1e-6,
               "对齐表示: 开局子力阶段 = 1.0 (满子)");
 #endif
