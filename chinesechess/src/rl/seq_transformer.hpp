@@ -144,12 +144,26 @@ public:
         gamma.fill(1.0f);      /* 标准初值: γ=1, β=0 (不是随机值) */
         beta.fill(0.0f);
         if (withGrad) {
+            /*
+               ⚠ 迁移陷阱 A（台账 G13）：v1 的 `Tensor(rows,cols)` 零填充，rlcore 的
+               `Tensor(shape)` 不填充。这 6 个是**累加目标 + 优化器动量状态**
+               （gG/gB 由反向 `+=` 累加，vG/vB/mG/mB 由 RMSProp/Adam 就地更新）
+               ⇒ 初值必须是 0，否则一步训练就把 gamma/beta 打成 NaN，
+               整条序列专家的输出跟着变 NaN（实测：DQN+MCTS 的 `gap = nan -> nan`、
+               "一批之后变化的头权重行: 0"）。
+            */
             gG = Tensor((std::size_t)dim, 1);
             gB = Tensor((std::size_t)dim, 1);
             vG = Tensor((std::size_t)dim, 1);
             vB = Tensor((std::size_t)dim, 1);
             mG = Tensor((std::size_t)dim, 1);
             mB = Tensor((std::size_t)dim, 1);
+            gG.fill(0.0f);
+            gB.fill(0.0f);
+            vG.fill(0.0f);
+            vB.fill(0.0f);
+            mG.fill(0.0f);
+            mB.fill(0.0f);
         }
     }
 

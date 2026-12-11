@@ -1503,13 +1503,13 @@ float DQNMCTSMOETbAgent::learnBatch(int batchSize_, int epochs)
                2. 骨干的梯度 = 各头 `inputGrad` 之**和**, 不是"反向三次" ——
                   骨干只有一份, 分三次反向 = 三次更新同一份权重 = 学习率 x3。
             */
-            target = q1o;
+            target = q1o.clone();   /* ⚠ 陷阱 B: v1 的赋值是深拷贝; v2 共享 Storage ⇒ 不 clone 就改掉了 q1o 自己, MSE::df(q1o,target) 恒为 0 ⇒ 头权重不动 (实测: 一批之后变化的头权重行 0) */
             target[aidx] = yClamped;
             dq = RL::Loss::MSE::df(q1o, target);
             qHead.backward(h, dq);
             RL::Tensor gh = qHead.inputGrad.clone();   /* v1 深拷贝（陷阱 B） */
             if (twin) {
-                target = q2o;
+                target = q2o.clone();   /* 同上: 陷阱 B */ 
                 target[aidx] = yClamped;
                 dq = RL::Loss::MSE::df(q2o, target);
                 q2Head.backward(h, dq);
@@ -2026,7 +2026,7 @@ DQNMCTSMOETbAgent::pretrainQFromHand(int positions, int epochs, bool trainTrunk,
            所以把 target 的非法列设成 out 的当前值 ⇒ 那些列的误差恰好为 0
            (与 learnBatch 里"只回归实际走过的那一列"是同一条纪律)。
         */
-        target = q1o;
+        target = q1o.clone();   /* ⚠ 陷阱 B: 不 clone 就改掉 q1o 自己, 梯度恒 0 */
         for (int j = 0; j < lc; j++) {
             target[legalIdx[(std::size_t)j]] = tgt[(std::size_t)j];
         }
