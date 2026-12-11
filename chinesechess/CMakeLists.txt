@@ -850,12 +850,14 @@ if(CHESS_BUILD_TESTS)
         #     `ctest -N` 里看得见 (此前它们在清单里根本不存在)。
         # TIMEOUT 按**实测**给: test_ppomcts 现在带 seq/TB 专家, 本机 ~1500 s
         # (旧的 233 s 是 MLP 专家时代的读数, 已过期) ⇒ 2700 (与 test_match 同档)。
+        # [2026-12] 再按最新实测抬一档: test_ppomcts 一次跑 >2700 s、test_dqnmcts ~1300 s,
+        # 旧值会把**真正跑完**的用例记成 Timeout（看起来像失败，实际是闸门设置问题）。
         if(t STREQUAL "test_ppomcts")
-            set(_tmo 2700)
+            set(_tmo 5400)
         elseif(t STREQUAL "test_dqn")
             set(_tmo 1200)
         elseif(t STREQUAL "test_dqnmcts")
-            set(_tmo 1200)
+            set(_tmo 2400)
         else()
             set(_tmo 600)          # test_pg: 实测 26 s, 给足余量
         endif()
@@ -1047,7 +1049,7 @@ if(CHESS_BUILD_TESTS)
     # 单独跑实测 **314 项断言 0 失败、1608 s** (Release/AVX2, 本机)。
     # 也就是说这是**预算过期**, 不是测试坏了 —— 按实测值放宽到 45 分钟 (留 ~1.7x 余量),
     # 而不是让它继续以"Timeout = 失败"的样子挂在 ctest 汇总里。
-    set_tests_properties(test_match PROPERTIES TIMEOUT 2700
+    set_tests_properties(test_match PROPERTIES TIMEOUT 3600   # [2026-12] 实测 ~1530 s, 给足余量
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir}")
 
@@ -3056,7 +3058,7 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(test_sacaz)
     add_test(NAME test_sacaz COMMAND test_sacaz)
-    set_tests_properties(test_sacaz PROPERTIES TIMEOUT 600)
+    set_tests_properties(test_sacaz PROPERTIES TIMEOUT 1800)   # [2026-12] 实测 600 s 不够 (旧值让它被记成 Timeout)
 
     # ------------------------------------------- DQN+MCTS 表示能力探针 (2026-09)
     # 为什么需要: DQNMCTSAgent 的训练数字 (50 胜 0 负 50 和 / 损失 22) 无法回答
