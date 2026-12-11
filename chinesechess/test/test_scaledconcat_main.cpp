@@ -606,8 +606,32 @@ static void part6()
 
     /* (d) copyTo / 存取往返 / softUpdateTo */
     {
-        Net a(ScaledConcat<MlpExpert, 4, 2>::_(D, true, 8));
-        Net b(ScaledConcat<MlpExpert, 4, 2>::_(D, true, 8));
+        auto scA = ScaledConcat<MlpExpert, 4, 2>::_(D, true, 8);
+        auto scB = ScaledConcat<MlpExpert, 4, 2>::_(D, true, 8);
+        Net a(scA);
+        Net b(scB);
+        /*
+           逐张量有限性检查（规则 4）: 出现 NaN 时必须指出**是哪一块**，而不是只报
+           "输出非有限"。这个用例的失败是 flaky 的（10 次里 8 次失败），并且
+           "加两次 forward 诊断就转通过"——这正是未初始化读的指纹，所以必须能定位到张量。
+        */
+        const auto dumpLayerFinite = [](const char *tag, ScaledConcat<MlpExpert, 4, 2> &sc) {
+            const auto cnt = [](const Tensor &t) {
+                int bad = 0;
+                for (std::size_t i = 0; i < (std::size_t)t.numel(); i++) {
+                    if (!std::isfinite((float)t[i])) { ++bad; }
+                }
+                return bad;
+            };
+            std::printf("    %-16s w1=%d w2=%d b=%d wg=%d bg=%d", tag,
+                        cnt(sc.w1), cnt(sc.w2), cnt(sc.b), cnt(sc.wg), cnt(sc.bg));
+            for (int i = 0; i < 4; i++) {
+                std::printf(" | e%d(l1=%d l2=%d l3=%d) p%d(w=%d b=%d)", i,
+                            cnt(sc.experts[i].l1.w), cnt(sc.experts[i].l2.w), cnt(sc.experts[i].l3.w),
+                            i, cnt(sc.proj[i].w), cnt(sc.proj[i].b));
+            }
+            std::printf("\n");
+        };
         Tensor x = randTensor(D, 1, 88, 1.0f);
         a.copyTo(b);
         /* 取**值拷贝**: `Tensor&` 拿到的是层里的 o, 后面再 forward 就会变 */
@@ -625,16 +649,38 @@ static void part6()
 
         /* 优化器冒烟: 每步之后参数必须有限 */
         Tensor t = randTensor(8, 1, 99, 0.3f);
+        const auto cntBad = [](const Tensor &tt) {
+            int bad = 0;
+            for (std::size_t i = 0; i < (std::size_t)tt.numel(); i++) {
+                if (!std::isfinite((float)tt[i])) { ++bad; }
+            }
+            return bad;
+        };
+        const auto fmaxOf = [](const Tensor &tt) {
+            double m = 0.0;
+            for (std::size_t i = 0; i < (std::size_t)tt.numel(); i++) {
+                const float v = tt[i];
+                if (std::isfinite(v)) { m = std::fmax(m, std::fabs((double)v)); }
+            }
+            return m;
+        };
         for (int step = 0; step < 3; step++) {
             Tensor &o = a.forward(x, true);
             a.backward(x, Loss::MSE::df(o, t));
-            a.RMSProp(0.001f);
-            /* 调试读数: 哪一步开始出现非有限 (规则 4: 读数要指出位置) */
-            int badA = 0;
-            for (std::size_t k = 0; k < (std::size_t)o.numel(); k++) {
-                if (!std::isfinite((float)o[k])) { ++badA; }
+            /* 规则 4: 优化器前后都要有读数 —— 梯度/动量/权重的量级与有限性 */
+            {
+                double vmin = 1e300, vmax = -1e300;
+                for (std::size_t i = 0; i < (std::size_t)scA->v.wg.numel(); i++) {
+                    const float x2 = scA->v.wg[i];
+                    if (std::isfinite(x2)) { vmin = std::fmin(vmin, (double)x2); vmax = std::fmax(vmax, (double)x2); }
+                }
+                std::printf("    step%d 前: |g.w1|max=%.3e |g.wg|max=%.3e | v.wg 范围=[%.3e, %.3e]\n",
+                            step, fmaxOf(scA->g.w1), fmaxOf(scA->g.wg), vmin, vmax);
             }
-            std::printf("    step%d: 输出非有限=%d\n", step, badA);
+            a.RMSProp(0.001f);
+            std::printf("    step%d 后: |v.w1|max=%.3e |w1|max=%.3e 非有限(w1=%d wg=%d v.w1=%d)\n",
+                        step, fmaxOf(scA->v.w1), fmaxOf(scA->w1),
+                        cntBad(scA->w1), cntBad(scA->wg), cntBad(scA->v.w1));
         }
         a.clamp(-5.0f, 5.0f);
         {   /* 调试读数: clamp 之后是否已经非有限 */
@@ -653,7 +699,11 @@ static void part6()
             }
             std::printf("    softUpdate 之前 b 输出非有限=%d\n", bad);
         }
+        dumpLayerFinite("softUpdate 前 a", *scA);
+        dumpLayerFinite("softUpdate 前 b", *scB);
         a.softUpdateTo(b, 0.5f);
+        dumpLayerFinite("softUpdate 后 a", *scA);
+        dumpLayerFinite("softUpdate 后 b", *scB);
         Tensor oa2 = a.forward(x, true);
         Tensor ob2 = b.forward(x, true);
         /* 规则 4: 非有限时要打印"哪一侧、值是多少", 不能只报一句"有限"失败 */
