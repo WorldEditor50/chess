@@ -666,11 +666,15 @@ static void part6()
         };
         std::printf("    训练前 w1 非有限=%d wg 非有限=%d w2 非有限=%d b 非有限=%d bg 非有限=%d\n",
                     cntBad(scA->w1), cntBad(scA->wg), cntBad(scA->w2), cntBad(scA->b), cntBad(scA->bg));
-        /* 形状一致性: RMSProp 的循环按 w.numel() 走并索引 v/dw, 三者长度不一致就是越界读 */
+        /* 形状一致性 + **指针重叠检查**: RMSProp 的循环按 w.numel() 走并索引 v/dw,
+           三者共享 Storage 就会在"写 v 的同时改掉 w" —— 这是有限输入产出 NaN 的唯一解释 */
         std::printf("    形状: w1=%lld v.w1=%lld g.w1=%lld | wg=%lld v.wg=%lld g.wg=%lld | b=%lld v.b=%lld g.b=%lld\n",
                     (long long)scA->w1.numel(), (long long)scA->v.w1.numel(), (long long)scA->g.w1.numel(),
                     (long long)scA->wg.numel(), (long long)scA->v.wg.numel(), (long long)scA->g.wg.numel(),
                     (long long)scA->b.numel(), (long long)scA->v.b.numel(), (long long)scA->g.b.numel());
+        std::printf("    指针: w1=%p v.w1=%p g.w1=%p | wg=%p v.wg=%p g.wg=%p\n",
+                    (const void *)scA->w1.data(), (const void *)scA->v.w1.data(), (const void *)scA->g.w1.data(),
+                    (const void *)scA->wg.data(), (const void *)scA->v.wg.data(), (const void *)scA->g.wg.data());
         for (int step = 0; step < 3; step++) {
             Tensor &o = a.forward(x, true);
             std::printf("    step%d forward 后: w1 非有限=%d wg 非有限=%d\n",
