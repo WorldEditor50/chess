@@ -339,8 +339,8 @@ public:
     void copyTo(iLayer* layer) override
     {
         MOE *p = static_cast<MOE*>(layer);
-        p->wg = wg;
-        p->b  = b;
+        linalg::copyTo(p->wg, wg);
+        linalg::copyTo(p->b, b);
         for (int i = 0; i < NumExperts; i++) {
             experts[i].copyTo(&p->experts[i]);
         }

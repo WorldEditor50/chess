@@ -432,11 +432,11 @@ public:
         if (p == nullptr) {
             return;
         }
-        p->w1 = w1;
-        p->w2 = w2;
-        p->b  = b;
-        p->wg = wg;
-        p->bg = bg;
+        linalg::copyTo(p->w1, w1);   /* v1 是值拷贝; v2 的 `p->w1 = w1` 只共享 Storage (陷阱 B) */
+        linalg::copyTo(p->w2, w2);
+        linalg::copyTo(p->b, b);
+        linalg::copyTo(p->wg, wg);
+        linalg::copyTo(p->bg, bg);
         for (int i = 0; i < NumExperts; i++) {
             experts[i].copyTo(&p->experts[i]);
             proj[i].copyTo(&p->proj[i]);

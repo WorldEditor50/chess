@@ -278,8 +278,8 @@ public:
     void copyTo(SeqLayerNorm *p) const
     {
         if (p == nullptr) { return; }
-        p->gamma = gamma;
-        p->beta = beta;
+        linalg::copyTo(p->gamma, gamma);
+        linalg::copyTo(p->beta, beta);
     }
     void softUpdateTo(SeqLayerNorm *p, float alpha) const
     {

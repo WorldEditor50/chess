@@ -1005,7 +1005,7 @@ public:
     void copyTo(TokenMoEFFN *p) const
     {
         if (p == nullptr || p->E != E || p->D != D || p->dff != dff) { return; }
-        p->Wg = Wg; p->bg = bg;
+        linalg::copyTo(p->Wg, Wg); linalg::copyTo(p->bg, bg);   /* v1 值拷贝; v2 的赋值只共享 Storage */
         for (int i = 0; i < E; i++) {
             p->W1[(std::size_t)i] = W1[(std::size_t)i];
             p->b1[(std::size_t)i] = b1[(std::size_t)i];

@@ -445,8 +445,8 @@ public:
     void copyTo(iLayer* layer) override
     {
         TransformerBlock *p = static_cast<TransformerBlock*>(layer);
-        p->gamma1 = gamma1;  p->beta1 = beta1;
-        p->gamma2 = gamma2;  p->beta2 = beta2;
+        linalg::copyTo(p->gamma1, gamma1);  linalg::copyTo(p->beta1, beta1);
+        linalg::copyTo(p->gamma2, gamma2);  linalg::copyTo(p->beta2, beta2);
         attn.copyTo(&p->attn);
         ffn_up.copyTo(&p->ffn_up);
         ffn_down.copyTo(&p->ffn_down);

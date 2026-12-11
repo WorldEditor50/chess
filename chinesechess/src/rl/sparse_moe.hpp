@@ -992,13 +992,13 @@ public:
         if (p == nullptr) {
             return;
         }
-        p->wg = wg;
-        p->bg = bg;
+        linalg::copyTo(p->wg, wg);
+        linalg::copyTo(p->bg, bg);
         if (gateStruct == GateStructure::Mlp && p->gateStruct == GateStructure::Mlp) {
-            p->wg1 = wg1;
-            p->bg1 = bg1;
-            p->wg2 = wg2;
-            p->bg2 = bg2;
+            linalg::copyTo(p->wg1, wg1);
+            linalg::copyTo(p->bg1, bg1);
+            linalg::copyTo(p->wg2, wg2);
+            linalg::copyTo(p->bg2, bg2);
         }
         for (int i = 0; i < NumExperts; i++) {
             experts[i].copyTo(&p->experts[i]);
@@ -1016,7 +1016,7 @@ public:
         Tensor other = p->wg.clone();   /* v1 深拷贝（陷阱 B） */
         simdops::mul(other.data(), other.data(), alpha, (std::size_t)other.numel());   /* v1: other *= alpha */
         simdops::add(tmp.data(), tmp.data(), other.data(), (std::size_t)tmp.numel());   /* v1: tmp += other */
-        p->wg = tmp;
+        linalg::copyTo(p->wg, tmp);   /* 不重绑 p->wg 的 Storage（保持一致的在位更新语义） */
         for (int i = 0; i < NumExperts; i++) {
             experts[i].softUpdateTo(&p->experts[i], alpha);
         }
