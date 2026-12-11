@@ -664,19 +664,23 @@ static void part6()
             }
             return m;
         };
+        std::printf("    训练前 w1 非有限=%d wg 非有限=%d w2 非有限=%d b 非有限=%d bg 非有限=%d\n",
+                    cntBad(scA->w1), cntBad(scA->wg), cntBad(scA->w2), cntBad(scA->b), cntBad(scA->bg));
         for (int step = 0; step < 3; step++) {
             Tensor &o = a.forward(x, true);
+            std::printf("    step%d forward 后: w1 非有限=%d wg 非有限=%d\n",
+                        step, cntBad(scA->w1), cntBad(scA->wg));
+            const int badO = cntBad(o);          /* 前向输出本身是否已有 NaN (backward 会把它清零) */
+            const float e0 = (float)Loss::MSE::df(o, t)[0];
             a.backward(x, Loss::MSE::df(o, t));
-            /* 规则 4: 优化器前后都要有读数 —— 梯度/动量/权重的量级与有限性 */
-            {
-                double vmin = 1e300, vmax = -1e300;
-                for (std::size_t i = 0; i < (std::size_t)scA->v.wg.numel(); i++) {
-                    const float x2 = scA->v.wg[i];
-                    if (std::isfinite(x2)) { vmin = std::fmin(vmin, (double)x2); vmax = std::fmax(vmax, (double)x2); }
-                }
-                std::printf("    step%d 前: |g.w1|max=%.3e |g.wg|max=%.3e | v.wg 范围=[%.3e, %.3e]\n",
-                            step, fmaxOf(scA->g.w1), fmaxOf(scA->g.wg), vmin, vmax);
-            }
+            /* 规则 4: 优化器前后都要有读数 —— 梯度/动量/权重的量级与有限性。
+               ⚠ 只打"有限元素的最大值"会把 NaN 项藏起来（上一轮就栽在这），
+               所以这里**同时打非有限个数**。 */
+            std::printf("    step%d 前: 前向 o 非有限=%d e[0]=%g | g.w1 非有限=%d g.wg 非有限=%d g.b 非有限=%d\n",
+                        step, badO, (double)e0,
+                        cntBad(scA->g.w1), cntBad(scA->g.wg), cntBad(scA->g.b));
+            std::printf("              |g.w1|max=%.3e |g.wg|max=%.3e |w1 非有限=%d\n",
+                        fmaxOf(scA->g.w1), fmaxOf(scA->g.wg), cntBad(scA->w1));
             a.RMSProp(0.001f);
             std::printf("    step%d 后: |v.w1|max=%.3e |w1|max=%.3e 非有限(w1=%d wg=%d v.w1=%d)\n",
                         step, fmaxOf(scA->v.w1), fmaxOf(scA->w1),
