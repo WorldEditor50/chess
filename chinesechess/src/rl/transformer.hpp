@@ -303,7 +303,18 @@ public:
         */
         Tensor d_x_norm1(d_model, 1);
         d_x_norm1.fill(0.0f);
-        attn.e = d_x_res1;   // ∂L/∂attn_out = d_x_res1
+        /*
+           ⚠ 必须 clone: `MultiHeadAttention::backward` 末尾会 `e.fill(0.0f)`
+           （它按"用完即清"的协议写）。v1 的 `attn.e = d_x_res1` 是**深拷贝**，
+           v2 的赋值只共享 Storage ⇒ MHA 反向一结束 `d_x_res1` 就被清零，
+           Step 5 里 `ei[i] += d_x_res1[i]` 这条**残差恒等路**于是恒为 0 ——
+           TransformerBlock 传给上一层的梯度丢了一整项。
+           实测（台账 G20）：`test_grad` B 节（MOE<16,16>+TB）的门控梯度
+           与中心差分相对误差最大 **1.7**（16 个专家 8%~166%，符号也翻），
+           而同一份代码在 `bench_gate_moe`（MLP 专家、top-2）里只差 1e-3
+           —— 差别正是"专家是 TB（有残差、会把 e 清零）"。
+        */
+        attn.e = d_x_res1.clone();   // ∂L/∂attn_out = d_x_res1
         attn.backward(x_norm1, d_x_norm1);
         attn.a.fill(0.0f);        // clear cached head outputs
 
