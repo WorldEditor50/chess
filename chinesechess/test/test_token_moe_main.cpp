@@ -491,7 +491,7 @@ static void part5()
 
     /* softUpdateTo: c <- 0.75*c + 0.25*a */
     TokenMoEFFN c(SD, SDFF, ST, E, K, true);
-    const Tensor cBefore = c.Wg;
+    const Tensor cBefore = c.Wg.clone();   /* 陷阱 B: v2 共享 Storage */
     a.softUpdateTo(&c, 0.25f);
     double worst = 0.0;
     for (std::size_t i = 0; i < c.Wg.numel(); i++) {

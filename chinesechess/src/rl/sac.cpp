@@ -332,8 +332,16 @@ void RL::SAC::accumulateGrad(const Transition &x)
     batchLossSum += (double)err * (double)err;
 
     for (int ci = 0; ci < QNET_NUM; ci++) {
-        /* 注意 target 必须是**副本**: 后面 backward 会把 onlineQ 指向的输出清零 */
-        Tensor target = (ci == 0) ? *onlineQ[0] : *onlineQ[ci];
+        /*
+           注意 target 必须是**副本**：后面这行 `target[k] = y` 就是要构造回归目标，
+           而 v1 的 `Tensor target = *onlineQ[ci];` 是**深拷贝**（所以原实现正确），
+           v2 的拷贝构造只共享 Storage ⇒ 不改 clone 的话 `target[k] = y` 会**直接改掉
+           onlineQ[ci] 自己**，紧接着 `MSE::df(*onlineQ[ci], target)` 就变成"自己跟自己比"
+           ⇒ critic 的梯度恒为 0、整个 critic 不学习。
+           实测（台账 G17 后续）：`test_sac` 的 `critic 头部 |g|` 两条通路都是 **0.000000e+00**，
+           连带 "Q 朝目标方向移动"/"误差下降" 两项一起失败。改 clone 后恢复非零梯度。
+        */
+        Tensor target = (ci == 0 ? *onlineQ[0] : *onlineQ[ci]).clone();
         target[(std::size_t)k] = y;
         critics[ci].backward(in,
             Loss::MSE::df(*(ci == 0 ? onlineQ[0] : onlineQ[ci]), target));

@@ -287,7 +287,12 @@ static void part2()
     Tensor x = randTensor(D, 1, 4242, 1.0f);
 
     Tensor &o0 = net.forward(x, true);
-    Tensor ref = o0;   /* 深拷贝 */
+    /*
+       ⚠ 注释原本写的是"深拷贝", 但 v2 的拷贝构造只**共享 Storage**（陷阱 B）:
+       不显式 clone 的话 `ref` 会跟着后续每一次 forward 一起变, 于是
+       "改权重是否影响输出" 永远读到 0（本轮实测 `test_sparse_moe` 的那一条就栽在这里）。
+    */
+    Tensor ref = o0.clone();
 
     const int sel = lay->selected[0];
     int unsel = -1;

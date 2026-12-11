@@ -52,6 +52,32 @@ static long long fileSize(const std::string &path)
     return (long long)f.tellg();
 }
 
+/*
+   v1 (十进制文本) 的行格式：`<shape 逗号分隔>|<十进制浮点, 逗号分隔>`
+   —— 见 rlcore/src/data/tensor_codec.h 顶部（"老格式 (v1, 仍要能读)"）。
+   v1 的**写入器**已随迁移删除（rlcore 只保留读取路径），而本测试有两处需要
+   "老格式"：(a) 算老格式体积做对比；(b) 造一个老格式文件验证仍能读。
+   所以这里按同一口径重建一份：float 走 `std::ostream` 默认 6 位有效数字
+   （这就是 v1 有损的来源，[1] 节"老格式载入后有差"的断言也依赖这一点）。
+   ⚠ 不要用 `RL::tensorToString`：它现在走的是 **v2 base64+CRC** 编解码，
+   用它算"v1 体积"会把两种格式混为一谈（本轮实测 v1=497113 / v2=497164 字节，
+   比值 1.00x，断言"v2 至少小 1.5 倍"必然失败）。
+*/
+static std::string v1Text(const Tensor &t)
+{
+    std::ostringstream os;
+    for (int i = 0; i < t.shape().rank(); i++) {
+        if (i > 0) { os << ","; }
+        os << t.shape()[i];
+    }
+    os << "|";
+    for (std::size_t i = 0; i < (std::size_t)t.numel(); i++) {
+        if (i > 0) { os << ","; }
+        os << t[i];
+    }
+    return os.str();
+}
+
 static bool readWholeFile(const std::string &path, std::string &out)
 {
     std::ifstream f(path, std::ios::binary);
@@ -212,8 +238,8 @@ static void part2()
         if (fc == nullptr) {
             continue;
         }
-        v1Bytes += (long long)RL::tensorToString(fc->w).size() + 1;
-        v1Bytes += (long long)RL::tensorToString(fc->b).size() + 1;
+        v1Bytes += (long long)v1Text(fc->w).size() + 1;   /* 老格式的行数: 每层 w、b 各一行 */
+        v1Bytes += (long long)v1Text(fc->b).size() + 1;
     }
     std::printf("    v2 (base64+CRC32): %lld 字节, save %.1f ms, load %.1f ms\n",
                 v2Bytes, saveMs, loadMs);
@@ -245,10 +271,10 @@ static void part3()
     const iFcLayer *l0 = dynamic_cast<const iFcLayer *>(net[0]);
     const iFcLayer *l1 = dynamic_cast<const iFcLayer *>(net[1]);
     std::string legacy;
-    legacy += ::RL::tensorToString(l0->w) + "\n";
-    legacy += ::RL::tensorToString(l0->b) + "\n";
-    legacy += ::RL::tensorToString(l1->w) + "\n";
-    legacy += ::RL::tensorToString(l1->b) + "\n";
+    legacy += v1Text(l0->w) + "\n";
+    legacy += v1Text(l0->b) + "\n";
+    legacy += v1Text(l1->w) + "\n";
+    legacy += v1Text(l1->b) + "\n";
     CHECK(writeWholeFile(p, legacy), "写出一个 v1 格式的文件");
 
     Net other(Layer<Tanh>::_(24, 8, true, true), Layer<Linear>::_(8, 5, true, true));

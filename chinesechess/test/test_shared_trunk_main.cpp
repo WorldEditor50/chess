@@ -392,7 +392,7 @@ int main()
         if (t0 == nullptr) {
             std::printf("  (拿不到 iFcLayer, 本节跳过)\n");
         } else {
-            RL::Tensor before = t0->w;
+            RL::Tensor before = t0->w.clone();   /* 陷阱 B: v2 共享 Storage, 不 clone 的话 before 会跟着 applyGradients 一起变 => moved 恒 0 */
             shared.accumulateGradSparse(st, legal, tgtIdx, tgtProb, 0.5f, std::vector<float>());
             shared.applyGradients(0.01f);
             double moved = 0.0;
