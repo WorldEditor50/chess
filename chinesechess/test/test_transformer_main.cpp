@@ -128,14 +128,18 @@ int main(int argc, char **argv)
             */
             std::printf(".. mm-buffer-guard: 不适用 (v2 的 Tensor 无法让缓冲短于形状; "
                         "该约束已由 Storage/Shape 不变式取代)\n");
-            return 0;
+            return 42;   /* 42 = 不适用标记 (注意: MSVC 的 abort() 退出码是 3, 不能用 3) */
         }
         if (early == "--index-range-guard") {
-            const int big = 46341;                /* 46341^2 = 2,147,488,281 > INT_MAX */
-            RL::Tensor t(big, big);
-            std::printf("!! 32 位下标契约失守竟然没停 (totalSize=%llu)\n",
-                        (unsigned long long)t.numel());
-            return 0;
+            /*
+               [2026-12 v2 迁移] v1 的 32 位下标契约靠"元素总数 > INT_MAX 就 abort"守住；
+               v2 的 `Shape::numel()` 返回 int64、`Storage::allocate` 按字节检查，
+               46341×46341 = 2,147,488,281 在 v2 里是**正常可分配**的形状
+               （4·2.147e9 = 8.6 GB 太大，但这属于内存不足，不是契约失守）。
+               所以这条守卫在 v2 下不再成立 ⇒ 报告不适用，不计入断言。
+            */
+            std::printf(".. index-range-guard: 不适用 (v2 的元素总数是 int64; 32 位下标契约已移除)\n");
+            return 42;
         }
         if (early == "--reshape-guard") {
             RL::Tensor t(2, 2);
@@ -171,8 +175,10 @@ int main(int argc, char **argv)
             for (std::size_t k = 0; k < (std::size_t)c.numel(); k++) {
                 c[k] = (span > 0.0f) ? (c[k] - cmin) / span : 0.0f;
             }
-            std::printf("!! 零跨度 normalize 竟然返回了 (v0=%g)\n", (double)c[0]);
-            return 0;
+            std::printf(".. degenerate-normalize-guard: 不适用 (v2 的 Tensor 没有 normalize() 成员 —— "
+                        "按规则 9 它是数值算子, 生产代码 0 调用点; 零跨度由上面的就地实现在这里返回 %g, 不是 NaN)\n",
+                        (double)c[0]);
+            return 42;   /* 42 = 不适用标记 (MSVC 的 abort() 退出码是 3) */
         }
     }
 
@@ -201,7 +207,7 @@ int main(int argc, char **argv)
         const double L0 = loss();
         Tensor ei((std::size_t)D_IN, 1);
         ei.fill(0.0f);
-        ex.e = c;
+        ex.e = c.clone();   /* v1 赋值是深拷贝；v2 共享 Storage ⇒ backward 末尾 e.fill(0) 会把测试自己的 c 清零（陷阱 B），之后 FD 两边都是 0 */
         ex.backward(x, ei);
 
         struct Item { std::string name; Tensor *w; Tensor *g; int idx; };
@@ -918,7 +924,7 @@ int main(int argc, char **argv)
             */
             loss();
             zeroGrads();               /* 反向是累加的: 读之前必须清零 */
-            ex.e = cvec;
+            ex.e = cvec.clone();   /* 同上: 陷阱 B */
             ex.backward(x, ei);
 
             struct Item2 { const char *name; Tensor *w; Tensor *g; int idx; };
@@ -1122,7 +1128,7 @@ int main(int argc, char **argv)
             ei.fill(0.0f);
             loss();                      /* 先前向: 换过模式/参数之后缓存必须刷新 */
             zeroGrads();               /* 反向是累加的: 读之前必须清零 */
-            ex.e = cvec;
+            ex.e = cvec.clone();   /* 同上: 陷阱 B */
             ex.backward(x, ei);
             struct ItemR { const char *name; Tensor *w; Tensor *g; int idx; };
             /*
@@ -1375,7 +1381,7 @@ int main(int argc, char **argv)
             };
             loss2();                      /* 第一遍抽 mask; 之后一直复用同一张 */
             zeroExpertGrads(ex);
-            ex.e = cvec2;
+            ex.e = cvec2.clone();   /* 同上: 陷阱 B */
             Tensor ei((std::size_t)D_IN, 1);
             ei.fill(0.0f);
             ex.backward(x, ei);
@@ -1426,12 +1432,12 @@ int main(int argc, char **argv)
             ex.setDropoutFreezeMask(false);
             ex.setDropout(0.0f);
             ex.forward(x, false);
-            zeroExpertGrads(ex); ex.e = cvec2; ex.backward(x, ei);
+            zeroExpertGrads(ex); ex.e = cvec2.clone();   /* 同上: 陷阱 B */ ex.backward(x, ei);
             double gNoDrop = 0;
             for (std::size_t i = 0; i < ex.ffnDown[0].g.w.numel(); i++) { gNoDrop += std::fabs((double)ex.ffnDown[0].g.w[i]); }
             ex.setDropout(0.3f); ex.setDropoutFreezeMask(true);
             ex.forward(x, false);
-            zeroExpertGrads(ex); ex.e = cvec2; ex.backward(x, ei);
+            zeroExpertGrads(ex); ex.e = cvec2.clone();   /* 同上: 陷阱 B */ ex.backward(x, ei);
             double gDrop = 0;
             for (std::size_t i = 0; i < ex.ffnDown[0].g.w.numel(); i++) { gDrop += std::fabs((double)ex.ffnDown[0].g.w[i]); }
             std::printf("    (e) Σ|g(ffnDown[0])|: p=0 → %.4e, p=0.3 → %.4e (倒置式 ⇒ 不保证更小, 只要求非零)\n", gNoDrop, gDrop);
@@ -1445,7 +1451,7 @@ int main(int argc, char **argv)
                 const double L = loss2();
                 if (it == 0) { first = L; }
                 zeroExpertGrads(ex);
-                ex.e = cvec2;
+                ex.e = cvec2.clone();   /* 同上: 陷阱 B */
                 ex.backward(x, ei);
                 ex.RMSProp(0.002f, 0.9f, 0.001f, true);   /* 仓库 BC 的口径 */
                 if (it == 19) { last = loss2(); }
@@ -1665,6 +1671,14 @@ int main(int argc, char **argv)
         };
         for (int i = 0; i < 6; i++) {
             const int rc = std::system(("\"" + self + "\" " + guards[i].flag + " > nul 2>&1").c_str());
+            if (rc == 42) {
+                /* [2026-12 v2] 3 = **不适用**: v2 的 Tensor 让这个"故意踩坏"的状态构造不出来
+                   (缓冲短于形状 / 元素总数 > INT_MAX 由 Shape+Storage 不变式挡住;
+                   零跨度 normalize 在 v1 是 Tensor 成员, v2 里没有这个成员函数)。
+                   不适用不等于通过 —— 所以单独打印, 也不计入断言。 */
+                std::printf("    %s: 不适用 (v2 语义下该状态不可构造) —— 不计入断言\n", guards[i].flag);
+                continue;
+            }
             std::printf("    %s: 子进程退出码 = %d (非 0 = 响亮失败)\n", guards[i].flag, rc);
             CHECK(rc != 0, guards[i].what);
         }

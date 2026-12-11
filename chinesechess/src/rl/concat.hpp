@@ -606,6 +606,8 @@ public:
             g.b = Tensor(outputDim, 1);
             v.b = Tensor(outputDim, 1);
             m.b = Tensor(outputDim, 1);
+            /* ⚠ 迁移陷阱 A（台账 G13）：累加目标 + 优化器动量状态 */
+            g.zero(); v.zero(); m.zero();
         }
     }
 
@@ -844,6 +846,8 @@ public:
             g.b = Tensor(outputDim, 1);
             v.b = Tensor(outputDim, 1);
             m.b = Tensor(outputDim, 1);
+            /* ⚠ 迁移陷阱 A（台账 G13）：累加目标 + 优化器动量状态，v1 零填充/v2 不填充 */
+            g.zero(); v.zero(); m.zero();
         }
     }
 
@@ -1102,6 +1106,8 @@ public:
             g.b = Tensor(outputDim, 1);
             v.b = Tensor(outputDim, 1);
             m.b = Tensor(outputDim, 1);
+            /* ⚠ 迁移陷阱 A（台账 G13）：累加目标 + 优化器动量状态 */
+            g.zero(); v.zero(); m.zero();
         }
     }
 

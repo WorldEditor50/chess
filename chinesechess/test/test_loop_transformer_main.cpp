@@ -144,7 +144,7 @@ static void fdAudit(const char *tag, EX &ex, int seed)
     zeroGrads(ex);
     Tensor ei((std::size_t)D_IN, 1);
     ei.fill(0.0f);
-    ex.e = c;
+    ex.e = c.clone();   /* 陷阱 B: backward 末尾会 e.fill(0) */
     ex.backward(x, ei);
 
     struct Item { std::string name; Tensor *w; Tensor *g; int idx; };
@@ -317,7 +317,7 @@ int main(int argc, char **argv)
         Tensor ei0((std::size_t)D_IN, 1), ei1((std::size_t)D_IN, 1);
         ei0.fill(0.0f); ei1.fill(0.0f);
         zeroGrads(base); zeroGrads(loop);
-        base.e = c; loop.e = c;
+        base.e = c.clone(); loop.e = c.clone();   /* 陷阱 B */
         base.backward(x, ei0);
         loop.backward(x, ei1);
         CHECK(bitEqualBuf(ei0, ei1), "输入梯度逐位相同");

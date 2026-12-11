@@ -291,8 +291,8 @@ static void part2()
     Tensor x = randTensor(D, 1, 777, 1.0f);
     lay->forward(x, true);
 
-    Tensor gate0 = lay->gate;
-    Tensor feat0 = lay->feat;
+    Tensor gate0 = lay->gate.clone();   /* v1 深拷贝；v2 共享 Storage ⇒ 不 clone 就是跟自己做比较（陷阱 B） */
+    Tensor feat0 = lay->feat.clone();
 
     /* (a) feat 必须等于 concat(proj_i(expert_i(x))) 的手算结果 */
     {
@@ -344,7 +344,7 @@ static void part2()
         auto old = Legacy::_(Layer<Sigmoid>(D, U, true, true), D, U, true);
         Tensor a0 = [&]{
             old->forward(x, true);
-            return old->a;
+            return old->a.clone();   /* 同上：a0 必须是一个快照，不能与 old->a 共享 */
         }();
         for (std::size_t k = 0; k < old->layers[1].w.numel(); k++) {
             old->layers[1].w[k] *= 2.0f;
@@ -357,7 +357,7 @@ static void part2()
 
     /* (d) 改门控权重 -> 特征逐位不变 */
     {
-        Tensor feat1 = lay->feat;
+        Tensor feat1 = lay->feat.clone();
         for (std::size_t k = 0; k < lay->wg.numel(); k++) {
             lay->wg[k] *= 3.0f;
         }
@@ -629,11 +629,50 @@ static void part6()
             Tensor &o = a.forward(x, true);
             a.backward(x, Loss::MSE::df(o, t));
             a.RMSProp(0.001f);
+            /* 调试读数: 哪一步开始出现非有限 (规则 4: 读数要指出位置) */
+            int badA = 0;
+            for (std::size_t k = 0; k < (std::size_t)o.numel(); k++) {
+                if (!std::isfinite((float)o[k])) { ++badA; }
+            }
+            std::printf("    step%d: 输出非有限=%d\n", step, badA);
         }
         a.clamp(-5.0f, 5.0f);
+        {   /* 调试读数: clamp 之后是否已经非有限 */
+            Tensor &oc0 = a.forward(x, true);
+            int bad = 0;
+            for (std::size_t k = 0; k < (std::size_t)oc0.numel(); k++) {
+                if (!std::isfinite((float)oc0[k])) { ++bad; }
+            }
+            std::printf("    clamp(-5,5) 之后 a 输出非有限=%d\n", bad);
+        }
+        {   /* 调试读数: softUpdateTo 之前 b 自己的输出 */
+            Tensor &ob0 = b.forward(x, true);
+            int bad = 0;
+            for (std::size_t k = 0; k < (std::size_t)ob0.numel(); k++) {
+                if (!std::isfinite((float)ob0[k])) { ++bad; }
+            }
+            std::printf("    softUpdate 之前 b 输出非有限=%d\n", bad);
+        }
         a.softUpdateTo(b, 0.5f);
         Tensor oa2 = a.forward(x, true);
         Tensor ob2 = b.forward(x, true);
+        /* 规则 4: 非有限时要打印"哪一侧、值是多少", 不能只报一句"有限"失败 */
+        {
+            const auto dump = [](const char *tag, const Tensor &t) {
+                int bad = 0;
+                double m = 0.0;
+                float firstBad = 0.0f;
+                for (std::size_t i = 0; i < (std::size_t)t.numel(); i++) {
+                    const float v = t[i];
+                    if (!std::isfinite((float)v)) { if (bad == 0) { firstBad = v; } ++bad; continue; }
+                    m = std::fmax(m, std::fabs((double)v));
+                }
+                std::printf("    %-22s numel=%-4d 非有限=%-3d max|v|=%.4g 首个非有限=%g\n",
+                            tag, (int)t.numel(), bad, m, (double)firstBad);
+            };
+            dump("a 输出 oa2", oa2);
+            dump("b 输出 ob2", ob2);
+        }
         CHECK(allFinite(oa2) && allFinite(ob2), "RMSProp/clamp/softUpdateTo 之后参数与输出有限");
         CHECK(maxAbsDiff(oa2, ob2) > 0.0, "softUpdateTo 之后两边不同 (它真的动了权重)");
     }
