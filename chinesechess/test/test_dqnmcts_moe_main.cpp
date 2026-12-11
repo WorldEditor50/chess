@@ -398,7 +398,7 @@ int main()
         CHECK_EQ(outDim, DQNMCTSMOETbAgent::ACTION_DIM, "头输出维 = 动作维");
         RL::Tensor w0;
         if (fc != nullptr) {
-            w0 = fc->w;      /* 深拷贝 (Tensor 是值语义) */
+            w0 = fc->w.clone();   /* ⚠ v2 里 Tensor 的拷贝只共享 Storage (陷阱 B), 必须显式 clone() */
         }
         const int bs = 8;
         ag.learnBatch(bs, 1);
