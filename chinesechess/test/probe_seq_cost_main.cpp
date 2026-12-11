@@ -671,8 +671,8 @@ int main(int argc, char **argv)
      */
     {
         const int Rr = 64, Cc = 64, NH = 500;
-        Tensor hz(std::vector<int>{ Rr, Cc });
-        Tensor hx1(std::vector<int>{ Rr, 1 }), hx2(std::vector<int>{ Cc, 1 });
+        Tensor hz(RL::Shape(std::vector<int>{ Rr, Cc }));
+        Tensor hx1(RL::Shape(std::vector<int>{ Rr, 1 })), hx2(RL::Shape(std::vector<int>{ Cc, 1 }));
         for (std::size_t i = 0; i < hz.numel(); i++) { hz[i] = nrm(rng); }
         for (std::size_t i = 0; i < hx1.numel(); i++) { hx1[i] = nrm(rng); }
         for (std::size_t i = 0; i < hx2.numel(); i++) { hx2[i] = nrm(rng); }
@@ -686,7 +686,7 @@ int main(int argc, char **argv)
         const double hReal = (nowMs() - t0) / NH;
         t0 = nowMs();
         for (int r = 0; r < NH; r++) {
-            const float *h1 = hx1.data(); const float *h2 = hx2.data(); float *zd = hz.ptr();
+            const float *h1 = hx1.data(); const float *h2 = hx2.data(); float *zd = hz.data();   /* v1: ptr() */
             for (int i = 0; i < Rr; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * Cc;
@@ -695,10 +695,10 @@ int main(int argc, char **argv)
         }
         const double hHand = (nowMs() - t0) / NH;
         /* 逐位等价检查: 手写版跑出来的值与真 ikjk 的差应为 0 (同一累加顺序) */
-        Tensor hz2(std::vector<int>{ Rr, Cc });
+        Tensor hz2(RL::Shape(std::vector<int>{ Rr, Cc }));
         for (std::size_t i = 0; i < hz2.numel(); i++) { hz2[i] = 0.0f; }
         {
-            const float *h1 = hx1.data(); const float *h2 = hx2.data(); float *zd = hz2.ptr();
+            const float *h1 = hx1.data(); const float *h2 = hx2.data(); float *zd = hz2.data();
             for (int i = 0; i < Rr; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * Cc;
@@ -711,13 +711,13 @@ int main(int argc, char **argv)
             hRel = std::max(hRel, (double)std::fabs(hz2[i] - ref[i]) / (std::fabs((double)ref[i]) + 1e-30));
         }
         /* 仓库 FC 反向的真实形状量级 */
-        Tensor bg(std::vector<int>{ 360, 1710 }), b1(std::vector<int>{ 360, 1 }), b2(std::vector<int>{ 1710, 1 });
+        Tensor bg(RL::Shape(std::vector<int>{ 360, 1710 })), b1(RL::Shape(std::vector<int>{ 360, 1 })), b2(RL::Shape(std::vector<int>{ 1710, 1 }));
         for (std::size_t i = 0; i < b1.numel(); i++) { b1[i] = nrm(rng); }
         for (std::size_t i = 0; i < b2.numel(); i++) { b2[i] = nrm(rng); }
         t0 = nowMs(); for (int r = 0; r < 5; r++) { RL::linalg::matmulNtAcc(bg, b1, b2); } const double bigReal = (nowMs() - t0) / 5;
         t0 = nowMs();
         for (int r = 0; r < 5; r++) {
-            const float *h1 = b1.data(); const float *h2 = b2.data(); float *zd = bg.ptr();
+            const float *h1 = b1.data(); const float *h2 = b2.data(); float *zd = bg.data();   /* v1: ptr() */
             for (int i = 0; i < 360; i++) {
                 const float ai = h1[i];
                 float *xrow = zd + (std::size_t)i * 1710;

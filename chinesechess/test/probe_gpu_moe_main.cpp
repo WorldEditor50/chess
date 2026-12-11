@@ -94,7 +94,7 @@ int main()
         moe.backward(xs, ei);
         for (std::size_t i = 0; i < D; i++) { eiC[s * D + i] = ei[i]; }
     }
-    std::vector<float> gwgC(moe.g_wg.size()), gbgC(moe.g_bg.size());
+    std::vector<float> gwgC((std::size_t)moe.g_wg.numel()), gbgC((std::size_t)moe.g_bg.numel());
     for (std::size_t i = 0; i < gwgC.size(); i++) { gwgC[i] = moe.g_wg[i]; }
     for (std::size_t i = 0; i < gbgC.size(); i++) { gbgC[i] = moe.g_bg[i]; }
     std::vector<std::vector<float>> gweC(E, std::vector<float>(D * D, 0.0f));
@@ -109,7 +109,7 @@ int main()
 
     /* ---- GPU ---- */
     gpu::GpuMatrix Wg;
-    std::vector<float> wgTmp(moe.wg.size());
+    std::vector<float> wgTmp((std::size_t)moe.wg.numel());
     for (std::size_t i = 0; i < wgTmp.size(); i++) { wgTmp[i] = moe.wg[i]; }
     bool ok = Wg.set(wgTmp.data(), E, D);
     std::vector<std::unique_ptr<gpu::GpuMatrix>> We(E);
@@ -195,7 +195,7 @@ int main()
     if (!ok) { std::printf("  反向链失败\n"); return 1; }
 
     /* ---------- 回读与对照 ---------- */
-    std::vector<float> oG(S * D, 0.0f), eiG(S * D, 0.0f), gwgG(moe.g_wg.size(), 0.0f);
+    std::vector<float> oG(S * D, 0.0f), eiG(S * D, 0.0f), gwgG((std::size_t)moe.g_wg.numel(), 0.0f);
     std::vector<std::vector<float>> gweG(E, std::vector<float>(D * D, 0.0f));
     std::vector<std::vector<float>> gbeG(E, std::vector<float>(D, 0.0f));
     ok = oa.download(oG.data()) && eia.download(eiG.data()) && Wg.read_grad(gwgG.data());

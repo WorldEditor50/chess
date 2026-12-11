@@ -185,9 +185,9 @@ int main()
         Tensor pre((int)DF, 1);
         pre.fill(0.0f);
         RL::linalg::matmulAcc(pre, L.w, xs);
-        pre += L.b;
+        simdops::add(pre.data(), pre.data(), L.b.data(), (std::size_t)pre.numel());   /* v1: pre += L.b */
         double dA = 0.0, dB = 0.0;
-        const double rms = rmsOf(std::vector<float>(L.g.w.begin(), L.g.w.end()));
+        const double rms = rmsOf(std::vector<float>(L.g.w.data(), L.g.w.data() + (std::size_t)L.g.w.numel()));
         for (std::size_t m = 0; m < DF; m++) {
             const double dpreOut = (double)Gelu::df(outGelu[m]) * gOut[m];
             const double dprePre = (double)Gelu::df(pre[m]) * gOut[m];
@@ -209,7 +209,7 @@ int main()
         L.g.zero();
         L.backward(xs, ei2);
         double eA = 0.0, eB = 0.0;
-        const double rmsEi = rmsOf(std::vector<float>(ei2.begin(), ei2.end()));
+        const double rmsEi = rmsOf(std::vector<float>(ei2.data(), ei2.data() + (std::size_t)ei2.numel()));
         for (std::size_t k = 0; k < D; k++) {
             double a = 0.0, b = 0.0;
             for (std::size_t m = 0; m < DF; m++) {

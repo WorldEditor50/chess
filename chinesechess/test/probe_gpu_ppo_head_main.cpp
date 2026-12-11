@@ -233,7 +233,7 @@ int runCase(const Case &c, int &fails)
     }
     const double tCpu = nowMs() - tCpu0;
 
-    std::vector<float> gwgC(moe.g_wg.size()), gbgC(moe.g_bg.size());
+    std::vector<float> gwgC((std::size_t)moe.g_wg.numel()), gbgC((std::size_t)moe.g_bg.numel());
     for (std::size_t i = 0; i < gwgC.size(); i++) { gwgC[i] = moe.g_wg[i]; }
     for (std::size_t i = 0; i < gbgC.size(); i++) { gbgC[i] = moe.g_bg[i]; }
     std::vector<float> gw1C(HID * D), gb1C(HID), gw2C(inW), gb2C(inB);
@@ -276,7 +276,7 @@ int runCase(const Case &c, int &fails)
                            devHead.last_error()); fails++; return 1; }
 
     std::vector<float> outG(S * OUT), eiG(S * D), gw2G(inW), gb2G(inB), gw1G(HID * D), gb1G(HID);
-    std::vector<float> gwgG(moe.g_wg.size(), 0.0f), gbgG(E, 0.0f), wo0G(D * D, 0.0f);
+    std::vector<float> gwgG((std::size_t)moe.g_wg.numel(), 0.0f), gbgG(E, 0.0f), wo0G(D * D, 0.0f);
     /* 头的中间量要在**立即**取：后面的稳态计时会再跑若干次前向，缓存会被覆盖 */
     std::vector<float> hTanhG(S * HID, 0.0f), zG(1, 0.0f);
     ok = devHead.activation(0).download(hTanhG.data());

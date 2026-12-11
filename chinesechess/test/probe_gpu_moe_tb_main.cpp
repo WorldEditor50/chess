@@ -243,7 +243,7 @@ int main()
     }
     const double tCpu = nowMs() - tCpu0;
 
-    std::vector<float> gwgC(moe.g_wg.size()), gbgC(moe.g_bg.size());
+    std::vector<float> gwgC((std::size_t)moe.g_wg.numel()), gbgC((std::size_t)moe.g_bg.numel());
     for (std::size_t i = 0; i < gwgC.size(); i++) { gwgC[i] = moe.g_wg[i]; }
     for (std::size_t i = 0; i < gbgC.size(); i++) { gbgC[i] = moe.g_bg[i]; }
     std::vector<std::vector<float>> woC(E, std::vector<float>(D * D, 0.0f));
@@ -280,7 +280,7 @@ int main()
     if (!ok) { std::printf("  设备侧前向/反向失败（%s）\n", dev.last_error()); return 1; }
     const double tGpu = nowMs() - tGpu0;
 
-    std::vector<float> gwgG(moe.g_wg.size(), 0.0f), gbgG(E, 0.0f);
+    std::vector<float> gwgG((std::size_t)moe.g_wg.numel(), 0.0f), gbgG(E, 0.0f);
     ok = dev.readGateGrad(gwgG.data(), gbgG.data());
     /* 早诊断：门控梯度的"现场整块快照 vs 事后回读"，并支持 CHESS_MOE_SKIP 二分（命中即退出） */
     if (!gpu::dbg::gateSnap().empty()) {
@@ -303,7 +303,7 @@ int main()
     }
     /* **立刻 vs 晚读**：紧随 backward 再读一次，随后做其它回读之后再读一次，三者应完全相同。
        若不同 ⇒ 有东西在这几步之间覆盖了 wg 的梯度缓冲。 */
-    std::vector<float> gwgImmediate(moe.g_wg.size(), 0.0f);
+    std::vector<float> gwgImmediate((std::size_t)moe.g_wg.numel(), 0.0f);
     {
         std::vector<float> gbTmp(E, 0.0f);
         dev.readGateGrad(gwgImmediate.data(), gbTmp.data());
@@ -328,7 +328,7 @@ int main()
     /* **立刻 vs 晚读**：同一份 g_wg 梯度，在"紧接 backward 读一次"之后再读一次（中间夹了
        大量其它回读），两者应逐位相同。不同 ⇒ 有一次读拿到了"还没写完"的内容。 */
     {
-        std::vector<float> gwgLate(moe.g_wg.size(), 0.0f), gbLate(E, 0.0f);
+        std::vector<float> gwgLate((std::size_t)moe.g_wg.numel(), 0.0f), gbLate(E, 0.0f);
         if (dev.readGateGrad(gwgLate.data(), gbLate.data())) {
             const double dImm = maxAbsDiff(gwgG, gwgImmediate);
             const double dLate = maxAbsDiff(gwgG, gwgLate);
@@ -343,13 +343,13 @@ int main()
        这里把两边**都**注入，比较"注入增量"（= aux 梯度本身），再继续原来的 RMSProp 对照。 */
     {
         const float kAux = 0.1f;
-        std::vector<float> wgAuxC(moe.g_wg.size(), 0.0f), bgAuxC(E, 0.0f);
+        std::vector<float> wgAuxC((std::size_t)moe.g_wg.numel(), 0.0f), bgAuxC(E, 0.0f);
         moe.addAuxGradient(kAux);                       /* 生产实现（加到 g_wg/g_bg 上） */
         for (std::size_t i = 0; i < wgAuxC.size(); i++) { wgAuxC[i] = moe.g_wg[i] - gwgC[i]; }
         for (std::size_t i = 0; i < bgAuxC.size(); i++) { bgAuxC[i] = moe.g_bg[i] - gbgC[i]; }
 
         bool okAux = dev.addAuxGradient(kAux);          /* 设备实现 */
-        std::vector<float> wgAfter(moe.g_wg.size(), 0.0f), bgAfter(E, 0.0f);
+        std::vector<float> wgAfter((std::size_t)moe.g_wg.numel(), 0.0f), bgAfter(E, 0.0f);
         okAux = okAux && dev.readGateGrad(wgAfter.data(), bgAfter.data());
         if (!okAux) {
             std::printf("  [aux] 设备侧失败（%s）\n", dev.last_error());

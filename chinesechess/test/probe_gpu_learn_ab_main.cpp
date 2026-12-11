@@ -94,8 +94,8 @@ void syncMoeWeights(ProdMoE &dst, const ProdMoE &src)
 /* 每一层都是"骨干 MoE + 两个 FC"，这里按层号动 iFcLayer 的 g。 */
 void zeroMoeGrads(ProdMoE &m)
 {
-    for (float &v : m.g_wg) { v = 0.0f; }
-    for (float &v : m.g_bg) { v = 0.0f; }
+    for (std::size_t k = 0; k < (std::size_t)m.g_wg.numel(); k++) { m.g_wg[k] = 0.0f; }   /* v1 是范围 for */
+    for (std::size_t k = 0; k < (std::size_t)m.g_bg.numel(); k++) { m.g_bg[k] = 0.0f; }
     for (auto &tb : m.experts) {
         for (auto &hd : tb.attn.heads) { hd.g.zero(); }
         tb.attn.g.zero();
@@ -167,7 +167,7 @@ struct Stats
 bool transferAndCompareMoeGrads(const gpu::DeviceMoE &dev, ProdMoE &gpuMoe,
                                 const ProdMoE &cpuMoe, Stats &st, Stats &stVec)
 {
-    std::vector<float> wg(gpuMoe.g_wg.size(), 0.0f), bg(E, 0.0f);
+    std::vector<float> wg((std::size_t)gpuMoe.g_wg.numel(), 0.0f), bg(E, 0.0f);
     if (!dev.readGateGrad(wg.data(), bg.data())) { gFailWhere = "readGateGrad"; return false; }
     st.add(cpuMoe.g_wg.data(), wg.data(), wg.size());
     st.add(cpuMoe.g_bg.data(), bg.data(), bg.size());
@@ -197,7 +197,7 @@ bool transferAndCompareMoeGrads(const gpu::DeviceMoE &dev, ProdMoE &gpuMoe,
             return true;
         };
         auto doV = [&](gpu::TbVector v, const char *nm, Tensor &gdst, const Tensor &csrc) -> bool {
-            buf.assign(csrc.size(), 0.0f);
+            buf.assign((std::size_t)csrc.numel(), 0.0f);
             if (!dtb.readGradVector(v, buf.data())) { gFailWhere = "readGradVector"; return false; }
             /* γ/β/bias 梯度是"几十项相消后剩 ~1e-5"的量：用**绝对误差**判（与 V22 同口径），
                混进重量级的 L2 里只会让相对误差失去判别力。 */
@@ -392,8 +392,8 @@ int runResident(std::size_t seed, int steps, float lr)
         Stats junkG, junkV;
         iFcLayer *r1 = dynamic_cast<iFcLayer *>(layersR[1].get());
         iFcLayer *r2 = dynamic_cast<iFcLayer *>(layersR[2].get());
-        std::vector<float> t1(r1->g.w.size()), t1b(r1->g.b.size());
-        std::vector<float> t2(r2->g.w.size()), t2b(r2->g.b.size());
+        std::vector<float> t1((std::size_t)r1->g.w.numel()), t1b((std::size_t)r1->g.b.numel());
+        std::vector<float> t2((std::size_t)r2->g.w.numel()), t2b((std::size_t)r2->g.b.numel());
         if (okP) { okP = transferAndCompareMoeGrads(pre.moe(), *moeR, *moeR, junkG, junkV); }
         /* 上面那次对照把设备梯度加进了 moeR 的 g（ref 取 moeR 自身 ⇒ Stats 无意义，丢弃） */
         if (okP) {
@@ -747,8 +747,8 @@ int runMultiEpoch(std::size_t seed, int epochs)
     okG = transferAndCompareMoeGrads(trainer.moe(), *moeG, *moeC, st, stVec);
     iFcLayer *c1 = dynamic_cast<iFcLayer *>(layersC[1].get());
     iFcLayer *c2 = dynamic_cast<iFcLayer *>(layersC[2].get());
-    std::vector<float> b1(g1->g.w.size()), b1v(g1->g.b.size());
-    std::vector<float> b2(g2->g.w.size()), b2v(g2->g.b.size());
+    std::vector<float> b1((std::size_t)g1->g.w.numel()), b1v((std::size_t)g1->g.b.numel());
+    std::vector<float> b2((std::size_t)g2->g.w.numel()), b2v((std::size_t)g2->g.b.numel());
     okG = okG && trainer.head().readGrads(0, b1.data(), b1v.data());
     okG = okG && trainer.head().readGrads(1, b2.data(), b2v.data());
     if (!okG) { std::printf("  回读失败\n"); return 1; }
@@ -1060,8 +1060,8 @@ int main()
         const bool okAcc = trainer.accumulateCE(bt.states.data(), bt.dense.data(), &ceGpu);
         const double tAcc = nowMs() - t0;   /* 纯设备侧：前向 + CE 梯度 + 反向 */
         gpu::DeviceMLP &head = trainer.head();
-        std::vector<float> buf1(g1->g.w.size()), buf1b(g1->g.b.size());
-        std::vector<float> buf2(g2->g.w.size()), buf2b(g2->g.b.size());
+        std::vector<float> buf1((std::size_t)g1->g.w.numel()), buf1b((std::size_t)g1->g.b.numel());
+        std::vector<float> buf2((std::size_t)g2->g.w.numel()), buf2b((std::size_t)g2->g.b.numel());
         bool okTr = okAcc;
         Stats stG, stVecG;
         if (okTr) { okTr = transferAndCompareMoeGrads(trainer.moe(), *moeG, *moeC, stG, stVecG); }

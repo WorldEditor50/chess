@@ -58,8 +58,8 @@ int main()
     for (auto &v : bc) { v = uni(rng); }
     for (auto &v : xh) { v = uni(rng); }
     for (auto &v : eh) { v = 0.1f * uni(rng); }
-    std::copy(wc.begin(), wc.end(), layer.w.begin());
-    std::copy(bc.begin(), bc.end(), layer.b.begin());
+    std::copy(wc.begin(), wc.end(), layer.w.data());   /* v1: layer.w.begin() 是裸指针 */
+    std::copy(bc.begin(), bc.end(), layer.b.data());
 
     /* ---- CPU 参考：逐样本走生产层的 forward/backward ---- */
     std::vector<float> oc(S * OUTN, 0.0f), eic(S * IN, 0.0f);

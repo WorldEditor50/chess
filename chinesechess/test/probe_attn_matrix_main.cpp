@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "rl/tensor.hpp"
+#include "linalg/gemm.h"   /* RL::linalg::matmulAcc / matmulNtAcc 的声明在这里 */
 
 namespace {
 

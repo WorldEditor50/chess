@@ -122,9 +122,9 @@ static FdResult fdCheckAdapterInput(SeqSummaryAdapter &ad, const Tensor &x,
                                     float eps)
 {
     FdResult r; r.worst = 0; r.maxNum = 0; r.maxAna = 0; r.n = 0;
-    Tensor xCopy = x;
+    Tensor xCopy = x.clone();   /* 同上：差分要改这份拷贝，不能改调用方的 x */
     ad.forward(xCopy, true);   /* 契约: 反向用的是最近一次前向的缓存 */
-    ad.e = e;
+    ad.e = e.clone();   /* v1 的赋值是深拷贝；v2 共享 Storage ⇒ backward 末尾 e.fill(0) 会把测试自己的 e 清零（陷阱 B） */
     Tensor eiT((std::size_t)D, 1);
     eiT.fill(0.0f);
     ad.backward(xCopy, eiT);
@@ -216,7 +216,7 @@ static void part2()
     Tensor ei((std::size_t)D, 1);
     ei.fill(0.0f);
     ad.forward(x, true);
-    ad.e = e;
+    ad.e = e.clone();   /* v1 的赋值是深拷贝；v2 共享 Storage ⇒ backward 末尾 e.fill(0) 会把测试自己的 e 清零（陷阱 B） */
     ad.backward(x, ei);
 
     const FdResult rw = fdCheckAdapterParam(ad, ad.proj.w, ad.proj.g.w, x, e, eps, 3);

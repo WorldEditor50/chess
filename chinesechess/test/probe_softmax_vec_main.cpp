@@ -40,6 +40,7 @@
 #include "../src/rl/activate.h"
 #include "../src/rl/tensor.hpp"
 #include "../src/rl/util.hpp"
+#include "linalg/gemm.h"   /* RL::linalg::matmulAcc / matmulNtAcc 的声明在这里 */
 
 namespace {
 
@@ -56,12 +57,12 @@ RL::Tensor softmaxF_scalar(const RL::Tensor &x)      /* activate.h 的旧 Softma
     RL::Tensor y = x;
     float s = 0;
     float maxValue = ::RL::linalg::maxValue(x);
-    y -= maxValue;
+    ::RL::simdops::sub(y.data(), y.data(), maxValue, (std::size_t)y.numel());   /* v1: y -= maxValue */
     for (std::size_t i = 0; i < y.numel(); i++) {
         y[i] = std::exp(y[i]);
         s += y[i];
     }
-    y /= s;
+    ::RL::simdops::div(y.data(), y.data(), s, (std::size_t)y.numel());   /* v1: y /= s */
     return y;
 }
 
@@ -70,12 +71,12 @@ RL::Tensor softmaxInPlace_scalar(const RL::Tensor &x) /* util.hpp 的旧 RL::sof
     RL::Tensor y = x;
     float s = 0;
     float maxValue = ::RL::linalg::maxValue(x);
-    y -= maxValue;
+    ::RL::simdops::sub(y.data(), y.data(), maxValue, (std::size_t)y.numel());   /* v1: y -= maxValue */
     for (std::size_t i = 0; i < y.numel(); i++) {
         y[i] = std::exp(y[i]);
         s += y[i];
     }
-    y /= s;
+    ::RL::simdops::div(y.data(), y.data(), s, (std::size_t)y.numel());   /* v1: y /= s */
     return y;
 }
 
@@ -384,7 +385,7 @@ int main(int argc, char **argv)
             z.fill(0.0f); RL::linalg::matmulNtAcc(z, q, k);
         }, 200);
         rows.push_back({"z = q·k^T (114x114, K=1)", msQk, 1, "整层 x15"});
-        const double msScale = bench([&] { z /= d; }, 200);
+        const double msScale = bench([&] { ::RL::simdops::div(z.data(), z.data(), d, (std::size_t)z.numel()); }, 200);   /* v1: z /= d */
         rows.push_back({"z /= d (114x114)", msScale, 1, "整层 x15"});
         double msSoftScalar = 0.0, msSoftVec = 0.0;
         {

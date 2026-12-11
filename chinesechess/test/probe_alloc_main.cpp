@@ -175,12 +175,12 @@ int main()
         expectAllocs("Tensor(90,64)", c2, 1);
 
         std::vector<int> shape = {90, 64};
-        Count c3 = measure([&] { RL::Tensor t(shape); (void)t; });
+        Count c3 = measure([&] { RL::Tensor t(RL::Shape(shape)); (void)t; });
         report("Tensor(shape_vector)  [2 维]", c3);
         expectAllocs("Tensor(shape_vector) 2 维", c3, 1);
 
         std::vector<int> shape3 = {2, 90, 64};
-        Count c4 = measure([&] { RL::Tensor t(shape3); (void)t; });
+        Count c4 = measure([&] { RL::Tensor t(RL::Shape(shape3)); (void)t; });
         report("Tensor(shape_vector)  [3 维]", c4);
         expectAllocs("Tensor(shape_vector) 3 维", c4, 1);
 
@@ -217,30 +217,32 @@ int main()
         report("赋值 b = a  (容量已够)", c);
         expectAllocs("赋值 (复用容量)", c, 0);
 
-        Count c2 = measure([&] { a.reshape(64, 90); });
+        Count c2 = measure([&] { a.reshape(RL::Shape({64, 90})); });
         report("reshape(64,90)  [同元素数]", c2);
         expectAllocs("reshape (形状内联)", c2, 0);
 
-        Count c3 = measure([&] { a.reshape(5760, 1); });
+        Count c3 = measure([&] { a.reshape(RL::Shape({5760, 1})); });
         report("reshape(5760,1) [同元素数]", c3);
         expectAllocs("reshape (形状内联)", c3, 0);
     }
     std::printf("\n");
 
     /* ============================================================
-     *  [D] 形状规模对分配次数的影响 (A11 形状 SSO 的直接判据)
-     *      秩 ≤ RL_SHAPE_INLINE(4) ⇒ 形状/步长零分配; 秩 > 4 才回退到堆
-     *      （A10 删掉 `sizes` 成员之后, 超容量的秩 5 从 3 次降到 2 次: 只剩 shape 那一次）
+     *  [D] 形状规模对分配次数的影响
+     *      [2026-12 v2 迁移] v1 形状是"内联 4 个 int 的小向量"(SmallShapeVec<4>)，
+     *      秩 > 4 才回退堆分配，于是秩 5 比秩 2 多一次分配。v2 的 `RL::Shape`
+     *      是**定长 `std::array<int, kMaxRank>`**（rlcore/src/data/shape.h）——
+     *      任何秩都零分配，所以四个 case 都只应该有 1 次（张量数据本身）。
      * ============================================================ */
-    std::printf("[D] 形状维数 vs 分配次数 (内联容量 = %zu)\n",
-                (std::size_t)RL::SmallShapeVec<4>::inlineCapacity());
+    std::printf("[D] 形状维数 vs 分配次数 (形状用定长 array, kMaxRank = %d)\n",
+                (int)RL::kMaxRank);
     {
         struct Case { const char *name; long want; };
         const Case cases[] = {
             { "Tensor(90,1)        [秩 2]", 1 },
             { "Tensor(90,64)       [秩 2]", 1 },
             { "Tensor(2,90,64)     [秩 3]", 1 },
-            { "Tensor(2,3,4,5,6)   [秩 5 > 内联容量]", 2 },
+            { "Tensor(2,3,4,5,6)   [秩 5: v1 是 2 次, v2 用 array 仍 1 次]", 1 },
         };
         for (int k = 0; k < 4; k++) {
             Count c;

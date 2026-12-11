@@ -1988,6 +1988,8 @@ if(CHESS_BUILD_TESTS)
         AUTOMOC OFF
         AUTOUIC OFF
         AUTORCC OFF)
+    # [2026-12] 缺这一行 ninja 不跟踪头文件 ⇒ 改了 rl/*.hpp 也不重编（台账 G18）
+    chess_add_header_deps(bench_agent_arena_seq)
 
     # ------------------------------------------- 同源副本 (数值对照用)
     # 与 bench_agent_arena 是**同一份源码**, 只换产物名。
@@ -2506,6 +2508,8 @@ if(CHESS_BUILD_TESTS)
         AUTOMOC OFF
         AUTOUIC OFF
         AUTORCC OFF)
+    # [2026-12] 缺这一行 => ninja 不跟踪头文件, 改了 rl/*.hpp 也不重编 (实测 exe 停在 12-09)
+    chess_add_header_deps(test_bc_auto)
     add_test(NAME test_bc_auto COMMAND test_bc_auto)
 
     # ------------------- PPO 骨干结构 + 裁剪口径的断言测试 (进 ctest; 秒级)
@@ -3521,6 +3525,9 @@ target_link_libraries(XIANGQI_ENV PUBLIC CHESS_CORE rlcore)
 
 add_executable(test_xiangqi_env ${CMAKE_CURRENT_SOURCE_DIR}/test/test_xiangqi_env_main.cpp)
 target_link_libraries(test_xiangqi_env PRIVATE XIANGQI_ENV)
+target_include_directories(test_xiangqi_env PRIVATE ${SRC_DIR})
+# 缺这一行 ninja 就不跟踪头文件
+chess_add_header_deps(test_xiangqi_env)
 add_test(NAME test_xiangqi_env COMMAND test_xiangqi_env)
 
 # --- [2026-12] DQN+MCTS 的棋力锚定 (配对 + Wilson/Elo; 同二进制可切 legacy 叶值) ---
@@ -3528,3 +3535,5 @@ add_executable(bench_dqnmcts_vs_ab ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_dqnmct
 target_include_directories(bench_dqnmcts_vs_ab PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../intlchess/src)   # 复用 intl_stats.h 的 Wilson/Elo/LOS 口径
 target_link_libraries(bench_dqnmcts_vs_ab PRIVATE CHESS_CORE)
+# [2026-12] 缺这一行 ninja 不跟踪头文件 ⇒ 改了 rl/*.hpp 也不重编（台账 G18）
+chess_add_header_deps(bench_dqnmcts_vs_ab)
