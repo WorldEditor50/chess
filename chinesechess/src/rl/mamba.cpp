@@ -101,6 +101,21 @@ MambaLayer::MambaLayer(std::size_t inputDim_,
         s_C = Tensor(outputDim, hiddenDim);
         v_b = Tensor(outputDim, 1);
         s_b = Tensor(outputDim, 1);
+
+        /*
+           ⚠ 迁移陷阱 A（台账 G13）：v1 的 `Tensor(rows,cols)` 是**零填充**，rlcore 的
+           `Tensor(shape)` 不填充。上面这批 `g_*`（梯度，反向 `+=` 累加）与 `v_*`/`s_*`
+           （优化器动量，就地更新）初值必须是 0，否则第一步训练就把垃圾加进梯度。
+        */
+        Tensor *all[] = {
+            &g_W_in, &g_b_in, &v_W_in, &s_W_in, &v_b_in, &s_b_in,
+            &g_A_diag, &v_A_diag, &s_A_diag,
+            &g_W_B, &g_b_B, &v_W_B, &s_W_B, &v_b_B, &s_b_B,
+            &g_W_delta, &g_b_delta, &v_W_delta, &s_W_delta, &v_b_delta, &s_b_delta,
+            &g_C, &g_b, &v_C, &s_C, &v_b, &s_b };
+        for (Tensor *p : all) {
+            if (p->valid() && p->numel() > 0) { p->fill(0.0f); }
+        }
     }
 }
 

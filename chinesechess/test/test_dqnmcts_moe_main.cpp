@@ -429,7 +429,13 @@ int main()
      * ============================================================ */
     std::printf("\n[6] 权重往返 (三个文件 + 载回来前向一致)\n");
     {
-        const std::string prefix = "weights/_test_dqnmcts_moe_tmp";
+        /*
+           文件名带开关后缀：`test_dqnmcts_moe` 与 `test_dqnmcts_moe_seq` 是**同一份源码的
+           两份构建**，共用前缀时 ctest -j 并行会互相覆盖文件、甚至抢文件句柄
+           （实测现象：`loadModel 成功` 偶发失败，而单独跑永远通过）。
+        */
+        const std::string prefix = RL_DQNMCTS_MOE_SEQ_ON ? "weights/_test_dqnmcts_moe_seq_tmp"
+                                                         : "weights/_test_dqnmcts_moe_tmp";
         CHECK(ag.saveModel(prefix), "saveModel 成功 (三个文件都写出来了)");
         RL::Tensor st(DQNMCTSMOETbAgent::STATE_DIM, 1);
         ag.encodeStateFor(Stone::COLOR_RED, st);
