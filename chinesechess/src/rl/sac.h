@@ -212,6 +212,22 @@ public:
     int getLearningSteps() const { return learningSteps; }
     /* 当前温度 α[0] (SAC 的自动调节量, 诊断/断言用) */
     float getAlpha() const { return alpha[0]; }
+
+    /* ----------------------------------------------------------------
+     *  只读访问器 (给差分闸门用; 台账 G28 的"SAC critic 缺 FD"那一条)
+     *
+     *  为什么非要这两个: 差分闸门必须与 `accumulateGrad` **完全同口径**地算
+     *  TD 目标
+     *      y = r − γ·(1−done)·Σ_a π_a·(min_i Q_i(s',a) − α_a·log π_a)
+     *  而 γ 之前是 protected、α 只有 `getAlpha()`（只给第 0 个）。上一版闸门就是
+     *  因为拿不到这两个量，只好用"只取动作 2、没有熵项"的近似损失去比，
+     *  读数 max|num|=1.33e-01 vs max|ana|=8.83e-02，看起来像梯度算错，
+     *  实际是**两侧算的不是同一个损失**。
+     * ---------------------------------------------------------------- */
+    float gammaValue() const { return gamma; }
+    const Tensor &alphaData() const { return alpha.val; }   /* (actionDim,1) */
+    /* 目标熵 H0（掩码之外的 H̄ 口径，同一条式子里要它） */
+    float targetEntropy() const { return H0; }
     /*
         取走整个回放池并把自己清空 (deque 的 swap 是 O(1))。与 RL::PPO 同名同义 ——
         刻意不在 SAC 里加锁: 让这个类保持单线程, 由调用方决定怎么并发。

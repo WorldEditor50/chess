@@ -279,6 +279,171 @@ static void testCriticLearns()
 }
 
 /* ============================================================
+ *  4b. 中心差分闸门: critic 的解析梯度（台账 G28 的两块 FD 缺口之一）
+ *
+ *  口径（**与 accumulateGrad 逐项对齐**，所以差分损失就是它优化的那一个）:
+ *      π    = policy(s, legalMask)                    （只依赖 actor，不依赖 critic 权重）
+ *      in   = [s; π]
+ *      t_a  = Q_0(s,a) 在**中心点**的值，除 a == k 处换成 TD 目标 y
+ *      y    = r − γ(1−done)·Σ_a π'_a·(min_i Q'_i(s',a) − α_a·log π'_a)
+ *      L(w) = Σ_a (Q_0(w)[a] − t_a)²                  ← = `Loss::MSE::f` 的逐元素和，
+ *                                                       `MSE::df` = 2(Q−t) 与它同源
+ *  于是 dL/dw 的解析值就在 critics[0] 的 `g` 里（accumulateGrad 的那一次 backward），
+ *  再沿 w 做中心差分逐元素比对。
+ *
+ *  ⚠ 上一版这条闸门回退过：差分侧"只取动作 2、没有熵项"，两侧口径不同 ⇒
+ *  读数 max|num|=1.33e-01 vs max|ana|=8.83e-02 —— 看起来像 critic 反向算错，
+ *  其实是两侧算的不是同一个损失。现在用 gammaValue()/alphaData() 把目标按上式
+ *  重算，两侧同口径。
+ *
+ *  ⚠ 只对**头**（不进 router 的参数）做差分：扰动骨干权重会改变 top-k 路由，
+ *  损失在路由切换处不连续，差分没有意义（与 test_grad 里 MoE 的做法一致）。
+ * ============================================================ */
+static void testCriticFD()
+{
+    std::printf("\n[4b] critic 的中心差分闸门（与 accumulateGrad 同口径）\n");
+
+    const int A = 4;
+    const int S = 16;
+    RL::SAC sac(S, 8, A);
+
+    RL::Tensor state((std::size_t)S, 1);
+    for (int i = 0; i < S; i++) { state[(std::size_t)i] = 0.11f * (float)(i % 5) - 0.2f; }
+    RL::Tensor nextState((std::size_t)S, 1);
+    for (int i = 0; i < S; i++) { nextState[(std::size_t)i] = 0.07f * (float)(i % 3) - 0.05f; }
+
+    const int k = 1;   /* 实际走过的那一步 */
+    RL::Tensor action((std::size_t)A, 1);
+    action.fill(0.0f);
+    action[(std::size_t)k] = 1.0f;
+
+    RL::Tensor curMask((std::size_t)A, 1);
+    curMask.fill(0.0f);
+    curMask[0] = 1.0f; curMask[1] = 1.0f; curMask[2] = 1.0f;   /* 合法 {0,1,2} */
+    RL::Tensor nextMask((std::size_t)A, 1);
+    nextMask.fill(0.0f);
+    nextMask[1] = 1.0f; nextMask[2] = 1.0f; nextMask[3] = 1.0f; /* s' 合法 {1,2,3} */
+
+    const float reward = 0.3f;
+    const bool done = false;
+    RL::Transition tr(state, action, nextState, reward, done);
+    tr.legalMask = curMask;
+    tr.nextLegalMask = nextMask;
+
+    /* ---- 1) 解析梯度: 一次 accumulateGrad（新实例 ⇒ g 从 0 起）---- */
+    sac.resetMoeBatchStats();
+    sac.accumulateGrad(tr);
+
+    /* ---- 2) 用只读访问器把 TD 目标按同一条式子重算 ---- */
+    RL::Tensor pi;
+    sac.policy(state, curMask, pi);
+    RL::Tensor in = RL::concatTensor(0, state, pi);
+
+    RL::Tensor piN;
+    sac.policy(nextState, nextMask, piN);
+    RL::Tensor nextIn = RL::concatTensor(0, nextState, piN);
+
+    const RL::Tensor *tq[RL::SAC::QNET_NUM];
+    for (int i = 0; i < RL::SAC::QNET_NUM; i++) {
+        tq[i] = &sac.criticsTarget[i].forward(nextIn);
+    }
+    const double gamma = (double)sac.gammaValue();
+    const RL::Tensor &al = sac.alphaData();
+    double nextValue = 0.0;
+    for (int a = 0; a < A; a++) {
+        const double pa = (double)piN[(std::size_t)a];
+        if (pa <= 0.0) { continue; }
+        double minQa = std::numeric_limits<double>::max();
+        for (int i = 0; i < RL::SAC::QNET_NUM; i++) {
+            minQa = std::min(minQa, (double)(*tq[i])[(std::size_t)a]);
+        }
+        nextValue += pa * (minQa - (double)al[(std::size_t)a] * std::log(pa + 1e-8));
+    }
+    const double y = (double)reward - gamma * (done ? 0.0 : 1.0) * nextValue;
+
+    /* ---- 3) 中心点的 Q_0（权重没动，所以与 accumulateGrad 里那份一致）---- */
+    std::vector<double> t((std::size_t)A, 0.0);
+    {
+        RL::Tensor &q0c = sac.critics[0].forward(in);
+        for (int a = 0; a < A; a++) { t[(std::size_t)a] = (double)q0c[(std::size_t)a]; }
+    }
+    t[(std::size_t)k] = y;
+    std::printf("  γ = %.6f, α = [", gamma);
+    for (int a = 0; a < A; a++) { std::printf("%.4f ", (double)al[(std::size_t)a]); }
+    std::printf("]\n  TD 目标 y = %.9f\n", y);
+
+    /* 差分损失: L(w) = Σ_a (Q_0(w)[a] − t_a)²（t 冻结在中心点，与 backward 的 target 同义） */
+    auto lossAt = [&]() {
+        RL::Tensor &q = sac.critics[0].forward(in);
+        double s2 = 0.0;
+        for (int a = 0; a < A; a++) {
+            const double d = (double)q[(std::size_t)a] - t[(std::size_t)a];
+            s2 += d * d;
+        }
+        return s2;
+    };
+    const double l0 = lossAt();
+    std::printf("  中心点 L = %.9f, Q_0(s,·) = [", l0);
+    for (int a = 0; a < A; a++) { std::printf("%.5f ", t[(std::size_t)a]); }
+    std::printf("]\n");
+
+    RL::iFcLayer *head =
+        dynamic_cast<RL::iFcLayer*>(sac.critics[0][sac.critics[0].size() - 1]);
+    if (head == nullptr) {
+        CHECK(false, "critic 的最后一层不是 iFcLayer（差分闸门无法进行）");
+        return;
+    }
+    const std::size_t inDim = (std::size_t)head->inputDim;
+
+    const float hstep = 1e-3f;
+    double worstRatio = 0.0;
+    bool allFinite = true;
+    /* 头权重只在实际走过的那一行 (k) 上有非零解析梯度；再带一个偏置 */
+    const std::size_t idxW[2] = {(std::size_t)k * inDim + 0, (std::size_t)k * inDim + 2};
+    for (int c = 0; c < 2; c++) {
+        const std::size_t j = idxW[c];
+        const float keep = head->w[j];
+        const double ana = (double)head->g.w[j];
+        head->w[j] = keep + hstep;
+        const double lp = lossAt();
+        head->w[j] = keep - hstep;
+        const double lm = lossAt();
+        head->w[j] = keep;
+        const double fd = (lp - lm) / (2.0 * (double)hstep);
+        const double crit = 2e-4 + 2e-2 * std::max(std::fabs(fd), std::fabs(ana));
+        const double r = std::fabs(fd - ana) / crit;
+        allFinite = allFinite && std::isfinite(fd) && std::isfinite(ana);
+        if (r > worstRatio) { worstRatio = r; }
+        std::printf("  [FD ] head.w[%zu]: 解析=%.6g 中心差分=%.6g |Δ|=%.3g 判据=%.3g 比值=%.2f\n",
+                    j, ana, fd, std::fabs(fd - ana), crit, r);
+        CHECK(r <= 1.0, "critic 头权重的解析梯度 == 中心差分");
+    }
+    {
+        const float keep = head->b[(std::size_t)k];
+        const double ana = (double)head->g.b[(std::size_t)k];
+        head->b[(std::size_t)k] = keep + hstep;
+        const double lp = lossAt();
+        head->b[(std::size_t)k] = keep - hstep;
+        const double lm = lossAt();
+        head->b[(std::size_t)k] = keep;
+        const double fd = (lp - lm) / (2.0 * (double)hstep);
+        const double crit = 2e-4 + 2e-2 * std::max(std::fabs(fd), std::fabs(ana));
+        const double r = std::fabs(fd - ana) / crit;
+        allFinite = allFinite && std::isfinite(fd) && std::isfinite(ana);
+        if (r > worstRatio) { worstRatio = r; }
+        std::printf("  [FD ] head.b[%d]: 解析=%.6g 中心差分=%.6g |Δ|=%.3g 判据=%.3g 比值=%.2f\n",
+                    k, ana, fd, std::fabs(fd - ana), crit, r);
+        CHECK(r <= 1.0, "critic 头偏置的解析梯度 == 中心差分");
+    }
+    std::printf("  [读数] 最坏比值 = %.2f（判据 ≤ 1.0；解析梯度非零才算数）\n", worstRatio);
+    CHECK(allFinite, "差分与解析两侧都是有限值");
+    CHECK(std::fabs((double)head->g.w[(std::size_t)k * inDim]) > 0.0,
+          "critic 头的解析梯度非零（否则这条闸门是自证的）");
+    CHECK(std::fabs((double)head->g.w[(std::size_t)((k + 1) % A) * inDim]) == 0.0,
+          "除实际走过的那一步之外，其余动作行的头权重梯度**恰好**为 0");
+}
+
+/* ============================================================
  *  5. P3/P4: 梯度累积与多 epoch 复用
  *
  *  这一节的三条断言各自钉住一件容易写错的事:
@@ -608,6 +773,7 @@ int main()
     testMaskedPolicy();
     testIllegalColumnGradient();
     testCriticLearns();
+    testCriticFD();
     testGradientAccumulationAndEpochs();
     testMoeRouting();
     testBatchStatsBoundary();
