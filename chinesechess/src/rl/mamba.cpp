@@ -64,9 +64,11 @@ MambaLayer::MambaLayer(std::size_t inputDim_,
     Random::uniform(C, -1.0f, 1.0f);
     Random::uniform(b, -0.1f, 0.1f);
 
-    /* Persistent hidden state and output */
-    h = Tensor(hiddenDim, 1);
-    o = Tensor(outputDim, 1);
+    /* Persistent hidden state and output.
+       ⚠ 迁移陷阱 A（台账 G13）：v1 的 `Tensor(rows, cols)` 零填充，rlcore 的不填充。
+       `h` 是每一步的递归状态（首步必须为 0）、`o` 是输出缓冲 —— 都显式置零。 */
+    h = Tensor::zeros(Shape({(int)hiddenDim, 1}));
+    o = Tensor::zeros(Shape({(int)outputDim, 1}));
 
     if (trainFlag) {
         if (useInputProj) {
@@ -176,7 +178,10 @@ MambaLayer::State MambaLayer::feedForward(const Tensor &x, const Tensor &_h)
     State state(hiddenDim, outputDim);
 
     /* ——— Input projection ——— */
-    Tensor x_proj(hiddenDim, 1);
+    /* ⚠ 迁移陷阱 A（台账 G13）：`linalg::matmulAcc` 是**累加**语义（C += A·B），
+       v1 的 `Tensor(rows, cols)` 零填充所以天然正确，rlcore 的只分配不填充
+       ⇒ 不置零的话这里会累到一块堆垃圾上（实测整条序列的 loss 直接 NaN）。 */
+    Tensor x_proj = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     if (W_in.numel() > 0) {
         linalg::matmulAcc(x_proj, W_in, x);
         for (std::size_t i = 0; i < hiddenDim; i++) {
@@ -190,14 +195,14 @@ MambaLayer::State MambaLayer::feedForward(const Tensor &x, const Tensor &_h)
     }
 
     /* ——— Selective B(x) ——— */
-    Tensor z_B(hiddenDim, 1);
+    Tensor z_B = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     linalg::matmulAcc(z_B, W_B, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         state.B[i] = Sigmoid::f(z_B[i] + b_B[i]);
     }
 
     /* ——— Selective Δ(x) ——— */
-    Tensor z_delta(hiddenDim, 1);
+    Tensor z_delta = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     linalg::matmulAcc(z_delta, W_delta, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float zd = z_delta[i] + b_delta[i];
@@ -270,8 +275,9 @@ void MambaLayer::backwardAtTime(int t,
     simdops::add(g_b.data(), g_b.data(), delta_y.data(), (std::size_t)g_b.numel());   /* v1: g_b += delta_y */
 
     /* ——— 3. Hidden state gradient from output ——— */
-    /* δh_from_output = C^T · δy */
-    Tensor delta_h(hiddenDim, 1);
+    /* δh_from_output = C^T · δy
+       ⚠ `matmulTnAcc` 是累加语义 ⇒ 必须从零开始（迁移陷阱 A / 台账 G13） */
+    Tensor delta_h = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     linalg::matmulTnAcc(delta_h, C, delta_y);
 
     /* Add future gradient propagated through Ā: δh(t) += Ā(t+1) ⊙ δh(t+1)
@@ -305,7 +311,7 @@ void MambaLayer::backwardAtTime(int t,
 
     /* B̄ gradient: g_B̄ = δh ⊙ x_proj */
     Tensor dB_bar(hiddenDim, 1);
-    Tensor x_proj(hiddenDim, 1);
+    Tensor x_proj = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     if (W_in.numel() > 0) {
         linalg::matmulAcc(x_proj, W_in, x);
         for (std::size_t i = 0; i < hiddenDim; i++) x_proj[i] += b_in[i];
@@ -344,7 +350,7 @@ void MambaLayer::backwardAtTime(int t,
      * pre-activation z_Δ = W_Δ·x + b_Δ (NOT Sigmoid::f, which is the
      * 1.702-scaled fast sigmoid). Equivalent to Softplus::df(states[t].delta).
      */
-    Tensor z_delta(hiddenDim, 1);
+    Tensor z_delta = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     linalg::matmulAcc(z_delta, W_delta, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float z_pre = z_delta[i] + b_delta[i];
@@ -365,7 +371,7 @@ void MambaLayer::backwardAtTime(int t,
     }
 
     /* B = sigmoid(W_B · x + b_B) — approximate */
-    Tensor z_B(hiddenDim, 1);
+    Tensor z_B = Tensor::zeros(Shape({(int)hiddenDim, 1}));
     linalg::matmulAcc(z_B, W_B, x);
     for (std::size_t i = 0; i < hiddenDim; i++) {
         float sig = Sigmoid::f(z_B[i] + b_B[i]);

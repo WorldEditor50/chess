@@ -1146,6 +1146,27 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_grad COMMAND test_grad)
     set_tests_properties(test_grad PROPERTIES TIMEOUT 600)
 
+    # ------------------------------------------- Mamba 的 BPTT 反向 (中心差分)
+    # `rl/mamba.h` 的 Select-SSM 之前**全仓没有任何 test/probe 引用**（台账 G27/G28），
+    # 而它的反向是 BPTT 形态 `backward(vector<Tensor> x, vector<Tensor> E)`，与逐层
+    # `backward(dY)` 不是一个形状 ⇒ 梯度从来没被量过。这里对每个参数张量取 |g| 最大的
+    # 元素做中心差分（|g| 太小的格子差分读数会落到 float32 分辨率以下，不能当闸门），
+    # 另加"零输入零初态 ⇒ y=tanh(b)"与"T=1 时 g_A_diag 恰好为 0 / g_C、g_b 手工复算"
+    # 两条不变量。只用 RL_CORE。
+    add_executable(test_mamba_fd
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_mamba_fd_main.cpp)
+    target_include_directories(test_mamba_fd PRIVATE ${SRC_DIR})
+    target_link_libraries(test_mamba_fd PRIVATE RL_CORE)
+    target_compile_options(test_mamba_fd PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_mamba_fd PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(test_mamba_fd)
+    add_test(NAME test_mamba_fd COMMAND test_mamba_fd)
+    set_tests_properties(test_mamba_fd PROPERTIES TIMEOUT 300)
+
     # ------------------------------------------- OpenCL GPU 张量后端 (可选)
     # 只在 CHESS_ENABLE_OPENCL=ON 时构建。没有 GPU 型 OpenCL 设备的机器上测试
     # 自动跳过 (exit 0)；CPU 路径不受影响。等价性容差与 CPU/GPU 速率对比见

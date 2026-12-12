@@ -53,10 +53,21 @@ public:
         State(const State &r)
             : h(r.h), y(r.y), B(r.B), delta(r.delta),
               A_bar(r.A_bar), B_bar(r.B_bar) {}
+        /*
+           ⚠ 迁移陷阱 A（台账 G13）：v1 的 `Tensor(rows, cols)` 是**零填充**，
+           rlcore 的 `Tensor(shape)` 只分配不填充。`state.y` 是
+           `linalg::matmulAcc(state.y, C, state.h)` 的**累加目标** ⇒ 不置零的话
+           每个时间步的输出都带着一块堆垃圾（实测：整条序列的 loss 直接是 NaN）。
+           这里五个缓冲全部显式置零：h/delta/A_bar/B_bar 虽然随后被赋值覆盖，
+           但 y 是累加的，而统一置零可以让"以后改成累加"时不踩同一个坑。
+        */
         explicit State(std::size_t hiddenDim, std::size_t outputDim)
-            : h(Tensor(hiddenDim, 1)), y(Tensor(outputDim, 1)),
-              B(Tensor(hiddenDim, 1)), delta(Tensor(hiddenDim, 1)),
-              A_bar(Tensor(hiddenDim, 1)), B_bar(Tensor(hiddenDim, 1)) {}
+            : h(Tensor::zeros(Shape({(int)hiddenDim, 1}))),
+              y(Tensor::zeros(Shape({(int)outputDim, 1}))),
+              B(Tensor::zeros(Shape({(int)hiddenDim, 1}))),
+              delta(Tensor::zeros(Shape({(int)hiddenDim, 1}))),
+              A_bar(Tensor::zeros(Shape({(int)hiddenDim, 1}))),
+              B_bar(Tensor::zeros(Shape({(int)hiddenDim, 1}))) {}
 
         void zero()
         {
