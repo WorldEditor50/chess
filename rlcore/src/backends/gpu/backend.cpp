@@ -1508,6 +1508,11 @@ std::size_t pick_local_y(std::size_t rows)
    并记一次计数（`gpu::fallback_count()` 可读）。正确性不受影响，只是那一发不省。 */
 std::atomic<unsigned> g_gemm_fallback{0u};
 
+/* 权重上传计数（台账 A3）。只在 `GpuMatrix::set()` 成功之后加一 —— 它正是
+   "把主机权重整块重传到设备"的唯一入口；训练循环若在每步都调它，这个计数每步 +1，
+   测试据此断言"第二步不再上传"（规则 7：数计数器，不读代码推断）。 */
+std::atomic<std::size_t> g_weight_uploads{0u};
+
 cl_int launch_gemm2d(cl_kernel k, cl_command_queue q, std::size_t mRows, std::size_t nRows)
 {
     Api& a = api();
@@ -1804,6 +1809,7 @@ bool GpuMatrix::set(const float* w, std::size_t m, std::size_t k)
         m_state = std::move(st);
         return false;
     }
+    g_weight_uploads.fetch_add(1u, std::memory_order_relaxed);
     m_state = std::move(st);
     return true;
 }
@@ -2404,6 +2410,9 @@ bool GpuMatrix::softmax_rows_backward(const float* y, const float* v, float* out
 }
 
 unsigned gemm_fallback_count() { return g_gemm_fallback.load(std::memory_order_relaxed); }
+
+std::size_t weight_upload_count() { return g_weight_uploads.load(std::memory_order_relaxed); }
+void reset_weight_upload_count() { g_weight_uploads.store(0u, std::memory_order_relaxed); }
 
 void pool_stats(std::size_t* liveBytes, std::size_t* peakBytes, std::size_t* hits,
                 std::size_t* misses)

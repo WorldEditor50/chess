@@ -573,6 +573,23 @@ static void runTrainStep(const Cfg &cfg, float lr, float rho, float eps, int ite
         std::printf("  [读数] dWq 设备/CPU 最大绝对差 %.3g（参考量级 %.3g）\n", num, den);
     }
 
+    /* --- 台账 A3 闸门：训练步**不在每步重传权重** ---
+       `GpuMatrix::set()` 每次都把主机权重整块重传（1710²≈11.7 MB）；设备侧已经能在
+       `rmsprop_update` 里就地更新（`trainStepDevice` 的六个矩阵），所以一条训练循环
+       只该在开头 `set` 一次。这里连跑两步，用 `gpu::weight_upload_count()` 的**增量**
+       判定，而不是去读 `trainStepDevice` 的代码（规则 7）。 */
+    {
+        RL::gpu::reset_weight_upload_count();
+        bool okW = true;
+        for (int i = 0; i < 2 && okW; ++i) {
+            okW = dev.trainStepDevice(xd, dod, lr, rho, eps, 0.0f, false);
+        }
+        const std::size_t up = RL::gpu::weight_upload_count();
+        std::printf("  [A3] 连跑 2 步训练，权重上传计数 = %zu（期望 0）\n", up);
+        check(okW, "两步 trainStepDevice 调用");
+        check(up == 0, "训练步不重传权重（A3：只 set 一次）");
+    }
+
     /* --- 三个入口的耗时（同一轮；预热 3 次） --- */
     std::vector<float> oh(n), dh(n);
     for (int i = 0; i < 3; ++i) {

@@ -47,6 +47,15 @@ const DeviceInfo& probe();
    那时会**退回** 16×16 的老组合；这个计数就是"退回了几次"，0 表示一直走的调优路径。 */
 unsigned gemm_fallback_count();
 
+/* ---- 权重上传计数器（台账 A3：把"训练循环只在开头 set 一次"变成可断言的读数）----
+   `GpuMatrix::set()` 每次成功都会把主机权重整块重传到设备（一次 1710² ≈ 11.7 MB）。
+   纪律是：一条训练循环只在**开头** set 一次，之后靠 `rmsprop_update` 在设备侧更新——
+   否则每步多一次上传，A2 量到的"内核启动 10–19 µs"之外还要再叠一笔 100+ µs 的搬运。
+   计数器而不是读代码推断：`test_rlcore_gputransformer` 的 [训练步] 节连跑两步，
+   断言第二步的上传计数增量为 0（规则 7 的同类做法）。 */
+std::size_t weight_upload_count();
+void reset_weight_upload_count();
+
 /* ---- 设备缓冲复用池的统计（诊断用；借鉴 MetaNN 的 Allocator<Device>）----
    liveBytes = 当前取自池且未归还的字节数；peakBytes = 历史峰值；
    hits/misses = 复用命中 / 真的 CreateBuffer 的次数。 */
