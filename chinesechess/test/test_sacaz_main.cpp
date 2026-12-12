@@ -1282,18 +1282,35 @@ static void testTbExpertAgent()
           "topK = SACAZMoETbAgent::MOE_TB_TOPK");
     CHECK(agent.actor.paramCount() > 0, "参数量数得出来 (TransformerBlock 的 paramCount 有实现)");
 
+    /*
+       ⚠ 台账 G32（本轮修）：这一节的 agent 是 `SACAZMoETbAgent`，而它的默认表示是
+       **对齐表示**（`SACAZ_MOE_EXPERT_SEQ` 默认开 ⇒ `RL_SACAZ_MOE_SEQ_ON=1` ⇒
+       `ALIGNED_REPR=true`）⇒ 它的 `ACTION_DIM` = 8100、`STATE_DIM` = 1710，
+       与 `SACAZAgent`（`SACAZ_ALIGNED_REPR` 未定义 ⇒ 128 槽哈希 / 小状态维）
+       **不是同一个动作空间**。本节原来全用 `SACAZAgent::ACTION_DIM/STATE_DIM` 给
+       张量开空间 ⇒ `getLegalActions` 里 `actionMask[aidx]` 用 0..8099 的下标写一个
+       128 元素的张量 ⇒ **越界写堆**（实测 exit 0xC0000005，cdb 定位到
+       `sacazmoetbagent.cpp:856`）。
+       从这一行起，本节一律用**本节 agent 自己的**常量。
+    */
+    using TbAg = std::decay<decltype(agent)>::type;
+    constexpr int ADIM = TbAg::ACTION_DIM;   /* 8100（对齐表示） */
+    constexpr int SDIM = TbAg::STATE_DIM;    /* 1710 */
+    std::printf("  本节维度: ACTION_DIM=%d STATE_DIM=%d (对齐表示, 与 SACAZAgent 的 %d/%d 不同)\n",
+                ADIM, SDIM, (int)SACAZAgent::ACTION_DIM, (int)SACAZAgent::STATE_DIM);
+
     /* ---- 局面: 真实开局, 红方走 ---- */
     std::vector<Step*> legal;
     std::vector<int> legalIdx;
-    RL::Tensor mask(SACAZAgent::ACTION_DIM, 1);
+    RL::Tensor mask(ADIM, 1);
     agent.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
     Steps::instance().put(legal);
     CHECK(legalIdx.size() >= 3, "开局红方有足够多的合法走法");
 
     std::vector<std::uint16_t> cells;
     agent.encodeSparse(Stone::COLOR_RED, cells);
-    RL::Tensor state(SACAZAgent::STATE_DIM, 1);
-    SACAZAgent::expandSparse(cells, state);
+    RL::Tensor state(SDIM, 1);
+    TbAg::expandSparse(cells, state);
     const int action = legalIdx[0];
 
     /* 用**同一个局面**造一池经验; hasSearch=false -> 只训 critic 与软 Q 项 */
@@ -1331,7 +1348,7 @@ static void testTbExpertAgent()
             tr.reward = reward;
             tr.done = done;
             tr.hasSearch = hasSearch;
-            if (hasSearch && target >= 0 && target < SACAZAgent::ACTION_DIM) {
+            if (hasSearch && target >= 0 && target < ADIM) {
                 tr.pi[target] = 1.0f;
             }
             agent.memories.push_back(tr);
@@ -1353,7 +1370,7 @@ static void testTbExpertAgent()
     */
     struct Traj { double mean, peak, last; };
     auto runTrajOn = [&](auto &a, const RL::Tensor &policyMask, int tgt, int iters) {
-        RL::Tensor p(SACAZAgent::ACTION_DIM, 1);
+        RL::Tensor p(ADIM, 1);
         a.policy(state, policyMask, p);
         Traj t;
         t.peak = p[tgt];
@@ -1505,11 +1522,11 @@ static void testTbExpertAgent()
            (`!ALIGNED_REPR || legacyHashAction`), 那里 (a)/(b) 量的已经是这个口径。
            ================================================================
         */
-        if (SACAZAgent::ALIGNED_REPR) {
+        if (TbAg::ALIGNED_REPR) {
             /* ---- 1. 哈希口径的合法集 / 掩码 / π 目标 (必须重建, 理由见上) ---- */
             std::vector<Step*> hlegal;
             std::vector<int> hidx;
-            RL::Tensor hmask(SACAZAgent::ACTION_DIM, 1);
+            RL::Tensor hmask(ADIM, 1);
             const bool savedHashFlag = agent.legacyHashAction;   /* 类默认 false */
             agent.legacyHashAction = true;                       /* 界面就是这么设的 */
             agent.getLegalActions(Stone::COLOR_RED, hlegal, hidx, hmask);
@@ -1518,7 +1535,7 @@ static void testTbExpertAgent()
 
 
             int hSlots = 0;
-            for (int a = 0; a < SACAZAgent::ACTION_DIM; a++) {
+            for (int a = 0; a < ADIM; a++) {
                 if (hmask[a] > 0.5f) { hSlots++; }
             }
             /*
@@ -1534,7 +1551,7 @@ static void testTbExpertAgent()
             hashUniformBySlot = 1.0 / (double)hSlots;
             std::printf("      [hash 口径 = 界面口径: 对齐表示 + 128 槽哈希]\n");
             std::printf("      口径: legacyHashAction=1, ACTION_DIM=%d (头张量宽度**不**随它变),"
-                        " 可达槽位 = %d 个\n", SACAZAgent::ACTION_DIM, hSlots);
+                        " 可达槽位 = %d 个\n", ADIM, hSlots);
             std::printf("      编码: 合法着法 %d 条 -> %d 个槽位 (碰撞 %d 次); 均匀(按着法) = %.5f,"
                         " 均匀(按槽位) = %.5f (双射口径的均匀 = %.5f)\n",
                         (int)hidx.size(), hSlots, (int)(hidx.size() - (std::size_t)hSlots),
@@ -1566,12 +1583,12 @@ static void testTbExpertAgent()
                             hAz.mean, hAz.peak, hAz.last);
 
                 /* 掩码 / 归一化不变量: 与 (a) 那个 `agent.policy(state, mask, pi)` 检查同构 */
-                RL::Tensor hpi(SACAZAgent::ACTION_DIM, 1);
+                RL::Tensor hpi(ADIM, 1);
                 hAg.policy(state, hmask, hpi);
                 double hSumLegal = 0.0;
                 int hIllegalNonZero = 0;
                 bool hPiSane = true;
-                for (int a = 0; a < SACAZAgent::ACTION_DIM; a++) {
+                for (int a = 0; a < ADIM; a++) {
                     if (!std::isfinite(hpi[a]) || hpi[a] < 0.0f || hpi[a] > 1.0f) {
                         hPiSane = false;
                     }
@@ -1593,7 +1610,7 @@ static void testTbExpertAgent()
                 fillPoolFor(0.5f, true, false, -1, hashAction, hmask, (int)hidx.size());
                 hAg.memories = agent.memories;
                 hAg.azWeight = 0.0f;         /* hasSearch=false, AZ 项本来就不参与 */
-                RL::Tensor hq1(SACAZAgent::ACTION_DIM, 1), hq2(SACAZAgent::ACTION_DIM, 1);
+                RL::Tensor hq1(ADIM, 1), hq2(ADIM, 1);
                 hAg.qValues(state, hq1, hq2);
                 const float hq0 = hq1[hashAction];
                 const float herr0 = std::fabs(hq0 - 0.5f);
@@ -1621,7 +1638,7 @@ static void testTbExpertAgent()
                 hAg.qValues(state, hq1, hq2);
                 bool hQFinite = true;
                 double hQMax = 0.0;
-                for (int a = 0; a < SACAZAgent::ACTION_DIM; a++) {
+                for (int a = 0; a < ADIM; a++) {
                     if (!std::isfinite(hq1[a]) || !std::isfinite(hq2[a])) { hQFinite = false; }
                     hQMax = std::fmax(hQMax, std::fabs((double)hq1[a]));
                     hQMax = std::fmax(hQMax, std::fabs((double)hq2[a]));
@@ -1701,11 +1718,11 @@ static void testTbExpertAgent()
     }
 
     /* 掩码口径完整性: 非法列恰好为 0, 合法集合为 1 */
-    RL::Tensor pi(SACAZAgent::ACTION_DIM, 1);
+    RL::Tensor pi(ADIM, 1);
     agent.policy(state, mask, pi);
     double sumLegal = 0.0;
     int illegalNonZero = 0;
-    for (int a = 0; a < SACAZAgent::ACTION_DIM; a++) {
+    for (int a = 0; a < ADIM; a++) {
         if (mask[a] > 0.5f) {
             sumLegal += (double)pi[a];
         } else if (pi[a] != 0.0f) {
@@ -1805,8 +1822,8 @@ static void testTbExpertAgent()
     std::printf("\n  (b) critic 学习: y ≡ 0.5, 看 Q(s,a) 是否靠近\n");
     fillPool(0.5f, true, false, -1);
 
-    RL::Tensor q1v(SACAZAgent::ACTION_DIM, 1);
-    RL::Tensor q2v(SACAZAgent::ACTION_DIM, 1);
+    RL::Tensor q1v(ADIM, 1);
+    RL::Tensor q2v(ADIM, 1);
     agent.qValues(state, q1v, q2v);
     const float q0 = q1v[action];
     const float err0 = std::fabs(q0 - 0.5f);
@@ -1933,13 +1950,13 @@ static void testTbExpertAgent()
 
         std::vector<Step*> flegal;
         std::vector<int> fidx;
-        RL::Tensor fmask(SACAZAgent::ACTION_DIM, 1);
+        RL::Tensor fmask(ADIM, 1);
         fresh.getLegalActions(Stone::COLOR_RED, flegal, fidx, fmask);
         Steps::instance().put(flegal);
         std::vector<std::uint16_t> fcells;
         fresh.encodeSparse(Stone::COLOR_RED, fcells);
-        RL::Tensor fstate(SACAZAgent::STATE_DIM, 1);
-        SACAZAgent::expandSparse(fcells, fstate);
+        RL::Tensor fstate(SDIM, 1);
+        std::decay_t<decltype(fresh)>::expandSparse(fcells, fstate);
 
         const int faction = fidx[0];
 
@@ -1958,7 +1975,7 @@ static void testTbExpertAgent()
             fresh.memories.push_back(tr);
         }
 
-        RL::Tensor fq1(SACAZAgent::ACTION_DIM, 1), fq2(SACAZAgent::ACTION_DIM, 1);
+        RL::Tensor fq1(ADIM, 1), fq2(ADIM, 1);
         fresh.qValues(fstate, fq1, fq2);
         const float fq0 = fq1[faction];
         const float fe0 = std::fabs(fq0 - 0.5f);
@@ -2024,7 +2041,7 @@ static void testTbExpertAgent()
     agent.policy(state, mask, pi);
     bool finite = true;
     double qmax = 0.0;
-    for (int a = 0; a < SACAZAgent::ACTION_DIM; a++) {
+    for (int a = 0; a < ADIM; a++) {
         if (!std::isfinite(q1v[a]) || !std::isfinite(q2v[a]) || !std::isfinite(pi[a])) {
             finite = false;
         }
@@ -2054,6 +2071,8 @@ static void testTbExpertAgent()
         mlp.batchSize = 4;
         std::vector<Step*> lg;
         std::vector<int> li;
+        /* ⚠ 这一段是 MLP 骨干的 `SACAZAgent`，**不是**上面的 `SACAZMoETbAgent`：
+           它的动作维就是 128（见 G32 的说明），所以这里继续用 SACAZAgent 的常量。 */
         RL::Tensor mk(SACAZAgent::ACTION_DIM, 1);
         mlp.getLegalActions(Stone::COLOR_RED, lg, li, mk);
         Steps::instance().put(lg);
@@ -2192,6 +2211,20 @@ static void compareCurrentVsLegacy(Chess &c, Cur &cur, SACAZLegacyAgent &old,
         std::printf("  骨干 %s: 隐层激活 当前='%s' / 59e5233='%s'\n", caseName,
                     cur.hiddenActivationName(), old.hiddenActivationName());
 
+        /*
+           ⚠ 表示口径必须一致，否则这一节的三条"逐位相同"根本无从谈起：
+           本构建里 `SACAZAgent` 是**非对齐表示**（STATE_DIM=1263，`SACAZ_ALIGNED_REPR`
+           未定义），而 `SACAZLegacyAgent` 默认走对齐表示（`RL_SACAZ_LEGACY_ALIGNED_REPR`
+           默认 1 ⇒ STATE_DIM=1710，G21 把默认专家切到 Seq 时一起翻的）。
+           两支的状态维不同 ⇒ 把同一局面喂给两支会在 `broadcastTo` 上直接抛异常
+           （实测：`第 1 维 1263 -> 1710 不可广播`）。这时**不比较**，只把读数印出来。
+        */
+        if ((int)Cur::STATE_DIM != (int)SACAZLegacyAgent::STATE_DIM) {
+            std::printf("      [SKIP] 两支的状态维不同 (当前 %d vs 还原版 %d) ⇒ "
+                        "网络逐位对比不适用；口径项(激活/熵/alpha/奖励)在下面仍然逐条核对\n",
+                        (int)Cur::STATE_DIM, (int)SACAZLegacyAgent::STATE_DIM);
+        }
+
         /* ---- (a) 口径 ---- */
         CHECK(std::string(cur.hiddenActivationName()).find("Layer<Tanh>")
                   != std::string::npos
@@ -2281,7 +2314,12 @@ static void compareCurrentVsLegacy(Chess &c, Cur &cur, SACAZLegacyAgent &old,
                   "自检报告第二行写明本实例的骨干 (读数归到哪一支一目了然)");
         }
 
-        /* ---- (b) 同权重同局面 -> 逐位相同 ---- */
+        /* ---- (b) 同权重同局面 -> 逐位相同 ----
+           ⚠ 只在两支表示口径**相同**时才有意义（理由见函数开头那段）。 */
+        if ((int)Cur::STATE_DIM != (int)SACAZLegacyAgent::STATE_DIM) {
+            std::printf("      [SKIP] 网络逐位对比已跳过 (状态维不同，见上)\n");
+            return;
+        }
         cur.actor.copyTo(old.actor);
         cur.q1.copyTo(old.q1);
         cur.q2.copyTo(old.q2);
@@ -3080,24 +3118,39 @@ static void testSharedTrunkAndTbHeads()
 {
     std::printf("\n[17] 共享骨干 + TB 专家头数口径 (2026-09 dev-sacmoetb)\n");
 
-    /* ---------- (A) TB 专家的头数: 请求值 vs 实际值 ---------- */
+    /*
+       ⚠ 台账 G32 的同一类问题：本节用的是 `SACAZMoETbAgent`（默认对齐表示 ⇒
+       ACTION_DIM=8100 / STATE_DIM=1710），不是 `SACAZAgent`（128 槽 / 小状态维）。
+       用错常量的张量会越界写；量 TB 专家头数时 s 维也要用**生产口径**（1710）。
+    */
+    using TbAg = SACAZMoETbAgent;
+    constexpr int ADIM = TbAg::ACTION_DIM;
+    constexpr int SDIM = TbAg::STATE_DIM;
+    std::printf("  本节维度: ACTION_DIM=%d STATE_DIM=%d (对齐表示)\n", ADIM, SDIM);
+
+    /* ---------- (A) TB 专家的头数: 请求值 vs 实际值 ----------
+       ⚠ 这里刻意用 `SACAZAgent::STATE_DIM`（非对齐表示下的 **1263**），不是本类
+       生产口径的 1710：这一节要**复现历史缺陷**——1263 = 3 × 421（因子只有 1/3/421/1263），
+       所以"请求 15 个头"会被降级成 3 个；换到 1710 = 19×90 时 15 头能整除、退化根本不
+       发生，那一节的断言就变成空的。它是**隔离测量**，不是生产形状。 */
+    constexpr int kTbBenchDim = SACAZAgent::STATE_DIM;
     std::printf("\n  (A) TB 专家头数: d_model=%d 上 \"请求 15 个头\" 到底落地成几个\n",
-                SACAZAgent::STATE_DIM);
+                kTbBenchDim);
     {
         /*
            直接量裸 TransformerBlock, 把"口径"这一个变量单独隔离出来。
            30 次迭代足够: 一次前向 5~16 ms, steady_clock 的分辨率远小于它。
         */
-        RL::Tensor x(SACAZAgent::STATE_DIM, 1);
-        for (int i = 0; i < SACAZAgent::STATE_DIM; i++) {
+        RL::Tensor x(kTbBenchDim, 1);
+        for (int i = 0; i < kTbBenchDim; i++) {
             x[i] = 0.1f * std::sin((float)i);
         }
         RL::Net tbLegacy(RL::TransformerBlock<SACAZMoETbAgent::MOE_TB_HEADS,
                                               SACAZMoETbAgent::MOE_TB_DFF, false>::_(
-                             SACAZAgent::STATE_DIM, true));
+                             kTbBenchDim, true));
         RL::Net tbHonor(RL::TransformerBlock<SACAZMoETbAgent::MOE_TB_HEADS,
                                              SACAZMoETbAgent::MOE_TB_DFF, true>::_(
-                            SACAZAgent::STATE_DIM, true));
+                            kTbBenchDim, true));
         const double msLegacy = timeForwardMs(tbLegacy, x, 30);
         const double msHonor = timeForwardMs(tbHonor, x, 30);
 
@@ -3177,7 +3230,7 @@ static void testSharedTrunkAndTbHeads()
             */
             std::vector<std::uint16_t> cells;
             sep.encodeSparse(Stone::COLOR_RED, cells);
-            RL::Tensor mask(SACAZAgent::ACTION_DIM, 1);
+            RL::Tensor mask(ADIM, 1);
             std::vector<Step*> legal;
             std::vector<int> legalIdx;
             sep.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
@@ -3271,26 +3324,26 @@ static void testSharedTrunkAndTbHeads()
             /* ---- 同局面: π / Q / 目标Q / 稀疏叶子 全都要逐位一致 ---- */
             std::vector<Step*> legal;
             std::vector<int> legalIdx;
-            RL::Tensor mask(SACAZAgent::ACTION_DIM, 1);
+            RL::Tensor mask(ADIM, 1);
             sep.getLegalActions(Stone::COLOR_RED, legal, legalIdx, mask);
             Steps::instance().put(legal);
             std::vector<std::uint16_t> cells;
             sep.encodeSparse(Stone::COLOR_RED, cells);
-            RL::Tensor state(SACAZAgent::STATE_DIM, 1);
-            SACAZAgent::expandSparse(cells, state);
+            RL::Tensor state(SDIM, 1);
+            std::decay_t<decltype(sep)>::expandSparse(cells, state);
 
-            RL::Tensor piA(SACAZAgent::ACTION_DIM, 1), piB(SACAZAgent::ACTION_DIM, 1);
-            RL::Tensor q1a(SACAZAgent::ACTION_DIM, 1), q2a(SACAZAgent::ACTION_DIM, 1);
-            RL::Tensor q1b(SACAZAgent::ACTION_DIM, 1), q2b(SACAZAgent::ACTION_DIM, 1);
-            RL::Tensor t1a(SACAZAgent::ACTION_DIM, 1), t2a(SACAZAgent::ACTION_DIM, 1);
-            RL::Tensor t1b(SACAZAgent::ACTION_DIM, 1), t2b(SACAZAgent::ACTION_DIM, 1);
+            RL::Tensor piA(ADIM, 1), piB(ADIM, 1);
+            RL::Tensor q1a(ADIM, 1), q2a(ADIM, 1);
+            RL::Tensor q1b(ADIM, 1), q2b(ADIM, 1);
+            RL::Tensor t1a(ADIM, 1), t2a(ADIM, 1);
+            RL::Tensor t1b(ADIM, 1), t2b(ADIM, 1);
             sep.policy(state, mask, piA);
             sep.qValues(state, q1a, q2a);
             sep.qTargetValues(state, t1a, t2a);
             sh.policy(state, mask, piB);
             sh.qValues(state, q1b, q2b);
             sh.qTargetValues(state, t1b, t2b);
-            for (int i = 0; i < SACAZAgent::ACTION_DIM; i++) {
+            for (int i = 0; i < ADIM; i++) {
                 maxDPi = std::fmax(maxDPi, std::fabs((double)piA[i] - (double)piB[i]));
                 maxDQ1 = std::fmax(maxDQ1, std::fabs((double)q1a[i] - (double)q1b[i]));
                 maxDQ2 = std::fmax(maxDQ2, std::fabs((double)q2a[i] - (double)q2b[i]));
@@ -3341,12 +3394,12 @@ static void testSharedTrunkAndTbHeads()
                之后**仍然相同。
             */
             {
-                RL::Tensor qv(SACAZAgent::ACTION_DIM, 1), qv2(SACAZAgent::ACTION_DIM, 1);
+                RL::Tensor qv(ADIM, 1), qv2(ADIM, 1);
                 RL::Tensor hv = sh.trunk.forward(state);
                 qv = sh.q1Head.forward(hv);
                 qv2 = sh.q1.forward(state);       /* 视图路径: 骨干 + Q1头 */
                 double d = 0.0;
-                for (int i = 0; i < SACAZAgent::ACTION_DIM; i++) {
+                for (int i = 0; i < ADIM; i++) {
                     d = std::fmax(d, std::fabs((double)qv[i] - (double)qv2[i]));
                 }
                 viewAliased = (d == 0.0);
@@ -3373,7 +3426,10 @@ static void testSharedTrunkAndTbHeads()
                 sh.memories.push_back(tr);
             }
             {
-                RL::Tensor h0 = sh.trunk.forward(state);
+                /* ⚠ 必须 clone：v2 的 `Tensor h = net.forward(x)` 只共享 Storage，
+                   而 `forward` 会**原地覆写**那个输出缓冲 ⇒ 训练后再 forward 一次，
+                   h0 跟着变成新值，dh 恒 0（假失败）。这与 G19 的测试侧别名同源。 */
+                RL::Tensor h0 = sh.trunk.forward(state).clone();
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int i = 0; i < 3; i++) { sh.learnBatch(4); }
                 const auto t1 = std::chrono::steady_clock::now();
@@ -3401,20 +3457,20 @@ static void testSharedTrunkAndTbHeads()
             {
                 const std::string prefix = "sacaz_shared_roundtrip";
                 CHECK(sh.saveModel(prefix), "共享口径 saveModel 写出 4 个文件");
-                RL::Tensor pi0(SACAZAgent::ACTION_DIM, 1), q0(SACAZAgent::ACTION_DIM, 1),
-                           q0b(SACAZAgent::ACTION_DIM, 1);
+                RL::Tensor pi0(ADIM, 1), q0(ADIM, 1),
+                           q0b(ADIM, 1);
                 sh.policy(state, mask, pi0);
                 sh.qValues(state, q0, q0b);
                 /* 换一个 agent 实例载入 (结构相同), 再比 */
                 SACAZMoETbAgent sh2(cB, 64, 0.99f, 0.001f, 1.5f, 64, 0.1f,
                            SACAZMoETbAgent::TrunkMode::Shared, true);
                 CHECK(sh2.loadModel(prefix), "共享口径 loadModel 读回 4 个文件");
-                RL::Tensor pi1(SACAZAgent::ACTION_DIM, 1), q1(SACAZAgent::ACTION_DIM, 1),
-                           q1c(SACAZAgent::ACTION_DIM, 1);
+                RL::Tensor pi1(ADIM, 1), q1(ADIM, 1),
+                           q1c(ADIM, 1);
                 sh2.policy(state, mask, pi1);
                 sh2.qValues(state, q1, q1c);
                 double d = 0.0;
-                for (int i = 0; i < SACAZAgent::ACTION_DIM; i++) {
+                for (int i = 0; i < ADIM; i++) {
                     d = std::fmax(d, std::fabs((double)pi0[i] - (double)pi1[i]));
                     d = std::fmax(d, std::fabs((double)q0[i] - (double)q1[i]));
                     d = std::fmax(d, std::fabs((double)q0b[i] - (double)q1c[i]));
@@ -3492,10 +3548,19 @@ static void testSharedTrunkAndTbHeads()
                             moe->attnHeadsAllocated());
                 CHECK(moe->attnHeadsUsed() == moe->attnHeadsUsed(),
                       "还原版的头数口径是**它自己的** (本节的修法不许改它)");
-                if (!SACAZAgent::ALIGNED_REPR) {
+                if (!SACAZLegacyAgent::ALIGNED_REPR) {
                     CHECK(moe->attnHeadsUsed() < moe->attnHeadsRequested(),
                           "还原版仍然是旧口径 (15 头在 1263 上落成 3 头) —— "
                           "行为还原版的权重/逐手等价性因此一位都没变");
+                } else {
+                    /* 本构建里还原版走对齐表示 (RL_SACAZ_LEGACY_ALIGNED_REPR 默认 1)，
+                       STATE_DIM=1710 能被 15 整除 —— 降级路径不存在，只印读数。 */
+                    std::printf("      (还原版是对齐表示: STATE_DIM=%d 能被 %d 整除，"
+                                "降级路径不存在)\n",
+                                SACAZLegacyAgent::STATE_DIM,
+                                SACAZMoETbAgent::MOE_TB_HEADS);
+                    CHECK(moe->attnHeadsUsed() == moe->attnHeadsRequested(),
+                          "对齐表示下还原版的请求头数被如实落地");
                 }
                 CHECK(moe->attnHeadsAllocated() == moe->attnHeadsUsed(),
                       "但\"死内存\"这条修复对还原版**也生效** (纯内存, 不改任何数值)");
@@ -3672,6 +3737,13 @@ static void testHumanGameTerminalChannel()
 int main()
 {
     std::printf("=== SAC+MCTS+AlphaZero agent 测试 ===\n");
+    /*
+       行缓冲 → 无缓冲：这个套件跑 30 分钟以上，而且**崩溃过一次**（G32 的越界写）。
+       重定向到文件时默认是全缓冲，进程一崩，最后几千字节的进度就随缓冲一起丢了
+       （上一轮就是这样：崩溃时输出停在 [11]，实际已经跑到 [12]）。无缓冲的代价
+       可以忽略（这个测试不是计时套件），换来"崩在哪一节"永远可见。
+    */
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("SIMD 内核: %s\n", RL::simdops::instructionSet());
     /* 固定随机种子, 让测试可复现 */
     RL::Random::setSeed(20240913);

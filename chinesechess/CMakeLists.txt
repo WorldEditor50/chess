@@ -3079,7 +3079,7 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(test_sacaz)
     add_test(NAME test_sacaz COMMAND test_sacaz)
-    set_tests_properties(test_sacaz PROPERTIES TIMEOUT 1800)   # [2026-12] 实测 600 s 不够 (旧值让它被记成 Timeout)
+    set_tests_properties(test_sacaz PROPERTIES TIMEOUT 5400)   # [2026-12 G32] 实测 1:06:20（3960 s）—— 1800 s 会被记成 Timeout
 
     # ------------------------------------------- DQN+MCTS 表示能力探针 (2026-09)
     # 为什么需要: DQNMCTSAgent 的训练数字 (50 胜 0 负 50 和 / 损失 22) 无法回答

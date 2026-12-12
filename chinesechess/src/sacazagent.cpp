@@ -1954,7 +1954,16 @@ float SACAZAgent::learnBatch(int batchSize_, int epochs)
                (`squashQBackward` 在开关关着时是空操作, 默认路径逐位相同)。
             */
             if (trunkMode == TrunkMode::Shared) {
-                RL::Tensor target = (ci == 0) ? q1o : q2o;
+                /*
+                   ⚠ 台账 G32（本轮修）：`RL::Tensor target = q1o;` 在 v1 是**深拷贝**
+                   （所以原实现正确），v2 的拷贝只共享 Storage ⇒ 下一行 `target[a] = y`
+                   会**直接改掉 q1o 自己**，紧接着 `MSE::df(q1o, target)` 就是"自己跟
+                   自己比" ⇒ **critic 梯度恒为 0、critic 从不学习**（与 G19 的
+                   `sac.cpp`、G22 的 `dqnmctsmoetbagent.cpp` 同一类根因，这里是第三处）。
+                   读数：test_sacaz 的 [4] 节 `Q(s,10)` 60 次 learnBatch 之后
+                   **0.16553 -> 0.16553**（逐位不动）、batch loss 却照报 0.0559。
+                */
+                RL::Tensor target = ((ci == 0) ? q1o : q2o).clone();
                 target[tr.action] = yClamped;
                 RL::Net &head = (ci == 0) ? q1Head : q2Head;
                 RL::Tensor dq = RL::Loss::MSE::df((ci == 0) ? q1o : q2o, target);
@@ -1962,7 +1971,8 @@ float SACAZAgent::learnBatch(int batchSize_, int epochs)
                 head.backward(trunk.output(), dq);
             } else {
                 RL::Net &qnet = (ci == 0) ? q1 : q2;
-                RL::Tensor target = (ci == 0) ? q1o : q2o;
+                /* 同上：target 必须是副本，否则 TD 目标会写进 q1o/q2o 自己 */
+                RL::Tensor target = ((ci == 0) ? q1o : q2o).clone();
                 target[tr.action] = yClamped;
                 RL::Tensor dq = RL::Loss::MSE::df((ci == 0) ? q1o : q2o, target);
                 squashQBackward(dq, (ci == 0) ? q1o : q2o);

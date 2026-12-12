@@ -2064,7 +2064,8 @@ float SACAZMoEMlpAgent::learnBatch(int batchSize_, int epochs)
                (`squashQBackward` 在开关关着时是空操作, 默认路径逐位相同)。
             */
             if (trunkMode == TrunkMode::Shared) {
-                RL::Tensor target = (ci == 0) ? q1o : q2o;
+                /* ⚠ 台账 G32：target 必须是副本，否则 TD 目标写进 q1o/q2o 自己 ⇒ 梯度恒 0 */
+                RL::Tensor target = ((ci == 0) ? q1o : q2o).clone();
                 target[tr.action] = yClamped;
                 RL::Net &head = (ci == 0) ? q1Head : q2Head;
                 RL::Tensor dq = RL::Loss::MSE::df((ci == 0) ? q1o : q2o, target);
@@ -2072,7 +2073,7 @@ float SACAZMoEMlpAgent::learnBatch(int batchSize_, int epochs)
                 head.backward(trunk.output(), dq);
             } else {
                 RL::Net &qnet = (ci == 0) ? q1 : q2;
-                RL::Tensor target = (ci == 0) ? q1o : q2o;
+                RL::Tensor target = ((ci == 0) ? q1o : q2o).clone();
                 target[tr.action] = yClamped;
                 RL::Tensor dq = RL::Loss::MSE::df((ci == 0) ? q1o : q2o, target);
                 squashQBackward(dq, (ci == 0) ? q1o : q2o);

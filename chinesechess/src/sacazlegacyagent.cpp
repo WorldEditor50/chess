@@ -1417,7 +1417,10 @@ float SACAZLegacyAgent::learnBatch(int batchSize_, int epochs)
 
         for (int ci = 0; ci < 2; ci++) {
             RL::Net &qnet = (ci == 0) ? q1 : q2;
-            RL::Tensor target = (ci == 0) ? q1o : q2o;
+            /* ⚠ 台账 G32：target 必须是**副本**。v1 的拷贝构造是深拷贝（所以原实现正确），
+               v2 只共享 Storage ⇒ `target[a] = y` 会改掉 q1o/q2o 自己，紧接着
+               `MSE::df(q1o, target)` 就是"自己跟自己比" ⇒ critic 梯度恒 0。 */
+            RL::Tensor target = ((ci == 0) ? q1o : q2o).clone();
             target[tr.action] = y;
             qnet.backward(state, RL::Loss::MSE::df((ci == 0) ? q1o : q2o, target));
         }
