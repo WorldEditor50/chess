@@ -372,30 +372,60 @@ struct Cfg
     int E = 4;
     int K = 1;
     int hid = 6;
+    /* B5：门控变体（序号与 layers::GateActivation / GateStructure 一致） */
+    int gateAct = 0;      /* 0=Softmax 1=Logistic */
+    int gateStruct = 0;   /* 0=Linear  1=Mlp     */
+    int gateHid = 5;      /* MLP 门控的隐层宽 */
 };
 
+/* 按 cfg 建 CPU 参考层（门控变体在**任何 forward 之前**设好 —— 与 CPU 的契约一致） */
+static std::unique_ptr<RL::layers::Moe> makeCpu(const Cfg &cfg, unsigned seed)
+{
+    std::unique_ptr<RL::layers::Moe> m(new RL::layers::Moe(
+        cfg.D, cfg.E, cfg.K,
+        [&cfg](int d) {
+            return std::unique_ptr<RL::layers::iLayer>(
+                new RL::layers::MlpExpert(d, cfg.hid, 31u));
+        },
+        seed));
+    if (cfg.gateStruct == 1) { m->enableMlpGate(cfg.gateHid, 0x6D2u); }
+    m->setGateActivation(cfg.gateAct == 1 ? RL::layers::GateActivation::Logistic
+                                          : RL::layers::GateActivation::Softmax);
+    return m;
+}
+
 /* 把 CPU 的参数按 DeviceMoe 的扁平顺序摊成指针表：
-   [0] Wg [1] bg，然后每个专家 6 项（= MlpExpert::params() 的顺序）。 */
+   [门控的 2 或 6 项]（= `layers::Moe::params()` 的**全部**内容 —— 它只登记门控参数，
+   专家参数要经 `expert(e)->params()` 取），然后每个专家 6 项（= MlpExpert::params()）。 */
 static void bindParams(const RL::layers::Moe &moe, std::vector<const float *> &tp)
 {
     tp.clear();
     RL::layers::Moe &m = const_cast<RL::layers::Moe &>(moe);
     const std::vector<Tensor *> ps = m.params();
-    tp.push_back(ps[0]->data());
-    tp.push_back(ps[1]->data());
+    for (Tensor *p : ps) { tp.push_back(p->data()); }
     for (int e = 0; e < moe.expertCount(); ++e) {
         const std::vector<Tensor *> ep = m.expert(e)->params();
         for (Tensor *p : ep) { tp.push_back(p->data()); }
     }
 }
 
-/* 扁平顺序里第 i 项的元素个数（[0] Wg(E,D) [1] bg(E)，之后每专家 6 项） */
+/* 门控参数项数（2=线性；6=MLP） */
+static std::size_t gateItems(const Cfg &cfg) { return (cfg.gateStruct == 1) ? 6u : 2u; }
+
+/* 扁平顺序里第 i 项的元素个数（门控 ng 项，之后每专家 6 项） */
 static std::vector<std::size_t> flatGradSizes(const Cfg &cfg)
 {
     const std::size_t D = (std::size_t)cfg.D, H = (std::size_t)cfg.hid, E = (std::size_t)cfg.E;
+    const std::size_t G = (std::size_t)cfg.gateHid;
     std::vector<std::size_t> n;
     n.push_back(E * D);
     n.push_back(E);
+    if (cfg.gateStruct == 1) {
+        n.push_back(G * D);
+        n.push_back(G);
+        n.push_back(E * G);
+        n.push_back(E);
+    }
     for (int e = 0; e < cfg.E; ++e) {
         n.push_back(H * D);
         n.push_back(H);
@@ -423,18 +453,18 @@ static void makeGradBuffers(const Cfg &cfg, std::vector<std::vector<float>> &buf
 
 static void runParity(const Cfg &cfg)
 {
-    std::printf("\n==== 整层对拍 D=%d E=%d topK=%d hidden=%d ====\n", cfg.D, cfg.E, cfg.K, cfg.hid);
-    RL::layers::Moe cpu(cfg.D, cfg.E, cfg.K,
-                        [&cfg](int d) {
-                            return std::unique_ptr<RL::layers::iLayer>(
-                                new RL::layers::MlpExpert(d, cfg.hid, 31u));
-                        },
-                        777u);
+    std::printf("\n==== 整层对拍 D=%d E=%d topK=%d hidden=%d 门控=%s/%s%s ====\n", cfg.D, cfg.E,
+                cfg.K, cfg.hid, cfg.gateAct == 1 ? "Logistic" : "Softmax",
+                cfg.gateStruct == 1 ? "Mlp" : "Linear",
+                cfg.gateStruct == 1 ? ("(" + std::to_string(cfg.gateHid) + ")").c_str() : "");
+    std::unique_ptr<RL::layers::Moe> cpuOwn = makeCpu(cfg, 777u);
+    RL::layers::Moe &cpu = *cpuOwn;
     std::vector<const float *> tp;
     bindParams(cpu, tp);
-    std::printf("  参数项 %zu（期望 %d）paramCount=%lld\n", tp.size(), 2 + 6 * cfg.E,
-                (long long)cpu.paramCount());
-    check((int)tp.size() == 2 + 6 * cfg.E, "扁平指针表长度 = 2 + 6·E");
+    std::printf("  参数项 %zu（期望 %zu）paramCount=%lld\n", tp.size(),
+                gateItems(cfg) + (std::size_t)(6 * cfg.E), (long long)cpu.paramCount());
+    check((int)tp.size() == (int)(gateItems(cfg) + 6 * (std::size_t)cfg.E),
+          "扁平指针表长度 = 门控项 + 6·E");
 
     std::vector<float> xh((std::size_t)cfg.D), dyh((std::size_t)cfg.D);
     fillRandom(xh, 1234u, -1.0f, 1.0f);
@@ -463,11 +493,16 @@ static void runParity(const Cfg &cfg)
     spec.experts = (std::size_t)cfg.E;
     spec.topK = (std::size_t)cfg.K;
     spec.expertHidden = (std::size_t)cfg.hid;
+    spec.gateActivation = cfg.gateAct;
+    spec.gateStructure = cfg.gateStruct;
+    spec.gateHidden = (std::size_t)cfg.gateHid;
     check(dev.build(spec), "DeviceMoe::build");
     if (!dev.built()) {
         std::printf("  build 失败: %s\n", dev.last_error());
         return;
     }
+    check(dev.gateActivation() == cfg.gateAct && dev.gateStructure() == cfg.gateStruct,
+          "设备侧门控变体与 Spec 一致");
     RL::gpu::DeviceMoe::HostParams hp;
     hp.tensors = tp.data();
     hp.count = tp.size();
@@ -534,15 +569,17 @@ static void runParity(const Cfg &cfg)
 
     const float ga = 1e-6f, gr = 2e-4f;
     {
-        std::vector<float> gRef;
-        copyTensor(*cpu.grads()[0], gRef);
-        cmpVec("grad Wg", dgBuf[0], gRef, ga, gr);
-        std::vector<float> gbRef;
-        copyTensor(*cpu.grads()[1], gbRef);
-        cmpVec("grad bg", dgBuf[1], gbRef, ga, gr);
+        const char *gnm6[6] = {"Wg", "bg", "Wg1", "bg1", "Wg2", "bg2"};
+        const std::size_t ng = gateItems(cfg);
+        for (std::size_t i = 0; i < ng; ++i) {
+            std::vector<float> gRef;
+            copyTensor(*cpu.grads()[i], gRef);
+            const std::string tag = std::string("grad ") + gnm6[i];
+            cmpVec(tag.c_str(), dgBuf[i], gRef, ga, gr);
+        }
         for (int e = 0; e < cfg.E; ++e) {
             const std::vector<Tensor *> &eg = cpu.expert(e)->grads();
-            const std::size_t base = 2 + 6 * (std::size_t)e;
+            const std::size_t base = ng + 6 * (std::size_t)e;
             const char *nm[6] = {"L1.W", "L1.b", "L2.W", "L2.b", "L3.W", "L3.b"};
             for (int t = 0; t < 6; ++t) {
                 std::vector<float> r;
@@ -597,13 +634,11 @@ static void runParity(const Cfg &cfg)
    ============================================================ */
 static void runLossFreeBias(const Cfg &cfg)
 {
-    std::printf("\n==== loss-free 偏置 D=%d E=%d topK=%d ====\n", cfg.D, cfg.E, cfg.K);
-    RL::layers::Moe cpu(cfg.D, cfg.E, cfg.K,
-                        [&cfg](int d) {
-                            return std::unique_ptr<RL::layers::iLayer>(
-                                new RL::layers::MlpExpert(d, cfg.hid, 31u));
-                        },
-                        4242u);
+    std::printf("\n==== loss-free 偏置 D=%d E=%d topK=%d 门控=%s/%s ====\n", cfg.D, cfg.E, cfg.K,
+                cfg.gateAct == 1 ? "Logistic" : "Softmax",
+                cfg.gateStruct == 1 ? "Mlp" : "Linear");
+    std::unique_ptr<RL::layers::Moe> cpuOwn = makeCpu(cfg, 4242u);
+    RL::layers::Moe &cpu = *cpuOwn;
     cpu.setLossFreeBias(true, 0.5f);
     std::vector<const float *> tp;
     bindParams(cpu, tp);
@@ -618,6 +653,9 @@ static void runLossFreeBias(const Cfg &cfg)
     spec.experts = (std::size_t)cfg.E;
     spec.topK = (std::size_t)cfg.K;
     spec.expertHidden = (std::size_t)cfg.hid;
+    spec.gateActivation = cfg.gateAct;
+    spec.gateStructure = cfg.gateStruct;
+    spec.gateHidden = (std::size_t)cfg.gateHid;
     if (!dev.build(spec)) {
         std::printf("  build 失败: %s\n", dev.last_error());
         check(false, "DeviceMoe::build");
@@ -679,14 +717,11 @@ static void runLossFreeBias(const Cfg &cfg)
    ============================================================ */
 static void runAuxGrad(const Cfg &cfg, float coef)
 {
-    std::printf("\n==== aux 负载损失 D=%d E=%d topK=%d coef=%.3g ====\n", cfg.D, cfg.E, cfg.K,
-                (double)coef);
-    RL::layers::Moe cpu(cfg.D, cfg.E, cfg.K,
-                        [&cfg](int d) {
-                            return std::unique_ptr<RL::layers::iLayer>(
-                                new RL::layers::MlpExpert(d, cfg.hid, 31u));
-                        },
-                        909u);
+    std::printf("\n==== aux 负载损失 D=%d E=%d topK=%d coef=%.3g 门控=%s/%s ====\n", cfg.D, cfg.E,
+                cfg.K, (double)coef, cfg.gateAct == 1 ? "Logistic" : "Softmax",
+                cfg.gateStruct == 1 ? "Mlp" : "Linear");
+    std::unique_ptr<RL::layers::Moe> cpuOwn = makeCpu(cfg, 909u);
+    RL::layers::Moe &cpu = *cpuOwn;
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceMoe dev;
@@ -699,6 +734,9 @@ static void runAuxGrad(const Cfg &cfg, float coef)
     spec.experts = (std::size_t)cfg.E;
     spec.topK = (std::size_t)cfg.K;
     spec.expertHidden = (std::size_t)cfg.hid;
+    spec.gateActivation = cfg.gateAct;
+    spec.gateStructure = cfg.gateStruct;
+    spec.gateHidden = (std::size_t)cfg.gateHid;
     if (!dev.build(spec)) {
         check(false, "DeviceMoe::build");
         return;
@@ -749,12 +787,15 @@ static void runAuxGrad(const Cfg &cfg, float coef)
     std::vector<std::vector<float>> before, after;
     snapG(before);
     /* aux 之前的一格：把"backward 部分"与"aux 部分"分开的两个独立结论 */
-    std::vector<float> gRef0, gbRef0;
+    const std::size_t ng = gateItems(cfg);
+    std::vector<std::vector<float>> gGateBefore(ng);
     {
-        copyTensor(*cpu.grads()[0], gRef0);
-        copyTensor(*cpu.grads()[1], gbRef0);
-        cmpVec("[aux 前] grad Wg", before[0], gRef0, 1e-6f, 2e-4f);
-        cmpVec("[aux 前] grad bg", before[1], gbRef0, 1e-6f, 2e-4f);
+        for (std::size_t i = 0; i < ng; ++i) {
+            copyTensor(*cpu.grads()[i], gGateBefore[i]);
+            const char *gnm6[6] = {"Wg", "bg", "Wg1", "bg1", "Wg2", "bg2"};
+            const std::string tag = std::string("[aux 前] grad ") + gnm6[i];
+            cmpVec(tag.c_str(), before[i], gGateBefore[i], 1e-6f, 2e-4f);
+        }
     }
 
     cpu.addAuxGradient(coef);
@@ -768,24 +809,25 @@ static void runAuxGrad(const Cfg &cfg, float coef)
 
     const float ga = 1e-6f, gr = 2e-4f;
     {
-        std::vector<float> gRef;
-        copyTensor(*cpu.grads()[0], gRef);
-        cmpVec("aux 后 grad Wg", after[0], gRef, ga, gr);
-        std::vector<float> gbRef;
-        copyTensor(*cpu.grads()[1], gbRef);
-        cmpVec("aux 后 grad bg", after[1], gbRef, ga, gr);
+        const char *gnm6[6] = {"Wg", "bg", "Wg1", "bg1", "Wg2", "bg2"};
+        for (std::size_t i = 0; i < ng; ++i) {
+            std::vector<float> gRef;
+            copyTensor(*cpu.grads()[i], gRef);
+            const std::string tag = std::string("aux 后 grad ") + gnm6[i];
+            cmpVec(tag.c_str(), after[i], gRef, ga, gr);
+            /* [调试] 把"aux 带来的增量"单独打出来（设备 vs CPU） */
+            std::printf("  [读数] aux 增量 %s: 设备=[", gnm6[i]);
+            for (std::size_t k = 0; k < after[i].size(); ++k) {
+                std::printf("%.6g ", (double)(after[i][k] - before[i][k]));
+            }
+            std::printf("] CPU=[");
+            for (std::size_t k = 0; k < gRef.size(); ++k) {
+                std::printf("%.6g ", (double)(gRef[k] - gGateBefore[i][k]));
+            }
+            std::printf("]\n");
+        }
         /* aux 只动门控：专家梯度必须与注入前**逐位**相同 */
-        cmpVec("aux 不改专家梯度(E0.L1.W)", after[2], before[2], 0.0f, 0.0f);
-        /* [调试] 把"aux 带来的增量"单独打出来（设备 vs CPU） */
-        std::printf("  [读数] aux 增量 bg: 设备=[");
-        for (int i = 0; i < cfg.E; ++i) {
-            std::printf("%.6g ", (double)(after[1][(std::size_t)i] - before[1][(std::size_t)i]));
-        }
-        std::printf("] CPU=[");
-        for (int i = 0; i < cfg.E; ++i) {
-            std::printf("%.6g ", (double)(gbRef[(std::size_t)i] - gbRef0[(std::size_t)i]));
-        }
-        std::printf("]\n");
+        cmpVec("aux 不改专家梯度(E0.L1.W)", after[ng], before[ng], 0.0f, 0.0f);
     }
 }
 
@@ -794,14 +836,11 @@ static void runAuxGrad(const Cfg &cfg, float coef)
    ============================================================ */
 static void runTiming(const Cfg &cfg, int iters)
 {
-    std::printf("\n==== 计时 D=%d E=%d topK=%d hidden=%d (iters=%d) ====\n", cfg.D, cfg.E, cfg.K,
-                cfg.hid, iters);
-    RL::layers::Moe cpu(cfg.D, cfg.E, cfg.K,
-                        [&cfg](int d) {
-                            return std::unique_ptr<RL::layers::iLayer>(
-                                new RL::layers::MlpExpert(d, cfg.hid, 31u));
-                        },
-                        777u);
+    std::printf("\n==== 计时 D=%d E=%d topK=%d hidden=%d 门控=%s/%s (iters=%d) ====\n", cfg.D, cfg.E,
+                cfg.K, cfg.hid, cfg.gateAct == 1 ? "Logistic" : "Softmax",
+                cfg.gateStruct == 1 ? "Mlp" : "Linear", iters);
+    std::unique_ptr<RL::layers::Moe> cpuOwn = makeCpu(cfg, 777u);
+    RL::layers::Moe &cpu = *cpuOwn;
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceMoe dev;
@@ -814,6 +853,9 @@ static void runTiming(const Cfg &cfg, int iters)
     spec.experts = (std::size_t)cfg.E;
     spec.topK = (std::size_t)cfg.K;
     spec.expertHidden = (std::size_t)cfg.hid;
+    spec.gateActivation = cfg.gateAct;
+    spec.gateStructure = cfg.gateStruct;
+    spec.gateHidden = (std::size_t)cfg.gateHid;
     if (!dev.build(spec)) {
         check(false, "DeviceMoe::build");
         return;
@@ -866,10 +908,35 @@ static void runTiming(const Cfg &cfg, int iters)
                 "所以小形状下设备必然更慢 —— 这是如实读数，不是闸门）\n");
 }
 
+/* ============================================================
+    [E] 响亮失败：非法门控配置必须在 build 时就拒绝（不能静默退化成 softmax）
+   ============================================================ */
+static void runBadSpec()
+{
+    std::printf("\n==== 非法门控配置（必须响亮失败） ====\n");
+    RL::gpu::DeviceMoe dev;
+    RL::gpu::DeviceMoe::Spec s;
+    s.dim = 8;
+    s.experts = 4;
+    s.topK = 1;
+    s.expertHidden = 6;
+    s.gateStructure = 1;   /* Mlp 但 gateHidden = 0 */
+    check(!dev.build(s), "Mlp 门控缺 gateHidden ⇒ build 返回 false");
+    std::printf("  读数: last_error() = \"%s\"\n", dev.last_error());
+    s.gateHidden = 5;
+    s.gateActivation = 2;  /* 未定义序号 */
+    check(!dev.build(s), "gateActivation=2 ⇒ build 返回 false");
+    std::printf("  读数: last_error() = \"%s\"\n", dev.last_error());
+    s.gateActivation = 1;
+    s.gateStructure = 3;
+    check(!dev.build(s), "gateStructure=3 ⇒ build 返回 false");
+    std::printf("  读数: last_error() = \"%s\"\n", dev.last_error());
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("== rlcore GPU MoE 直通闸门（B1） ==\n");
+    std::printf("== rlcore GPU MoE 直通闸门（B1 + B5 门控变体） ==\n");
     if (!RL::gpu::probe().available) {
         std::printf("[SKIP] 设备不可用: %s\n",
                     RL::gpu::probe().error ? RL::gpu::probe().error : "?");
@@ -877,6 +944,7 @@ int main()
     }
     try {
         runMicroGates();
+        runBadSpec();
         Cfg c1;
         c1.K = 1;
         runParity(c1);
@@ -898,6 +966,23 @@ int main()
         big.hid = 48;
         runParity(big);
         runTiming(big, 10);
+        /* ---- B5：门控变体的四格（logistic 线性 / softmax MLP / logistic MLP + aux）---- */
+        Cfg g1;
+        g1.K = 2;
+        g1.gateAct = 1;                 /* Logistic + Linear */
+        runParity(g1);
+        runAuxGrad(g1, 0.01f);
+        Cfg g2;
+        g2.K = 2;
+        g2.gateStruct = 1;              /* Softmax + Mlp */
+        runParity(g2);
+        Cfg g3;
+        g3.K = 2;
+        g3.gateAct = 1;
+        g3.gateStruct = 1;              /* Logistic + Mlp */
+        runParity(g3);
+        runAuxGrad(g3, 0.01f);
+        runTiming(g2, 20);
     } catch (const std::exception &e) {
         std::printf("[异常] %s\n", e.what());
         ++g_fail;

@@ -9,13 +9,15 @@
     dim 与单样本）：
 
       z    = Wg·x + bg                      (线性门控, 与 CPU 默认 GateStructure::Linear 同)
-      gate = softmax(z)                     (softmax; logistic 门控**未实现**，见下)
+           或 z = Wg2·tanh(Wg1·x + bg1) + bg2 (MLP 门控, GateStructure::Mlp)
+      gate = softmax(z) 或 logistic(z)       (GateActivation::Softmax / Logistic)
       S    = top-k(gate + lossFreeBias)     (严格 `>` ⇒ 并列取小下标)
       o    = Σ_{i∈S} gate_i·expert_i(x)     (加权用 gate，**不含** loss-free 偏置)
       dG_i = <dY, expert_i(x)>              (只对 i∈S)
-      dz   = gate ⊙ (dG − <gate,dG>)        (softmax 的雅可比转置)
-      dX   = Wgᵀ·dz + Σ_{i∈S} g_i·(expert_i 的反向)
-      gWg += dz⊗x ;  gbg += dz
+      dz   = Jᵀ_act(gate)·dG                (softmax: gate⊙(dG−<gate,dG>);
+                                              logistic: dG⊙σ(1−σ))
+      dX   = (门控路径 Wgᵀ·dz / Wg1ᵀ·dHPre) + Σ_{i∈S} g_i·(expert_i 的反向)
+      gWg += dz⊗x ;  gbg += dz              (MLP: gWg2 += dz⊗h_act, gWg1 += dHPre⊗x)
 
     专家 = `layers::MlpExpert` 同构：Linear(dim→hidden)+Tanh → Linear(hidden→hidden)+Tanh
     → Linear(hidden→dim)，每个 Linear 带偏置。
@@ -30,13 +32,16 @@
       * aux 负载损失的统计量（probSum/xSum）在设备上**累加**，`addAuxGradient` 时
         回读 E+D 个数，再复用 `moe_aux_grad` 的设备内核算 dz 与 dz⊗xBar。
 
-    ⚠ 三条口径差异（都是「与 CPU 数值等价、累加顺序不同」或「未实现」，不是 bug）:
+    ⚠ 三条口径差异（都是「与 CPU 数值等价、累加顺序不同」或「已知边界」，不是 bug）:
       1. 梯度是**覆盖**语义（`gemm_batch_t_acc` 的默认），CPU 是跨调用累加 ——
          多次 backward 要累加时显式传 `accumulate=true`；
       2. topK ≥ E 时 CPU 按**下标升序**遍历全部专家，这里是按门控降序（集合相同，
          Σ gate_i·expert_i 的浮点累加顺序不同，差值在 1e-7 量级）；
-      3. `GateActivation::Logistic` / `GateStructure::Mlp` 门控**没有**设备实现
-         （build 会返回 false 并给出原因）：aux 损失的设备内核只支持 softmax 线性门控。
+      3. 门控的 logistic 激活与 MLP 结构的**元素级部分在主机上算**（E 或 gateHidden 个
+         数，极小）：logistic 的 σ(z) 与雅可比 dG⊙σ(1−σ) 在主机按 `linalg::logisticF`
+         的同一分段公式求值，再上传/回读 E 个数；软门控的 softmax 仍在设备核内。
+         这一层本来就是"设备侧参照实现 + 小形状必然更慢"（见下面性能说明），
+         为了 E≤16 个元素的往返去新增内核不划算，且主机侧公式与 CPU 逐位同源。
 
     ⚠ 性能预期：CPU 这一层本来就是**单样本**（一次 forward 一个样本），设备侧每个
     选中专家要 3 次 GEMM + 2 次 tanh + 3 次 add_bias + 若干次搬运，而单次内核启动在
@@ -63,13 +68,21 @@ public:
         std::size_t experts = 0;        /* E */
         std::size_t topK = 1;           /* k，> E 时按 E（与 CPU 的 clamp 一致） */
         std::size_t expertHidden = 0;   /* MlpExpert 的 hidden */
+        /* 门控变体（B5）。取值为 `layers::GateActivation` / `layers::GateStructure`
+           的**同一序号**（0=Softmax/Linear, 1=Logistic/Mlp）—— backends 不依赖 layers
+           头文件，所以这里用 int 而不是那两个枚举，序号契约写在测试里。 */
+        int gateActivation = 0;         /* 0=Softmax 1=Logistic */
+        int gateStructure = 0;          /* 0=Linear  1=Mlp     */
+        std::size_t gateHidden = 0;     /* MLP 门控的隐层宽（gateStructure=1 时必须 >0） */
     };
 
     /* 参数/梯度的**扁平指针表**，顺序 = [0] Wg(E,dim) [1] bg(E)
+       （MLP 门控时紧跟 [2] Wg1(H,dim) [3] bg1(H) [4] Wg2(E,H) [5] bg2(E) —— 与
+        `layers::Moe::params()` 在 enableMlpGate 之后的顺序**完全一致**；
+        线性门控时这两组权重在 CPU 侧同样存在但**不被使用**，梯度恒 0，这里也一样）
        然后每个专家 6 项：L1.W(hidden,dim) L1.b(hidden) L2.W(hidden,hidden) L2.b(hidden)
        L3.W(dim,hidden) L3.b(dim)。
-       即 `layers::Moe::params()[0..1]` + 逐专家 `expert(e)->params()[0..5]`。
-       count 必须等于 2 + 6*E。 */
+       count 必须等于 (gateStructure==Mlp ? 6 : 2) + 6*E。 */
     struct HostParams
     {
         const float *const *tensors = nullptr;
@@ -120,12 +133,17 @@ public:
     bool downloadGate(float *out) const;                    /* 最近一次的门控概率 (E,) */
     bool downloadSelected(float *idxOut, float *valOut) const;   /* (topK) 下标 / 门控值 */
     bool downloadExpertOut(std::size_t e, float *out) const;      /* 专家 e 的输出 (dim,) */
+    /* MLP 门控的隐层激活 tanh(Wg1·x+bg1)（gateHidden 个；线性门控时返回 false） */
+    bool downloadGateHidden(float *out) const;
     const std::vector<float> &lossFreeBias() const;
     /* 参数个数（= layers::Moe 同配置的 paramCount 分项和，用来自检） */
     std::size_t paramCount() const;
     std::size_t dim() const;
     std::size_t experts() const;
     std::size_t topK() const;
+    int gateActivation() const;   /* 0=Softmax 1=Logistic */
+    int gateStructure() const;    /* 0=Linear  1=Mlp      */
+    std::size_t gateHidden() const;
     const char *last_error() const;
 
 private:
