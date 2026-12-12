@@ -70,7 +70,7 @@
 |---|---|
 | chinesechess 全量构建 | **FAILED 0 / error 0** |
 | chinesechess `ctest -j 4 -E "test_ppomcts\|test_dqnmcts$\|test_sacaz$\|test_sacaz_aligned\|test_sacaz_aligned_seq\|test_match"` | **40/40**（606 s，含新增 `test_mamba_fd`；三个 SACAZ 变体与 match/ppomcts/dqnmcts 单列） |
-| SACAZ 系（G32/G33 之后逐套单跑） | `test_sacaz` **476 项 / 0 失败 / 1:06:10**；`test_sacaz_aligned` **482 项 / 0 失败 / 1:07:23** |
+| SACAZ 系（G32/G33 之后逐套单跑） | `test_sacaz` **476 项 / 0 失败 / 1:06:10**；`test_sacaz_aligned` **482 项 / 0 失败 / 1:07:23**；`test_sacaz_aligned_seq` **482 项 / 0 失败 / 2:36** |
 | rlcore `ctest` | **44/44**（10.96 s，含 GPU 四条：Transformer 40 / MoE 384 / TokenMoE 290 / ConvResNet 143 项） |
 | `ctest -L slow -j1` | test_pg 105 s / test_dqn 497 s / **test_dqnmcts 960 s** / test_evab 402 s 全通过；`test_ppomcts` 未收口 |
 | 棋侧 FD 闸门 | `test_sac` **49/0**（含 critic 差分）、`test_mamba_fd` **21/0**（BPTT 差分） |
