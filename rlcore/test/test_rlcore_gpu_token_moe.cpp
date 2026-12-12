@@ -234,7 +234,29 @@ struct Cfg
     int E = 4;
     int K = 1;
     int T = 6;
+    /* B6：专家内部激活（序号 = layers::ActKind：0=Tanh 1=Relu 2=Gelu） */
+    int act = 2;
 };
+
+static RL::layers::ActKind actKindOf(int a)
+{
+    switch (a) {
+    case 0: return RL::layers::ActKind::Tanh;
+    case 1: return RL::layers::ActKind::Relu;
+    default: return RL::layers::ActKind::Gelu;
+    }
+}
+
+static const char *actName(int a)
+{
+    return a == 0 ? "Tanh" : (a == 1 ? "Relu" : "Gelu");
+}
+
+static std::unique_ptr<RL::layers::TokenMoEFFN> makeCpu(const Cfg &cfg, unsigned seed)
+{
+    return std::unique_ptr<RL::layers::TokenMoEFFN>(
+        new RL::layers::TokenMoEFFN(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), seed));
+}
 
 static void bindParams(const RL::layers::TokenMoEFFN &moe, std::vector<const float *> &tp)
 {
@@ -282,11 +304,13 @@ static bool makeDevice(RL::gpu::DeviceTokenMoe &dev, const Cfg &cfg,
     spec.experts = (std::size_t)cfg.E;
     spec.topK = (std::size_t)cfg.K;
     spec.tokens = (std::size_t)cfg.T;
+    spec.activation = cfg.act;
     check(dev.build(spec), "DeviceTokenMoe::build");
     if (!dev.built()) {
         std::printf("  build 失败: %s\n", dev.last_error());
         return false;
     }
+    check(dev.activation() == cfg.act, "设备侧激活标签与 Spec 一致");
     RL::gpu::DeviceTokenMoe::HostParams hp;
     hp.tensors = tp.data();
     hp.count = tp.size();
@@ -296,9 +320,10 @@ static bool makeDevice(RL::gpu::DeviceTokenMoe &dev, const Cfg &cfg,
 
 static void runParity(const Cfg &cfg)
 {
-    std::printf("\n==== 整层对拍 D=%d dff=%d E=%d topK=%d T=%d ====\n", cfg.D, cfg.dff, cfg.E, cfg.K,
-                cfg.T);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, RL::layers::ActKind::Gelu, 5u);
+    std::printf("\n==== 整层对拍 D=%d dff=%d E=%d topK=%d T=%d 激活=%s ====\n", cfg.D, cfg.dff,
+                cfg.E, cfg.K, cfg.T, actName(cfg.act));
+    std::unique_ptr<RL::layers::TokenMoEFFN> cpuOwn = makeCpu(cfg, 5u);
+    RL::layers::TokenMoEFFN &cpu = *cpuOwn;
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     std::printf("  参数项 %zu（期望 %d）paramCount=%lld\n", tp.size(), 2 + 4 * cfg.E,
@@ -438,7 +463,7 @@ static void runLossFreeBias(const Cfg &cfg)
 {
     std::printf("\n==== loss-free 偏置 D=%d dff=%d E=%d topK=%d T=%d ====\n", cfg.D, cfg.dff, cfg.E,
                 cfg.K, cfg.T);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, RL::layers::ActKind::Gelu, 6u);
+    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), 6u);
     cpu.setLossFreeBias(true, 0.5f);
     std::vector<const float *> tp;
     bindParams(cpu, tp);
@@ -489,7 +514,7 @@ static void runAuxGrad(const Cfg &cfg, float coef)
 {
     std::printf("\n==== aux 负载损失 D=%d dff=%d E=%d topK=%d T=%d coef=%.3g ====\n", cfg.D,
                 cfg.dff, cfg.E, cfg.K, cfg.T, (double)coef);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, RL::layers::ActKind::Gelu, 7u);
+    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), 7u);
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceTokenMoe dev;
@@ -565,7 +590,7 @@ static void runTiming(const Cfg &cfg, int iters)
 {
     std::printf("\n==== 计时 D=%d dff=%d E=%d topK=%d T=%d (iters=%d) ====\n", cfg.D, cfg.dff,
                 cfg.E, cfg.K, cfg.T, iters);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, RL::layers::ActKind::Gelu, 5u);
+    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), 5u);
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceTokenMoe dev;
@@ -616,10 +641,31 @@ static void runTiming(const Cfg &cfg, int iters)
                 "每个 (槽,专家) 有 2 次 GEMM + 1 次 GeLU，内核启动 ~10–19 us/次）\n");
 }
 
+/* ============================================================
+    [E] 响亮失败：越界的激活序号必须在 build 时就拒绝（不能静默退化成 GeLU）
+   ============================================================ */
+static void runBadSpec()
+{
+    std::printf("\n==== 非法激活序号（必须响亮失败） ====\n");
+    RL::gpu::DeviceTokenMoe dev;
+    RL::gpu::DeviceTokenMoe::Spec s;
+    s.dim = 8;
+    s.hidden = 12;
+    s.experts = 4;
+    s.topK = 1;
+    s.tokens = 6;
+    s.activation = 3;
+    check(!dev.build(s), "activation=3 ⇒ build 返回 false");
+    std::printf("  读数: last_error() = \"%s\"\n", dev.last_error());
+    s.activation = -1;
+    check(!dev.build(s), "activation=-1 ⇒ build 返回 false");
+    std::printf("  读数: last_error() = \"%s\"\n", dev.last_error());
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("== rlcore GPU TokenMoE 直通闸门（B2） ==\n");
+    std::printf("== rlcore GPU TokenMoE 直通闸门（B2 + B6 激活可配） ==\n");
     if (!RL::gpu::probe().available) {
         std::printf("[SKIP] 设备不可用: %s\n",
                     RL::gpu::probe().error ? RL::gpu::probe().error : "?");
@@ -627,6 +673,7 @@ int main()
     }
     try {
         runMicroGates();
+        runBadSpec();
         Cfg c1;
         c1.K = 1;
         runParity(c1);
@@ -649,6 +696,25 @@ int main()
         big.T = 16;
         runParity(big);
         runTiming(big, 10);
+        /* ---- B6：Tanh / Relu 两条激活路径（Gelu 已在上面各格里）---- */
+        Cfg ct;
+        ct.K = 2;
+        ct.act = 0;                  /* Tanh */
+        runParity(ct);
+        Cfg cr;
+        cr.K = 2;
+        cr.act = 1;                  /* Relu */
+        runParity(cr);
+        runAuxGrad(cr, 0.01f);
+        runTiming(cr, 20);
+        Cfg crBig;
+        crBig.D = 32;
+        crBig.dff = 48;
+        crBig.E = 8;
+        crBig.K = 2;
+        crBig.T = 16;
+        crBig.act = 1;
+        runParity(crBig);
     } catch (const std::exception &e) {
         std::printf("[异常] %s\n", e.what());
         ++g_fail;

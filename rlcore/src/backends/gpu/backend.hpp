@@ -244,6 +244,11 @@ bool softmax_rows_bwd_act(const GpuAct& y, const GpuAct& v, GpuAct& out);
 bool tanh_device(const GpuAct& x, GpuAct& y);
 bool tanh_grad_device(const GpuAct& y, const GpuAct& g, GpuAct& dy);
 
+/* ReLU（B6：TokenMoE 的专家激活可配）。口径与 `RL::linalg::reluTo` /
+   `reluBackwardTo` 逐字相同：x > 0 才通过（0 处取 0），反向判据也用**输出** y。 */
+bool relu_forward(const GpuAct& x, GpuAct& y);
+bool relu_backward(const GpuAct& y, const GpuAct& g, GpuAct& dy);
+
 /* ---- 训练用的两个小算子（PPO 的 CE 损失 + 目标降维）---- */
 /* out[r] = Σ_c x[r][c]（out 形状 (rows,1)；用来把稀疏目标降成"目标行和"） */
 bool row_sum(const GpuAct& x, GpuAct& out);

@@ -1102,6 +1102,24 @@ __kernel void rl_vec_add(__global float* DST, __global const float* SRC, const i
     if (i >= N) return;
     DST[i] += SRC[i];
 }
+
+/* ReLU 与其反向（B6：TokenMoE 的专家激活可配）。
+   口径与 `RL::linalg::reluTo` / `reluBackwardTo` 逐字相同：x > 0 才通过（0 处取 0），
+   反向判据也用**输出** y（与 CPU 的 `Relu::applyBackward` 读 m_y 同源）。 */
+__kernel void rl_relu_fwd(__global float* OUT, __global const float* X, const int N)
+{
+    const int i = get_global_id(0);
+    if (i >= N) return;
+    OUT[i] = (X[i] > 0.0f) ? X[i] : 0.0f;
+}
+
+__kernel void rl_relu_bwd(__global float* OUT, __global const float* Y, __global const float* G,
+                          const int N)
+{
+    const int i = get_global_id(0);
+    if (i >= N) return;
+    OUT[i] = (Y[i] > 0.0f) ? G[i] : 0.0f;
+}
 )CLC" R"CLC(
 /* ===== 通用 GEMM：GpuAct × GpuAct（token 级 attention 直通 `layers::Transformer`）=====
    A/B/C 都是 GpuAct 的补齐布局（行跨距 = cols_pad，补齐列内容未定义）。
@@ -1290,6 +1308,8 @@ struct Ctx
     cl_kernel k_ln_wgrad = nullptr;
     cl_kernel k_gelu_fwd = nullptr;
     cl_kernel k_gelu_bwd = nullptr;
+    cl_kernel k_relu_fwd = nullptr;
+    cl_kernel k_relu_bwd = nullptr;
     cl_kernel k_vec_add = nullptr;
     cl_kernel k_mm_nt = nullptr;
     cl_kernel k_mm_nn = nullptr;
@@ -1451,6 +1471,8 @@ bool init_ctx(Ctx& c)
     c.k_ln_wgrad = a.CreateKernel(c.program, "rl_ln_wgrad", &err);
     c.k_gelu_fwd = a.CreateKernel(c.program, "rl_gelu_fwd", &err);
     c.k_gelu_bwd = a.CreateKernel(c.program, "rl_gelu_bwd", &err);
+    c.k_relu_fwd = a.CreateKernel(c.program, "rl_relu_fwd", &err);
+    c.k_relu_bwd = a.CreateKernel(c.program, "rl_relu_bwd", &err);
     c.k_vec_add = a.CreateKernel(c.program, "rl_vec_add", &err);
     c.k_mm_nt = a.CreateKernel(c.program, "rl_mm_nt", &err);
     c.k_mm_nn = a.CreateKernel(c.program, "rl_mm_nn", &err);
@@ -1474,6 +1496,7 @@ bool init_ctx(Ctx& c)
         c.k_sub == nullptr || c.k_zero == nullptr || c.k_put_indexed == nullptr || c.k_ln_fwd == nullptr ||
         c.k_ln_stats == nullptr || c.k_ln_bwd == nullptr || c.k_ln_wgrad == nullptr ||
         c.k_gelu_fwd == nullptr || c.k_gelu_bwd == nullptr || c.k_vec_add == nullptr ||
+        c.k_relu_fwd == nullptr || c.k_relu_bwd == nullptr ||
         c.k_mm_nt == nullptr || c.k_mm_nn == nullptr || c.k_mm_tn == nullptr ||
         c.k_mask_causal == nullptr || c.k_attn_sm == nullptr ||
         c.k_small_matvec_t == nullptr || c.k_copy_cols == nullptr ||
@@ -3562,6 +3585,46 @@ bool gelu_backward(const GpuAct& xPre, const GpuAct& g, GpuAct& dx)
     a.SetKernelArg(c.k_gelu_bwd, 3, sizeof(int), &N);
     std::size_t gs = roundup((std::size_t)N, 64), l = 64;
     return a.EnqueueNDRangeKernel(c.queue, c.k_gelu_bwd, 1, nullptr, &gs, &l, 0, nullptr, nullptr) == CL_SUCCESS;
+}
+
+/* ReLU（B6）：y = max(0,x)（0 处取 0）；反向 dy = (y > 0) ? g : 0，用**输出**判据 ——
+   与 `RL::linalg::reluTo` / `reluBackwardTo` 及 `layers::Relu` 逐字相同。 */
+bool relu_forward(const GpuAct& x, GpuAct& y)
+{
+    if (!x.valid() || !y.valid() || x.rows() != y.rows() || x.cols() != y.cols()) { return false; }
+    Ctx& c = ctx();
+    if (!c.ok) { return false; }
+    Api& a = api();
+    const int N = (int)(x.rows() * x.cols_pad());
+    cl_mem xb = (cl_mem)x.native_handle(), yb = (cl_mem)y.native_handle();
+    a.SetKernelArg(c.k_relu_fwd, 0, sizeof(cl_mem), &yb);
+    a.SetKernelArg(c.k_relu_fwd, 1, sizeof(cl_mem), &xb);
+    a.SetKernelArg(c.k_relu_fwd, 2, sizeof(int), &N);
+    std::size_t g = roundup((std::size_t)N, 64), l = 64;
+    return a.EnqueueNDRangeKernel(c.queue, c.k_relu_fwd, 1, nullptr, &g, &l, 0, nullptr, nullptr) ==
+           CL_SUCCESS;
+}
+
+bool relu_backward(const GpuAct& y, const GpuAct& g, GpuAct& dy)
+{
+    if (!y.valid() || !g.valid() || !dy.valid()) { return false; }
+    if (y.rows() != g.rows() || y.cols() != g.cols() || y.rows() != dy.rows() ||
+        y.cols() != dy.cols()) {
+        return false;
+    }
+    Ctx& c = ctx();
+    if (!c.ok) { return false; }
+    Api& a = api();
+    const int N = (int)(y.rows() * y.cols_pad());
+    cl_mem yb = (cl_mem)y.native_handle(), gb = (cl_mem)g.native_handle(),
+           db = (cl_mem)dy.native_handle();
+    a.SetKernelArg(c.k_relu_bwd, 0, sizeof(cl_mem), &db);
+    a.SetKernelArg(c.k_relu_bwd, 1, sizeof(cl_mem), &yb);
+    a.SetKernelArg(c.k_relu_bwd, 2, sizeof(cl_mem), &gb);
+    a.SetKernelArg(c.k_relu_bwd, 3, sizeof(int), &N);
+    std::size_t gs = roundup((std::size_t)N, 64), l = 64;
+    return a.EnqueueNDRangeKernel(c.queue, c.k_relu_bwd, 1, nullptr, &gs, &l, 0, nullptr, nullptr) ==
+           CL_SUCCESS;
 }
 
 bool vec_add(const GpuAct& src, GpuAct& dst)

@@ -35,6 +35,7 @@ struct DeviceTokenMoe::Impl
 {
     Spec spec;
     std::size_t D = 0, dff = 0, E = 0, K = 0, S = 0;
+    int act = 2;   /* 0=Tanh 1=Relu 2=Gelu（= layers::ActKind 的序号） */
     bool built = false;
     std::string err;
 
@@ -100,6 +101,7 @@ std::size_t DeviceTokenMoe::hidden() const { return m_impl ? m_impl->dff : 0; }
 std::size_t DeviceTokenMoe::experts() const { return m_impl ? m_impl->E : 0; }
 std::size_t DeviceTokenMoe::topK() const { return m_impl ? m_impl->K : 0; }
 std::size_t DeviceTokenMoe::tokens() const { return m_impl ? m_impl->S : 0; }
+int DeviceTokenMoe::activation() const { return m_impl ? m_impl->act : 2; }
 const char *DeviceTokenMoe::last_error() const
 {
     return (m_impl && !m_impl->err.empty()) ? m_impl->err.c_str() : "";
@@ -130,11 +132,15 @@ bool DeviceTokenMoe::build(const Spec &spec)
     }
     const std::size_t D = spec.dim, H = spec.hidden, E = spec.experts, R = spec.tokens;
     const std::size_t K = (spec.topK > E) ? E : spec.topK;
+    if (spec.activation < 0 || spec.activation > 2) {
+        return s.fail("Spec.activation 只能是 0(Tanh) / 1(Relu) / 2(Gelu)");
+    }
     s.D = D;
     s.dff = H;
     s.E = E;
     s.K = K;
     s.S = R;
+    s.act = spec.activation;
 
     s.exps.clear();
     s.exps.resize(E);
@@ -363,7 +369,15 @@ bool DeviceTokenMoe::forwardTo(const GpuAct &x, GpuAct &out)
             REQ(s.exps[e].up.gemm_batch_acc(g.subX, g.preUp));
             REQ(add_bias(g.preUp, s.exps[e].bUp.data()));
             REQ(g.act.zero());
-            REQ(gelu_forward(g.preUp, g.act));
+            /* 激活分派（B6）：Gelu 走融合核（对**输入**求导），Tanh/Relu 走设备核
+               （对**输出**求导）—— 与 CPU 的 `Layer<Gelu>` 特化同口径。 */
+            if (s.act == 2) {
+                REQ(gelu_forward(g.preUp, g.act));
+            } else if (s.act == 1) {
+                REQ(relu_forward(g.preUp, g.act));
+            } else {
+                REQ(tanh_device(g.preUp, g.act));
+            }
             REQ(g.outg.zero());
             REQ(s.exps[e].down.gemm_batch_acc(g.act, g.outg));
             REQ(add_bias(g.outg, s.exps[e].bDown.data()));
@@ -452,7 +466,14 @@ bool DeviceTokenMoe::backwardTo(const GpuAct &dY, GpuAct &dX, bool accumulate)
             REQ(g.dAct.zero());
             REQ(x.down.gemm_batch_x_acc(g.subDY, g.dAct));
             REQ(g.dPre.zero());
-            REQ(gelu_backward(g.preUp, g.dAct, g.dPre));
+            /* 激活反向分派（B6）：Gelu 对**输入** preUp 求导；Tanh/Relu 对**输出** act 求导。 */
+            if (s.act == 2) {
+                REQ(gelu_backward(g.preUp, g.dAct, g.dPre));
+            } else if (s.act == 1) {
+                REQ(relu_backward(g.act, g.dAct, g.dPre));
+            } else {
+                REQ(tanh_grad_device(g.act, g.dAct, g.dPre));
+            }
             REQ(x.up.gemm_batch_t_acc(g.dPre, g.subX, true));
             REQ(x.up.col_sum(g.dPre, x.gbUp.data()));
             REQ(g.dXg.zero());
