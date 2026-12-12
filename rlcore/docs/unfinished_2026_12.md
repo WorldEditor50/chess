@@ -25,10 +25,12 @@
 
 - **C5** `layers/` 切 `policies/` 标签（切换点见台账 C5 行：`activation.h:31/113/123`、`transformer.h:56/110/134`、`token_moe.h:62`）
 - **C6** `loss` 的归约标签接入（会动 6 个 loss 头）
-- **C7** `EvalPlan` 偏移打包 / 分支合并建模
-- **A1** LayerNorm 的 γ/β 与 3 个 bias 仍在主机标量
+- ~~**C7** `EvalPlan` 偏移打包 / 分支合并建模~~ —— **✅ 评估完成（G34）：偏移打包收益为 0**
+  （两分支+合并的图 `peak/bound = 1536/1536 = 1.0000`、递减链 `768/768 = 1.0000`），
+  槽级 best-fit 复用已达理论下界；剩余只可能是"多区间生命周期"或层级分支合并建模，当前无动因
+- ~~**A5** `EvalPlan` 只到槽级复用~~ —— 同 C7（已量到下界）
+- **A1** LayerNorm 的 γ/β 与 3 个 bias 仍在主机标量（GPU 侧，和设备直通路径一起做）
 - **A2** 内核启动 10–19 µs 偏高（已 −29%，再压需大内核或命令缓冲）
-- **A5** `EvalPlan` 只到槽级复用
 - **B4** 设备侧 `TransformerEncoder` / `SeqTransformer` 的组装与对拍（B5/B6 已完成，见 G30）
 - **D2''** 口径差异清单余项（GELU 已补 `layers::GeluErf`）
 - **D3** 棋侧接线试点：`SparseMoE` → `layers::Moe`、`ConvResNetExpert` → `layers::ConvResNet`

@@ -236,6 +236,83 @@ static void testInvalidPlan()
     CHECK(p2.bufferCount() == 1);
 }
 
+/* ---------------- ⑤ 分支图: 与"理论下界"比较（A5/C7 的结项读数） ----------------
+ *
+ * 台账 A5/C7 的原文是"`EvalPlan` 只到槽级复用 … 再压需偏移打包或显式建分支合并"。
+ * 这条要用**下界**来判：一个计划的任何分配方案都不可能低于
+ *      bound = max_step Σ_{本步处于生命周期内的中间量} 对齐字节数
+ * （同一步里，层要读输入同时写输出 ⇒ 这两块必须同时存在）。
+ * 于是 `peakBytes / bound == 1` 就说明"偏移打包没有空间可挖"——不必再实现它。
+ *
+ * 本节的图刻意做成 **两分支 + 合并**（两条支路的输出都被合并步消费）：
+ *      h0 → A → hA ┐
+ *      h0 → B → hB ┴→ M → hM(keep)
+ * 生命周期: hA=[0,2] hB=[1,2] hM=[2,2..]，所以 step 2 上三者同时活着 ⇒ 下界 = 3 块。
+ */
+static std::size_t liveLowerBound(const EvalPlan &plan)
+{
+    const std::vector<EvalPlan::Handle> &hs = plan.handles();
+    const std::vector<EvalPlan::Step> &steps = plan.steps();
+    std::vector<std::int64_t> producedAt(hs.size(), -1);
+    for (std::size_t si = 0; si < steps.size(); ++si) {
+        for (int h : steps[si].outputs) { producedAt[(std::size_t)h] = (std::int64_t)si; }
+    }
+    std::size_t bound = 0;
+    for (std::size_t si = 0; si < steps.size(); ++si) {
+        std::size_t live = 0;
+        for (std::size_t h = 0; h < hs.size(); ++h) {
+            if (hs[h].external) { continue; }
+            const std::int64_t p = producedAt[h];
+            if (p < 0 || p > (std::int64_t)si) { continue; }
+            const std::int64_t last = hs[h].lastUse < 0 ? p : hs[h].lastUse;
+            if ((std::int64_t)si > last) { continue; }
+            const std::size_t elems = (std::size_t)((hs[h].elems + 15) / 16 * 16);
+            live += elems * sizeof(float);
+        }
+        if (live > bound) { bound = live; }
+    }
+    return bound;
+}
+
+static void testBranchGraphBound()
+{
+    std::printf("\n[E] 分支图 (两分支 + 合并): peakBytes vs 理论下界\n");
+    EvalPlan plan((std::int64_t)kOutElems);
+    const int hA = plan.addLayer(0, {plan.inputHandle()}, kOutElems, false);
+    const int hB = plan.addLayer(1, {plan.inputHandle()}, kOutElems, false);
+    const int hM = plan.addLayer(2, {hA, hB}, kOutElems, true);
+    CHECK(plan.finalize());
+    CHECK(hM == (int)plan.outputHandle());
+
+    const std::size_t bound = liveLowerBound(plan);
+    const double ratio = bound > 0 ? (double)plan.peakBytes() / (double)bound : 0.0;
+    std::printf("    peakBytes = %zu, 理论下界 = %zu, peak/bound = %.4f\n",
+                plan.peakBytes(), bound, ratio);
+    std::printf("    naiveBytes = %zu, bufferCount = %zu\n", plan.naiveBytes(),
+                plan.bufferCount());
+    CHECK(plan.peakBytes() >= bound);            /* 不可能低于下界 */
+    CHECK(ratio <= 1.05);                        /* 已经贴着下界 ⇒ 偏移打包无可挖空间 */
+    /* naive 对照: 三块中间量各占一块 = 3 块 ⇒ 这一档本来就没有"复用"可言 */
+    CHECK(plan.peakBytes() == plan.naiveBytes());
+
+    /* 另造一个**尺寸递减**的链（大 → 中 → 小），看 best-fit 复用有没有浪费 */
+    {
+        EvalPlan p3((std::int64_t)kOutElems);
+        const int a1 = p3.addLayer(0, {p3.inputHandle()}, (std::size_t)kOutElems, false);
+        const int a2 = p3.addLayer(1, {a1}, (std::size_t)kOutElems / 2, false);
+        const int a3 = p3.addLayer(2, {a2}, (std::size_t)kOutElems / 4, true);
+        CHECK(p3.finalize());
+        const std::size_t b3 = liveLowerBound(p3);
+        const double r3 = b3 > 0 ? (double)p3.peakBytes() / (double)b3 : 0.0;
+        std::printf("    递减链 (1x → 1/2x → 1/4x): peak %zu / bound %zu = %.4f"
+                    " (naive %zu, buffers %zu)\n",
+                    p3.peakBytes(), b3, r3, p3.naiveBytes(), p3.bufferCount());
+        CHECK(p3.peakBytes() >= b3);
+        CHECK(r3 <= 1.05);
+        (void)a3;
+    }
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -244,6 +321,7 @@ int main()
     testPlanMatchesManual();
     testRerunDoesNotGrow();
     testInvalidPlan();
+    testBranchGraphBound();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
