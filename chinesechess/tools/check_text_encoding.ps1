@@ -10,8 +10,25 @@
 #
 #  HARD problems (exit 1) -- the file content is damaged or unreadable:
 #    [NOT-UTF8]   file is not valid UTF-8 (GBK-encoded or byte-damaged)
-#    [MOJIBAKE]   >=15% of CJK lines carry mojibake-signature characters
+#    [MOJIBAKE]   >=2% of CJK lines carry mojibake-signature characters
+#                 (>=1 such line; see the "quoted samples" note below)
 #    [FFFD]       contains U+FFFD replacement characters
+#
+#  MOJIBAKE counting rule (2026-12, ledger item E2/E2b):
+#    A line is a "hit" only if the signature survives the **sample-stripping**
+#    below AND dominates that line's CJK content: fenced code blocks, inline
+#    `code` spans and quoted spans (ASCII "..." and the full-width forms
+#    U+201C/D, U+300C/D, U+300E/F) are removed first, then a line counts only
+#    when >=30% of its remaining CJK characters are signature characters.
+#    Reason: several docs in this repo *quote* mojibake on purpose
+#    (encoding_safety_for_agents_2026_11.md and the ledger itself), and
+#    tightening the threshold without this rule flagged exactly those five
+#    files instead of real damage (E2b measured: 5 false positives at ratio
+#    0.02 / minLines 1).  With the rule, the worst remaining file is 0.11%
+#    (one quoted sample in CMakeLists.txt) while a double-encoded file still
+#    hits ~86-100%.  Self-test (2026-12): a 12-line fully corrupted file is
+#    reported at 86%, a doc quoting the same sample in `code` / “quotes” /
+#    a fence passes; the whole repo is green at 0.02/1.
 #
 #  INFO (printed with -Verbose, never fails the run) -- repo already has these:
 #    [BOM]        UTF-8 BOM present (deliberate for MSVC sources and .ps1)
@@ -33,8 +50,8 @@
 param(
     [string]$Root = "",
     [switch]$Quiet,
-    [double]$MojibakeRatio = 0.15,
-    [int]$MojibakeMinLines = 2
+    [double]$MojibakeRatio = 0.02,
+    [int]$MojibakeMinLines = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,6 +81,26 @@ $MojibakeAlphabet = -join ($MojibakeCodePoints | ForEach-Object { [char]$_ })
 $MojibakeRegex = [regex]('[' + [regex]::Escape($MojibakeAlphabet) + ']')
 $CjkRegex = [regex]('[\u4e00-\u9fff]')
 $FffdRegex = [regex]([string][char]0xFFFD)
+
+# --- sample-stripping (see the header note) --------------------------------
+# A fenced code block (``` or ~~~) is skipped entirely; inline `code` spans and
+# quoted spans are removed from each remaining line before testing.  Quotes
+# cover ASCII "..." plus the full-width double/single quotation marks used by
+# this repo's prose (U+201C/D, U+300C/D, U+300E/F) -- a sample quoted with
+# with the full-width forms must be treated the same as an ASCII-quoted one.
+# Rationale: this repo carries docs that QUOTE mojibake samples on purpose.
+$FenceRegex = [regex]('^\s*(```|~~~)')
+$InlineCodeRegex = [regex]('`[^`]*`')
+$Q = @(0x0022, 0x201C, 0x300C, 0x300E)
+$Qc = @(0x0022, 0x201D, 0x300D, 0x300F)
+$qPat = ''
+foreach ($i in 0..3) {
+    $l = [string][char]$Q[$i]; $r = [string][char]$Qc[$i]
+    if ($qPat.Length -gt 0) { $qPat += '|' }
+    $qPat += ('[' + [regex]::Escape($l) + '][^' + [regex]::Escape($r) + ']*[' +
+              [regex]::Escape($r) + ']')
+}
+$QuotedSpanRegex = [regex]($qPat)
 
 $SkipDirRegex = '\\(\.git|node_modules|build[\w\-]*|\.r1build|\.cache|\.vs|__pycache__)(\\|$)'
 $SkipExtRegex = '\.(exe|dll|lib|obj|o|a|pdb|ilk|dat|bin|png|jpg|jpeg|gif|ico|zip|7z|zstd|db|so|dylib|pdf|docx|xlsx)$'
@@ -109,10 +146,22 @@ foreach ($f in $files) {
     if ($fffd -gt 0) { $hard.Add("[FFFD x$fffd] $rel") }
 
     $cjkLines = 0; $hitLines = 0
+    $inFence = $false
     foreach ($line in ($text -split "`n")) {
-        if (-not $CjkRegex.IsMatch($line)) { continue }
+        if ($FenceRegex.IsMatch($line)) { $inFence = -not $inFence; continue }
+        if ($inFence) { continue }
+        # strip deliberately quoted samples, then count (E2/E2b rule)
+        $probe = $InlineCodeRegex.Replace($line, '')
+        $probe = $QuotedSpanRegex.Replace($probe, '')
+        if (-not $CjkRegex.IsMatch($probe)) { continue }
         $cjkLines++
-        if ($MojibakeRegex.IsMatch($line)) { $hitLines++ }
+        # a line is a hit only when the signature DOMINATES its CJK content
+        # (>=30% of this line's CJK characters are signature characters).
+        # A whole-line sample (real damage) is ~100%; a stray quoted sample
+        # that survived stripping is a few characters in a long sentence.
+        $nc = $CjkRegex.Matches($probe).Count
+        $nm = $MojibakeRegex.Matches($probe).Count
+        if ($nc -gt 0 -and ($nm / $nc) -ge 0.3) { $hitLines++ }
     }
     if ($cjkLines -ge 5 -and $hitLines -ge $MojibakeMinLines) {
         $ratio = $hitLines / $cjkLines
