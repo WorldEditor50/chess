@@ -39,8 +39,8 @@
 | 项 | 现状 |
 |---|---|
 | `test_ppomcts` | **未收口**：1660 CPU 秒后 CPU 时间停滞（较长时间内仅增 9 s），已人工终止。需加节级输出定位停滞点；不能确认"本来就慢"还是"切到 Seq 后真的有等待" |
-| `test_sacaz` | **未跑**：不在 `slow` 标签里，TIMEOUT 已从 600 抬到 1800，本轮未执行 |
-| `test_match` | 上次 390 项断言 / 0 失败，但那是在 `copyTo` 与 `ScaledConcat` 置零**之前**的代码状态；本轮 `ctest -j 4 -E "test_ppomcts\|test_dqnmcts$\|test_sacaz\|test_match"` 为 **40/40**，它仍不在该闸门内 |
+| `test_sacaz` | **已跑，红的**（台账 G32）：`[4] critic 学习` **3 项失败**（`Q 朝目标方向移动` / `误差下降` / `误差降到 0.25 以内`），`[12]` 直接 **AV 崩溃**。崩溃点已用 cdb + 临时 `/Zi` 定位到 `SACAZMoETbAgent::getLegalActions`（`sacazmoetbagent.cpp:856` 的 `actionMask[aidx] = 1.0f`），根因是 G21 之后 `SACAZMoETbAgent::ALIGNED_REPR = true`（8100 列）而测试仍用 `SACAZAgent::ACTION_DIM`（128）建掩码 ⇒ 越界写。修复方向与行号范围写在 G32 行（约 20 处改用 `decltype(agent)::ACTION_DIM/STATE_DIM`）。`[4]` 那 3 项是**独立缺陷**，需单独查 |
+| `test_match` | ✅ **已复跑**：单独跑 **390 项断言 / 0 失败 / exit 0**（46.5 分钟），覆盖 `copyTo` 与 `ScaledConcat` 置零之后的代码状态 |
 | 权重兼容 / 棋力 | 默认专家 TB→Seq 后旧 TB 权重会被结构指纹拒载；**未做棋力回归**（只能证明梯度与更新数值正确） |
 | **E2** | 已实测但**未修**：调阈值会在 5 个"引用乱码样例"的文档上误报 ⇒ 需"只统计源码行 / 排除示例块"的规则 |
 | Mamba 修复的影响面 | `MambaLayer` 的唯一消费者 `MPG` 全仓无调用点（`mpg.h/.cpp` 只被自己引用）⇒ 零填充 bug 的修复不影响任何现存 agent；但它同时说明"MPG 这条算法路径从未被跑过"（若将来启用，需要单独一轮数值验证） |

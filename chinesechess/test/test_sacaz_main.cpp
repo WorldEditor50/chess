@@ -3676,24 +3676,42 @@ int main()
     /* 固定随机种子, 让测试可复现 */
     RL::Random::setSeed(20240913);
 
-    testMaskedSoftmax();
-    testSelectMove();
-    testSoftValue();
-    testCriticLearning();
-    testExploreInvariant();
-    testSaveLoad();
-    testSelfPlayLoop();
-    testBackboneCost();
-    testSparseMoECost();
-    testBackboneSweep();
-    testPpoPort();
-    testTbExpertAgent();
-    testLegacyAgentClass();
-    testRewardShaping();
-    testPosReward();
-    testLearnFromSearch();
-    testSharedTrunkAndTbHeads();
-    testHumanGameTerminalChannel();
+    /*
+       ⚠ 每一节都套一层 try/catch：此前 [11] 一进来就让进程以 0xC0000409
+       (`__fastfail` / 未捕获异常) 直接消失 —— 没有任何输出、ctest 只记
+       "Failed"、连是哪一节的哪一行都不知道。这里把异常**变成一行可读的失败**，
+       并且后续各节仍继续跑（保持计数口径）。
+    */
+    auto run = [](const char *name, void (*fn)()) {
+        try {
+            fn();
+        } catch (const std::exception &e) {
+            ++g_failed;
+            std::printf("  [异常] %s: %s\n", name, e.what());
+        } catch (...) {
+            ++g_failed;
+            std::printf("  [异常] %s: 非 std::exception\n", name);
+        }
+    };
+
+    run("testMaskedSoftmax", testMaskedSoftmax);
+    run("testSelectMove", testSelectMove);
+    run("testSoftValue", testSoftValue);
+    run("testCriticLearning", testCriticLearning);
+    run("testExploreInvariant", testExploreInvariant);
+    run("testSaveLoad", testSaveLoad);
+    run("testSelfPlayLoop", testSelfPlayLoop);
+    run("testBackboneCost", testBackboneCost);
+    run("testSparseMoECost", testSparseMoECost);
+    run("testBackboneSweep", testBackboneSweep);
+    run("testPpoPort", testPpoPort);
+    run("testTbExpertAgent", testTbExpertAgent);
+    run("testLegacyAgentClass", testLegacyAgentClass);
+    run("testRewardShaping", testRewardShaping);
+    run("testPosReward", testPosReward);
+    run("testLearnFromSearch", testLearnFromSearch);
+    run("testSharedTrunkAndTbHeads", testSharedTrunkAndTbHeads);
+    run("testHumanGameTerminalChannel", testHumanGameTerminalChannel);
 
     std::printf("\n=== %d 项断言, %d 项失败 ===\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
