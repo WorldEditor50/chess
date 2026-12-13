@@ -109,6 +109,22 @@ inline void matmulAcc(Tensor &C, const Tensor &A, const Tensor &B)
     float *c = C.data();
     const float *a = Ac.data();
     const float *b = Bc.data();
+    /*
+     *  N == 1 快路径（2026-12，与 `matmulNtAcc` 的 M == 1 那条**成对**）:
+     *
+     *      C(M×1) += A(M×K) · B(K×1)  ⇒  C[i] += dot(A_row_i, B)
+     *
+     *  这正是 `gemv_ikkj` 的形状。**不加这一行就会掉进标量三重循环** ——
+     *  `mm_ikkj` 的 `mmShapeOk` 要求四个维度都 ≥ 内核步长（AVX2 float = 32），
+     *  而 N == 1 必然不满足 ⇒ 1260×1260 的权重乘一个列向量会退化成 1.6 M 次标量 MAC。
+     *
+     *  这个形状恰好是**棋侧 agent 的推理与训练主路径**（单样本 ⇒ N=1）:
+     *  实测（同一台机器、同一份二进制，`bench_ppo_backbone_tb`）它让 TB 骨干的
+     *  单次模拟从 4.4 ms 涨到 29.4 ms（**6.6×**）、MLP 骨干 0.135 → 0.301 ms（2.2×），
+     *  训练批 2.5 s → 11.2 s（4.5×）。口径与 `matmulNtAcc` 的 gemv 快路径一致
+     *  （SIMD dot，累加顺序与标量**非逐位**；同 C3 ⇒ 验收用容差闸门）。
+     */
+    if (N == 1 && simdops::gemv_ikkj(c, M, a, K, b)) { return; }
     if (simdops::mm_ikkj(c, M, N, a, M, K, b, K, N)) { return; }
     detail::mulAccScalar(c, M, N, a, K, b);
 }
@@ -187,6 +203,30 @@ inline void matmulTnAcc(Tensor &C, const Tensor &A, const Tensor &B)
     float *c = C.data();
     const float *a = Ac.data();
     const float *b = Bc.data();
+    /*
+     *  K == 1 快路径（2026-12，单样本训练的主形状）:
+     *
+     *      C(M×N) += A(1×M)ᵀ · B(1×N)   ⇒   C[i][j] += a[i] · b[j]      （外积累加）
+     *
+     *  `mm_kikj` 的 `mmShapeOk` 要求 x1Row(=K) ≥ 内核步长（AVX2 = 32），K == 1 必然不满足
+     *  ⇒ 掉进下面的标量三重循环（内层 t 只转一圈 ⇒ 1.6 M 次标量 MAC，完全没向量化）。
+     *  而 `PPO::accumulateGrad` 是**逐样本**调用的（`learnBatch` 里一条样本一次前向+反向），
+     *  所以"权重梯度 dW += dYᵀ·x" 在训练全程都是这个形状。
+     *
+     *  数值口径: 这里每个 (i,j) 只有**一项**乘积（t 循环只有 t=0），所以 `c += a*b`
+     *  与标量回退的 `acc = a*b; c += acc` **逐位相同**（一次舍入，顺序唯一）。
+     *  实测（`bench_ppo_backbone_tb`，TB 骨干批学习 24 次）见提交信息。
+     */
+    if (K == 1) {
+        const float *a0 = a;          /* 1×M（连续） */
+        const float *b0 = b;          /* 1×N（连续） */
+        for (std::size_t i = 0; i < M; ++i) {
+            const float ai = a0[i];
+            float *ci = c + i * N;
+            for (std::size_t j = 0; j < N; ++j) { ci[j] += ai * b0[j]; }
+        }
+        return;
+    }
     if (simdops::mm_kikj(c, M, N, a, K, M, b, K, N)) { return; }
     /* 标量回退: 把 Aᵀ 想成 (A 的列) 与 B 的行做点积, k 升序 */
     for (std::size_t i = 0; i < M; ++i) {
