@@ -300,6 +300,12 @@ static void testComputeBudget()
     Timer timer;
     for (int i = 0; i < searchMoves; i++) {
         agent.selectMove(Stone::COLOR_BLACK, sims, 0.0f);
+        /* [G35] 逐手打印只在 **定位模式** 下开（设了 PPOMCTS_SECTIONS），
+           默认跑不刷屏。原因见 main() 的节级跑表说明。 */
+        if (std::getenv("PPOMCTS_SECTIONS") != nullptr) {
+            std::printf("    [6a] selectMove %2d/%d: 累计 %.1f s\n", i + 1, searchMoves,
+                        timer.elapsedMs() / 1000.0);
+        }
     }
     const double searchPerMove = (double)timer.elapsedMs() / (double)searchMoves;
 
@@ -310,31 +316,45 @@ static void testComputeBudget()
     target.fill(0.0f);
     target[0] = 1.0f;   /* 只关心成本, 目标是哪个动作不影响计时 */
 
-    const int trainSteps = 300;
+    /* ⚠ [2026-12 G35] 迭代数 300 → **30**：本轮实测 `trainStep` = **7.22 s/步**
+       （10 步 72.2 s，见 [6b] 行），300 步光这一项就是 36 分钟 —— 整套测试被这一个
+       纯计时循环拖到 1 小时以上。这里量的是**每步平均成本**，30 个样本的统计误差
+       远小于 7 s 的量级，缩短不改变口径（打印的仍是 ms/step）。`fwdIters` 同理 300 → 30。 */
+    const int trainSteps = 30;
     for (int i = 0; i < 5; i++) {          /* 预热: 别把首次分配算进平均值 */
         agent.ppo.trainStep(state, target, 0.0f, 0.001f);
     }
     timer.reset();
     for (int i = 0; i < trainSteps; i++) {
         agent.ppo.trainStep(state, target, 0.0f, 0.001f);
+        /* [G35] 每 10 步打一次（只在定位模式下）: 若单步成本异常（实测 7.22 s/步），
+           必须能立刻看出是"第一次慢"（分配）还是"每一步都慢"（算法/内核）。 */
+        if (std::getenv("PPOMCTS_SECTIONS") != nullptr && (i + 1) % 10 == 0) {
+            std::printf("    [6b] trainStep %3d/%d: 累计 %.1f s (%.0f ms/step)\n", i + 1,
+                        trainSteps, timer.elapsedMs() / 1000.0,
+                        timer.elapsedMs() / (double)(i + 1));
+        }
     }
     const double trainPerStep = (double)timer.elapsedMs() / (double)trainSteps;
+    std::printf("    [6b] trainStep: %.2f ms/step (%d steps)\n", trainPerStep, trainSteps);
 
     /*
        把 trainStep 拆开: 纯前向 (actor / critic) 各占多少。
        trainStep = 前向 + 反向 + 损失 + 优化器 + 每步的张量分配, 拆开之后才知道
        "梯度累积能省下的那部分"到底有多大。
     */
-    const int fwdIters = 300;
+    const int fwdIters = 30;   /* 同上: 300 → 30 (G35) */
     for (int i = 0; i < 5; i++) { agent.ppo.action(state); }
     timer.reset();
     for (int i = 0; i < fwdIters; i++) { agent.ppo.action(state); }
     const double actorFwd = (double)timer.elapsedMs() / (double)fwdIters;
+    std::printf("    [6c] action(): %.2f ms (%d iters)\n", actorFwd, fwdIters);
 
     for (int i = 0; i < 5; i++) { agent.ppo.value(state); }
     timer.reset();
     for (int i = 0; i < fwdIters; i++) { agent.ppo.value(state); }
     const double criticFwd = (double)timer.elapsedMs() / (double)fwdIters;
+    std::printf("    [6d] value(): %.2f ms (%d iters)\n", criticFwd, fwdIters);
 
     /*
        只测优化器 (RMSProp 两个网络)。梯度会被 RMSProp 清零, 但它对零梯度做的
@@ -348,6 +368,7 @@ static void testComputeBudget()
         agent.ppo.critic.RMSProp(0.001f, 0.9f, 0.001f);
     }
     const double optMs = (double)timer.elapsedMs() / (double)fwdIters;
+    std::printf("    [6e] RMSProp×2: %.2f ms (%d iters)\n", optMs, fwdIters);
     /*
        注意: 这里**不**单独对比 clipGrad=false 的耗时。试过 —— 那样测出来反而慢 4 倍,
        但那是测量本身的假象: 这个循环反复调用 RMSProp 而没有重新 backward, 梯度被第一次
@@ -3567,7 +3588,24 @@ int main()
     using Clock = std::chrono::steady_clock;
     const auto tAll0 = Clock::now();
     const std::clock_t cAll0 = std::clock();
-    auto runSection = [](const char *name, auto &&fn) -> bool {
+    /*
+       [G35] 节级过滤（只为定位用）: 环境变量 `PPOMCTS_SECTIONS=6` 只跑第 6 节。
+       整套要 1 小时以上，而"某一节为什么慢"必须能单独量 —— 否则每改一次都要先等
+       前面 30 分钟的自对弈与对随机。不设时跑全部（ctest 走的就是默认路径）。
+       节号从节名开头解析（"6 计算预算" → 6），所以调用点一行都不用改。
+    */
+    std::string onlySections;
+    if (const char *env = std::getenv("PPOMCTS_SECTIONS")) { onlySections = env; }
+    auto wantSection = [&onlySections](const char *name) -> bool {
+        if (onlySections.empty()) { return true; }
+        int idx = 0;
+        while (*name == ' ') { ++name; }
+        while (*name >= '0' && *name <= '9') { idx = idx * 10 + (*name - '0'); ++name; }
+        const std::string needle = "," + std::to_string(idx) + ",";
+        return ("," + onlySections + ",").find(needle) != std::string::npos;
+    };
+    auto runSection = [&wantSection](const char *name, auto &&fn) -> bool {
+        if (!wantSection(name)) { return true; }
         const auto t0 = Clock::now();
         const std::clock_t c0 = std::clock();
         std::printf("\n[RUN ] %-24s ...\n", name);
