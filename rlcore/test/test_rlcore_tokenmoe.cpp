@@ -411,6 +411,151 @@ static void testAuxGradIndependentRef()
     CHECK(bgOk);
 }
 
+/* ================= [4c] D2''③: aux 损失值 + 逐 token 精确梯度 =================
+ *
+ *  `layers::Moe` 与 `TokenMoEFFN` 现在都有:
+ *    * `auxLossValue()`  —— 回报 L_aux（原来只往梯度里注入、不回报数值）;
+ *    * `addAuxGradient(c)` 返回 c·L_aux;
+ *    * `setAuxGradientMode(ExactTokens)` —— 逐 token 精确梯度（默认 MeanField 不变）。
+ *  这一节用**独立 double 标量路径**（自己算 logits/softmax/top-k）对拍两件事:
+ *    值: L_aux = E·Σ f_i·P̄_i；梯度: dz_o = coef·(E/T)·p_o·(f_o − Σ_i f_i·p_i)。
+ */
+static void testAuxExactTokens()
+{
+    std::printf("[4c] D2''③: aux 损失值 + 逐 token 精确梯度（独立 double 参考）\n");
+    const int D = 8, dff = 12, E = 4, K = 2, T = 6;
+    const float coef = 0.05f;
+
+    TokenMoEFFN moe(D, dff, E, K, ActKind::Gelu, 21u);
+    CHECK(moe.auxGradientMode() == TokenMoEFFN::AuxExactMode::MeanField);   /* 默认不变 */
+
+    Tensor x{T, D};
+    for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+
+    /* ---- 独立参考: 逐 token logits/softmax/top-k ---- */
+    const float *Wg = moe.params()[0]->data();
+    const float *bg = moe.params()[1]->data();
+    std::vector<std::vector<double>> P((std::size_t)T, std::vector<double>((std::size_t)E, 0.0));
+    std::vector<long long> usage((std::size_t)E, 0);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> g((std::size_t)E, 0.0);
+        double mx = -1e300;
+        for (int i = 0; i < E; ++i) {
+            double z = (double)bg[i];
+            for (int d = 0; d < D; ++d) {
+                z += (double)x.data()[(std::size_t)t * D + d] * (double)Wg[(std::size_t)i * D + d];
+            }
+            g[(std::size_t)i] = z;
+            if (z > mx) { mx = z; }
+        }
+        double sum = 0.0;
+        for (int i = 0; i < E; ++i) { g[(std::size_t)i] = std::exp(g[(std::size_t)i] - mx); sum += g[(std::size_t)i]; }
+        for (int i = 0; i < E; ++i) { P[(std::size_t)t][(std::size_t)i] = g[(std::size_t)i] / sum; }
+        std::vector<char> taken((std::size_t)E, 0);
+        for (int k = 0; k < K; ++k) {
+            int best = -1;
+            double bv = 0.0;
+            for (int i = 0; i < E; ++i) {
+                if (taken[(std::size_t)i]) { continue; }
+                if (best < 0 || P[(std::size_t)t][(std::size_t)i] > bv) {
+                    bv = P[(std::size_t)t][(std::size_t)i];
+                    best = i;
+                }
+            }
+            taken[(std::size_t)best] = 1;
+            usage[(std::size_t)best]++;
+        }
+    }
+    const double total = (double)T * (double)K;
+    std::vector<double> f((std::size_t)E, 0.0), pBar((std::size_t)E, 0.0);
+    for (int i = 0; i < E; ++i) { f[(std::size_t)i] = (double)usage[(std::size_t)i] / total; }
+    for (int i = 0; i < E; ++i) {
+        double s = 0.0;
+        for (int t = 0; t < T; ++t) { s += P[(std::size_t)t][(std::size_t)i]; }
+        pBar[(std::size_t)i] = s / (double)T;
+    }
+    double refLoss = 0.0;
+    for (int i = 0; i < E; ++i) { refLoss += f[(std::size_t)i] * pBar[(std::size_t)i]; }
+    refLoss *= (double)E;
+
+    /* ---- 值 + 返回值 ---- */
+    moe.zeroGrad();
+    moe.resetBatchStats();
+    (void)moe.forward(x);
+    const float gotLoss = moe.auxLossValue();
+    const float ret = moe.addAuxGradient(coef);
+    std::printf("  L_aux: 实现=%.9g 参考=%.9g |Δ|=%.3e | 返回=%.9g (期望 %.9g) 选择计数",
+                (double)gotLoss, refLoss, std::fabs((double)gotLoss - refLoss), (double)ret,
+                (double)(coef * refLoss));
+    for (int i = 0; i < E; ++i) { std::printf(" %lld", usage[(std::size_t)i]); }
+    std::printf("\n");
+    CHECK(std::fabs((double)gotLoss - refLoss) <= 1e-6 + 1e-5 * std::fabs(refLoss));
+    CHECK(std::fabs((double)ret - (double)(coef * refLoss)) <=
+          1e-6 + 1e-5 * std::fabs((double)ret));
+    CHECK(refLoss > 1e-3);   /* 非退化 */
+
+    /* ---- 逐 token 精确梯度 vs 独立手算 ---- */
+    moe.zeroGrad();
+    moe.setAuxGradientMode(TokenMoEFFN::AuxExactMode::ExactTokens);
+    moe.resetBatchStats();
+    (void)moe.forward(x);
+    (void)moe.addAuxGradient(coef);
+    std::vector<double> rW((std::size_t)E * (std::size_t)D, 0.0), rb((std::size_t)E, 0.0);
+    const double scale = (double)coef * (double)E / (double)T;
+    for (int t = 0; t < T; ++t) {
+        double dot = 0.0;
+        for (int i = 0; i < E; ++i) { dot += P[(std::size_t)t][(std::size_t)i] * f[(std::size_t)i]; }
+        for (int o = 0; o < E; ++o) {
+            const double dz =
+                scale * P[(std::size_t)t][(std::size_t)o] * (f[(std::size_t)o] - dot);
+            rb[(std::size_t)o] += dz;
+            for (int d = 0; d < D; ++d) {
+                rW[(std::size_t)o * D + d] += dz * (double)x.data()[(std::size_t)t * D + d];
+            }
+        }
+    }
+    const Tensor &gWg = *moe.grads()[0];
+    const Tensor &gbg = *moe.grads()[1];
+    double worstW = 0.0, worstB = 0.0;
+    int wr = 0, wd = 0;
+    float wa = 0.0f, wb2 = 0.0f;
+    for (int i = 0; i < E; ++i) {
+        for (int d = 0; d < D; ++d) {
+            const double got = (double)gWg.data()[(std::size_t)i * D + d];
+            const double want = rW[(std::size_t)i * D + d];
+            const double crit = 1e-7 + 1e-5 * std::max(std::fabs(got), std::fabs(want));
+            const double ratio = std::fabs(got - want) / crit;
+            if (ratio > worstW) { worstW = ratio; wr = i; wd = d; wa = (float)got; wb2 = (float)want; }
+        }
+        {
+            const double got = (double)gbg.data()[i];
+            const double want = rb[(std::size_t)i];
+            const double crit = 1e-7 + 1e-5 * std::max(std::fabs(got), std::fabs(want));
+            worstB = std::max(worstB, std::fabs(got - want) / crit);
+        }
+    }
+    std::printf("  逐token gWg 最坏点 (%d,%d): 实现=%.9g 参考=%.9g (判据比 %.2f) | gbg 最坏判据比 %.2f\n",
+                wr, wd, (double)wa, (double)wb2, worstW, worstB);
+    CHECK(worstW <= 1.0);
+    CHECK(worstB <= 1.0);
+
+    /* ---- 正对照: 平均场口径必须与逐 token 不同（否则两口径是同一份代码） ---- */
+    moe.zeroGrad();
+    moe.setAuxGradientMode(TokenMoEFFN::AuxExactMode::MeanField);
+    moe.resetBatchStats();
+    (void)moe.forward(x);
+    (void)moe.addAuxGradient(coef);
+    double maxDiff = 0.0;
+    for (int i = 0; i < E; ++i) {
+        for (int d = 0; d < D; ++d) {
+            maxDiff = std::max(maxDiff, std::fabs((double)gWg.data()[(std::size_t)i * D + d] -
+                                                  rW[(std::size_t)i * D + d]));
+        }
+    }
+    std::printf("  口径差 max|g_meanfield − g_exact| = %.4g\n", maxDiff);
+    CHECK(maxDiff > 1e-8);
+}
+
 /* ================= [5] 接入完整编码器 ================= */
 static void testEncoderIntegration()
 {
@@ -496,6 +641,7 @@ int main()
     testFdGate();
     testBalancing();
     testAuxGradIndependentRef();
+    testAuxExactTokens();
     testEncoderIntegration();
     testErrors();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);

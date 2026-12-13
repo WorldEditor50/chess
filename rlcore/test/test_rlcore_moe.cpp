@@ -688,6 +688,267 @@ static void testGateRenormalize()
     }
 }
 
+/* ============ [S] 辅助损失的**值**与逐 token 精确梯度 (D2''③) ============
+ *  D2'' 清单里原来这一条是: "legacy 逐 token 精确 vs 框架批均值平均场，且框架不给
+ *  损失值"。这一节把三件事都钉住:
+ *
+ *   1. `auxLossValue()` 与按定义独立重算的 L = E·Σ_i f_i·P̄_i 一致（规则 4: 两侧都打）;
+ *   2. `addAuxGradient(coef)` **返回** coef·L_aux（不再"只注入梯度、不回报数值"）;
+ *   3. `ExactTokens` 口径的梯度与**独立手算**的逐 token 公式一致，且与精确损失的
+ *      中心差分一致；`MeanField`（默认）在同一批上**必须不同**（否则两种口径就是
+ *      同一份代码，等于没做）。
+ *
+ *  ⚠ 为什么 FD 要先查"选择没跳变": f_o = 选中次数/槽位，是非光滑的离散量。扰动 Wg 一旦
+ *  改变 top-k 的选择，L 就在跳变点上不可微、中心差分不合法（读数会莫名其妙差 10 倍）。
+ *  所以每次 ±eps 都重跑一遍并比较选择计数，只对"选择稳定"的样本做比较，同时把
+ *  "稳定样本数 / 总样本数"打出来（规则 7: 数计数器，不靠推断）。
+ *  ⚠ 也不能用稠密 TopK=E 来绕开跳变: 稠密时 f_i ≡ 1/E ⇒ dot_b = Σ f_i p_bi = 1/E = f_o
+ *  ⇒ dz ≡ 0，两个口径都退化成全零（这一版第一稿就是这么"通过"的，口径差 7.6e-10）。
+ */
+namespace {
+
+/* 用公开 API 收回"这一批"的逐 token 门控概率与选中次数 */
+struct BatchProbe {
+    std::vector<std::vector<double>> p;   /* nF × E */
+    std::vector<long long> usage;         /* E */
+    int nF = 0;
+};
+
+BatchProbe probeBatch(Moe &m, const std::vector<Tensor> &batch, int E)
+{
+    BatchProbe s;
+    m.resetBatchStats();
+    m.resetUsage();
+    for (const Tensor &x : batch) {
+        (void)m.forward(x);
+        const Tensor gc = m.gateCache();
+        std::vector<double> row((std::size_t)E);
+        for (int i = 0; i < E; ++i) { row[(std::size_t)i] = (double)gc.data()[i]; }
+        s.p.push_back(row);
+    }
+    std::vector<long long> u;
+    m.usageSnapshot(u);
+    s.usage.assign(u.begin(), u.end());
+    s.nF = (int)batch.size();
+    return s;
+}
+
+/* 按定义算 L = E·Σ_i f_i·P̄_i（独立路径: 只用 probe 到的数据, double 累加） */
+double lossFromProbe(const BatchProbe &s, int E, int K)
+{
+    if (s.nF <= 0) { return 0.0; }
+    const double total = (double)(s.nF * K);
+    double acc = 0.0;
+    for (int i = 0; i < E; ++i) {
+        const double f = (double)s.usage[(std::size_t)i] / total;
+        double ps = 0.0;
+        for (const auto &row : s.p) { ps += row[(std::size_t)i]; }
+        acc += f * (ps / (double)s.nF);
+    }
+    return (double)E * acc;
+}
+
+/* 逐 token 精确梯度的**手算**参考（softmax 门控） */
+void refExactGrad(const BatchProbe &s, const std::vector<Tensor> &batch, int E, int K,
+                  float coef, std::vector<double> &gWg, std::vector<double> &gbg)
+{
+    const int D = (int)batch[0].numel();
+    gWg.assign((std::size_t)E * (std::size_t)D, 0.0);
+    gbg.assign((std::size_t)E, 0.0);
+    const double total = (double)(s.nF * K);
+    const double scale = (double)coef * (double)E / (double)s.nF;
+    std::vector<double> f((std::size_t)E, 0.0);
+    for (int i = 0; i < E; ++i) { f[(std::size_t)i] = (double)s.usage[(std::size_t)i] / total; }
+    for (int b = 0; b < s.nF; ++b) {
+        const std::vector<double> &p = s.p[(std::size_t)b];
+        double dot = 0.0;
+        for (int i = 0; i < E; ++i) { dot += p[(std::size_t)i] * f[(std::size_t)i]; }
+        for (int o = 0; o < E; ++o) {
+            const double dz = scale * p[(std::size_t)o] * (f[(std::size_t)o] - dot);
+            gbg[(std::size_t)o] += dz;
+            for (int d = 0; d < D; ++d) {
+                gWg[(std::size_t)o * D + d] += dz * (double)batch[(std::size_t)b].data()[d];
+            }
+        }
+    }
+}
+
+}  // namespace
+
+static void testAuxLossValueAndExact()
+{
+    std::printf("[S] D2''③: aux 损失值 + 逐 token 精确梯度（默认仍是平均场）\n");
+    const int D = 6, E = 4, K = 2;   /* 稀疏路由（稠密时 dz ≡ 0，见上面注释） */
+    const float coef = 0.3f;
+
+    Moe moe(D, E, K, identityFactory(), 13131u);
+    CHECK(moe.auxGradientMode() == Moe::AuxExactMode::MeanField);   /* 默认口径不变 */
+
+    std::vector<Tensor> batch;
+    for (int b = 0; b < 4; ++b) {
+        Tensor x{D};
+        for (int i = 0; i < D; ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+        batch.push_back(x);
+    }
+
+    /* ---- [S1] 值: auxLossValue() == 独立重算 ---- */
+    const BatchProbe base = probeBatch(moe, batch, E);
+    const double wantLoss = lossFromProbe(base, E, K);
+    const float gotLoss = moe.auxLossValue();
+    const double lossErr = std::fabs((double)gotLoss - wantLoss);
+    std::printf("  [S1] L_aux: 实现=%.9g  参考=%.9g  |Δ|=%.3e (选择计数:", (double)gotLoss,
+                wantLoss, lossErr);
+    for (int i = 0; i < E; ++i) { std::printf(" %lld", (long long)base.usage[(std::size_t)i]); }
+    std::printf(")\n");
+    CHECK(lossErr <= 1e-6 + 1e-5 * std::fabs(wantLoss));
+    CHECK(wantLoss > 1e-3);   /* 非退化: 损失必须真的偏离 0 */
+
+    /* ---- [S2] 返回值 = coef·L_aux（两种口径同一个"值"） ---- */
+    const Tensor &Wg = *moe.params()[0];
+    Tensor &WgMut = *moe.params()[0];
+    Tensor wgBackup = Wg.clone();
+    float lossMean = 0.0f, lossExact = 0.0f, retMean = 0.0f, retExact = 0.0f;
+    {
+        Moe m(D, E, K, identityFactory(), 13131u);   /* 同一颗种子 ⇒ 同一份权重 */
+        m.zeroGrad();
+        for (const Tensor &x : batch) { (void)m.forward(x); }
+        lossMean = m.auxLossValue();
+        retMean = m.addAuxGradient(coef);
+
+        Moe m2(D, E, K, identityFactory(), 13131u);
+        m2.setAuxGradientMode(Moe::AuxExactMode::ExactTokens);
+        m2.zeroGrad();
+        for (const Tensor &x : batch) { (void)m2.forward(x); }
+        lossExact = m2.auxLossValue();
+        retExact = m2.addAuxGradient(coef);
+    }
+    std::printf("  [S2] L_aux: 平均场=%.9g  逐token=%.9g | 返回值 %.9g / %.9g (期望 coef·L=%.9g)\n",
+                (double)lossMean, (double)lossExact, (double)retMean, (double)retExact,
+                (double)(coef * lossExact));
+    CHECK(std::fabs((double)lossExact - (double)lossMean) <= 1e-6);   /* 值同一个定义 */
+    CHECK(std::fabs((double)retMean - (double)(coef * lossMean)) <=
+          1e-6 + 1e-5 * std::fabs((double)retMean));
+    CHECK(std::fabs((double)retExact - (double)(coef * lossExact)) <=
+          1e-6 + 1e-5 * std::fabs((double)retExact));
+
+    /* ---- [S3] 逐 token 精确梯度: 实现 vs 独立手算 ---- */
+    std::vector<float> anaExact, anaExactB;
+    {
+        moe.zeroGrad();
+        moe.setAuxGradientMode(Moe::AuxExactMode::ExactTokens);
+        moe.resetBatchStats();
+        for (const Tensor &x : batch) { (void)moe.forward(x); }
+        const float ret = moe.addAuxGradient(coef);
+        CHECK(std::fabs((double)ret - (double)(coef * lossExact)) <=
+              1e-6 + 1e-5 * std::fabs((double)ret));
+        const Tensor gW = moe.gateWeightGrad().clone();
+        const Tensor gB = moe.gateBiasGrad().clone();
+        anaExact.assign(gW.data(), gW.data() + gW.numel());
+        anaExactB.assign(gB.data(), gB.data() + gB.numel());
+        std::vector<double> rW, rB;
+        refExactGrad(base, batch, E, K, coef, rW, rB);
+        std::vector<float> rWf(rW.begin(), rW.end()), rBf(rB.begin(), rB.end());
+        const Worst w1 = compareVec("逐token gWg", anaExact.data(), rWf.data(),
+                                    (int64_t)anaExact.size(), 1e-7, 1e-5);
+        CHECK(w1.maxErr <= 1.0);
+        const Worst w2 = compareVec("逐token gbg", anaExactB.data(), rBf.data(),
+                                    (int64_t)anaExactB.size(), 1e-7, 1e-5);
+        CHECK(w2.maxErr <= 1.0);
+    }
+
+    /* ---- [S4] 精确梯度 vs 精确损失的 FD（只比"选择没跳变"的样本） ---- */
+    {
+        const double eps = 1e-3;
+        const int64_t step = (Wg.numel() > 8) ? (Wg.numel() / 8) : 1;
+        std::vector<float> anaS, numS;
+        int stable = 0, tried = 0;
+        double worstSkip = 0.0;
+        for (int64_t i = 0; i < Wg.numel(); i += step) {
+            ++tried;
+            const float orig = WgMut.data()[i];
+            WgMut.data()[i] = orig + (float)eps;
+            const BatchProbe sp = probeBatch(moe, batch, E);
+            const double lp = (double)coef * lossFromProbe(sp, E, K);
+            WgMut.data()[i] = orig - (float)eps;
+            const BatchProbe sm = probeBatch(moe, batch, E);
+            const double lm = (double)coef * lossFromProbe(sm, E, K);
+            WgMut.data()[i] = orig;
+            if (sp.usage != sm.usage) {   /* 选择跳变 ⇒ 不可微, 这个样本不算数 */
+                continue;
+            }
+            anaS.push_back(anaExact[(std::size_t)i]);
+            numS.push_back((float)((lp - lm) / (2.0 * eps)));
+        }
+        stable = (int)anaS.size();
+        std::printf("  [S4] FD 样本: 稳定 %d / 试 %d  (eps=%.0e)\n", stable, tried, eps);
+        CHECK(stable >= 4);   /* 样本太少说明这批路由太"脆", 断言的证据也不足 */
+        if (stable > 0) {
+            const Worst w = compareVec("逐token gWg(FD)", anaS.data(), numS.data(),
+                                       (int64_t)anaS.size(), 2e-4, 2e-2);
+            CHECK(w.maxErr <= 1.0);
+        }
+        std::memcpy(WgMut.data(), wgBackup.data(), (std::size_t)Wg.numel() * sizeof(float));
+    }
+
+    /* ---- [S5] 两种口径必须不同（否则这一节是自证的） ---- */
+    std::vector<float> gMean((std::size_t)Wg.numel(), 0.0f);
+    {
+        Moe m2(D, E, K, identityFactory(), 13131u);   /* 同一颗种子 ⇒ 同一份权重 */
+        m2.zeroGrad();
+        for (const Tensor &x : batch) { (void)m2.forward(x); }
+        (void)m2.addAuxGradient(coef);
+        const Tensor g = m2.gateWeightGrad().clone();
+        std::memcpy(gMean.data(), g.data(), gMean.size() * sizeof(float));
+    }
+    double maxAbsDiff = 0.0, maxRef = 0.0;
+    for (std::size_t i = 0; i < gMean.size(); ++i) {
+        maxAbsDiff = std::max(maxAbsDiff, std::fabs((double)anaExact[i] - (double)gMean[i]));
+        maxRef = std::max(maxRef, std::fabs((double)anaExact[i]));
+    }
+    const double relDiff = (maxRef > 0.0) ? maxAbsDiff / maxRef : 0.0;
+    std::printf("  [S5] 口径差: max|g_exact − g_meanfield| = %.4g (占 |g_exact| 峰值 %.2f%%)\n",
+                maxAbsDiff, 100.0 * relDiff);
+    CHECK(maxAbsDiff > 1e-6);   /* 平均场确实是一个近似, 不是恒等 */
+
+    /* ---- [S6] logistic 门控的精确梯度也要对得上 FD ---- */
+    {
+        Moe lg(D, E, K, identityFactory(), 13131u);
+        lg.setGateActivation(GateActivation::Logistic);
+        lg.setAuxGradientMode(Moe::AuxExactMode::ExactTokens);
+        const BatchProbe sp0 = probeBatch(lg, batch, E);   /* 前向一遍, 取逐 token 概率 */
+        lg.zeroGrad();
+        lg.resetBatchStats();
+        for (const Tensor &x : batch) { (void)lg.forward(x); }
+        (void)lg.addAuxGradient(coef);
+        const Tensor gW = lg.gateWeightGrad().clone();
+        /* 手算: dz_o = coef·(E/n)·f_o·p_o·(1−p_o) */
+        const double total = (double)(sp0.nF * K);
+        const double scale = (double)coef * (double)E / (double)sp0.nF;
+        std::vector<double> rW((std::size_t)E * (std::size_t)D, 0.0);
+        for (int b = 0; b < sp0.nF; ++b) {
+            for (int o = 0; o < E; ++o) {
+                const double f = (double)sp0.usage[(std::size_t)o] / total;
+                const double p = sp0.p[(std::size_t)b][(std::size_t)o];
+                const double dz = scale * f * p * (1.0 - p);
+                for (int d = 0; d < D; ++d) {
+                    rW[(std::size_t)o * D + d] += dz * (double)batch[(std::size_t)b].data()[d];
+                }
+            }
+        }
+        std::vector<float> rWf(rW.begin(), rW.end());
+        const Worst w = compareVec("logistic 逐token gWg", gW.data(), rWf.data(),
+                                   (int64_t)rWf.size(), 1e-7, 1e-5);
+        CHECK(w.maxErr <= 1.0);
+    }
+
+    /* ---- [S7] MLP 门 + 逐 token 精确 ⇒ 响亮失败（不静默退回近似） ---- */
+    {
+        Moe mlp(D, E, K, identityFactory(), 7u);
+        mlp.enableMlpGate(5);
+        CHECK_THROWS(mlp.setAuxGradientMode(Moe::AuxExactMode::ExactTokens), std::logic_error);
+    }
+}
+
 int main()
 {
     std::printf("==== RL::layers::Moe + softmax/激活 闸门 (M1-M4) ====\n");
@@ -698,6 +959,7 @@ int main()
     testAuxAndBias();
     testLogisticStarving();
     testGateRenormalize();
+    testAuxLossValueAndExact();
     testErrors();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

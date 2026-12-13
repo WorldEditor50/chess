@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -307,20 +308,88 @@ public:
     }
 
     /*
-     *  负载均衡辅助损失 (Switch Transformer 形式):
-     *      L_aux = E·Σ_i f_i·P_i ,  f_i = 选中比例 (视为常数), P_i = 平均门控概率
-     *  ⇒ dL_aux/dP_i = coef·E·f_i , 再过激活的雅可比得到对 logits 的梯度。
-     *
-     *  批近似: P_i 与 x 都取本批**算术平均**（P̄_i, x̄）。严格的批梯度是
-     *  ∂L/∂Wg = coef·E·Σ_i f_i·(1/n)Σ_b P_i(x_b)(e_i − P(x_b))·x_bᵀ；
-     *  在"批内门控分布大致相同"的平均场近似下就等于用 P̄/x̄ 算出的那一项。这是标准
-     *  实现里常用的估计，不是精确批梯度 —— 保留这段推导免得后人误以为它是精确的。
+     *  负载均衡辅助损失 (Switch Transformer 形式) —— **值** (D2''③):
+     *      L_aux = E·Σ_i f_i·P_i ,  f_i = 该专家被选中的比例 (视为常数),
+     *                                P_i = 本批门控概率的算术平均 Σ_b p_i(x_b)/n
+     *  这个**值本身是精确的**（P_i 就是定义里的批平均），只有梯度用的是平均场近似
+     *  （见 addAuxGradient）。批统计为空时返回 0。
+     *  为什么要有它: legacy 侧能把 L_aux 读出来做 A/B 与调参，框架侧原来只往梯度里
+     *  注入、不回报数值 —— 于是"aux 到底起多大作用"只能靠间接读数。
+     *  ⚠ 只读: 不清批统计（要清就调 addAuxGradient / resetBatchStats）。
      */
-    void addAuxGradient(float coef)
+    float auxLossValue() const
     {
-        if (m_batchForwardCount <= 0) { return; }
+        if (m_batchForwardCount <= 0) { return 0.0f; }
+        const double total = (double)(m_batchForwardCount * (long long)m_topK);
+        if (total <= 0.0) { return 0.0f; }
+        const double inv = 1.0 / (double)m_batchForwardCount;
+        double s = 0.0;
+        for (int i = 0; i < m_experts; ++i) {
+            const double f = (double)m_usageBatch[(std::size_t)i] / total;
+            s += f * (m_probSumBatch[(std::size_t)i] * inv);
+        }
+        return (float)((double)m_experts * s);
+    }
+
+    /*
+     *  ---------------- 辅助损失的梯度 (D2''③) ----------------
+     *  两种**显式口径**，默认是 `MeanField`（= 改动前逐位相同的平均场近似）:
+     *
+     *  `MeanField`（默认）: P_i 与 x 都取本批算术平均（P̄, x̄）
+     *      严格的批梯度是  ∂L/∂Wg = coef·E·Σ_i f_i·(1/n)Σ_b p_i(x_b)(e_i − p(x_b))·x_bᵀ，
+     *      在"批内门控分布大致相同"下就等于用 P̄/x̄ 算出的那一项。这是标准估计，
+     *      不是精确批梯度 —— 这句话留在代码里免得后人误以为它是精确的。
+     *
+     *  `ExactTokens`: 逐 token 精确（与 legacy `MoEFFN::loadBalanceGrad`、
+     *      `composite::MoeFfnGeluErf::addLoadBalanceGrad` 同一口径）
+     *          ∂L/∂z_b,o = coef·(E/n)·p_b,o·(f_o − Σ_i f_i·p_b,i)   (softmax)
+     *          ∂L/∂z_b,o = coef·(E/n)·f_o·p_b,o·(1−p_b,o)           (logistic)
+     *      ⇒ (f_o − dot) 与 x_b 都是**逐 token** 的。代价：forward 里要把每次的
+     *      门控概率与输入抄进 `m_auxExactP/X`（只有打开开关才占这份内存）。
+     *      ⚠ 要求线性门控：MLP 门的反向需要**逐 token** 的 h_act，本类只保留最近
+     *      一份 ⇒ 打开时明确抛错，而不是静默退回近似。
+     */
+    enum class AuxExactMode { MeanField = 0, ExactTokens = 1 };
+
+    void setAuxGradientMode(AuxExactMode m)
+    {
+        if (m == AuxExactMode::ExactTokens && m_gateStruct != GateStructure::Linear) {
+            throw std::logic_error("RL::layers::Moe: 逐 token 精确的 aux 梯度只支持线性门控"
+                                   "（MLP 门需要逐 token 的 h_act 缓存）");
+        }
+        m_auxMode = m;
+        if (m != AuxExactMode::ExactTokens) {
+            m_auxExactP.clear();
+            m_auxExactX.clear();
+        }
+    }
+    AuxExactMode auxGradientMode() const { return m_auxMode; }
+
+    /*
+     *  把 coef·L_aux 的梯度累加进门控参数，**并返回值** coef·L_aux（D2''③：
+     *  框架侧原来不给损失值）。调用后批统计清零（与改动前一致）。
+     *  没有批统计时什么也不做、返回 0。
+     */
+    float addAuxGradient(float coef)
+    {
+        if (m_batchForwardCount <= 0) { return 0.0f; }
         const double total = (double)(m_batchForwardCount * (long long)topK());
-        if (total <= 0.0) { return; }
+        if (total <= 0.0) { return 0.0f; }
+        const float lossValue = auxLossValue();
+        if (m_auxMode == AuxExactMode::ExactTokens) {
+            addAuxGradientExact(coef);
+        } else {
+            addAuxGradientMeanField(coef);
+        }
+        resetBatchStats();
+        return coef * lossValue;
+    }
+
+private:
+    /* 平均场估计（默认口径；与改动前逐位相同） */
+    void addAuxGradientMeanField(float coef)
+    {
+        const double total = (double)(m_batchForwardCount * (long long)m_topK);
         const float inv = 1.0f / (float)m_batchForwardCount;
 
         Tensor pBar{m_experts};
@@ -346,8 +415,49 @@ public:
             linalg::logisticBackwardTo(dz, pBar, dP);
         }
         accumulateGateGradFromDz(dz, xBar, nullptr);
-        resetBatchStats();
     }
+
+    /* 逐 token 精确（softmax / logistic 各一支；缓存由 forward 填） */
+    void addAuxGradientExact(float coef)
+    {
+        const int n = (int)m_batchForwardCount;
+        if (n <= 0) { return; }
+        const double total = (double)n * (double)m_topK;
+        const double scale = (double)coef * (double)m_experts / (double)n;
+        std::vector<double> f((std::size_t)m_experts, 0.0);
+        for (int i = 0; i < m_experts; ++i) {
+            f[(std::size_t)i] = (double)m_usageBatch[(std::size_t)i] / total;
+        }
+        const std::size_t needP = (std::size_t)n * (std::size_t)m_experts;
+        const std::size_t needX = (std::size_t)n * (std::size_t)m_dim;
+        if (m_auxExactP.size() < needP || m_auxExactX.size() < needX) {
+            throw std::logic_error("RL::layers::Moe: 逐 token 精确 aux 梯度缺少缓存"
+                                   "（forward 时没有按 ExactTokens 口径记录）");
+        }
+        Tensor dzT{m_experts};
+        Tensor xT{m_dim};
+        for (int b = 0; b < n; ++b) {
+            const float *p = m_auxExactP.data() + (std::size_t)b * (std::size_t)m_experts;
+            const float *x = m_auxExactX.data() + (std::size_t)b * (std::size_t)m_dim;
+            float *dz = dzT.data();
+            if (m_gateAct == GateActivation::Softmax) {
+                double dot = 0.0;
+                for (int i = 0; i < m_experts; ++i) { dot += (double)p[i] * f[(std::size_t)i]; }
+                for (int o = 0; o < m_experts; ++o) {
+                    dz[o] = (float)(scale * (double)p[o] * (f[(std::size_t)o] - dot));
+                }
+            } else {
+                for (int o = 0; o < m_experts; ++o) {
+                    const double po = (double)p[o];
+                    dz[o] = (float)(scale * f[(std::size_t)o] * po * (1.0 - po));
+                }
+            }
+            std::memcpy(xT.data(), x, (std::size_t)m_dim * sizeof(float));
+            accumulateGateGradFromDz(dzT, xT, nullptr);
+        }
+    }
+
+public:
 
     /* ---------------- 统计 (规则 7: 计数, 不靠读代码推断) ---------------- */
     void usageSnapshot(std::vector<long long> &out) const { out = m_usageTotal; }
@@ -371,6 +481,9 @@ public:
         std::fill(m_probSumBatch.begin(), m_probSumBatch.end(), 0.0);
         m_xSum.fill(0.0f);
         m_batchForwardCount = 0;
+        /* [D2''③] 逐 token 缓存与本批统计同生命周期 */
+        m_auxExactP.clear();
+        m_auxExactX.clear();
     }
     void accumulateTrainBatch()
     {
@@ -448,6 +561,15 @@ public:
         m_batchForwardCount++;
         for (int i = 0; i < m_experts; ++i) {
             m_probSumBatch[(std::size_t)i] += (double)gp[i];
+        }
+        /* [D2''③] 逐 token 精确口径: 只有打开时才抄这份缓存（默认不占内存） */
+        if (m_auxMode == AuxExactMode::ExactTokens) {
+            const std::size_t base = m_auxExactP.size();
+            m_auxExactP.resize(base + (std::size_t)m_experts);
+            std::memcpy(m_auxExactP.data() + base, gp, (std::size_t)m_experts * sizeof(float));
+            const std::size_t xbase = m_auxExactX.size();
+            m_auxExactX.resize(xbase + (std::size_t)m_dim);
+            std::memcpy(m_auxExactX.data() + xbase, xp, (std::size_t)m_dim * sizeof(float));
         }
 
         const Tensor y = m_out.clone();     /* 值语义: 后续 backward 不会改坏调用方手里的 y */
@@ -724,6 +846,10 @@ private:
     std::vector<long long> m_usageTotal, m_usageBatch, m_usageTrain;
     std::vector<double> m_probSumBatch;
     long long m_batchForwardCount = 0;
+    /* [D2''③] 逐 token 精确 aux 梯度用的缓存（只有 ExactTokens 口径才填） */
+    AuxExactMode m_auxMode = AuxExactMode::MeanField;
+    std::vector<float> m_auxExactP;   /* n×experts: 每次 forward 的门控概率 */
+    std::vector<float> m_auxExactX;   /* n×dim    : 每次 forward 的输入 */
     bool m_biasEnabled = false;
     float m_biasRate = 0.001f;
 
