@@ -1536,6 +1536,12 @@ std::atomic<unsigned> g_gemm_fallback{0u};
    测试据此断言"第二步不再上传"（规则 7：数计数器，不读代码推断）。 */
 std::atomic<std::size_t> g_weight_uploads{0u};
 
+/* 小向量上传计数（台账 A1）。`layernorm_forward/layernorm_backward/add_bias` 的
+   主机指针版每次调用都要 CreateBuffer + COPY_HOST_PTR 一份 cols 个 float；
+   设备常驻版（`*_dev`）不创建任何缓冲。这个计数器就是"还在走老路"的次数。
+   （读取器在匿名命名空间外，见 `host_vector_upload_count()`。） */
+std::atomic<std::size_t> g_hostVecUploads{0u};
+
 cl_int launch_gemm2d(cl_kernel k, cl_command_queue q, std::size_t mRows, std::size_t nRows)
 {
     Api& a = api();
@@ -2437,6 +2443,15 @@ unsigned gemm_fallback_count() { return g_gemm_fallback.load(std::memory_order_r
 std::size_t weight_upload_count() { return g_weight_uploads.load(std::memory_order_relaxed); }
 void reset_weight_upload_count() { g_weight_uploads.store(0u, std::memory_order_relaxed); }
 
+std::size_t host_vector_upload_count()
+{
+    return g_hostVecUploads.load(std::memory_order_relaxed);
+}
+void reset_host_vector_upload_count()
+{
+    g_hostVecUploads.store(0u, std::memory_order_relaxed);
+}
+
 void pool_stats(std::size_t* liveBytes, std::size_t* peakBytes, std::size_t* hits,
                 std::size_t* misses)
 {
@@ -2999,6 +3014,28 @@ bool softmax_rows_bwd_act(const GpuAct& y, const GpuAct& v, GpuAct& out)
 
 /* ===================== MoE 路由 / gather-scatter ===================== */
 
+/* [A1] bias 的设备常驻版与主机指针版共用一个内核发起路径 */
+namespace {
+
+bool addBiasImpl(GpuAct& x, cl_mem bb)
+{
+    Ctx& c = ctx();
+    if (!c.ok) { return false; }
+    Api& a = api();
+    const int STRIDE = (int)x.cols_pad(), COLS = (int)x.cols(), S = (int)x.rows();
+    cl_mem xb = (cl_mem)x.native_handle();
+    a.SetKernelArg(c.k_add_bias, 0, sizeof(cl_mem), &xb);
+    a.SetKernelArg(c.k_add_bias, 1, sizeof(int), &STRIDE);
+    a.SetKernelArg(c.k_add_bias, 2, sizeof(cl_mem), &bb);
+    a.SetKernelArg(c.k_add_bias, 3, sizeof(int), &COLS);
+    a.SetKernelArg(c.k_add_bias, 4, sizeof(int), &S);
+    std::size_t g = roundup(x.rows() * COLS, 64), l = 64;
+    return a.EnqueueNDRangeKernel(c.queue, c.k_add_bias, 1, nullptr, &g, &l, 0, nullptr,
+                                  nullptr) == CL_SUCCESS;
+}
+
+}  // namespace
+
 bool add_bias(GpuAct& x, const float* bias)
 {
     if (!x.valid() || bias == nullptr) { return false; }
@@ -3007,23 +3044,22 @@ bool add_bias(GpuAct& x, const float* bias)
     Api& a = api();
     cl_int err = 0;
     const std::size_t cols = x.cols();
+    g_hostVecUploads.fetch_add(1u, std::memory_order_relaxed);
     cl_mem bb = a.CreateBuffer(c.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                cols * sizeof(float), (void*)bias, &err);
     if (bb == nullptr || err != CL_SUCCESS) {
         if (bb != nullptr) { a.ReleaseMemObject(bb); }
         return false;
     }
-    const int STRIDE = (int)x.cols_pad(), COLS = (int)cols, S = (int)x.rows();
-    cl_mem xb = (cl_mem)x.native_handle();
-    a.SetKernelArg(c.k_add_bias, 0, sizeof(cl_mem), &xb);
-    a.SetKernelArg(c.k_add_bias, 1, sizeof(int), &STRIDE);
-    a.SetKernelArg(c.k_add_bias, 2, sizeof(cl_mem), &bb);
-    a.SetKernelArg(c.k_add_bias, 3, sizeof(int), &COLS);
-    a.SetKernelArg(c.k_add_bias, 4, sizeof(int), &S);
-    std::size_t g = roundup(x.rows() * cols, 64), l = 64;
-    err = a.EnqueueNDRangeKernel(c.queue, c.k_add_bias, 1, nullptr, &g, &l, 0, nullptr, nullptr);
+    const bool ok = addBiasImpl(x, bb);
     a.ReleaseMemObject(bb);
-    return err == CL_SUCCESS;
+    return ok;
+}
+
+bool add_bias_dev(GpuAct& x, const GpuAct& biasDev)
+{
+    if (!x.valid() || !biasDev.valid() || biasDev.cols() != x.cols()) { return false; }
+    return addBiasImpl(x, (cl_mem)biasDev.native_handle());
 }
 
 bool moe_route(const GpuAct& gate, GpuAct& idx, GpuAct& val, std::size_t experts)
@@ -3429,31 +3465,23 @@ bool moe_topk_device(const GpuAct& gate, const float* selectBias, std::size_t to
 
 /* ===================== LayerNorm / GeLU / 逐元素相加 ===================== */
 
-bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, GpuAct& y,
-                       GpuAct& mu, GpuAct& sig, float eps)
+/* [A1] 内核发起的公共实现：γ/β 已经是**设备缓冲**（不创建、不释放）。
+   主机指针版只负责"造缓冲 + 数一次上传 + 释放"，`_dev` 版直接把调用方的缓冲递进来。 */
+namespace {
+
+void bumpHostVectorUpload()
 {
-    if (!x.valid() || !y.valid() || !mu.valid() || !sig.valid() || gamma == nullptr || beta == nullptr) {
-        return false;
-    }
-    if (x.rows() != y.rows() || x.cols() != y.cols() ||
-        mu.rows() != x.rows() || sig.rows() != x.rows()) {
-        return false;
-    }
+    g_hostVecUploads.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool lnForwardImpl(const GpuAct& x, cl_mem gb, cl_mem bb, GpuAct& y, GpuAct& mu, GpuAct& sig,
+                   float eps)
+{
     Ctx& c = ctx();
     if (!c.ok) { return false; }
     Api& a = api();
     cl_int err = 0;
-    const std::size_t cols = x.cols();
-    cl_mem gb = a.CreateBuffer(c.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                               cols * sizeof(float), (void*)gamma, &err);
-    cl_mem bb = a.CreateBuffer(c.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                               cols * sizeof(float), (void*)beta, &err);
-    if (gb == nullptr || bb == nullptr || err != CL_SUCCESS) {
-        if (gb != nullptr) { a.ReleaseMemObject(gb); }
-        if (bb != nullptr) { a.ReleaseMemObject(bb); }
-        return false;
-    }
-    const int MSTRIDE = (int)mu.cols_pad(), COLS = (int)cols, STRIDE = (int)x.cols_pad();
+    const int MSTRIDE = (int)mu.cols_pad(), COLS = (int)x.cols(), STRIDE = (int)x.cols_pad();
     cl_mem ob = (cl_mem)y.native_handle(), xb = (cl_mem)x.native_handle();
     cl_mem mub = (cl_mem)mu.native_handle(), sgb = (cl_mem)sig.native_handle();
     a.SetKernelArg(c.k_ln_fwd, 0, sizeof(cl_mem), &ob);
@@ -3469,21 +3497,19 @@ bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, G
     a.SetKernelArg(c.k_ln_fwd, 9, sizeof(float), &EPS);
     std::size_t g = x.rows() * 64, l = 64;
     err = a.EnqueueNDRangeKernel(c.queue, c.k_ln_fwd, 1, nullptr, &g, &l, 0, nullptr, nullptr);
-    a.ReleaseMemObject(gb);
-    a.ReleaseMemObject(bb);
     return err == CL_SUCCESS;
 }
 
-bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma,
-                        const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
-                        GpuAct& gGammaAcc, GpuAct& gBetaAcc)
+}  // namespace
+
+bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, GpuAct& y,
+                       GpuAct& mu, GpuAct& sig, float eps)
 {
-    if (!dNorm.valid() || !x.valid() || !mu.valid() || !sig.valid() || !dx.valid() ||
-        !gGammaAcc.valid() || !gBetaAcc.valid() || gamma == nullptr) {
+    if (!x.valid() || !y.valid() || !mu.valid() || !sig.valid() || gamma == nullptr || beta == nullptr) {
         return false;
     }
-    if (dNorm.rows() != x.rows() || dNorm.cols() != x.cols() ||
-        dx.rows() != x.rows() || dx.cols() != x.cols()) {
+    if (x.rows() != y.rows() || x.cols() != y.cols() ||
+        mu.rows() != x.rows() || sig.rows() != x.rows()) {
         return false;
     }
     Ctx& c = ctx();
@@ -3491,15 +3517,50 @@ bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma
     Api& a = api();
     cl_int err = 0;
     const std::size_t cols = x.cols();
+    bumpHostVectorUpload();
     cl_mem gb = a.CreateBuffer(c.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                cols * sizeof(float), (void*)gamma, &err);
-    if (gb == nullptr || err != CL_SUCCESS) {
+    cl_mem bb = a.CreateBuffer(c.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                               cols * sizeof(float), (void*)beta, &err);
+    if (gb == nullptr || bb == nullptr || err != CL_SUCCESS) {
         if (gb != nullptr) { a.ReleaseMemObject(gb); }
+        if (bb != nullptr) { a.ReleaseMemObject(bb); }
         return false;
     }
+    const bool ok = lnForwardImpl(x, gb, bb, y, mu, sig, eps);
+    a.ReleaseMemObject(gb);
+    a.ReleaseMemObject(bb);
+    return ok;
+}
+
+bool layernorm_forward_dev(const GpuAct& x, const GpuAct& gammaDev, const GpuAct& betaDev,
+                           GpuAct& y, GpuAct& mu, GpuAct& sig, float eps)
+{
+    if (!x.valid() || !y.valid() || !mu.valid() || !sig.valid() || !gammaDev.valid() ||
+        !betaDev.valid()) {
+        return false;
+    }
+    if (x.rows() != y.rows() || x.cols() != y.cols() || mu.rows() != x.rows() ||
+        sig.rows() != x.rows() || gammaDev.cols() != x.cols() || betaDev.cols() != x.cols()) {
+        return false;
+    }
+    return lnForwardImpl(x, (cl_mem)gammaDev.native_handle(), (cl_mem)betaDev.native_handle(), y,
+                         mu, sig, eps);
+}
+
+namespace {
+
+bool lnBackwardImpl(const GpuAct& dNorm, const GpuAct& x, cl_mem gb, const GpuAct& mu,
+                    const GpuAct& sig, GpuAct& dx, GpuAct& gGammaAcc, GpuAct& gBetaAcc)
+{
+    Ctx& c = ctx();
+    if (!c.ok) { return false; }
+    Api& a = api();
+    cl_int err = 0;
+    const std::size_t cols = x.cols();
     /* 行统计：ST[r][0] = Σ dNorm，ST[r][1] = Σ dNorm·x_hat */
     cl_mem st = ctx_scratch(x.rows() * 2 * sizeof(float));
-    if (st == nullptr) { a.ReleaseMemObject(gb); return false; }
+    if (st == nullptr) { return false; }
     const int MSTRIDE = (int)mu.cols_pad(), SST = 2;
     const int COLS = (int)cols, STRIDE = (int)x.cols_pad(), S = (int)x.rows();
     cl_mem xb = (cl_mem)x.native_handle(), mub = (cl_mem)mu.native_handle(),
@@ -3547,8 +3608,54 @@ bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma
         std::size_t g3 = roundup(cols, 64), l3 = 64;
         err = a.EnqueueNDRangeKernel(c.queue, c.k_ln_wgrad, 1, nullptr, &g3, &l3, 0, nullptr, nullptr);
     }
-    a.ReleaseMemObject(gb);
     return err == CL_SUCCESS;
+}
+
+}  // namespace
+
+bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma,
+                        const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
+                        GpuAct& gGammaAcc, GpuAct& gBetaAcc)
+{
+    if (!dNorm.valid() || !x.valid() || !mu.valid() || !sig.valid() || !dx.valid() ||
+        !gGammaAcc.valid() || !gBetaAcc.valid() || gamma == nullptr) {
+        return false;
+    }
+    if (dNorm.rows() != x.rows() || dNorm.cols() != x.cols() ||
+        dx.rows() != x.rows() || dx.cols() != x.cols()) {
+        return false;
+    }
+    Ctx& c = ctx();
+    if (!c.ok) { return false; }
+    Api& a = api();
+    cl_int err = 0;
+    const std::size_t cols = x.cols();
+    bumpHostVectorUpload();
+    cl_mem gb = a.CreateBuffer(c.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                               cols * sizeof(float), (void*)gamma, &err);
+    if (gb == nullptr || err != CL_SUCCESS) {
+        if (gb != nullptr) { a.ReleaseMemObject(gb); }
+        return false;
+    }
+    const bool ok = lnBackwardImpl(dNorm, x, gb, mu, sig, dx, gGammaAcc, gBetaAcc);
+    a.ReleaseMemObject(gb);
+    return ok;
+}
+
+bool layernorm_backward_dev(const GpuAct& dNorm, const GpuAct& x, const GpuAct& gammaDev,
+                            const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
+                            GpuAct& gGammaAcc, GpuAct& gBetaAcc)
+{
+    if (!dNorm.valid() || !x.valid() || !mu.valid() || !sig.valid() || !dx.valid() ||
+        !gGammaAcc.valid() || !gBetaAcc.valid() || !gammaDev.valid()) {
+        return false;
+    }
+    if (dNorm.rows() != x.rows() || dNorm.cols() != x.cols() || dx.rows() != x.rows() ||
+        dx.cols() != x.cols() || gammaDev.cols() != x.cols()) {
+        return false;
+    }
+    return lnBackwardImpl(dNorm, x, (cl_mem)gammaDev.native_handle(), mu, sig, dx, gGammaAcc,
+                          gBetaAcc);
 }
 
 bool gelu_forward(const GpuAct& x, GpuAct& y)

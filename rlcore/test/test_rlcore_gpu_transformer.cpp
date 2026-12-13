@@ -590,6 +590,50 @@ static void runTrainStep(const Cfg &cfg, float lr, float rho, float eps, int ite
         check(up == 0, "训练步不重传权重（A3：只 set 一次）");
     }
 
+    /* --- 台账 A1 闸门：γ/β 与三个 bias 不再**每次调用**重传 ---
+       老实现里 `layernorm_forward/backward/add_bias` 都是"主机指针进、现场 CreateBuffer +
+       COPY_HOST_PTR 一份 cols 个 float"（一个 Transformer 每步 2 次 LN 前向 + 2 次反向 +
+       3 次 bias）。现在它们留在设备上，只有主机值变过（`setParams`）才上传一次。判定用
+       两个计数器（规则 7：数计数器，不读代码推断）：
+         * `gpu::host_vector_upload_count()` —— 还在走主机指针老路的次数；
+         * `dev.vectorSyncCount()` —— 设备副本上传次数（7 个向量各算一次）。 */
+    {
+        RL::gpu::reset_host_vector_upload_count();
+        const long long sync0 = dev.vectorSyncCount();
+        bool okA = true;
+        for (int i = 0; i < 2 && okA; ++i) {
+            okA = dev.trainStepDevice(xd, dod, lr, rho, eps, 0.0f, false);
+        }
+        const std::size_t hup = RL::gpu::host_vector_upload_count();
+        const long long syncSteps = dev.vectorSyncCount();
+        /* 正对照：重新 setParams（主机值变了）之后，下一次前向必须**恰好**上传 7 个向量 */
+        okA = okA && dev.setParams(hp);
+        okA = okA && dev.forwardTo(xd, outd);
+        const long long syncAfterSet = dev.vectorSyncCount();
+        std::printf("  [A1] 连跑 2 步：主机指针上传=%zu（期望 0）；向量同步 %lld -> %lld"
+                    "（两步，期望不变），setParams 后一次前向 -> +%lld（期望 +7）\n",
+                    hup, sync0, syncSteps, syncAfterSet - syncSteps);
+        check(okA, "两步 trainStepDevice + setParams + 一次前向");
+        check(hup == 0, "训练步不重传小向量（A1：γ/β 与 bias 常驻设备）");
+        check(syncSteps == sync0, "训练步不上传（脏标记已清）");
+        check(syncAfterSet - syncSteps == 7, "主机值变了才上传：7 个向量各一次");
+
+        /* 正对照：计数器必须"会动" —— 否则"读数为 0"可能只是它根本没被加过。
+           直接调一次**主机指针版** LN（老路径仍保留给其它调用方），计数应 +1。 */
+        {
+            RL::gpu::GpuAct a, b, mu, sig;
+            std::vector<float> gam(spec.dim, 1.0f), bet(spec.dim, 0.0f);
+            const bool alloc = a.resize(spec.seqLen, spec.dim) && b.resize(spec.seqLen, spec.dim) &&
+                               mu.resize(spec.seqLen, 1) && sig.resize(spec.seqLen, 1) && a.zero();
+            RL::gpu::reset_host_vector_upload_count();
+            const bool okOld = alloc &&
+                               RL::gpu::layernorm_forward(a, gam.data(), bet.data(), b, mu, sig, 1e-5f);
+            const std::size_t oldUp = RL::gpu::host_vector_upload_count();
+            std::printf("  [A1] 正对照：调一次主机指针版 LN ⇒ 上传计数 = %zu（期望 1）\n", oldUp);
+            check(okOld && oldUp == 1, "计数器对老路径敏感（正对照）");
+        }
+    }
+
     /* --- 三个入口的耗时（同一轮；预热 3 次） --- */
     std::vector<float> oh(n), dh(n);
     for (int i = 0; i < 3; ++i) {

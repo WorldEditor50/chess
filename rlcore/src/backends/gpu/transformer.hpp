@@ -106,6 +106,9 @@ public:
     /* 参数/梯度个数的自检读数（= layers::Transformer 同配置的 paramCount 分项） */
     std::size_t paramCount() const;
     const char *last_error() const;
+    /* [A1] γ/β 与三个 bias 的设备副本上传次数（规则 7：数计数器）。
+       纪律：`setParams` 之后的下一次前向各上传一次（7 个向量），同一批里不再上传。 */
+    long long vectorSyncCount() const;
 
 private:
     bool forwardCore();    /* 纯设备链（x/dOut 已就位，不 upload/download） */

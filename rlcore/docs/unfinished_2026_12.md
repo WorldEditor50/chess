@@ -32,7 +32,11 @@
   （两分支+合并的图 `peak/bound = 1536/1536 = 1.0000`、递减链 `768/768 = 1.0000`），
   槽级 best-fit 复用已达理论下界；剩余只可能是"多区间生命周期"或层级分支合并建模，当前无动因
 - ~~**A5** `EvalPlan` 只到槽级复用~~ —— 同 C7（已量到下界）
-- **A1** LayerNorm 的 γ/β 与 3 个 bias 仍在主机标量（GPU 侧，和设备直通路径一起做）
+- ~~**A1** LayerNorm 的 γ/β 与 3 个 bias 仍在主机标量~~ —— **✅ 已完成（台账 G40）**：
+  `DeviceTransformer` 与 `DeviceTB` 的 γ/β/3 个 bias 都做成**设备常驻副本 + 脏标记**
+  （主机仍是权威值），后端加 `layernorm_forward_dev`/`layernorm_backward_dev`/`add_bias_dev`；
+  闸门用新计数器 `gpu::host_vector_upload_count()`：连跑 2 步训练上传 **0** 次、
+  `setParams` 后一次前向恰好 **+7**，正对照证明计数器会动
 - **A2** 内核启动 10–19 µs 偏高（已 −29%，再压需大内核或命令缓冲）
 - **B4** 设备侧 `TransformerEncoder` / `SeqTransformer` 的组装与对拍（B5/B6 已完成，见 G30）
 - ~~**D2''** 口径差异清单余项~~ —— **✅ 六条全部关闭**：② MoE 的 top-k **重归一化**已做成显式口径

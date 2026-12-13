@@ -1,4 +1,4 @@
-﻿#ifndef RL_GPU_BLOCK_HPP
+#ifndef RL_GPU_BLOCK_HPP
 #define RL_GPU_BLOCK_HPP
 /*
    ============================================================
@@ -83,6 +83,10 @@ public:
     std::size_t heads() const;
     std::size_t batch() const;
     const char* last_error() const;
+    /* [A1] γ/β 与 FFN bias 的"设备副本上传次数"（规则 7：数计数器）。
+       纪律：`update()` 之后下一次 forward 上传 6 次（每个向量一次），此后同一批
+       前向/反向**不再上传** —— 闸门据此断言"没有每步重传"。 */
+    long long vectorSyncCount() const;
 
 private:
     struct State;

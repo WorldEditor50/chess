@@ -31,10 +31,42 @@ struct DeviceTransformer::Impl
 
     /* 权重（设备常驻） */
     GpuMatrix wq, wk, wv, wo, wup, wdown;
-    /* 主机侧极小向量（γ/β/bias） */
+    /* 主机侧极小向量（γ/β/bias）——**权威值**（优化器在主机侧更新），
+       [A1] 同时留一份设备常驻副本，只有主机值变过才上传一次。 */
     std::vector<float> ln1g, ln1b, ln2g, ln2b, bo, bup, bdown;
     std::vector<float> g_ln1g, g_ln1b, g_ln2g, g_ln2b, g_bo, g_bup, g_bdown;
+    GpuAct dLn1g, dLn1b, dLn2g, dLn2b, dBo, dBup, dBdown;
+    bool dirtyLn1g = true, dirtyLn1b = true, dirtyLn2g = true, dirtyLn2b = true;
+    bool dirtyBo = true, dirtyBup = true, dirtyBdown = true;
+    long long vectorSyncCount = 0;   /* 规则 7: 数"上传了几次"，给闸门断言用 */
     std::vector<float> wbuf, gbuf;   /* 权重/梯度回读的临时区 */
+
+    /* [A1] 脏标记 → 设备副本（每个向量每次变脏只上传一次） */
+    bool uploadOne(GpuAct &dev, std::vector<float> &host, bool &dirty)
+    {
+        if (!dirty) { return true; }
+        if (host.empty()) { dirty = false; return true; }   /* 例如关掉 bias 的空向量 */
+        const std::size_t cols = host.size();
+        if ((!dev.valid() && !dev.resize(1, cols)) || dev.cols() != cols) { return false; }
+        if (!dev.upload(host.data())) { return false; }
+        dirty = false;
+        ++vectorSyncCount;
+        return true;
+    }
+
+    bool syncVectors()
+    {
+        return uploadOne(dLn1g, ln1g, dirtyLn1g) && uploadOne(dLn1b, ln1b, dirtyLn1b) &&
+               uploadOne(dLn2g, ln2g, dirtyLn2g) && uploadOne(dLn2b, ln2b, dirtyLn2b) &&
+               uploadOne(dBo, bo, dirtyBo) && uploadOne(dBup, bup, dirtyBup) &&
+               uploadOne(dBdown, bdown, dirtyBdown);
+    }
+
+    void markVectorsDirty()
+    {
+        dirtyLn1g = dirtyLn1b = dirtyLn2g = dirtyLn2b = true;
+        dirtyBo = dirtyBup = dirtyBdown = true;
+    }
 
     bool fail(const char *what)
     {
@@ -63,6 +95,11 @@ bool DeviceTransformer::built() const { return m_impl && m_impl->built; }
 const char *DeviceTransformer::last_error() const
 {
     return (m_impl && !m_impl->err.empty()) ? m_impl->err.c_str() : "";
+}
+
+long long DeviceTransformer::vectorSyncCount() const
+{
+    return m_impl ? m_impl->vectorSyncCount : 0;
 }
 
 std::size_t DeviceTransformer::paramCount() const
@@ -145,6 +182,8 @@ bool DeviceTransformer::setParams(const HostParams &p)
     if (!s.wo.set(wo, D, D)) { return s.fail("Wo set 失败"); }
     if (!s.wup.set(wup, F, D)) { return s.fail("up.W set 失败"); }
     if (!s.wdown.set(wdown, D, F)) { return s.fail("down.W set 失败"); }
+    /* [A1] 主机侧极小向量变了 ⇒ 设备副本过期，下一次 forward/backward 各上传一次 */
+    s.markVectorsDirty();
     return true;
 }
 
@@ -179,8 +218,9 @@ bool DeviceTransformer::forwardCore()
     const std::size_t H = s.heads, DK = s.dk, D = s.dim;
 
     /* --- LN1 → q/k/v --- */
+    REQ(s.syncVectors());   /* [A1] 只在主机值变过时上传（γ/β 常驻设备） */
     REQ(s.h1.zero());
-    REQ(layernorm_forward(s.x, s.ln1g.data(), s.ln1b.data(), s.h1, s.mu1, s.sig1, s.eps));
+    REQ(layernorm_forward_dev(s.x, s.dLn1g, s.dLn1b, s.h1, s.mu1, s.sig1, s.eps));
     REQ(s.q.zero()); REQ(s.wq.gemm_batch_acc(s.h1, s.q));
     REQ(s.k.zero()); REQ(s.wk.gemm_batch_acc(s.h1, s.k));
     REQ(s.v.zero()); REQ(s.wv.gemm_batch_acc(s.h1, s.v));
@@ -199,7 +239,7 @@ bool DeviceTransformer::forwardCore()
     }
     REQ(s.o1.zero());
     REQ(s.wo.gemm_batch_acc(s.ao, s.o1));
-    if (!s.bo.empty()) { REQ(add_bias(s.o1, s.bo.data())); }
+    if (!s.bo.empty()) { REQ(add_bias_dev(s.o1, s.dBo)); }
 
     /* --- 残差 1：y1 = x + o1 --- */
     REQ(copy_cols_device(s.x, s.y1, 0, 0, D));
@@ -207,15 +247,15 @@ bool DeviceTransformer::forwardCore()
 
     /* --- LN2 → FFN(GeLU) --- */
     REQ(s.h2.zero());
-    REQ(layernorm_forward(s.y1, s.ln2g.data(), s.ln2b.data(), s.h2, s.mu2, s.sig2, s.eps));
+    REQ(layernorm_forward_dev(s.y1, s.dLn2g, s.dLn2b, s.h2, s.mu2, s.sig2, s.eps));
     REQ(s.fpre.zero());
     REQ(s.wup.gemm_batch_acc(s.h2, s.fpre));
-    if (!s.bup.empty()) { REQ(add_bias(s.fpre, s.bup.data())); }
+    if (!s.bup.empty()) { REQ(add_bias_dev(s.fpre, s.dBup)); }
     REQ(s.f.zero());
     REQ(gelu_forward(s.fpre, s.f));
     REQ(s.f2.zero());
     REQ(s.wdown.gemm_batch_acc(s.f, s.f2));
-    if (!s.bdown.empty()) { REQ(add_bias(s.f2, s.bdown.data())); }
+    if (!s.bdown.empty()) { REQ(add_bias_dev(s.f2, s.dBdown)); }
 
     /* --- 残差 2：out = y1 + f2 = x + o1 + f2 --- */
     REQ(copy_cols_device(s.x, s.out, 0, 0, D));
@@ -270,7 +310,7 @@ bool DeviceTransformer::backwardCore()
     /* --- LN2 反向（γ/β 梯度累加进 gg2/gb2） --- */
     REQ(s.gg2.zero()); REQ(s.gb2.zero());
     REQ(s.dy1Ln.zero());
-    REQ(layernorm_backward(s.dh2, s.y1, s.ln2g.data(), s.mu2, s.sig2, s.dy1Ln, s.gg2, s.gb2));
+    REQ(layernorm_backward_dev(s.dh2, s.y1, s.dLn2g, s.mu2, s.sig2, s.dy1Ln, s.gg2, s.gb2));
 
     /* --- 残差 1 的上游：dy1 = dOut + d(LN2 输入) --- */
     REQ(copy_cols_device(s.dOut, s.dy1, 0, 0, s.dim));
@@ -321,7 +361,7 @@ bool DeviceTransformer::backwardCore()
        漏掉前者时 LN1 反向的"行和为零"特性会让 dX 几乎完全错（本轮实测 0.382 vs −0.395）。 */
     REQ(s.gg1.zero()); REQ(s.gb1.zero());
     REQ(s.dx.zero());
-    REQ(layernorm_backward(s.dh1, s.x, s.ln1g.data(), s.mu1, s.sig1, s.dx, s.gg1, s.gb1));
+    REQ(layernorm_backward_dev(s.dh1, s.x, s.dLn1g, s.mu1, s.sig1, s.dx, s.gg1, s.gb1));
     REQ(vec_add(s.dy1, s.dx));
     return true;
 }

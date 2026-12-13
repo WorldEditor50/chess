@@ -56,6 +56,15 @@ unsigned gemm_fallback_count();
 std::size_t weight_upload_count();
 void reset_weight_upload_count();
 
+/* ---- 小向量上传计数器（台账 A1：γ/β 与 FFN bias 不再每次调用重传）----
+   `layernorm_forward/layernorm_backward/add_bias` 的**主机指针版**每次调用都要
+   `CreateBuffer + COPY_HOST_PTR` 一份 cols 个 float（1710 列 ≈ 6.8 KB，一个 TB
+   每步 4 次 LN + 2 次 bias ⇒ 6 次创建+拷贝）。设备常驻版（`*_dev`）直接吃设备缓冲，
+   一次都不创建；这个计数器统计"还在走主机指针老路"的次数。
+   纪律与 A3 相同：一步训练的后半段应该增量 0。 */
+std::size_t host_vector_upload_count();
+void reset_host_vector_upload_count();
+
 /* ---- 设备缓冲复用池的统计（诊断用；借鉴 MetaNN 的 Allocator<Device>）----
    liveBytes = 当前取自池且未归还的字节数；peakBytes = 历史峰值；
    hits/misses = 复用命中 / 真的 CreateBuffer 的次数。 */
@@ -288,6 +297,8 @@ bool moe_aux_grad(GpuMatrix& wg, const GpuAct& gate, const GpuAct& idx, const Gp
      ei += wgᵀ·dlogit / g_wg += dlogit·xᵀ / g_bg += Σ_row dlogit
      每个专家 e：gather(e → subGrad, rowScale=val) → expert 反向 → scatter(dX → ei) */
 bool add_bias(GpuAct& x, const float* bias);
+/* [A1] 设备常驻 bias 版（biasDev 形状 [1][cols]，逐行广播）；与上面同口径 */
+bool add_bias_dev(GpuAct& x, const GpuAct& biasDev);
 bool moe_route(const GpuAct& gate, GpuAct& idx, GpuAct& val, std::size_t experts);
 bool moe_order(const GpuAct& idx, GpuAct& order, GpuAct& count);
 bool moe_slot(const GpuAct& idx, GpuAct& slot);
@@ -343,6 +354,17 @@ bool layernorm_forward(const GpuAct& x, const float* gamma, const float* beta, G
 bool layernorm_backward(const GpuAct& dNorm, const GpuAct& x, const float* gamma,
                         const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
                         GpuAct& gGammaAcc, GpuAct& gBetaAcc);
+
+/* ---- [A1] 设备常驻的 γ/β 版本 ----
+   与上面两个主机指针版**逐项同口径**（同一个内核、同一组参数），唯一差别是 γ/β 以
+   `GpuAct` 的设备缓冲传进来（形状 [1][cols]：单行、逐行广播），不再每次
+   `CreateBuffer + COPY_HOST_PTR`。`DeviceTB` 用它把 γ/β 留在显存里（主机侧仍保有
+   一份权威值，优化器在主机侧更新，改动时置脏再上传一次）。 */
+bool layernorm_forward_dev(const GpuAct& x, const GpuAct& gammaDev, const GpuAct& betaDev,
+                           GpuAct& y, GpuAct& mu, GpuAct& sig, float eps = 1e-9f);
+bool layernorm_backward_dev(const GpuAct& dNorm, const GpuAct& x, const GpuAct& gammaDev,
+                            const GpuAct& mu, const GpuAct& sig, GpuAct& dx,
+                            GpuAct& gGammaAcc, GpuAct& gBetaAcc);
 bool gelu_forward(const GpuAct& x, GpuAct& y);
 bool gelu_backward(const GpuAct& xPre, const GpuAct& g, GpuAct& dx);
 bool vec_add(const GpuAct& src, GpuAct& dst);          /* dst += src（残差连接） */

@@ -1,4 +1,4 @@
-﻿
+
 #include "block.hpp"
 
 #include <algorithm>
@@ -18,10 +18,17 @@ struct DeviceTB::State
     std::size_t batch = 0, dk = 0;
     std::vector<GpuMatrix> wq, wk, wv;
     GpuMatrix wo, wup, wdown;
-    /* 主机侧的小向量（γ/β 与 FFN 的 bias）：数量是 d_model/d_ff 级别，逐列广播用 */
+    /* 主机侧的小向量（γ/β 与 FFN 的 bias）：数量是 d_model/d_ff 级别，逐列广播用。
+       [A1] 主机侧仍是**权威值**（优化器在主机侧更新它们），但每次前向/反向不再把它们
+       重传：`dG1/dB1/dG2/dB2/dUpB/dDownB` 是设备常驻副本，只有主机值变了
+       （setVector / update）才置脏、下一次用到时上传一次。 */
     std::vector<float> g1, b1, g2, b2, bUp, bDown;
     std::vector<float> gg1, gb1, gg2, gb2, gUpB, gDownB;
     std::vector<float> vg1, vb1, vg2, vb2, vUpB, vDownB;
+    GpuAct dG1, dB1, dG2, dB2, dUpB, dDownB;
+    bool dirtyG1 = true, dirtyB1 = true, dirtyG2 = true, dirtyB2 = true;
+    bool dirtyUpB = true, dirtyDownB = true;
+    long long vectorSyncCount = 0;   /* 规则 7: 数"上传了几次"，给闸门断言用 */
     /* 设备侧向量梯度的累加器（LN 的两段） */
     GpuAct accG1, accB1, accG2, accB2;
     /* 激活与缓存 */
@@ -73,10 +80,33 @@ struct DeviceTB::State
         return true;
     }
 
+    /* [A1] 把脏掉的主机向量同步到设备常驻副本（每个脏标记只上传一次）。
+       形状固定 [1][cols]，与 rows 无关 ⇒ 在 build 里一次性分配。 */
+    bool uploadOne(GpuAct &dev, std::vector<float> &host, bool &dirty, std::size_t cols)
+    {
+        if (!dirty) { return true; }
+        if (!dev.valid() && !dev.resize(1, cols)) { return false; }
+        if (dev.cols() != cols) { return false; }
+        if (!dev.upload(host.data())) { return false; }
+        dirty = false;
+        ++vectorSyncCount;
+        return true;
+    }
+
+    bool syncVectors()
+    {
+        const std::size_t D = spec.d_model, F = spec.d_ff;
+        if (!uploadOne(dG1, g1, dirtyG1, D) || !uploadOne(dB1, b1, dirtyB1, D) ||
+            !uploadOne(dG2, g2, dirtyG2, D) || !uploadOne(dB2, b2, dirtyB2, D) ||
+            !uploadOne(dUpB, bUp, dirtyUpB, F) || !uploadOne(dDownB, bDown, dirtyDownB, D)) {
+            return false;
+        }
+        return true;
+    }
+
     /* 把设备上的 LN 梯度累加器搬进主机向量（并在设备侧清零）。
        调用于 backward 末尾 ⇒ "梯度在 backward 之后就能读"，不依赖 update()。 */
-    bool fetchVectorGrads()
-    {
+    bool fetchVectorGrads()    {
         const std::size_t D = spec.d_model;
         std::vector<float> t1(D), t2(D), t3(D), t4(D);
         if (!accG1.download(t1.data()) || !accB1.download(t2.data()) ||
@@ -169,12 +199,18 @@ bool DeviceTB::setVector(TbVector v, const float* x)
     if (s == nullptr || x == nullptr) { return false; }
     const std::size_t D = s->spec.d_model, F = s->spec.d_ff;
     switch (v) {
-    case TbVector::Gamma1: std::memcpy(s->g1.data(), x, D * sizeof(float)); return true;
-    case TbVector::Beta1: std::memcpy(s->b1.data(), x, D * sizeof(float)); return true;
-    case TbVector::Gamma2: std::memcpy(s->g2.data(), x, D * sizeof(float)); return true;
-    case TbVector::Beta2: std::memcpy(s->b2.data(), x, D * sizeof(float)); return true;
-    case TbVector::FfnUpBias: std::memcpy(s->bUp.data(), x, F * sizeof(float)); return true;
-    case TbVector::FfnDownBias: std::memcpy(s->bDown.data(), x, D * sizeof(float)); return true;
+    case TbVector::Gamma1: std::memcpy(s->g1.data(), x, D * sizeof(float)); s->dirtyG1 = true; return true;
+    case TbVector::Beta1: std::memcpy(s->b1.data(), x, D * sizeof(float)); s->dirtyB1 = true; return true;
+    case TbVector::Gamma2: std::memcpy(s->g2.data(), x, D * sizeof(float)); s->dirtyG2 = true; return true;
+    case TbVector::Beta2: std::memcpy(s->b2.data(), x, D * sizeof(float)); s->dirtyB2 = true; return true;
+    case TbVector::FfnUpBias:
+        std::memcpy(s->bUp.data(), x, F * sizeof(float));
+        s->dirtyUpB = true;
+        return true;
+    case TbVector::FfnDownBias:
+        std::memcpy(s->bDown.data(), x, D * sizeof(float));
+        s->dirtyDownB = true;
+        return true;
     default: return false;
     }
 }
@@ -252,8 +288,10 @@ bool DeviceTB::forward(const GpuAct& x, GpuAct& outAct)
 
     /* xin = x */
     if (!s->xin.zero() || !vec_add(x, s->xin)) { s->error = "TB.forward: xin"; return false; }
+    /* [A1] γ/β 与 FFN bias 留在设备上：只有主机值变过才上传一次 */
+    if (!s->syncVectors()) { s->error = "TB.forward: 向量同步"; return false; }
     /* LN1 */
-    if (!layernorm_forward(s->xin, s->g1.data(), s->b1.data(), s->xn1, s->mu1, s->sig1)) {
+    if (!layernorm_forward_dev(s->xin, s->dG1, s->dB1, s->xn1, s->mu1, s->sig1)) {
         s->error = "TB.forward: LN1";
         return false;
     }
@@ -274,19 +312,19 @@ bool DeviceTB::forward(const GpuAct& x, GpuAct& outAct)
         s->error = "TB.forward: res1"; return false;
     }
     /* LN2 */
-    if (!layernorm_forward(s->res1, s->g2.data(), s->b2.data(), s->xn2, s->mu2, s->sig2)) {
+    if (!layernorm_forward_dev(s->res1, s->dG2, s->dB2, s->xn2, s->mu2, s->sig2)) {
         s->error = "TB.forward: LN2";
         return false;
     }
     /* FFN */
     if (!s->preH.zero() || !s->wup.gemm_batch_acc(s->xn2, s->preH)) { s->error = "TB.forward: up"; return false; }
-    if (!add_bias(s->preH, s->bUp.data())) { s->error = "TB.forward: up bias"; return false; }
+    if (!add_bias_dev(s->preH, s->dUpB)) { s->error = "TB.forward: up bias"; return false; }
     if (!gelu_forward(s->preH, s->hidden)) { s->error = "TB.forward: gelu"; return false; }
     if (!outAct.valid() || outAct.rows() != s->rows || outAct.cols() != s->spec.d_model) {
         if (!outAct.resize(s->rows, s->spec.d_model)) { return false; }
     }
     if (!outAct.zero() || !s->wdown.gemm_batch_acc(s->hidden, outAct)) { s->error = "TB.forward: down"; return false; }
-    if (!add_bias(outAct, s->bDown.data())) { s->error = "TB.forward: down bias"; return false; }
+    if (!add_bias_dev(outAct, s->dDownB)) { s->error = "TB.forward: down bias"; return false; }
     /* 残差 2：o = res1 + ffn_out */
     if (!vec_add(s->res1, outAct)) { s->error = "TB.forward: res2"; return false; }
     if (!s->out.valid() || s->out.rows() != s->rows || s->out.cols() != s->spec.d_model) {
@@ -303,6 +341,8 @@ bool DeviceTB::backward(const GpuAct& dOut, GpuAct& dX, bool accumulate)
     if (dOut.cols() != s->spec.d_model || dOut.rows() == 0 || dOut.rows() > s->batch) { return false; }
     if (dX.rows() != dOut.rows() || dX.cols() != dOut.cols()) { return false; }
     if (!s->ensureRows(dOut.rows())) { s->error = "激活缓冲按子批重排失败"; return false; }
+    /* [A1] 反向也要用 γ：若 update() 刚改过主机值，这里补一次上传（否则只在脏时发生） */
+    if (!s->syncVectors()) { s->error = "TB.backward: 向量同步"; return false; }
     const std::size_t H = s->spec.heads;
     const float invScale = 1.0f / std::sqrt((float)s->dk);
 
@@ -326,8 +366,8 @@ bool DeviceTB::backward(const GpuAct& dOut, GpuAct& dX, bool accumulate)
         for (std::size_t k = 0; k < s->gUpB.size(); k++) { s->gUpB[k] += tmp[k]; }
     }
     /* LN2 反向（累加进 dRes） */
-    if (!layernorm_backward(s->dXn2, s->res1, s->g2.data(), s->mu2, s->sig2, s->dRes,
-                            s->accG2, s->accB2)) {
+    if (!layernorm_backward_dev(s->dXn2, s->res1, s->dG2, s->mu2, s->sig2, s->dRes,
+                                s->accG2, s->accB2)) {
         s->error = "LN2 反向失败";
         return false;
     }
@@ -351,8 +391,8 @@ bool DeviceTB::backward(const GpuAct& dOut, GpuAct& dX, bool accumulate)
     }
     /* LN1 反向：dX += dRes（残差）+ LN1(dXn1) */
     if (!vec_add(s->dRes, dX)) { return false; }
-    if (!layernorm_backward(s->dXn1, s->xin, s->g1.data(), s->mu1, s->sig1, dX,
-                            s->accG1, s->accB1)) {
+    if (!layernorm_backward_dev(s->dXn1, s->xin, s->dG1, s->mu1, s->sig1, dX,
+                                s->accG1, s->accB1)) {
         s->error = "LN1 反向失败";
         return false;
     }
@@ -406,6 +446,9 @@ bool DeviceTB::update(float lr, float rho, float eps, float v0, float decay, boo
     rmsHost(s->b2, s->gb2, s->vb2);
     rmsHost(s->bUp, s->gUpB, s->vUpB);
     rmsHost(s->bDown, s->gDownB, s->vDownB);
+    /* [A1] 主机值是权威 ⇒ 设备副本过期；下一次 forward/backward 开头各上传一次 */
+    s->dirtyG1 = s->dirtyB1 = s->dirtyG2 = s->dirtyB2 = true;
+    s->dirtyUpB = s->dirtyDownB = true;
     return true;
 }
 
@@ -437,6 +480,11 @@ std::size_t DeviceTB::dFf() const { return m_state ? m_state->spec.d_ff : 0; }
 std::size_t DeviceTB::heads() const { return m_state ? m_state->spec.heads : 0; }
 std::size_t DeviceTB::batch() const { return m_state ? m_state->batch : 0; }
 const char* DeviceTB::last_error() const { return m_state ? m_state->error.c_str() : "DeviceTB 未建"; }
+
+long long DeviceTB::vectorSyncCount() const
+{
+    return m_state ? m_state->vectorSyncCount : 0;
+}
 
 
 /* ============================== DeviceMoE ============================== */
