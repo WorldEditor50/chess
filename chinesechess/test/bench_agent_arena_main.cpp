@@ -186,6 +186,9 @@ struct Cfg {
     */
     int cotA = 0, cotB = 0;            /* 0=关 1=全开 2=只复核 3=只候选带 */
     int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
+    /* [2026-12 棋力评估] 逐侧**时间**预算 (ms/步; 0 = 用 sims)。给了就从标定的
+       ms/模拟 反推"这一步能做多少次模拟" —— 见 calibrateMsPerSim 的说明。 */
+    double budgetA = 0.0, budgetB = 0.0;
     /* [2026-11 V2] 叶子价值缩放 (逐侧; -1 = 不动, 见 ppomcts_agent.h 的 leafValueScale) */
     float vscaleA = -1.0f, vscaleB = -1.0f;
     /* [2026-12 棋力评估] 手工评估混进叶子值 (逐侧; -1 = 不动, 0 = 显式关)
@@ -584,6 +587,36 @@ static void randomOpening(Chess &c, int &turn, int plies)
         c.moveForward(&chosen, dummy);
         turn = (turn == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
     }
+}
+
+/* ============================================================
+ *  [2026-12 棋力评估] 标定"一次模拟多少毫秒"（等时对局用）
+ *
+ *  口径与 `bench_ppo_backbone_tb` 的"小标定"一致：同一局面下测 lo 次与 hi 次，
+ *  差分掉根建立等固定开销：
+ *      ms/模拟 = (t(hi) − t(lo)) / (hi − lo)
+ *  两个测量用**同一个局面**（`Chess` 拷贝一份），避免开局不同带来的偏差。
+ * ============================================================ */
+static double calibrateMsPerSim(Agent &ag, int lo, int hi)
+{
+    if (lo <= 0) { lo = 8; }
+    if (hi <= lo) { hi = lo * 5; }
+    Chess c1;
+    c1.reset();
+    int turn = Stone::COLOR_RED;
+    randomOpening(c1, turn, 4);
+    Chess c2 = c1;
+    const double t0 = nowMs();
+    (void)ag.move(c1.sideToMove, lo);
+    const double t1 = nowMs();
+    (void)ag.move(c2.sideToMove, hi);
+    const double t2 = nowMs();
+    const double dLo = t1 - t0;
+    const double dHi = t2 - t1;
+    const double per = (dHi - dLo) / (double)(hi - lo);
+    /* 差分可能因噪声为负 ⇒ 退回"用 hi 那次直接除"（含固定开销，偏大 ⇒ 预算偏保守） */
+    if (!(per > 1e-6)) { return (dHi > 1e-6) ? (dHi / (double)hi) : 1.0; }
+    return per;
 }
 
 /* ============================================================
@@ -1101,6 +1134,8 @@ static void parseArgs(int argc, char **argv)
     */
     else if (const char *v = val("--cot-ppo-a"))   { g_cfg.cotA = std::atoi(v); }
     else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB = std::atoi(v); }
+    else if (const char *v = val("--budget-a"))    { g_cfg.budgetA = std::atof(v); }
+    else if (const char *v = val("--budget-b"))    { g_cfg.budgetB = std::atof(v); }
     else if (const char *v = val("--sims-a"))      { g_cfg.simsA = std::atoi(v); }
     else if (const char *v = val("--sims-b"))      { g_cfg.simsB = std::atoi(v); }
     /*
@@ -1296,6 +1331,35 @@ int main(int argc, char **argv)
     }
     A.simsOverride = g_cfg.simsA;
     B.simsOverride = g_cfg.simsB;
+    /*
+       [2026-12 棋力评估] **等时对局**：`--budget-a/--budget-b=MS` 把"每步想花多少毫秒"
+       换算成"这一步能做多少次模拟"。为什么要它：
+         * 单次模拟的代价在不同骨干之间差 40×（MlpExpert 0.10 ms vs TB 4.5 ms，
+           见 bench_ppo_backbone_tb），所以"等模拟数"和"等时间"是两个完全不同的问题；
+         * 界面按固定 sims 跑（PPO_SIMS=1600），而人类感知的是**每步多久**；
+         * 本工程唯一测出过棋力的杠杆是模拟次数 ⇒ 要把"时间预算"变成"模拟数"再比。
+       做法（与 bench_ppo_backbone_tb 的"小标定"同口径）：
+         ms/模拟 = (t(hi 次) − t(lo 次)) / (hi − lo)   —— 差掉根建立等固定开销；
+         sims    = clamp(round(budget / ms/模拟), 8, 20000)。
+       不传则完全不动（`simsOverride` 仍取 `--sims-a/--sims-b`/`--sims`）。
+    */
+    if (g_cfg.budgetA > 0 || g_cfg.budgetB > 0) {
+        auto derive = [](Agent &ag, double budgetMs, const char *tag) {
+            const double msPerSim = calibrateMsPerSim(ag, 8, 40);
+            int sims = 8;
+            if (msPerSim > 0.0) {
+                sims = (int)std::lround(budgetMs / msPerSim);
+            }
+            if (sims < 8) { sims = 8; }
+            if (sims > 20000) { sims = 20000; }
+            ag.simsOverride = sims;
+            std::printf("  [等时预算] %s: %.1f ms/步预算 -> %.4f ms/模拟 => **%d 次模拟/步**\n",
+                        tag, budgetMs, msPerSim, sims);
+            return msPerSim;
+        };
+        if (g_cfg.budgetA > 0) { derive(A, g_cfg.budgetA, "A"); }
+        if (g_cfg.budgetB > 0) { derive(B, g_cfg.budgetB, "B"); }
+    }
     /*
        [2026-11 V2] 叶子价值缩放: 只对 PPO 侧有意义。给到非 PPO 侧就**响亮失败** ——
        "旋钮打错边、现象是没差别"正是第一轮 1.00x 差点被误读的那条教训。
