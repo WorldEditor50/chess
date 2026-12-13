@@ -66,7 +66,7 @@
 2. **探针必须 `Random::setSeed`**：不播种时 `RL::Random` 用线程 id 哈希当种子，两次运行权重都不同（G14）。
 3. **ctest 的 Passed 可能来自迁移前的陈旧 exe**：报读数前核对目标 exe 的 mtime；漏配 `chess_add_header_deps` 的 4 个目标已补（G16/G18）。
 4. **`abort()` 的退出码是 3**：自定义"不适用"哨兵值不能用 3，已改用 42。
-5. **台账文本走 PowerShell 字符串时要防转义**：`\u201c`、`\t` 曾被写坏（G23/G27 修过）。
+5. **台账文本 / 提交信息走 PowerShell 字符串时要防转义，而且中文会被整段吃掉**：`\u201c`、`\t` 曾被写坏（G23/G27 修过）。2026-12 收口轮又踩到一次更狠的：用 `$msg = @"…"@` 拼 C6 的 commit message 再 `Out-File` → `git commit -F`，结果 `git log --format=%B | Format-Hex` 里**所有中文都变成 `3F`（问号）**、首行还多一个 BOM —— 因为命令行文本在被 PowerShell 传给外部进程前已经过了一次 GBK 重编码。**做法**：多行中文提交信息一律先用 `write` 工具写成 UTF-8 文件，再 `git commit -F <文件>`，提交后用 `git log -1 --format=%B` 复核一遍（`--amend` 即可修正，不必改写历史）。
 6. **规则 4 说的"两侧的值"是给**断言**用的，不只是给读数**：`test_mamba_fd` 的"零输入零初态 ⇒ y=tanh(b)"第一版按"有输入投影"的形状写，读数 1.015 是**断言错**而不是层算错 —— 印出 `tanh(b)` 与 `y` 两侧才发现 `x_proj = W_in·0 + b_in = b_in ≠ 0`。断言前先确认不变量在**这个形状**下成立。
 7. **新闸门的第一个读数可能是 NaN**：`test_mamba_fd` 第一次运行整条序列 loss = `-nan(ind)`，根因是 `Tensor(a,b)` 被当累加目标（G13 的陷阱 A 在 `mamba.cpp` 还漏了 9 处）。"从没被任何测试引用过的代码"要按"很可能已经坏了"来对待，而不是按"大概是对的、只是没人测"。
 8. **同一类根因修完必须全仓 grep**：v2 的"拷贝共享 Storage"这条坑已经出现**五次**（`sac.cpp` G19 → `dqnmctsmoetbagent.cpp` G22 → 2026-12 的 4 个 SACAZ agent G33 → `ppomcts_agent.cpp::mirrorPlanes` G37），每次都是"只修了报告的那一处"。修完要按**模式**再普查一遍。可复用的召回式（本轮实测）：
