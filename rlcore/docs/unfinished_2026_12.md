@@ -38,7 +38,12 @@
   闸门用新计数器 `gpu::host_vector_upload_count()`：连跑 2 步训练上传 **0** 次、
   `setParams` 后一次前向恰好 **+7**，正对照证明计数器会动
 - **A2** 内核启动 10–19 µs 偏高（已 −29%，再压需大内核或命令缓冲）
-- **B4** 设备侧 `TransformerEncoder` / `SeqTransformer` 的组装与对拍（B5/B6 已完成，见 G30）
+- ~~**B4** 设备侧 `TransformerEncoder` / `SeqTransformer` 的组装与对拍~~ —— **稠密同构编码器 ✅ 已完成（G41）**：
+  新增 `gpu::DeviceEncoder`（位置嵌入 `vec_add` + N×`DeviceTransformer` + 收尾 LN，**无新内核**），
+  闸门 `test_rlcore_gpu_encoder` **36 项 / 0 失败**（三种配置对拍 CPU，前向判据比 0.02–0.04、
+  dX ≤0.10、抽查两层 gWq 与收尾 gγ/gβ ≤0.02、`dL/dpos == dX`）；评估见
+  `rlcore/docs/b4_device_encoder_plan_2026_12.md`。**未做**：异构 `SeqTransformer`（共享 π/v、
+  KV 缓存）与"每层 FFN 换成 TokenMoE"的编码器变体（积木已有，单列下一轮）
 - ~~**D2''** 口径差异清单余项~~ —— **✅ 六条全部关闭**：② MoE 的 top-k **重归一化**已做成显式口径
   （`layers::Moe::setGateRenormalize`，前向 `g/Σg` + 反向 `(⟨dY,e_k⟩−⟨dY,y⟩)/Σg`），
   闸门在 `test_rlcore_moe` 的 [R] 节（恒等专家 ⇒ y≡x、正对照 |y_on−y_off|=0.3981、dX 对中心差分）；
@@ -91,7 +96,7 @@
 | chinesechess 全量构建 | **FAILED 0 / error 0** |
 | chinesechess `ctest -j 4 -E "test_ppomcts\|test_dqnmcts$\|test_sacaz$\|test_sacaz_aligned\|test_sacaz_aligned_seq\|test_match"` | **40/40**（606 s，含新增 `test_mamba_fd`；三个 SACAZ 变体与 match/ppomcts/dqnmcts 单列） |
 | SACAZ 系（G32/G33 之后逐套单跑） | `test_sacaz` **476 项 / 0 失败 / 1:06:10**；`test_sacaz_aligned` **482 项 / 0 失败 / 1:07:23**；`test_sacaz_aligned_seq` **482 项 / 0 失败 / 2:36** |
-| rlcore `ctest` | **44/44**（11.87 s，含 GPU 四条：Transformer 40 / MoE 384 / TokenMoE 290 / ConvResNet 143 项；loss 套 **69 项**含 C6 的 [E] 节；CPU 侧 `test_rlcore_moe` **61 项**含 [S] 节、`test_rlcore_tokenmoe` **37 项**含 [4c] 节） |
+| rlcore `ctest` | **45/45**（10.12 s，含 GPU 五条：Transformer 45 / 编码器 36 / MoE 384 / TokenMoE 290 / ConvResNet 143 项；loss 套 **69 项**含 C6 的 [E] 节；CPU 侧 `test_rlcore_moe` **61 项**含 [S] 节、`test_rlcore_tokenmoe` **37 项**含 [4c] 节） |
 | `ctest -L slow -j1` | test_pg 105 s / test_dqn 497 s / **test_dqnmcts 960 s** / test_evab 402 s 全通过；`test_ppomcts` 未收口 |
 | 棋侧 FD 闸门 | `test_sac` **49/0**（含 critic 差分）、`test_mamba_fd` **21/0**（BPTT 差分） |
 | 编码闸门 | 814 文件全绿 |

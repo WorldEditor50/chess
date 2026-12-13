@@ -105,6 +105,9 @@ public:
 
     /* 参数/梯度个数的自检读数（= layers::Transformer 同配置的 paramCount 分项） */
     std::size_t paramCount() const;
+    /* [B4] 只做"六个权重按现有梯度在设备侧更新"，**不**自己跑前向/反向。
+       给 `DeviceEncoder` 用：层的输入/输出梯度已由编码器按栈顺序算好，这里只负责更新。 */
+    bool updateWeightsDevice(float lr, float rho, float eps, float decay = 0.0f, bool clip = false);
     const char *last_error() const;
     /* [A1] γ/β 与三个 bias 的设备副本上传次数（规则 7：数计数器）。
        纪律：`setParams` 之后的下一次前向各上传一次（7 个向量），同一批里不再上传。 */

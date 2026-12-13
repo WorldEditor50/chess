@@ -406,6 +406,14 @@ bool DeviceTransformer::trainStepDevice(const GpuAct &x, const GpuAct &dOut, flo
     /* 全程设备端：激活与梯度都不回主机 */
     REQ(forwardTo(x, s.scratchOut));
     REQ(backwardTo(dOut, s.scratchDx));
+    return updateWeightsDevice(lr, rho, eps, decay, clip);
+}
+
+bool DeviceTransformer::updateWeightsDevice(float lr, float rho, float eps, float decay,
+                                            bool clip)
+{
+    Impl &s = *m_impl;
+    if (!s.built) { return s.fail("updateWeightsDevice 之前要先 build"); }
     /* 梯度缓冲由 gemm_batch_t_acc 的覆盖语义写好；这里在设备上直接更新权重 */
     if (!s.wq.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("Wq 更新失败"); }
     if (!s.wk.rmsprop_update(lr, rho, eps, 0.0f, decay, clip)) { return s.fail("Wk 更新失败"); }

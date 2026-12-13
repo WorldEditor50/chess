@@ -64,6 +64,7 @@ if (RLCORE_ENABLE_OPENCL)
         src/backends/gpu/backend.cpp
         src/backends/gpu/block.cpp
         src/backends/gpu/transformer.cpp
+        src/backends/gpu/encoder.cpp
         src/backends/gpu/moe.cpp
         src/backends/gpu/token_moe.cpp
         src/backends/gpu/conv_resnet.cpp
@@ -390,6 +391,11 @@ if (RLCORE_BUILD_TESTS)
     add_executable(test_rlcore_gputransformer test/test_rlcore_gpu_transformer.cpp)
     target_link_libraries(test_rlcore_gputransformer PRIVATE rlcore)
     add_test(NAME rlcore_gputransformer COMMAND test_rlcore_gputransformer)
+
+    # 设备侧完整编码器 (B4): 位置嵌入 + N 层 + 收尾 LN，与 layers::TransformerEncoder 对拍
+    add_executable(test_rlcore_gpuencoder test/test_rlcore_gpu_encoder.cpp)
+    target_link_libraries(test_rlcore_gpuencoder PRIVATE rlcore)
+    add_test(NAME rlcore_gpuencoder COMMAND test_rlcore_gpuencoder)
 
     # 设备侧 MoE / TokenMoE / ConvResNet (B1/B2/B3): 与 CPU 层逐项对拍。
     # ⚠ 这三个目标要用 backends/gpu 里的实现 ⇒ 必须在 RLCORE_ENABLE_OPENCL 之下注册，
