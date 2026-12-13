@@ -80,7 +80,7 @@ static void testParamsAndRouting()
 {
     std::printf("[1] 参数量公式\n");
     const int D = 8, dff = 6, E = 4;
-    TokenMoEFFN moe(D, dff, E, 1, ActKind::Gelu, 5u);
+    TokenMoEFFN<RL::policies::Gelu> moe(D, dff, E, 1, 5u);
     const int64_t gate = (int64_t)E * D + E;
     const int64_t perExp = (int64_t)D * dff + dff + (int64_t)dff * D + D;
     std::printf("  D=%d dff=%d E=%d: 参数 %lld (期望 %lld)\n", D, dff, E,
@@ -90,7 +90,7 @@ static void testParamsAndRouting()
     std::printf("[2] 路由不变量\n");
     {
         const int T = 16;
-        TokenMoEFFN m(D, dff, E, 1, ActKind::Gelu, 6u);
+        TokenMoEFFN<RL::policies::Gelu> m(D, dff, E, 1, 6u);
         Tensor x{T, D};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         (void)m.forward(x);
@@ -105,7 +105,7 @@ static void testParamsAndRouting()
     }
     {
         const int T = 16;
-        TokenMoEFFN m(D, dff, E, E, ActKind::Gelu, 7u);   /* topK >= E ⇒ 全算 */
+        TokenMoEFFN<RL::policies::Gelu> m(D, dff, E, E, 7u);   /* topK >= E ⇒ 全算 */
         Tensor x{T, D};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         (void)m.forward(x);
@@ -188,13 +188,13 @@ static void fdGate(const char *label, iLayer &layer, Tensor x, double eps)
 static void testFdGate()
 {
     std::printf("[3] 有限差分闸门 (D=6, dff=5, E=3, topK=1, T=4)\n");
-    TokenMoEFFN moe(6, 5, 3, 1, ActKind::Gelu, 11u);
+    TokenMoEFFN<RL::policies::Gelu> moe(6, 5, 3, 1, 11u);
     Tensor x{4, 6};
     for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
     fdGate("TokenMoEFFN topK=1", moe, x, 1e-3);
 
     std::printf("  -- topK=2 也验一遍（表达式路径不同: 每个 token 两个专家）--\n");
-    TokenMoEFFN moe2(6, 5, 3, 2, ActKind::Gelu, 12u);
+    TokenMoEFFN<RL::policies::Gelu> moe2(6, 5, 3, 2, 12u);
     fdGate("TokenMoEFFN topK=2", moe2, x, 1e-3);
 }
 
@@ -203,7 +203,7 @@ static void testBalancing()
 {
     std::printf("[4] 负载均衡: loss-free 偏置不改输出；aux 梯度只进门控\n");
     const int D = 6, dff = 5, E = 3, T = 8;
-    TokenMoEFFN moe(D, dff, E, 1, ActKind::Gelu, 13u);
+    TokenMoEFFN<RL::policies::Gelu> moe(D, dff, E, 1, 13u);
     Tensor x{T, D};
     for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
 
@@ -274,13 +274,13 @@ static void testAuxGradIndependentRef()
         poison.fill(1e30f);
     }
     {
-        TokenMoEFFN scratch(D, dff, E, K, ActKind::Gelu, 7u);
+        TokenMoEFFN<RL::policies::Gelu> scratch(D, dff, E, K, 7u);
         Tensor xp{T, D};
         for (int64_t i = 0; i < xp.numel(); ++i) { xp.data()[i] = 3.5f; }
         (void)scratch.forward(xp);     /* 它的 m_xSum 现在是 6·3.5 = 21.0 (非 0) */
     }
 
-    TokenMoEFFN moe(D, dff, E, K, ActKind::Gelu, 7u);
+    TokenMoEFFN<RL::policies::Gelu> moe(D, dff, E, K, 7u);
     Tensor x{T, D};
     for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
     moe.zeroGrad();
@@ -426,8 +426,8 @@ static void testAuxExactTokens()
     const int D = 8, dff = 12, E = 4, K = 2, T = 6;
     const float coef = 0.05f;
 
-    TokenMoEFFN moe(D, dff, E, K, ActKind::Gelu, 21u);
-    CHECK(moe.auxGradientMode() == TokenMoEFFN::AuxExactMode::MeanField);   /* 默认不变 */
+    TokenMoEFFN<RL::policies::Gelu> moe(D, dff, E, K, 21u);
+    CHECK(moe.auxExactMode() == TokenMoEFFN<RL::policies::Gelu>::AuxExactMode::MeanField);   /* 默认不变 */
 
     Tensor x{T, D};
     for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
@@ -496,7 +496,7 @@ static void testAuxExactTokens()
 
     /* ---- 逐 token 精确梯度 vs 独立手算 ---- */
     moe.zeroGrad();
-    moe.setAuxGradientMode(TokenMoEFFN::AuxExactMode::ExactTokens);
+    moe.setAuxGradientMode(TokenMoEFFN<RL::policies::Gelu>::AuxExactMode::ExactTokens);
     moe.resetBatchStats();
     (void)moe.forward(x);
     (void)moe.addAuxGradient(coef);
@@ -541,7 +541,7 @@ static void testAuxExactTokens()
 
     /* ---- 正对照: 平均场口径必须与逐 token 不同（否则两口径是同一份代码） ---- */
     moe.zeroGrad();
-    moe.setAuxGradientMode(TokenMoEFFN::AuxExactMode::MeanField);
+    moe.setAuxGradientMode(TokenMoEFFN<RL::policies::Gelu>::AuxExactMode::MeanField);
     moe.resetBatchStats();
     (void)moe.forward(x);
     (void)moe.addAuxGradient(coef);
@@ -601,9 +601,9 @@ static void testEncoderIntegration()
 static void testErrors()
 {
     std::printf("[6] 错误路径\n");
-    CHECK_THROWS(TokenMoEFFN(0, 6, 3, 1), std::invalid_argument);
-    CHECK_THROWS(TokenMoEFFN(8, 6, 0, 1), std::invalid_argument);
-    TokenMoEFFN moe(8, 6, 3, 1, ActKind::Gelu, 21u);
+    CHECK_THROWS(TokenMoEFFN<RL::policies::Gelu> (0, 6, 3, 1), std::invalid_argument);
+    CHECK_THROWS(TokenMoEFFN<RL::policies::Gelu> (8, 6, 0, 1), std::invalid_argument);
+    TokenMoEFFN<RL::policies::Gelu> moe(8, 6, 3, 1, 21u);
     Tensor bad{4, 7};
     bad.fill(0.0f);
     CHECK_THROWS(moe.forward(bad), std::invalid_argument);
@@ -616,12 +616,12 @@ static void testErrors()
     Tensor badDy{4, 7};
     badDy.fill(1.0f);
     CHECK_THROWS(moe.backward(badDy), std::invalid_argument);
-    TokenMoEFFN fresh(8, 6, 3, 1, ActKind::Gelu, 22u);
+    TokenMoEFFN<RL::policies::Gelu> fresh(8, 6, 3, 1, 22u);
     CHECK_THROWS(fresh.backward(y), std::logic_error);
 
     /* (T,D) 与 (1,T,D) 等价 */
-    TokenMoEFFN a(8, 6, 3, 2, ActKind::Gelu, 23u);
-    TokenMoEFFN b(8, 6, 3, 2, ActKind::Gelu, 23u);
+    TokenMoEFFN<RL::policies::Gelu> a(8, 6, 3, 2, 23u);
+    TokenMoEFFN<RL::policies::Gelu> b(8, 6, 3, 2, 23u);
     Tensor x3{1, 4, 8};
     for (int64_t i = 0; i < x3.numel(); ++i) { x3.data()[i] = nextRand(-1.0f, 1.0f); }
     const Tensor y2 = a.forward(x3.view(RL::Shape{4, 8}));

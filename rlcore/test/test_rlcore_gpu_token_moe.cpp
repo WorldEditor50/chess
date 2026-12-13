@@ -252,16 +252,21 @@ static const char *actName(int a)
     return a == 0 ? "Tanh" : (a == 1 ? "Relu" : "Gelu");
 }
 
-static std::unique_ptr<RL::layers::TokenMoEFFN> makeCpu(const Cfg &cfg, unsigned seed)
+/*
+ *  C5-A3 之后 `TokenMoEFFN` 按激活标签模板化，运行期只有一个入口
+ *  `makeTokenMoeFFN(ActKind, …) -> unique_ptr<iLayer>`。本套测试要拿不同的激活
+ *  跟设备侧对拍，所以 CPU 侧统一走这个装配层入口；`iLayer` 上就有
+ *  forward/backward/params/grads/paramCount/zeroGrad，对拍根本不需要具体类型。
+ */
+static std::unique_ptr<RL::layers::iLayer> makeCpu(const Cfg &cfg, unsigned seed)
 {
-    return std::unique_ptr<RL::layers::TokenMoEFFN>(
-        new RL::layers::TokenMoEFFN(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), seed));
+    return RL::layers::makeTokenMoeFFN(actKindOf(cfg.act), cfg.D, cfg.dff, cfg.E, cfg.K, seed);
 }
 
-static void bindParams(const RL::layers::TokenMoEFFN &moe, std::vector<const float *> &tp)
+static void bindParams(const RL::layers::iLayer &moe, std::vector<const float *> &tp)
 {
     tp.clear();
-    RL::layers::TokenMoEFFN &m = const_cast<RL::layers::TokenMoEFFN &>(moe);
+    RL::layers::iLayer &m = const_cast<RL::layers::iLayer &>(moe);
     const std::vector<Tensor *> ps = m.params();
     tp.push_back(ps[0]->data());
     tp.push_back(ps[1]->data());
@@ -322,8 +327,8 @@ static void runParity(const Cfg &cfg)
 {
     std::printf("\n==== 整层对拍 D=%d dff=%d E=%d topK=%d T=%d 激活=%s ====\n", cfg.D, cfg.dff,
                 cfg.E, cfg.K, cfg.T, actName(cfg.act));
-    std::unique_ptr<RL::layers::TokenMoEFFN> cpuOwn = makeCpu(cfg, 5u);
-    RL::layers::TokenMoEFFN &cpu = *cpuOwn;
+    std::unique_ptr<RL::layers::iLayer> cpuOwn = makeCpu(cfg, 5u);
+    RL::layers::iLayer &cpu = *cpuOwn;
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     std::printf("  参数项 %zu（期望 %d）paramCount=%lld\n", tp.size(), 2 + 4 * cfg.E,
@@ -370,7 +375,7 @@ static void runParity(const Cfg &cfg)
         std::vector<float> gateDev((std::size_t)cfg.T * cfg.E, 0.0f);
         dev.downloadGate(gateDev.data());
         std::vector<float> gateRef;
-        copyTensor(cpu.gateCache(), gateRef);
+        copyTensor(dynamic_cast<RL::layers::iTokenMoE &>(cpu).gateCache(), gateRef);
         cmpVec("gate 概率(S×E)", gateDev, gateRef, 1e-6f, 1e-5f);
         std::printf("  选择(逐 token): 设备=[");
         for (int t = 0; t < cfg.T; ++t) {
@@ -463,8 +468,10 @@ static void runLossFreeBias(const Cfg &cfg)
 {
     std::printf("\n==== loss-free 偏置 D=%d dff=%d E=%d topK=%d T=%d ====\n", cfg.D, cfg.dff, cfg.E,
                 cfg.K, cfg.T);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), 6u);
-    cpu.setLossFreeBias(true, 0.5f);
+    std::unique_ptr<RL::layers::iLayer> cpuOwn = makeCpu(cfg, 6u);
+    RL::layers::iLayer &cpu = *cpuOwn;
+    RL::layers::iTokenMoE &cpuMoe = dynamic_cast<RL::layers::iTokenMoE &>(cpu);
+    cpuMoe.setLossFreeBias(true, 0.5f);
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceTokenMoe dev;
@@ -485,7 +492,7 @@ static void runLossFreeBias(const Cfg &cfg)
         std::vector<float> dummy(n, 0.0f);
         (void)dev.forward(xh.data(), dummy.data());
     }
-    cpu.updateLossFreeBias();
+    cpuMoe.updateLossFreeBias();
     dev.updateLossFreeBias();
     /* ⚠ CPU 的 `TokenMoEFFN` 没有 lossFreeBiasSnapshot（偏置是私有缓冲、只给开关），
        所以这里不直接比偏置向量，改为比**选择的效果**：更新偏置后的前向输出必须与 CPU
@@ -503,7 +510,7 @@ static void runLossFreeBias(const Cfg &cfg)
     }
     cmpVec("偏置后 forward", yDev, yRef, 1e-5f, 1e-4f);
     std::vector<float> gateRef;
-    copyTensor(cpu.gateCache(), gateRef);
+    copyTensor(cpuMoe.gateCache(), gateRef);
     std::vector<float> gateDev((std::size_t)cfg.T * cfg.E, 0.0f);
     dev.downloadGate(gateDev.data());
     cmpVec("偏置后 gate", gateDev, gateRef, 1e-6f, 1e-5f);
@@ -514,7 +521,9 @@ static void runAuxGrad(const Cfg &cfg, float coef)
 {
     std::printf("\n==== aux 负载损失 D=%d dff=%d E=%d topK=%d T=%d coef=%.3g ====\n", cfg.D,
                 cfg.dff, cfg.E, cfg.K, cfg.T, (double)coef);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), 7u);
+    std::unique_ptr<RL::layers::iLayer> cpuOwn = makeCpu(cfg, 7u);
+    RL::layers::iLayer &cpu = *cpuOwn;
+    RL::layers::iTokenMoE &cpuMoe = dynamic_cast<RL::layers::iTokenMoE &>(cpu);
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceTokenMoe dev;
@@ -563,7 +572,7 @@ static void runAuxGrad(const Cfg &cfg, float coef)
         cmpVec("[aux 前] grad Wg", before[0], gRef, 1e-6f, 2e-4f);
         cmpVec("[aux 前] grad bg", before[1], gbRef, 1e-6f, 2e-4f);
     }
-    cpu.addAuxGradient(coef);
+    cpuMoe.addAuxGradient(coef);
     if (!dev.addAuxGradient(coef)) {
         std::printf("  addAuxGradient 失败: %s\n", dev.last_error());
         check(false, "DeviceTokenMoe::addAuxGradient");
@@ -590,7 +599,8 @@ static void runTiming(const Cfg &cfg, int iters)
 {
     std::printf("\n==== 计时 D=%d dff=%d E=%d topK=%d T=%d (iters=%d) ====\n", cfg.D, cfg.dff,
                 cfg.E, cfg.K, cfg.T, iters);
-    RL::layers::TokenMoEFFN cpu(cfg.D, cfg.dff, cfg.E, cfg.K, actKindOf(cfg.act), 5u);
+    std::unique_ptr<RL::layers::iLayer> cpuOwn = makeCpu(cfg, 5u);
+    RL::layers::iLayer &cpu = *cpuOwn;
     std::vector<const float *> tp;
     bindParams(cpu, tp);
     RL::gpu::DeviceTokenMoe dev;

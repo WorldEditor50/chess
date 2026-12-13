@@ -86,13 +86,16 @@ public:
          */
         FFNFactory factory = nullptr;
         if (m_moeExperts > 0) {
-            /* C5-A2: 工厂**直接**登记产出物（不再从 iLayer 上 dynamic_cast —— 栈里存的是
-               按标签实例化的 `Transformer<ActTag>`，`iLayer` 没有 `ffn()` 访问器）。 */
+            /* C5-A3: 工厂走装配层 `makeTokenMoeFFN`（按 act 分派一次），并把产出的
+               `iTokenMoE*`（类型擦除的控制面接口）登记下来 —— 上层不需要知道激活标签。 */
             factory = [this, act](int d, int hidden) -> std::unique_ptr<iLayer> {
-                std::unique_ptr<iLayer> e(new TokenMoEFFN(d, hidden, m_moeExperts,
-                                                          m_moeTopK, act,
-                                                          m_moeSeed));
-                m_tokenMoes.push_back(dynamic_cast<TokenMoEFFN *>(e.get()));
+                std::unique_ptr<iLayer> e = makeTokenMoeFFN(act, d, hidden, m_moeExperts,
+                                                            m_moeTopK, m_moeSeed);
+                iTokenMoE *ctrl = dynamic_cast<iTokenMoE *>(e.get());
+                if (ctrl == nullptr) {
+                    throw std::logic_error("RL::layers::TransformerEncoder: tokenMoE 工厂没有产出 iTokenMoE");
+                }
+                m_tokenMoes.push_back(ctrl);
                 return e;
             };
         }
@@ -186,13 +189,13 @@ public:
     int tokenMoECount() const { return (int)m_tokenMoes.size(); }
     int tokenMoEExperts() const { return m_moeExperts; }
     int tokenMoETopK() const { return m_moeTopK; }
-    TokenMoEFFN *tokenMoE(int i) { return m_tokenMoes[(std::size_t)i]; }
+    iTokenMoE *tokenMoE(int i) { return m_tokenMoes[(std::size_t)i]; }
     /* 每个 token 级 MoE 层的专家使用直方图（坍缩诊断，规则 7: 计数而不是读代码推断） */
     void tokenMoEUsage(std::vector<std::vector<long long>> &out) const
     {
         out.clear();
         out.reserve(m_tokenMoes.size());
-        for (TokenMoEFFN *m : m_tokenMoes) {
+        for (iTokenMoE *m : m_tokenMoes) {
             std::vector<long long> u;
             m->usageSnapshot(u);
             out.push_back(u);
@@ -200,23 +203,23 @@ public:
     }
     void tokenMoESetLossFreeBias(bool on, float rate)
     {
-        for (TokenMoEFFN *m : m_tokenMoes) { m->setLossFreeBias(on, rate); }
+        for (iTokenMoE *m : m_tokenMoes) { m->setLossFreeBias(on, rate); }
     }
     void tokenMoEUpdateBias()
     {
-        for (TokenMoEFFN *m : m_tokenMoes) { m->updateLossFreeBias(); }
+        for (iTokenMoE *m : m_tokenMoes) { m->updateLossFreeBias(); }
     }
     void tokenMoEAddAux(float coef)
     {
-        for (TokenMoEFFN *m : m_tokenMoes) { m->addAuxGradient(coef); }
+        for (iTokenMoE *m : m_tokenMoes) { m->addAuxGradient(coef); }
     }
     void tokenMoEResetBatchStats()
     {
-        for (TokenMoEFFN *m : m_tokenMoes) { m->resetBatchStats(); }
+        for (iTokenMoE *m : m_tokenMoes) { m->resetBatchStats(); }
     }
     void tokenMoEResetUsage()
     {
-        for (TokenMoEFFN *m : m_tokenMoes) { m->resetUsage(); }
+        for (iTokenMoE *m : m_tokenMoes) { m->resetUsage(); }
     }
 
     /* ---------------- 前向 ---------------- */
@@ -359,7 +362,7 @@ private:
 
     std::vector<std::unique_ptr<iLayer>> m_stack;   /* 实际是 Transformer<ActTag>（运行期按 act 分派） */
     std::vector<std::function<void(bool)>> m_causalSetters;   /* C5-A2: 具体类型的 setCausal */
-    std::vector<TokenMoEFFN *> m_tokenMoes;   /* 非拥有: 指向某层的 FFN 段 */
+    std::vector<iTokenMoE *> m_tokenMoes;   /* 非拥有: 指向某层的 FFN 段 */
     std::unique_ptr<LayerNorm> m_lnFinal;
     Tensor m_pos;              /* (T,D) 可学位置嵌入 */
     Tensor m_posGradStore;

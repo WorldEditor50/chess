@@ -52,7 +52,50 @@
 namespace RL {
 namespace layers {
 
-class TokenMoEFFN : public iLayer
+/*
+ *  C5 形态 A 第 3 步：`TokenMoEFFN` 也按激活标签模板化。但它的**非数值控制面**
+ *  （aux 梯度 / loss-free 偏置 / 批统计 / 用量计数）需要被上层按"不知道激活标签"
+ *  的方式调用 —— 上层是 `TransformerEncoder`，它的一条栈里可以混装不同标签的 block。
+ *  所以这里先立一个小接口，把"控制面"从模板里摘出来:
+ *
+ *      iTokenMoE   —— 只含非数值方法（aux / bias / 计数 / 探针），**没有** forward
+ *      TokenMoEFFN<ActTag> : iLayer, iTokenMoE
+ *
+ *  为什么不用"给 iLayer 加虚方法": 那会把 MoE 专属的语义塞进所有组件的公共契约
+ *  （规则 9 的成员边界）。为什么不用 dynamic_cast 到具体类型: 那样上层就必须知道标签。
+ */
+class iTokenMoE
+{
+public:
+    virtual ~iTokenMoE() = default;
+
+    /* 负载均衡（数值不进这里，只做统计与梯度注入） */
+    virtual float auxLossValue() const = 0;
+    virtual float addAuxGradient(float coef) = 0;
+    virtual void setAuxGradientMode(int mode) = 0;   /* 0 = MeanField, 1 = ExactTokens */
+    virtual int auxGradientMode() const = 0;
+    virtual void setLossFreeBias(bool on, float rate) = 0;
+    virtual bool lossFreeBiasEnabled() const = 0;
+    virtual void resetLossFreeBias() = 0;
+    virtual void updateLossFreeBias() = 0;
+
+    /* 批 / 用量计数（规则 7: 计数而不是读代码推断） */
+    virtual void resetBatchStats() = 0;
+    virtual void resetUsage() = 0;
+    virtual void usageSnapshot(std::vector<long long> &out) const = 0;
+    virtual long long batchTokenCount() const = 0;
+
+    /* 形状读数 */
+    virtual int dim() const = 0;
+    virtual int hidden() const = 0;
+    virtual int expertCount() const = 0;
+    virtual int topK() const = 0;
+    /* 最近一次前向的门控概率矩阵 (rows, E)（对拍/诊断用；值语义拷贝） */
+    virtual Tensor gateCache() const = 0;
+};
+
+template <class ActTag = policies::Gelu>
+class TokenMoEFFN : public iLayer, public iTokenMoE
 {
 public:
     /*
@@ -60,8 +103,7 @@ public:
      *  hidden= dff（每个专家内部的隐层，设计文档默认 3·D）
      *  experts / topK: topK >= experts 时退化成"全算"（等算力对照用）
      */
-    TokenMoEFFN(int dim, int hidden, int experts, int topK,
-                ActKind act = ActKind::Gelu, unsigned seed = 0u)
+    TokenMoEFFN(int dim, int hidden, int experts, int topK, unsigned seed = 0u)
         : m_dim(dim), m_hidden(hidden > 0 ? hidden : 3 * dim),
           m_experts(experts), m_topK(topK > 0 ? (topK > experts ? experts : topK) : 1)
     {
@@ -77,10 +119,9 @@ public:
 
         m_exp.reserve((std::size_t)m_experts);
         for (int i = 0; i < m_experts; ++i) {
-            /* C5-A1: 专家 = 装配层的 FFN（激活标签在 `makeFeedForward` 里定死） */
-            std::unique_ptr<iLayer> ff = makeFeedForward(act, m_dim, m_hidden,
-                                                         s0 + 7919u * (unsigned)(i + 1));
-            m_exp.emplace_back(std::move(ff));
+            /* C5-A3: 专家 = `FeedForward<ActTag>`（激活在编译期定死，不再经枚举分派） */
+            m_exp.emplace_back(new FeedForward<ActTag>(m_dim, m_hidden,
+                                                       s0 + 7919u * (unsigned)(i + 1)));
         }
         m_usageTotal.assign((std::size_t)m_experts, 0);
         m_usageBatch.assign((std::size_t)m_experts, 0);
@@ -90,10 +131,10 @@ public:
 
     const char *name() const override { return "TokenMoEFFN"; }
 
-    int dim() const { return m_dim; }
-    int hidden() const { return m_hidden; }
-    int expertCount() const { return m_experts; }
-    int topK() const { return m_topK; }
+    int dim() const override { return m_dim; }
+    int hidden() const override { return m_hidden; }
+    int expertCount() const override { return m_experts; }
+    int topK() const override { return m_topK; }
 
     int64_t paramCount() const override
     {
@@ -129,9 +170,20 @@ public:
             m_auxExactX.clear();
         }
     }
-    AuxExactMode auxGradientMode() const { return m_auxMode; }
+    AuxExactMode auxExactMode() const { return m_auxMode; }   /* 具体口径（iTokenMoE 的 int 版见下） */
 
-    float auxLossValue() const
+    /* iTokenMoE：类型擦除版本（0 = MeanField, 1 = ExactTokens，未知值抛异常） */
+    void setAuxGradientMode(int mode) override
+    {
+        if (mode != 0 && mode != 1) {
+            throw std::invalid_argument("RL::layers::TokenMoEFFN: 未知 aux 梯度口径 " +
+                                        std::to_string(mode));
+        }
+        setAuxGradientMode(mode == 0 ? AuxExactMode::MeanField : AuxExactMode::ExactTokens);
+    }
+    int auxGradientMode() const override { return (int)m_auxMode; }
+
+    float auxLossValue() const override
     {
         if (m_batchTokens <= 0) { return 0.0f; }
         const double total = (double)m_batchTokens * (double)m_topK;
@@ -145,7 +197,7 @@ public:
         return (float)((double)m_experts * s);
     }
 
-    float addAuxGradient(float coef)
+    float addAuxGradient(float coef) override
     {
         if (m_batchTokens <= 0) { return 0.0f; }
         const double total = (double)m_batchTokens * (double)m_topK;
@@ -230,14 +282,14 @@ private:
     }
 
 public:
-    void setLossFreeBias(bool on, float rate)
+    void setLossFreeBias(bool on, float rate) override
     {
         m_biasOn = on;
         m_biasRate = (rate > 0.0f) ? rate : 0.0f;
     }
-    bool lossFreeBiasEnabled() const { return m_biasOn; }
-    void resetLossFreeBias() { m_bias.fill(0.0f); }
-    void updateLossFreeBias()
+    bool lossFreeBiasEnabled() const override { return m_biasOn; }
+    void resetLossFreeBias() override { m_bias.fill(0.0f); }
+    void updateLossFreeBias() override
     {
         if (!m_biasOn || m_biasRate <= 0.0f || m_batchTokens <= 0) { return; }
         const double total = (double)m_batchTokens * (double)m_topK;
@@ -249,7 +301,7 @@ public:
             bp[i] += m_biasRate * sgn;
         }
     }
-    void resetBatchStats()
+    void resetBatchStats() override
     {
         std::fill(m_usageBatch.begin(), m_usageBatch.end(), 0);
         std::fill(m_probSumBatch.begin(), m_probSumBatch.end(), 0.0);
@@ -259,14 +311,14 @@ public:
         m_auxExactP.clear();
         m_auxExactX.clear();
     }
-    void resetUsage()
+    void resetUsage() override
     {
         std::fill(m_usageTotal.begin(), m_usageTotal.end(), 0);
         resetBatchStats();
     }
-    void usageSnapshot(std::vector<long long> &out) const { out = m_usageTotal; }
-    long long batchTokenCount() const { return m_batchTokens; }
-    Tensor gateCache() const { return m_gate; }
+    void usageSnapshot(std::vector<long long> &out) const override { out = m_usageTotal; }
+    long long batchTokenCount() const override { return m_batchTokens; }
+    Tensor gateCache() const override { return m_gate; }
 
     /* ---------------- 前向 ---------------- */
     Tensor forward(const Tensor &x) override
@@ -537,7 +589,7 @@ private:
     int m_rows = 0;
     bool m_was2d = true;
     Tensor m_Wg, m_bg, m_bias;      /* 门控 / 门控 bias / loss-free 偏置（非参数） */
-    std::vector<std::unique_ptr<iLayer>> m_exp;
+    std::vector<std::unique_ptr<FeedForward<ActTag>>> m_exp;   /* C5-A3: 专家类型编译期定死 */
     std::vector<std::vector<int>> m_groupTok;
     std::vector<int> m_sel;          /* (rows, topK) */
     std::vector<Tensor> m_expIn, m_expOut, m_expDY;
@@ -555,6 +607,27 @@ private:
     std::vector<Tensor> m_gradStore;
     std::vector<Tensor *> m_grads;
 };
+
+/* ---------------------------------------------------------------------------
+ *  装配层: `ActKind` -> 标签。**全工程唯一**按激活枚举分派 `TokenMoEFFN` 的地方
+ *  （与 `makeFeedForward` / `makeTransformer` 同一收口点）。未知枚举值响亮抛异常。
+ * ------------------------------------------------------------------------- */
+inline std::unique_ptr<iLayer> makeTokenMoeFFN(ActKind kind, int dim, int hidden, int experts,
+                                               int topK, unsigned seed)
+{
+    switch (kind) {
+    case ActKind::Tanh:
+        return std::unique_ptr<iLayer>(new TokenMoEFFN<policies::Tanh>(dim, hidden, experts, topK, seed));
+    case ActKind::Relu:
+        return std::unique_ptr<iLayer>(new TokenMoEFFN<policies::Relu>(dim, hidden, experts, topK, seed));
+    case ActKind::Gelu:
+        return std::unique_ptr<iLayer>(new TokenMoEFFN<policies::Gelu>(dim, hidden, experts, topK, seed));
+    case ActKind::GeluErf:
+        return std::unique_ptr<iLayer>(new TokenMoEFFN<policies::GeluErf>(dim, hidden, experts, topK, seed));
+    }
+    throw std::invalid_argument("RL::layers::makeTokenMoeFFN: 未知激活种类（序号 " +
+                                std::to_string((int)kind) + "）");
+}
 
 }  // namespace layers
 }  // namespace RL
