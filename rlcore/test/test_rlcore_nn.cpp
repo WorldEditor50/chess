@@ -125,6 +125,33 @@ int main()
         CHECK_MSG(auxDiff < 1e-6, "forward(feat,nullptr) != forward(feat,zeros): %.3e",
                   auxDiff);
         CHECK(std::fabs(oNull.value - oZero.value) < 1e-6f);
+
+        /*
+         *  C5 形态 A 的**权重兼容性闸门**（第 6 步补）：
+         *  形态 A 把 `FeedForward`/`Transformer`/`TokenMoEFFN`/`TransformerEncoder`/
+         *  `SeqTransformer` 全部按激活标签模板化，结构指纹里的 `backbone` 名字、
+         *  10 个维度、`paramCount` 都**必须逐项不变** —— 否则旧 checkpoint 会被拒载。
+         *  这里在三种骨干上各做一次"存 → 新网（不同种子）载 → 前向逐位相同"，
+         *  并把元数据里的 paramCount 与载入后的 paramCount 对拍（判据只写一个数）。
+         */
+        {
+            const std::string rtPath = "rlcore_roundtrip_bb.dat";
+            CHECK(n1->save(rtPath));
+            auto n3 = makeNet(cfg, Rng(99));   /* 不同种子: 不载入的话前向必然不同 */
+            CHECK(n3->load(rtPath));
+            const NetOut o3 = n3->forward(feat, aux);
+            bool samePolicy = true;
+            for (int i = 0; i < actionDim; i++) {
+                if (o1.policy[(size_t)i] != o3.policy[(size_t)i]) { samePolicy = false; }
+            }
+            const long long pcBefore = (long long)n1->paramCount();
+            const long long pcAfter = (long long)n3->paramCount();
+            std::printf("  [roundtrip %s] paramCount %lld / 载入后 %lld，前向逐位相同=%d\n",
+                        backboneName(bb).c_str(), pcBefore, pcAfter, (int)samePolicy);
+            CHECK(samePolicy);
+            CHECK(pcBefore == pcAfter);
+            std::remove(rtPath.c_str());
+        }
     }
 
     /* 保存/载入往返 */

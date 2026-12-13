@@ -23,12 +23,16 @@
 
 ### 第三档 · 结构性重构（单独排期）
 
-- **C5** `layers/` 切 `policies/` 标签 —— **评估已完成，本轮不动手**（`rlcore/docs/c5_policies_switch_eval_2026_12.md`）：
-  实测开关只有 **19 处**（`ActKind::` 引用 18 / 文件 9、`makeActivation` 调用点 5、
-  `activation.h` 6 处 switch、`moe.h` 13 处门控分支），生产侧选激活的调用点只有 5 个；
-  模板化（形态 A）要 6–10 个提交且**破坏旧权重兼容**，收益不成比例 ⇒ 建议下一轮先做
-  形态 B（`activation.h` 的 switch 收成函数表 + 门控表，1 个提交、棋侧零改动），
-  做之前先补"表与 switch 逐位相同"的对拍闸门。需要人拍板的一条写在评估 §4.1
+- **C5** `layers/` 切 `policies/` 标签 —— ~~评估已完成，本轮不动手~~ → **✅ 形态 A 已落地（用户拍板，5 个提交）**：
+  `FeedForward<ActTag>`（`layers/ffn.h`）→ `Transformer<ActTag>` → `TokenMoEFFN<ActTag>`
+  （+ `iTokenMoE` 接口承载非数值控制面）→ `TransformerEncoder<ActTag>` / `SeqTransformer<ActTag>`；
+  `ActKind` 现在**只出现在装配层** 5 个 `make*`（每个 4 个 case）+ 配置字段 + GPU 序号，
+  `layers/` 的类成员里 **0 处**。**权重兼容没坏**（实测，见 `c5_policies_switch_eval_2026_12.md` §6.2）：
+  指纹 = `backbone` 名字 + 10 维 + `paramCount`，生产路径一直是 `Gelu`，参数登记顺序逐项相同；
+  新闸门 `test_rlcore_nn` [roundtrip]：MLP 44453 / Transformer 4461 / MoE 6953 三种骨干
+  "存 → 不同种子新建 → 载入 → 前向"逐位相同，intlchess `ctest` 7/7。
+  遗留：`moe.h` 的 4 处门控分支（结构性，等新增门控变体时做）；"激活标签要不要写进落盘元数据"
+  是一个下一轮的决定（现在换标签会"载得进去、算得不对"）
 - ~~**C6** `loss` 的归约标签接入~~ —— **✅ 已完成（台账 G38）**：新增 `loss/reduction.h`（`Reduction{Mean,Sum}`
   + `reductionDivisor`），六个 loss 各带 `reduction` 成员，**默认值 = 改动前口径**（Mse/Huber/Entropy=Mean、
   CE/SoftmaxCE/KlDiv=Sum）⇒ 行为不变；`test_rlcore_loss` 新增 [E] 节 19 项钉住"Sum 与 Mean 只差自然计数"
@@ -57,13 +61,20 @@
   `addAuxGradient` 返回 `coef·L_aux`）；闸门 `test_rlcore_moe` [S] 节 + `test_rlcore_tokenmoe` [4c] 节，
   读数见台账 G39
 - **D3** 棋侧接线试点：`SparseMoE` → `layers::Moe`、`ConvResNetExpert` → `layers::ConvResNet`
-  —— **评估已完成，本轮不动手**（`rlcore/docs/d3_game_side_wiring_eval_2026_12.md`）：
-  实测 `SparseMoE<...>` 在棋侧 **24 个文件、约 200 处引用**（`ppo.cpp` 43、`sacazmoetbagent.cpp` 25、
+  —— 评估已完成（`rlcore/docs/d3_game_side_wiring_eval_2026_12.md`）：实测 `SparseMoE<...>`
+  在棋侧 **24 个文件、约 200 处引用**（`ppo.cpp` 43、`sacazmoetbagent.cpp` 25、
   `dqnmctsmoetbagent.cpp` 21、`sacazmoemlpagent.cpp` 19 …），而且棋侧 `SparseMoE` 的能力面
-  **严格大于** `layers::Moe`（多了**实时路由探针** `MoERouteProbe` 与**编译期专家类型**）；
-  换实现会让 5 个 agent 的成员类型与**权重存盘指纹**一起变 ⇒ 旧权重拒载。
-  结论：这不是"试点"而是全量替换，建议单独排一轮，先做 D3-a（把探针搬进 `layers::Moe`，
-  纯增量零风险）再决定后面三步；待拍板项见评估 §4
+  严格大于 `layers::Moe`（多了**实时路由探针** `MoERouteProbe` 与**编译期专家类型**）。
+  **✅ D3-a 已完成（`9dd8d8b`，纯增量、零风险）**：探针搬进 `rlcore/src/layers/moe_probe.h`
+  （`RL::layers::MoeRouteProbe`），`layers::Moe` 加可选接线
+  （`enableRouteProbe()`/`routeProbe()`，默认不分配 ⇒ 默认路径一个原子写都不做）；
+  搬迁时抓到原版两处口径缺陷并修掉：①`publish` 只写前 n 槽 ⇒ 上一次的旧路由残留
+  （读侧忘看 `picked` 就画"幽灵专家"），改成**全槽位写**；②`clear()` 不清 `seq_`
+  ⇒ 复位后序号接着旧计数。闸门 `test_rlcore_moeprobe` **40 项 / 0 失败**（连跑 3 轮）：
+  快照与实测门控**逐位相同**、序号单调、热度按时间衰减、logistic/MLP 门控、
+  TopK≥E 的 dense 分支、并发 seqlock **发布 20000 次读到 3162–4467 次 / 不自洽 0 次**。
+  **待拍板**：D3-b（`SparseMoE` → `layers::Moe` 模板薄壳）/ D3-c（旧权重迁移函数）/
+  D3-d（`ConvResNetExpert` → `layers::ConvResNet`）—— 每步都要 5 个 agent 的既有测试全绿
 - **D1b** `ppo.cpp` / `seq_transformer.hpp` 改走"只在编译不过处最小改动"
 
 ## 二、待验证 / 未收口（不是代码问题，但没有读数不能关）

@@ -77,3 +77,73 @@
   建议与"确实要新增门控变体"时一起做。
 * 本文档最初的四段评估保留，只更正了 §一 的两处实测数字（原写"`activation.h` 6 处
   switch"，实际是 2 个 switch / 6 个 case；`moe.h` 的 13 处里有 4 处是分支）。
+
+---
+
+## 六、形态 A 已落地（2026-12，用户拍板："要 6–10 个提交，且接受结构指纹变"）
+
+§五 的"不做 A"是当时的排期判断；用户在下一轮明确要求做 A，并接受它带来的
+"agent 成员类型变 ⇒ 结构指纹变、旧权重不可加载"这一代价。实际落地用了 **5 个提交**
+（评估里估 6–10 个），每个提交都单独跑闸门：
+
+| # | 提交 | 内容 | 闸门读数 |
+|---|---|---|---|
+| A1 | `58d7609` | `FeedForward` 从 `transformer.h` 拆到 **`layers/ffn.h`**，`FeedForward<ActTag>` 模板化；`makeFeedForward(ActKind,…)` 成为装配层唯一枚举分派点；`TaggedFeedForward` 改成派生薄类（两条路只剩一份实现） | rlcore `ctest` 46/46；`test_rlcore_policies` 93/0（[E] 三标签 paramCount 280=280、前向/反向/梯度 1e-6） |
+| A2 | `8a0783d` | `Transformer<ActTag>` 模板化（构造里**不再有 `ActKind`**），`makeTransformerOf<Act>()` + `makeTransformer(ActKind,…)`；`TransformerEncoder` 的栈改 `unique_ptr<iLayer>`、`setCausal` 走闭包 | 46/46；`test_rlcore_transformer` 78/0（含因果两向、编码器 FD）、`test_rlcore_layer_graph` 49/0（1152=1152） |
+| A3 | `b757e89` | `TokenMoEFFN<ActTag>` 模板化 + 新接口 **`iTokenMoE`**（只含非数值控制面，不给 `iLayer` 加 MoE 语义）；专家池 `unique_ptr<FeedForward<ActTag>>`；装配层 `makeTokenMoeFFN` | 46/46；`test_rlcore_tokenmoe` 37/0、`test_rlcore_gpu_token_moe` 290/0（三激活对拍） |
+| A4/A5 | `957f0fd` | `TransformerEncoder<ActTag>` 与 `SeqTransformer<ActTag>` 模板化（构造里无枚举）、`makeTransformerEncoder`/`makeSeqTransformer` 收口；测试侧用 `makeEnc`/`makeSeq` 走装配层再转具体类型 | 46/46；`test_rlcore_seqtransformer` 22/0（91,731）、`test_rlcore_gpuencoder` 36/0、`test_rlcore_gputransformer` 45/0 |
+| A6 | 本文与台账那一条 | 引用面核对 + **权重兼容性闸门**（见下） | `test_rlcore_nn` **49/0**（新增三骨干 roundtrip）；intlchess `ctest` 7/7 |
+
+### 6.1 "`ActKind` 只在装配层"的实测引用面（`rg 'ActKind' rlcore/src`）
+
+| 位置 | 条数 | 性质 |
+|---|---|---|
+| `layers/activation.h` | 5（枚举定义 + `actSpec`/`makeActivation`/`actKindName`） | **枚举的家**；`makeActivation` 仍给"激活当一层用"的场景（BC/DQN 的 `seq->add(...)`） |
+| 装配层 5 个 `make*` | `makeFeedForward` / `makeTransformer` / `makeTokenMoeFFN` / `makeTransformerEncoder` / `makeSeqTransformer` 各 4 个 `case` | **唯一**按激活枚举分派的地方 |
+| `nn/layer_graph.{h,cpp}`、`alg/{bc,dqn}.h` | 6 | 运行期**配置字段**（`NetConfig`/算法 cfg 的 `act`），最终都汇到装配层 |
+| `backends/gpu/token_moe.*` | 4 | 设备侧的 `int` 序号映射（注释说明"= `layers::ActKind` 序号"） |
+| `layers/{ffn,transformer,token_moe,transformer_encoder,seq_transformer}.h` | **0 个类成员**（只剩注释） | 类里再没有 `ActKind` 参数或成员 |
+
+**结论**：`layers/` 的类全部"激活在类型里"；`ActKind` 只在装配层 + 配置字段 + 设备序号
+三处出现，且每一处都是"一次映射"。`moe.h` 的 4 处门控分支仍按 §五 的判断留到
+"确实要新增门控变体"时再做（`GateStructure` 的线性/MLP 是**结构性**的，属另一形态）。
+
+### 6.2 结构指纹与旧权重：实测**没有变**
+
+评估阶段的担心是"模板化 ⇒ 成员类型变 ⇒ 权重结构指纹变 ⇒ 旧权重拒载"。实测下来
+**rlcore 这条路上没有发生**，原因是：
+
+1. 生产路径的激活标签**本来就是 `Gelu`**（`ActKind::Gelu` 的默认值，也是 `Transformer`
+   构造的默认实参）。序列化口径 `model/checkpoint.h` 的指纹 = `backbone` 名字 +
+   10 个维度 + `paramCount`，**不含"激活是枚举还是模板"这一层**；
+2. 参数登记顺序在模板化前后**逐项相同**（`ln1 → attn → ffn(up, act, down) → ln2` 等），
+   `TaggedActivation` 与旧的 `Gelu` 层都无参数；
+3. 所以同一份配置的 `paramCount` 不变，扁平参数缓冲区逐位可比。
+
+闸门（A6 新加，`test_rlcore_nn` 的 [roundtrip] 段）：三种骨干各做一次
+"存 v2 → 用**不同种子**新建 → 载入 → 前向"：
+
+| 骨干 | paramCount（存前 / 载后） | 前向逐位相同 |
+|---|---|---|
+| MLP | 44453 / 44453 | ✅ |
+| Transformer | 4461 / 4461 | ✅ |
+| MoE | 6953 / 6953 | ✅ |
+
+另外 `test_rlcore_composite`（47 项）继续用 `test/data/golden_*.dat`（**v1 格式**，
+迁移前生成）对拍三骨干；intlchess `ctest` **7/7**（`test_intl_nn` 里也是存载往返）。
+
+**真正会变指纹的是"换标签"**：把某个 block 从 `Transformer<policies::Gelu>` 换成
+`<policies::GeluErf>` / `<Tanh>` 时，`paramCount` 与参数顺序可能相同但**数值语义不同**，
+旧权重会"载得进去、算得不对" —— 这正是 `test_rlcore_policies` 的 [E] 节（两标签对拍）
+钉住的那条边界。落盘格式目前**不记激活标签**，所以这条要靠配置侧保证；
+要不要把标签写进元数据属于下一轮的决定（见 `backlog_2026_12.md` 的 C5 行）。
+
+### 6.3 代价与遗留
+
+* 代码量：`layers/` 新增 `ffn.h`（约 160 行）、`moe_probe.h`（D3-a，约 190 行），
+  `transformer.h` 净减约 60 行（`FeedForward` 搬走）；测试侧 6 个文件合计改动约 120 行。
+* 未被模板化的边界（有意保留）：`alg/{bc,dqn}.h` 的 `cfg.act`（运行期配置）、
+  `nn::makeMlp`（激活是**单独一层**，走 `makeActivation`）、GPU 设备侧的 `int` 激活序号。
+* **棋侧（8100 行）这轮没动**：它用的是自己的 `rl/token_moe.hpp` / `rl/transformer.hpp`，
+  与 rlcore 的模板层没有 include 关系；D3 的接线仍在"待拍板"。
+

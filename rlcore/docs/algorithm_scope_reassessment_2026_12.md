@@ -4,6 +4,11 @@
 > **再评估**。结论先说：**方向对，但原口径太粗，且已被仓库自身实践部分否定**——
 > `rlcore/src/alg/selfplay.{h,cpp}` **就是** PPO / AlphaZero 的算法本体，而且是国际象棋
 > **唯一的生产训练入口**。建议把它改写成"三层判据"（下 §2），而不是一句"算法一律留游戏"。
+>
+> **2026-12 复核**（用户第二轮的题目："C12 这条判据是否成立 —— 只评估未改码"）：
+> §1–§5 的结论**仍然成立**，本轮只把关键读数**重测了一遍**并标注漂移（§1.1 / §1.3 的表
+> 与 §6 的复核清单）。没有改任何代码 —— `rlcore/src/alg/` 仍是 2 448 行、still 一个
+> `selfplay` 有生产消费者。
 
 ---
 
@@ -15,6 +20,22 @@
 |---|---|---|---|
 | `selfplay.h` + `selfplay.cpp` | 161 + 611 = **772** | `intlchess/src/intl_train_main.cpp`（`--trainer ppo\|az`）、`intlchess/test/test_intl_train.cpp`、`intlchess/test/test_intl_search_common.cpp`、**`chinesechess/test/test_xiangqi_env_main.cpp`** | **生产在用**（PPO/AZ 训练循环 + PUCT 自对弈） |
 | `bc.h` / `dqn.h` / `double_dqn.h` / `td.h` / `batch.h` / `sample.h` / `i_algorithm.h` | 230+544+69+126+370+264+73 = **1 676** | **0 个**；只有 `rlcore/test/test_rlcore_{bc,dqn,td}.cpp`（243 项闸门） | **零生产消费者**，现状定位是"契约样本" |
+
+**2026-12 复核的计数**（`Select-String '#include "alg/<f>"'`，扫
+`rlcore/{src,test}` + `intlchess/{src,test}` + `chinesechess/{src,test}`）：
+
+| 头文件 | 引用处数 | 引用者 |
+|---|---|---|
+| `alg/selfplay.h` | **6** | `intl_train_main.cpp`（生产）、`test_intl_train.cpp`、`test_intl_search_common.cpp`、**`test_xiangqi_env_main.cpp`**、`test_rlcore_alg.cpp`、`test_rlcore_dqn.cpp` |
+| `alg/bc.h` | 3 | 只有 `test_rlcore_bc.cpp` |
+| `alg/dqn.h` | 4 | 只有 `test_rlcore_dqn.cpp` |
+| `alg/double_dqn.h` | 3 | 只有 `test_rlcore_dqn.cpp` |
+| `alg/td.h` | 6 | `test_rlcore_dqn.cpp` / `test_rlcore_td.cpp` |
+| `alg/batch.h` / `alg/sample.h` | 4 / 3 | 三个自家测试 |
+| `alg/i_algorithm.h` | 2 | `test_rlcore_bc.cpp` / `test_rlcore_dqn.cpp` |
+
+⇒ **除 `selfplay` 外，`alg/` 的其余 1 676 行在 `src/` 侧一个消费者都没有**（只有测试）。
+这正是 §2 那条硬约束要治的"名不副实"。
 
 ⇒ "RL 算法留在各游戏"对 `selfplay` 这条**不成立**：它在 rlcore 里，且是国际象棋的训练入口。
 真正"留在游戏"的只有中国象棋那棵树。
@@ -37,20 +58,23 @@
 
 ### 1.3 "算法深度绑定场景"——这句理由要分两半看
 
-同一类"走法/规则耦合"关键词计数（`legalIdx|legalMoves|moves::|generateMoves`、`8100|ACTION_DIM`、
-`Board`、`RESULT_*`、`Fen|encodeState`）：
+同一类"走法/规则耦合"关键词计数（`legalIdx|legalMoves|moves::|generateMoves`、
+`8100|ACTION_DIM`、`Board`、`RESULT_*`、`Fen|encodeState`）：
 
 | 代码 | 走法/规则 | 硬编码动作维 | Board | 结果常量 | 编码 |
 |---|---|---|---|---|---|
-| 象棋 `ppo.h` + `ppo.cpp` | **57** | **21** | 1 | 0 | 0 |
-| rlcore `alg/selfplay.{h,cpp}` | **0** | 1 | 0 | 0 | 2（注释） |
-| rlcore `alg/` 其余 6 个类 | 2（注释） | 2（注释） | 0 | 0 | 0 |
+| 象棋 `ppo.h` + `ppo.cpp` | **61**（2026-12 复核；原表写 57） | **25**（复核；原表写 21） | 1 | 0 | 0 |
+| rlcore `alg/selfplay.{h,cpp}` | **0** | **0** | 0 | 0 | 0 |
+| rlcore `alg/` 其余 6 个类 | 2（注释） | 4（注释） | 0 | 0 | 0 |
 
-⇒ 象棋的 PPO **确实**绑死了规则（57 处走法符号 + 21 处硬编码维度）；但 rlcore 的同一类算法
+> 复核读数与 §1.3 原表差 4/4 处：这几个月 `ppo.cpp` 又加了几处走法/维度引用（D1 的编译
+> 修复与 G21 的骨干切换都往这里写过）。**结论方向不变，量级不变**（0 vs 几十）。
+
+⇒ 象棋的 PPO **确实**绑死了规则（61 处走法符号 + 25 处硬编码维度）；但 rlcore 的同一类算法
 **一处都不绑**。差别不在"算法"，在**有没有 adapter 边界**：
 
-- 契约面：`env/ienv.h` **86 行** + `actions/action_space.h` **93 行** = **179 行**；
-- 每游戏 adapter 实测成本：intlchess `intl_chess_env.{h,cpp}` **230 行**；
+- 契约面：`env/ienv.h` **97 行**（复核；原表 86）+ `actions/action_space.h` **93 行** = **190 行**；
+- 每游戏 adapter 实测成本：intlchess `intl_chess_env.{h,cpp}` **67 + 163 = 230 行**（复核对上）；
   象棋 `chinesechess/test/test_xiangqi_env_main.cpp` **384 行**（含 `XiangqiEnv : rlcore::IGameEnv`，
   已经在跑 rlcore 的 selfplay 训练器）。
 
@@ -95,7 +119,7 @@ E5（`bc` 的 `π·Σt−t` vs `π−t`，差 2.44e-02）、E9（legacy Transfor
 |---|---|---|---|
 | **L1 算法骨架** | 训练循环、PUCT 树、π/值目标、GAE、优化器调用、落盘；`alg/selfplay`、`search/mcts` | **rlcore** | ① 只依赖 `IGameEnv` + `iActionSpace`（+ `Evaluator`）；② 自身**0 处**走法/结果/编码符号（实测 selfplay = 0）；③ ≥1 个生产调用点 |
 | **L2 场景装配** | 奖励、状态编码、合法动作、对手池、课程、诊断口径、搜索预算策略 | **各游戏** | 形态是 adapter（实测 200–400 行/游戏）；允许 include 游戏头文件 |
-| **L3 特化变体** | 依赖游戏特有动作语义或特有目标函数的算法变体（例：象棋 8100 格 + 将杀/困毙裁决 + 走法生成 57 处耦合的 `PPOMCTSAgent`） | **各游戏** | ① 有 L1 层没有的目标/裁决语义；② 换游戏必须重写。**不搬，也不在 rlcore 里复制一份** |
+| **L3 特化变体** | 依赖游戏特有动作语义或特有目标函数的算法变体（例：象棋 8100 格 + 将杀/困毙裁决 + 走法生成 61 处耦合的 `PPOMCTSAgent`） | **各游戏** | ① 有 L1 层没有的目标/裁决语义；② 换游戏必须重写。**不搬，也不在 rlcore 里复制一份** |
 
 **新增一条硬约束（治当前死重）**：**rlcore 的每个算法类必须有 ≥1 个生产调用点**，
 否则不算"框架能力"，只能算"测试夹具"。按此条，`bc/dqn/double_dqn/td/batch/sample`
@@ -103,7 +127,7 @@ E5（`bc` 的 `π·Σt−t` vs `π−t`，差 2.44e-02）、E9（legacy Transfor
 
 ### 2.1 为什么不选"全量回收算法进 rlcore"（反方案）
 
-- 象棋 PPO 的 57 处走法耦合 + 1 953 行 `ppo.h` 里混着 MCTS 编排、价值校准、诊断、GUI 通道，
+- 象棋 PPO 的 61 处走法耦合 + 1 953 行 `ppo.h` 里混着 MCTS 编排、价值校准、诊断、GUI 通道，
   拆开等于重写（A5 已经作废过一次，就是因为这个成本）；
 - 1976 行实验性算法（SAC/BCQ/PG/QLSTM）**不在保留集**，回收它们没有消费者；
 - 反方案的收益是"一份实现"，但当前两边都稳定（§1.4），收益小于成本。
@@ -155,3 +179,23 @@ E5（`bc` 的 `π·Σt−t` vs `π−t`，差 2.44e-02）、E9（legacy Transfor
 仓库自己已经按这个方式做了（`alg/selfplay` 772 行零耦合、两个游戏在用/在测）。
 建议把口径改写成 §2 的三层判据 + "rlcore 算法类必须有生产调用点"这条硬约束，
 并先处理 R1（1 676 行零消费者）这一处**名不副实**。
+
+---
+
+## 6 2026-12 复核清单（用户问"C12 这条判据是否成立"，只评估、未改码）
+
+| 复核项 | 原读数 | 本轮复测 | 判据是否成立 |
+|---|---|---|---|
+| `rlcore/src/alg/` 总行数 | 2 448 | **2 448**（batch 370 / bc 230 / double_dqn 69 / dqn 544 / i_algorithm 73 / sample 264 / selfplay.h 161 / selfplay.cpp 611 / td 126） | — |
+| `selfplay` 是算法本体且有生产消费者 | 772 行 / `intl_train_main.cpp` | **772 行**；`#include "alg/selfplay.h"` 命中 **6** 处（含 `intl_train_main.cpp` 与象棋 `test_xiangqi_env_main.cpp`） | **"算法一律留游戏"被证伪** |
+| 其余算法类零生产消费者 | 1 676 行 | **1 676 行**；`bc/dqn/double_dqn/td/batch/sample/i_algorithm` 的 include **全部只落在 `rlcore/test`**（`src` 侧 0） | 成立（需要 R1 拍板） |
+| 象棋 PPO 的规则耦合 | 走法 57 / 硬编码维 21 | **61 / 25**（几个月来又有小增） | 成立（量级不变） |
+| rlcore selfplay 的规则耦合 | 0 / 0 | **0 / 0** | 成立 |
+| 契约面 | `ienv.h` 86 + `action_space.h` 93 = 179 | **97 + 93 = 190** | 成立（adapter 200–400 行/游戏不变） |
+| 三层判据是否可执行 | 是 | **是** —— 每层都有可数的判据（0 处耦合符号 / 生产调用点数 / adapter 行数） | **建议按此改写口径** |
+| `alg/` 类是否有生产调用点这条硬约束 | 新提 | 按此条 `bc/dqn/double_dqn/td/batch/sample` **不合格** | 待拍板 R1 |
+
+**复核结论**：C12 的原判断**成立**——"RL 算法只留游戏"这条粗口径不成立（`selfplay` 772 行
+是算法本体且在两个游戏里跑），应换成三层判据 + "算法类必须有生产调用点"。
+本轮**没有改任何代码**（`rlcore/src/alg/` 与两个游戏的算法侧都未动），
+上面所有数字都是命令读数。
