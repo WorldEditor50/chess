@@ -186,6 +186,11 @@ if (RLCORE_BUILD_TESTS)
     target_link_libraries(test_rlcore_moe PRIVATE rlcore)
     add_test(NAME rlcore_moe COMMAND test_rlcore_moe)
 
+    # D3-a: 实时路由探针 (界面呼吸灯) —— 快照与实测门控逐项相同 + seqlock 并发自洽
+    add_executable(test_rlcore_moeprobe test/test_rlcore_moeprobe.cpp)
+    target_link_libraries(test_rlcore_moeprobe PRIVATE rlcore)
+    add_test(NAME rlcore_moeprobe COMMAND test_rlcore_moeprobe)
+
     # 池化 (Max/Avg/GlobalAvg, 1-D 与 2-D): 与 chess 参考逐位对拍 + 有限差分
     add_executable(test_rlcore_pool test/test_rlcore_pool.cpp)
     target_link_libraries(test_rlcore_pool PRIVATE rlcore)

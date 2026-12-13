@@ -60,6 +60,7 @@
 #include "layers/activation.h"
 #include "layers/layer.h"
 #include "layers/linear.h"
+#include "layers/moe_probe.h"   /* D3-a: 实时路由探针 (纯增量, 默认不分配) */
 #include "linalg/gemm.h"
 #include "linalg/softmax.h"
 #include "linalg/unary.h"
@@ -235,6 +236,32 @@ public:
     */
     void setGateRenormalize(bool on) { m_renormGate = on; }
     bool gateRenormalize() const { return m_renormGate; }
+
+    /*
+        ---------------- 实时路由探针 (D3-a) ----------------
+        棋侧 `SparseMoE` 一直有这盏灯（`MoERouteProbe`：界面"哪个专家在工作"的呼吸灯），
+        框架的 `Moe` 没有 —— 这正是 D3 评估里"棋侧能力面严格大于框架"的头一条。
+        这里把它搬进 `layers/` 并按**可选**方式接上:
+          * 默认**不分配**（`m_routeProbe == nullptr`）⇒ 语义记数与数值行为逐位不变，
+            连那 n+E 次原子写都不发生（默认路径零成本）；
+          * `enableRouteProbe()` 之后，每次 forward 末尾把"本样本选中的下标 + 原始门控
+            概率 g_i"发布一次（**不是**重归一化后的 g_i/Sg —— 与棋侧同一口径:
+            呼吸灯显示的是模型给的概率，不是训练时的缩放系数）。
+        `routeProbe()` 在没开时返回 nullptr（与棋侧 `ISparseMoE::routeProbe()` 的
+        "安全默认"一致: 调用方拿到空指针就这一帧不画）。
+    */
+    MoeRouteProbe *enableRouteProbe()
+    {
+        if (!m_routeProbeOwned) {
+            m_routeProbeOwned.reset(new MoeRouteProbe());
+            m_routeProbeOwned->setExperts(m_experts);
+        }
+        m_routeProbe = m_routeProbeOwned.get();
+        return m_routeProbe;
+    }
+    void disableRouteProbe() { m_routeProbe = nullptr; }
+    const MoeRouteProbe *routeProbe() const { return m_routeProbe; }
+    MoeRouteProbe *routeProbe() { return m_routeProbe; }
 
     /* ---------------- 门控变体 ---------------- */
     void setGateActivation(GateActivation a) { m_gateAct = a; }
@@ -572,6 +599,19 @@ public:
             std::memcpy(m_auxExactX.data() + xbase, xp, (std::size_t)m_dim * sizeof(float));
         }
 
+        /* [D3-a] 实时路由探针: 只在开启了之后发布（默认一个原子写都不做） */
+        if (m_routeProbe != nullptr) {
+            int idxBuf[MoeRouteProbe::kMaxPicked];
+            float wBuf[MoeRouteProbe::kMaxPicked];
+            const int np = (m_nSelected < MoeRouteProbe::kMaxPicked) ? m_nSelected
+                                                                     : MoeRouteProbe::kMaxPicked;
+            for (int s = 0; s < np; ++s) {
+                idxBuf[s] = m_selected[(std::size_t)s];
+                wBuf[s] = gp[idxBuf[s]];   /* 原始门控概率, 不乘 gScale */
+            }
+            m_routeProbe->publish(idxBuf, wBuf, np, m_topK >= m_experts);
+        }
+
         const Tensor y = m_out.clone();     /* 值语义: 后续 backward 不会改坏调用方手里的 y */
         return was1d ? y.view(Shape{m_dim}) : y;
     }
@@ -842,6 +882,12 @@ private:
 
     std::vector<int> m_selected;
     int m_nSelected = 0;
+
+    /* D3-a: 实时路由探针。两个成员都在，但默认都不占内存/不做原子写:
+       `m_routeProbeOwned` 只在 enableRouteProbe() 时分配（atomic 数组不适合放进
+       每个 MoE 实例的常驻足迹），`m_routeProbe` 是"这盏灯开没开"的唯一判据。 */
+    std::unique_ptr<MoeRouteProbe> m_routeProbeOwned;
+    MoeRouteProbe *m_routeProbe = nullptr;
 
     std::vector<long long> m_usageTotal, m_usageBatch, m_usageTrain;
     std::vector<double> m_probSumBatch;
