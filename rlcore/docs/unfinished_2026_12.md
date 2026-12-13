@@ -23,7 +23,12 @@
 
 ### 第三档 · 结构性重构（单独排期）
 
-- **C5** `layers/` 切 `policies/` 标签（切换点见台账 C5 行：`activation.h:31/113/123`、`transformer.h:56/110/134`、`token_moe.h:62`）
+- **C5** `layers/` 切 `policies/` 标签 —— **评估已完成，本轮不动手**（`rlcore/docs/c5_policies_switch_eval_2026_12.md`）：
+  实测开关只有 **19 处**（`ActKind::` 引用 18 / 文件 9、`makeActivation` 调用点 5、
+  `activation.h` 6 处 switch、`moe.h` 13 处门控分支），生产侧选激活的调用点只有 5 个；
+  模板化（形态 A）要 6–10 个提交且**破坏旧权重兼容**，收益不成比例 ⇒ 建议下一轮先做
+  形态 B（`activation.h` 的 switch 收成函数表 + 门控表，1 个提交、棋侧零改动），
+  做之前先补"表与 switch 逐位相同"的对拍闸门。需要人拍板的一条写在评估 §4.1
 - ~~**C6** `loss` 的归约标签接入~~ —— **✅ 已完成（台账 G38）**：新增 `loss/reduction.h`（`Reduction{Mean,Sum}`
   + `reductionDivisor`），六个 loss 各带 `reduction` 成员，**默认值 = 改动前口径**（Mse/Huber/Entropy=Mean、
   CE/SoftmaxCE/KlDiv=Sum）⇒ 行为不变；`test_rlcore_loss` 新增 [E] 节 19 项钉住"Sum 与 Mean 只差自然计数"

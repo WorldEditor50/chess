@@ -1,0 +1,70 @@
+# C5 评估：`layers/` 全面切 `policies/` 标签（规则 10 的样板）
+
+> 结论先行：**本轮不建议动手**。C5 是一次"横跨两个工程 + 全部算法类"的结构性重构，
+> 而它要换掉的开关**只有 19 处、且集中在 3 个文件**；收益是可读性与"新变体不改老路径"，
+> 风险是 8100 行棋侧代码的调用点要跟着改。按规则 10 先写评估，等排期与拍板。
+
+## 一、现状测绘（2026-12 实测，全部为计数而非印象）
+
+| 读数 | 值 | 取法 |
+|---|---|---|
+| `policies/policies.h` 现有标签 | 4 个激活（`Gelu`/`Relu`/`Tanh`/`Identity`）+ 2 个门控（`GateSoftmax`/`GateLogistic`）+ 2 个归约（`ReductionSum`/`ReductionMean`）+ 1 个裁剪（`ClipNone`） | 读头文件（211 行） |
+| `ActKind::` 引用总数 | **18 处** | `rg 'ActKind::'` 全仓 |
+| 引用到它的文件数 | **9 个** | 同上按文件去重 |
+| `makeActivation(` 调用点 | **5 处**：`rlcore/src/laycore/activation.h:136`（自己）、`layers/transformer.h:60`、`nn/layer_graph.cpp:183`、`alg/bc.h:240`、`alg/dqn.h:584` | `rg 'makeActivation\('` |
+| `activation.h` 里的 `switch` | **6 处**（`f`/`df`/`fInPlace` 等按 `ActKind` 分派） | `rg 'switch \(m_act` |
+| `moe.h` 里 `GateActivation::`/`GateStructure::` | **13 处** | `rg 'GateActivation::|GateStructure::'` |
+| 其余切换点 | `transformer.h:56/110/134`、`token_moe.h:62`、`transformer_encoder.h:65`、`seq_transformer.h:77`（都是 `ActKind` 透传） | 台账 C5 行 |
+
+**关键事实**：生产侧真正"选激活"的地方只有 5 个调用点，其余全是**透传**。
+也就是说 C5 的爆炸半径主要来自"透传签名的类型改变"，而不是"逻辑分支改写"。
+
+## 二、落点与契约
+
+两种形态，成本差一个量级：
+
+* **A（模板化，收益最大）**：`template <class Act> class Transformer` / `TokenMoEFFN<Act>`，
+  `ActKind` 只在**装配层**（`policies::activationTag(ActKind)` → `using`）出现一次。
+  变体靠新类/别名，生产路径零分支。代价：所有持有这些层的类都要模板化，
+  `iLayer` 指针数组、`nn/layer_graph.cpp` 的参数桥、`alg/*` 的构建代码都要改，
+  棋侧 `proxy`/`ppo`/`sac` 的成员类型也变。**估 6–10 个提交、每步都要重跑全套闸门。**
+* **B（薄策略标签，收益中等）**：保留 `iActivation` 虚接口，但把"6 处 switch"
+  收成**一张静态函数表**（`actFns(ActKind)` 返回 `{f, df, name}` 指针），
+  `activation.h` 里不再有按 kind 的分支。变体 = 表里加一项。
+  代价：只改 `activation.h` + 5 个调用点之一；棋侧零改动。**估 1 个提交。**
+
+## 三、分阶段计划与每阶段验收（若选 A）
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| C5-a | `policies::activationTag<ActKind>()` + `using` 别名，**先只用于新代码** | rlcore 构建 + `ctest` 45/45；两个工程"no work to do"（说明还没接进生产路径） |
+| C5-b | `activation.h` 的 6 处 switch 收成函数表（形态 B 的内容） | `test_rlcore_layers`/`rlcore_composite` 全绿 + 逐位对拍（新表与老 switch 必须**逐位**相同） |
+| C5-c | `Transformer`/`TokenMoEFFN`/`TransformerEncoder`/`SeqTransformer` 模板化 | GPU 五条对拍闸门（Transformer 45 / 编码器 36 / MoE 384 / TokenMoE 290 / ConvResNet 143）全绿 |
+| C5-d | 棋侧 `makeActivation` 调用点改别名；跑快速 ctest 40/40 + `test_sac`/`test_mamba_fd` | 规则 2 提交 |
+
+**每阶段的硬门禁**：GPU 五条对拍必须全绿（C5 行原话）；任何一步读数退化就回退该步。
+
+## 四、风险与待决策
+
+1. **棋侧爆炸半径**：`chinesechess/src` 里 `ActKind::` 的引用都集中在 agent 构建处；
+   若选 A，`PPO`/`SAC` 等类的成员类型会变（`Transformer*` → `Transformer<Gelu>*`），
+   而这些类都有权重存盘/加载路径 —— 结构指纹会跟着变，旧权重不再兼容。
+   **这是需要人拍板的第一条**：是否接受"旧权重不可加载"。
+2. **收益与成本不成比例**（本轮判断）：19 处开关 vs 6–10 个提交 + 一次权重兼容性破坏。
+   建议先做形态 B（1 个提交、零棋侧改动），把 A 留到"确实要新增激活变体"时。
+3. **与 C6 的关系**：C6 已经把 `loss/` 的归约做成**运行期标签**（`Reduction`）——
+   这是同一件事在 `loss/` 上的先例：**运行期标签 + 默认值不变** 就足以消除"口径靠记"
+   的问题，而不必模板化。C5 也可以走同一条路（`ActKind` 已经是运行期标签，缺的只是
+   "把 switch 收成表"）。
+4. **D3（棋侧接线试点）**：`SparseMoE` → `layers::Moe`、`ConvResNetExpert` → `layers::ConvResNet`
+   属于"换实现"，会动棋侧训练路径与权重文件；与 C5 同属"需要人拍板"的一类，本轮不动。
+5. **C12（RL 算法是否只留游戏）**：只做评估、不改代码；结论已在 `unfinished_2026_12.md`
+   第三节列出，等拍板。
+
+## 五、本轮结论
+
+* **不做 A**（模板化）：动因不足（19 处开关）+ 破坏权重兼容 + 6–10 个提交。
+* **B 可做**：1 个提交、只动 `activation.h`，且能顺手把 `moe.h` 的 13 处门控分支
+  收成同一套表（门控表 + 激活表各一张）。建议下一轮开头做，做之前先补一条
+  "表与 switch 逐位相同"的对拍闸门。
+* 本文档只做评估，**未改任何代码**（规则 10 的边界）。
