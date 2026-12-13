@@ -66,7 +66,10 @@
 5. **台账文本走 PowerShell 字符串时要防转义**：`\u201c`、`\t` 曾被写坏（G23/G27 修过）。
 6. **规则 4 说的"两侧的值"是给**断言**用的，不只是给读数**：`test_mamba_fd` 的"零输入零初态 ⇒ y=tanh(b)"第一版按"有输入投影"的形状写，读数 1.015 是**断言错**而不是层算错 —— 印出 `tanh(b)` 与 `y` 两侧才发现 `x_proj = W_in·0 + b_in = b_in ≠ 0`。断言前先确认不变量在**这个形状**下成立。
 7. **新闸门的第一个读数可能是 NaN**：`test_mamba_fd` 第一次运行整条序列 loss = `-nan(ind)`，根因是 `Tensor(a,b)` 被当累加目标（G13 的陷阱 A 在 `mamba.cpp` 还漏了 9 处）。"从没被任何测试引用过的代码"要按"很可能已经坏了"来对待，而不是按"大概是对的、只是没人测"。
-8. **同一类根因修完必须全仓 grep**：v2 的"拷贝共享 Storage"这条坑出现过四次（`sac.cpp` G19 → `dqnmctsmoetbagent.cpp` G22 → 2026-12 的 4 个 SACAZ agent G33），每次都是"只修了报告的那一处"。修完要按**模式**再普查一遍（本次的召回式：`Tensor (target|tgt|y_t|td) = …q1o|q2o|onlineQ|out;`，或更宽：先赋值给局部张量、再按下标写它）。
+8. **同一类根因修完必须全仓 grep**：v2 的"拷贝共享 Storage"这条坑已经出现**五次**（`sac.cpp` G19 → `dqnmctsmoetbagent.cpp` G22 → 2026-12 的 4 个 SACAZ agent G33 → `ppomcts_agent.cpp::mirrorPlanes` G37），每次都是"只修了报告的那一处"。修完要按**模式**再普查一遍。可复用的召回式（本轮实测）：
+   `Tensor (target|tgt|y_t|td) = …q1o|q2o|onlineQ|out;`（TD 目标）、
+   `^\s*(dst|ref|before|cur)\s*=\s*(src|…);`（"先赋值、再就地写"的副本语义）、
+   以及**任何** `X = Y;` 之后紧跟 `X[...] = …` 的写法 —— 这三类覆盖了目前全部五处。
 9. **断言写错与实现写错长得一样**：`test_mamba_fd` 的"零输入 ⇒ y=tanh(b)"（有输入投影时 `x_proj = b_in ≠ 0`）与 `test_sacaz` 的"h0 与 h1 相同"（v2 共享输出缓冲）都是**假失败**。判据：把断言两侧的值印出来，再问"这个不变量在**这个形状**下真的成立吗"。
 10. **"用脚本批量改一行"这次又把文件毁了（我违反了规则 1）**：给 `test_ppomcts_main.cpp` 的 24 个 `runSection("N …")` 补节号时，我用 `Get-Content -Raw`（按 ANSI 解码）→ `-replace` → `Set-Content -Encoding utf8` 写回，结果整份文件**95% 的中文注释变成双重编码**、还多了 BOM（`check_text_encoding.ps1` 当场报 `[MOJIBAKE 95%]`）。**唯一救回来的是 git**（前一轮刚提交过，`git checkout --` 一条命令复原），这正好印证规则 1 与规则 2 是同一条：**"读全文 → 内存里改 → 原地写回"这个模式**在 PowerShell 里同样致命，哪怕只改一个 token。此后一律走 `edit`（锚点不匹配就报错、失败不落盘）。
 
