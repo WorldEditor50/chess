@@ -102,10 +102,10 @@
 #include <utility>
 #include <vector>
 
-#include "alg/batch.h"
-#include "alg/i_algorithm.h"
-#include "alg/sample.h"
-#include "alg/td.h"
+#include "batch.h"
+#include "i_algorithm.h"
+#include "sample.h"
+#include "td.h"
 #include "data/tensor.h"
 #include "linalg/elementwise.h"
 #include "linalg/reduce.h"

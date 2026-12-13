@@ -49,11 +49,11 @@
 #include <string>
 #include <vector>
 
-#include "alg/batch.h"
-#include "alg/double_dqn.h"
-#include "alg/dqn.h"
-#include "alg/i_algorithm.h"
-#include "alg/sample.h"
+#include "fixtures/alg/batch.h"
+#include "fixtures/alg/double_dqn.h"
+#include "fixtures/alg/dqn.h"
+#include "fixtures/alg/i_algorithm.h"
+#include "fixtures/alg/sample.h"
 #include "data/tensor.h"
 #include "linalg/select.h"
 #include "layers/activation.h"
@@ -1721,7 +1721,7 @@ static void testNoGameConstants()
     std::printf("\n[I] 反例闸门: 本轮新增的两个文件里不含游戏维度常量\n");
     const std::vector<std::string> banned{"4096", "1280", "64", "8100"};
     std::printf("    禁用清单: 4096 / 1280 / 64 / 8100 (独立十进制整数)\n");
-    const char *mine[2] = {"src/alg/dqn.h", "src/alg/double_dqn.h"};
+    const char *mine[2] = {"test/fixtures/alg/dqn.h", "test/fixtures/alg/double_dqn.h"};
     int total = 0;
     for (int i = 0; i < 2; ++i) {
         const std::string p = sourcePath(mine[i]);

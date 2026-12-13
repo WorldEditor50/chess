@@ -67,7 +67,7 @@
 #include <string>
 #include <vector>
 
-#include "alg/sample.h"
+#include "sample.h"
 #include "data/tensor.h"
 #include "linalg/elementwise.h"
 

@@ -44,7 +44,7 @@
 #include <utility>
 #include <vector>
 
-#include "alg/dqn.h"
+#include "dqn.h"
 #include "data/tensor.h"
 #include "linalg/select.h"
 #include "optim/optimizer.h"

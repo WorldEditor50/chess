@@ -43,10 +43,10 @@
 #include <string>
 #include <vector>
 
-#include "alg/batch.h"
-#include "alg/bc.h"
-#include "alg/i_algorithm.h"
-#include "alg/sample.h"
+#include "fixtures/alg/batch.h"
+#include "fixtures/alg/bc.h"
+#include "fixtures/alg/i_algorithm.h"
+#include "fixtures/alg/sample.h"
 #include "data/tensor.h"
 #include "layers/activation.h"
 #include "layers/layer.h"
@@ -1040,10 +1040,18 @@ static int scanForBanned(const std::string &path, const std::vector<std::string>
 
 static void testNoGameConstants()
 {
-    std::printf("\n[F] 反例闸门: src/alg/*.h 里不含游戏维度常量\n");
+    std::printf("\n[F] 反例闸门: 算法层（src/alg + test/fixtures/alg）里不含游戏维度常量\n");
     const std::vector<std::string> banned{"4096", "1280", "64", "8100"};
-    const std::string dir = sourcePath("src/alg");
-    std::printf("    待扫目录: %s\n", dir.c_str());
+    /*
+     *  [C12 执行后] 零生产消费者的算法类（i_algorithm / sample / batch / bc / dqn /
+     *  double_dqn / td）已从 `src/alg` 搬到 `test/fixtures/alg` —— 它们现在是"契约样本"
+     *  而不是框架能力（用户口径"RL 算法留在游戏"）。闸门因此要**同时扫两个目录**：
+     *    * `src/alg`        —— 只剩 selfplay（例外清单，命中打出来但不判死）；
+     *    * `test/fixtures/alg` —— 七个样本，命中必须为 0。
+     *  "扫了个空目录也算绿"的假绿风险仍在，所以 fixtures 的文件数下限照旧断言 ≥4。
+     */
+    const std::vector<std::string> dirs{sourcePath("src/alg"), sourcePath("test/fixtures/alg")};
+    std::printf("    待扫目录: %s | %s\n", dirs[0].c_str(), dirs[1].c_str());
     std::printf("    禁用清单: 4096 / 1280 / 64 / 8100 (独立十进制整数)\n");
 
     /*
@@ -1051,16 +1059,18 @@ static void testNoGameConstants()
      *  它的 `64` 是"模拟次数/批大小的默认配置"，4096/8100 只出现在注释里的游戏侧
      *  说明 —— 都不是"算法层硬编码动作维度"。本轮不动它（不删不改既有文件），
      *  但**必须把命中打出来**：读数里看得见，才不会变成"闸门悄悄放行"。
-     *  A1 的四个新文件（i_algorithm / sample / batch / bc）**命中必须为 0**。
+     *  fixtures 里的七个样本 **命中必须为 0**。
      */
     const std::vector<std::string> preA1{"selfplay.h"};
 
     std::vector<std::string> files;
     try {
-        for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-            if (!entry.is_regular_file()) { continue; }
-            const std::string ext = entry.path().extension().string();
-            if (ext == ".h") { files.push_back(entry.path().string()); }
+        for (const std::string &dir : dirs) {
+            for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+                if (!entry.is_regular_file()) { continue; }
+                const std::string ext = entry.path().extension().string();
+                if (ext == ".h") { files.push_back(entry.path().string()); }
+            }
         }
     } catch (const std::exception &e) {
         std::printf("    [反例闸门] 列目录失败: %s\n", e.what());
@@ -1087,8 +1097,8 @@ static void testNoGameConstants()
         }
     }
 
-    /* A1 的四个文件必须在扫描范围内（否则"扫了个空目录"也算绿） */
-    std::printf("    A1 文件数=%zu (期望 4), A1 命中数=%d (必须 0); 既有文件命中数=%d (已登记, 见上文)\n",
+    /* 七个样本必须在扫描范围内（否则"扫了个空目录"也算绿） */
+    std::printf("    样本文件数=%zu (期望 >=4), 样本命中数=%d (必须 0); 既有文件命中数=%d (已登记, 见上文)\n",
                 a1Files, a1Hits, preA1Hits);
     CHECK(a1Files >= 4);
     CHECK(a1Hits == 0);

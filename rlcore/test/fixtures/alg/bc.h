@@ -64,9 +64,9 @@
 #include <utility>
 #include <vector>
 
-#include "alg/batch.h"
-#include "alg/i_algorithm.h"
-#include "alg/sample.h"
+#include "batch.h"
+#include "i_algorithm.h"
+#include "sample.h"
 #include "data/tensor.h"
 #include "linalg/reduce.h"       /* norm2 (梯度范数读数) */
 #include "linalg/softmax.h"      /* softmaxTo (无掩码的决策路径) */

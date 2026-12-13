@@ -35,9 +35,9 @@
 #include <string>
 #include <vector>
 
-#include "alg/batch.h"
-#include "alg/sample.h"
-#include "alg/td.h"
+#include "fixtures/alg/batch.h"
+#include "fixtures/alg/sample.h"
+#include "fixtures/alg/td.h"
 #include "data/tensor.h"
 
 using RL::Shape;
@@ -578,9 +578,10 @@ static int scanForBanned(const std::string &path, const std::vector<std::string>
 
 static void testNoHardcodedGamma(void)
 {
-    std::printf("\n==== [F] 反例闸门: src/alg/td.h 里没有折扣字面量 ====\n");
-    const std::string tdPath = sourcePath("src/alg/td.h");
-    const std::string batchPath = sourcePath("src/alg/batch.h");
+    /* [C12 执行后] 这两个文件已从 src/alg 搬到 test/fixtures/alg（零生产消费者 ⇒ 契约样本） */
+    std::printf("\n==== [F] 反例闸门: test/fixtures/alg/td.h 里没有折扣字面量 ====\n");
+    const std::string tdPath = sourcePath("test/fixtures/alg/td.h");
+    const std::string batchPath = sourcePath("test/fixtures/alg/batch.h");
     std::printf("    待扫: %s (必须 0 命中)\n", tdPath.c_str());
     std::printf("    对照: %s (默认值 0.99 只允许出现在这里的构造参数上)\n", batchPath.c_str());
 

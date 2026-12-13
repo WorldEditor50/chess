@@ -50,6 +50,15 @@
 "算法该怎么写在 rlcore 积木上"的**参考实现与契约样本**（已各有 89/154/147 项闸门，
 质量有据）——**不再扩展**（不补 A3/A4/A5）。
 
+> **[2026-12 C12 执行] 上表 ② 已按 R1(b) 落地**：`bc/dqn/double_dqn/td/batch/sample/
+> i_algorithm`（**1 676 行**）从 `src/alg/` 搬到 **`test/fixtures/alg/`**，`src/alg/`
+> 只剩 `selfplay.{h,cpp}`（772 行）。理由（实测）：这七个文件在 `src/` 侧
+> **0 个 include**，只有 `rlcore/test/test_rlcore_{bc,dqn,td}.cpp` 在用 ——
+> "框架里有 DQN"与"框架里有一份只有测试在用的参考实现"是两件事，`src/` 应该只说后者。
+> 闸门跟着搬（`test_rlcore_bc` [F] 扫 `src/alg` + `test/fixtures/alg`、
+> `test_rlcore_td` [F]、`test_rlcore_dqn` [I]），三个套仍 **89/154/147 项全绿**，
+> rlcore `ctest` **46/46**。见 `test/fixtures/alg/README.md`。
+
 ## 3. 由此作废 / 改写的条（与 `backlog_2026_12.md` 对应）
 
 | 原条 | 新状态 | 说明 |

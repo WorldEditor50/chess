@@ -60,7 +60,7 @@
 #include <string>
 #include <vector>
 
-#include "alg/batch.h"
+#include "batch.h"
 
 namespace RL {
 namespace alg {
