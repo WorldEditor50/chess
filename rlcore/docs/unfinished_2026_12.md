@@ -57,6 +57,13 @@
   `addAuxGradient` 返回 `coef·L_aux`）；闸门 `test_rlcore_moe` [S] 节 + `test_rlcore_tokenmoe` [4c] 节，
   读数见台账 G39
 - **D3** 棋侧接线试点：`SparseMoE` → `layers::Moe`、`ConvResNetExpert` → `layers::ConvResNet`
+  —— **评估已完成，本轮不动手**（`rlcore/docs/d3_game_side_wiring_eval_2026_12.md`）：
+  实测 `SparseMoE<...>` 在棋侧 **24 个文件、约 200 处引用**（`ppo.cpp` 43、`sacazmoetbagent.cpp` 25、
+  `dqnmctsmoetbagent.cpp` 21、`sacazmoemlpagent.cpp` 19 …），而且棋侧 `SparseMoE` 的能力面
+  **严格大于** `layers::Moe`（多了**实时路由探针** `MoERouteProbe` 与**编译期专家类型**）；
+  换实现会让 5 个 agent 的成员类型与**权重存盘指纹**一起变 ⇒ 旧权重拒载。
+  结论：这不是"试点"而是全量替换，建议单独排一轮，先做 D3-a（把探针搬进 `layers::Moe`，
+  纯增量零风险）再决定后面三步；待拍板项见评估 §4
 - **D1b** `ppo.cpp` / `seq_transformer.hpp` 改走"只在编译不过处最小改动"
 
 ## 二、待验证 / 未收口（不是代码问题，但没有读数不能关）
