@@ -853,11 +853,12 @@ if(CHESS_BUILD_TESTS)
         # [2026-12] 再按最新实测抬一档: test_ppomcts 一次跑 >2700 s、test_dqnmcts ~1300 s,
         # 旧值会把**真正跑完**的用例记成 Timeout（看起来像失败，实际是闸门设置问题）。
         if(t STREQUAL "test_ppomcts")
-            # [2026-12 G35/G36] 实测: 节 1-6 共 2495 s（其中自对弈 1002 s、vs 随机
-            # 809 s、计算预算 551 s），节 12（回放路径）单独 >1800 s 仍在跑 ——
-            # 根因是 `trainStep` = 7207 ms/步（见台账 G36：backward ≈6.9 s/样本，
-            # 是前向的 115 倍）。修 G36 之前，5400 s 仍会被记成 Timeout；先给 3 小时。
-            set(_tmo 10800)
+            # [2026-12 G35/G36/G37] 节级实测（G36 修完优化器之后）：1 推理 22 s、
+            # 2 自对弈 1029 s、3 vs 随机 728 s、4 vs MCTS 15 s、5 稀疏 MoE 96 s、
+            # 6 计算预算 120 s、7-11 合计 34 s、12 回放 1214 s、13 镜像 14 s、
+            # 14-16 合计 166 s、17 掩码头 555 s、18-24 合计 7 s ⇒ 整套 ~4000 s。
+            # 给 1.8× 余量（跨会话读数会漂 ±25%，规则 3）。
+            set(_tmo 7200)
         elseif(t STREQUAL "test_dqn")
             set(_tmo 1200)
         elseif(t STREQUAL "test_dqnmcts")

@@ -425,7 +425,16 @@ int PPOMCTSAgent::stepToActionIdx(const Step &s, int color) const
  * ------------------------------------------------------------------ */
 void PPOMCTSAgent::mirrorPlanes(const RL::Tensor &src, RL::Tensor &dst)
 {
-    dst = src;
+    /*
+       ⚠ [2026-12 G37] 这里必须是**深拷贝**（`.clone()`）。v1 的 `dst = src;` 是值拷贝
+       （所以原实现正确），v2 的 Tensor 赋值只**共享 Storage** ⇒ dst 与 src 是同一块
+       内存，随后的逐平面 `dst[...] = src[...]` 变成"在别名上原地交换"：
+         * 调用方传出去的 src **被就地改成了镜像**（P6 增广在
+           `learnFromSearch` 里正是拿它去生成镜像样本 ⇒ 原样本被静默改掉）；
+         * `mirrorPlanes(sa, saM)` 这种"想比对原/镜像"的写法退化成自己跟自己比。
+       这与 G19/G22/G33 是同一类根因（v2 拷贝共享 Storage），在 SIP 里是第 5 处。
+    */
+    dst = src.clone();
     const std::size_t n = src.numel();
     const std::size_t planes = n / (std::size_t)CELLS;
     for (std::size_t p = 0; p < planes; p++) {

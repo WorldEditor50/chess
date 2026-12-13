@@ -1416,6 +1416,20 @@ static bool testMirrorAugmentation()
         ok = ok && mirrorOk;
         if (!mirrorOk) {
             printf("  **EXPECTED 镜像局面的编码逐格等于原编码的镜像**\n");
+            /* [G37] 定位用: 逐平面报"不一致格数", 直接看是哪个平面没镜像 */
+            const int planes = (int)A::STATE_DIM / 90;
+            for (int pl = 0; pl < planes; pl++) {
+                int dPl = 0;
+                for (int c = 0; c < 90; c++) {
+                    const std::size_t k = (std::size_t)pl * 90 + (std::size_t)c;
+                    if (std::fabs(sa[k] - sbM[k]) > 1e-6f) { dPl++; }
+                }
+                if (dPl > 0) { printf("     plane %3d: %d 格不一致\n", pl, dPl); }
+            }
+            if (diff == 0 && asym == 0) {
+                printf("     (提示: diff=0 而 asym=0 —— 本局面镜像自对称, 这条断言应改成"
+                       " \"两者都自对称\" 或换一个非对称局面)\n");
+            }
         }
     }
 
