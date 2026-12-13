@@ -18,6 +18,7 @@
 
 #include "data/tensor.h"
 #include "loss/loss.h"
+#include "loss/reduction.h"
 
 namespace RL {
 namespace loss {
@@ -25,7 +26,11 @@ namespace loss {
 class Mse : public iLoss
 {
 public:
+    /* [C6] 归约标签：默认 Mean（= 改动前的口径，逐位不变）；Sum 用于"批求和"口径 */
+    explicit Mse(Reduction r = Reduction::Mean) : reduction(r) {}
+
     const char *name() const override { return "Mse"; }
+    Reduction reduction = Reduction::Mean;
 
     float value(const Tensor &pred, const Tensor &target,
                 const Tensor *mask = nullptr) const override
@@ -43,7 +48,7 @@ public:
             const double r = (double)pp[i] - (double)tp[i];
             acc += r * r;
         }
-        return (float)(acc / (double)cnt);
+        return (float)(acc / reductionDivisor(reduction, cnt));
     }
 
     Tensor grad(const Tensor &pred, const Tensor &target,
@@ -61,7 +66,8 @@ public:
             for (int64_t i = 0; i < n; ++i) { dp[i] = 0.0f; }
             return d;
         }
-        const float scale = 2.0f / (float)cnt;
+        /* Mean 的算术形状与改动前逐位相同: `2.0f / (float)cnt` */
+        const float scale = (reduction == Reduction::Sum) ? 2.0f : (2.0f / (float)cnt);
         for (int64_t i = 0; i < n; ++i) {
             dp[i] = detail::maskOn(in.maskPtr, i) ? scale * (pp[i] - tp[i]) : 0.0f;
         }

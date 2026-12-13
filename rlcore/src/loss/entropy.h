@@ -31,6 +31,7 @@
 
 #include "data/tensor.h"
 #include "loss/loss.h"
+#include "loss/reduction.h"
 
 namespace RL {
 namespace loss {
@@ -38,13 +39,16 @@ namespace loss {
 class EntropyBonus : public iLoss
 {
 public:
-    explicit EntropyBonus(float beta = 1.0f) : m_beta(beta) {}
+    explicit EntropyBonus(float beta = 1.0f, Reduction r = Reduction::Mean)
+        : m_beta(beta), reduction(r) {}
 
     const char *name() const override { return "EntropyBonus"; }
     float beta() const { return m_beta; }
+    /* [C6] 归约标签：默认 Mean（按行平均 = 改动前口径）；Sum 时返回批内总熵 */
+    Reduction reduction = Reduction::Mean;
 
-    /* 逐行熵的平均 (nats); 与 diag.h::entropy 同口径 */
-    double meanEntropy(const Tensor &pred, const Tensor *mask = nullptr) const
+    /* 逐行熵**之和** (nats) —— [C6] 归约标签的 Sum 口径直接用它 */
+    double sumEntropy(const Tensor &pred, const Tensor *mask = nullptr) const
     {
         detail::requireLossTensor(pred, "pred");
         const Tensor p = detail::contiguousOf(pred);
@@ -80,13 +84,22 @@ public:
             }
             total += h;
         }
-        return total / (double)rows;
+        return total;
+    }
+
+    /* 逐行熵的平均 (nats); 与 diag.h::entropy 同口径（Mean 归约的读数） */
+    double meanEntropy(const Tensor &pred, const Tensor *mask = nullptr) const
+    {
+        const int64_t rows = detail::rowsOf(pred);
+        if (rows <= 0) { return 0.0; }
+        return sumEntropy(pred, mask) / (double)rows;
     }
 
     float value(const Tensor &pred, const Tensor &target,
                 const Tensor *mask = nullptr) const override
     {
         (void)target;   /* 熵不涉及目标分布; 参数保留是为了满足 iLoss 契约 */
+        if (reduction == Reduction::Sum) { return (float)(-m_beta * sumEntropy(pred, mask)); }
         return (float)(-m_beta * meanEntropy(pred, mask));
     }
 
@@ -114,7 +127,10 @@ public:
         const int64_t n = d.numel();
         for (int64_t i = 0; i < n; ++i) { dp[i] = 0.0f; }
         if (width <= 0 || rows <= 0) { return d; }
-        const double scale = -(double)m_beta / (double)rows;
+        /* [C6] 归约: Mean 时 scale = −β/rows（与改动前逐位相同）；Sum 时 scale = −β */
+        const double scale = (reduction == Reduction::Sum)
+                                 ? -(double)m_beta
+                                 : -(double)m_beta / (double)rows;
         for (int64_t b = 0; b < rows; ++b) {
             const int64_t off = b * width;
             double s = 0.0;

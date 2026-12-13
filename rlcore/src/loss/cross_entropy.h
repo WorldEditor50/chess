@@ -27,6 +27,7 @@
 
 #include "data/tensor.h"
 #include "loss/loss.h"
+#include "loss/reduction.h"
 
 namespace RL {
 namespace loss {
@@ -34,7 +35,8 @@ namespace loss {
 class CrossEntropy : public iLoss
 {
 public:
-    explicit CrossEntropy(float floor = detail::kCeFloor) : m_floor(floor)
+    explicit CrossEntropy(float floor = detail::kCeFloor, Reduction r = Reduction::Sum)
+        : m_floor(floor), reduction(r)
     {
         if (!(m_floor > 0.0f)) {
             throw std::invalid_argument("RL::loss::CrossEntropy: floor 必须为正");
@@ -43,6 +45,9 @@ public:
 
     const char *name() const override { return "CrossEntropy"; }
     float floor() const { return m_floor; }
+    /* [C6] 归约标签：默认 Sum（= 改动前的口径，逐位不变）。Mean 时按**行数**平均
+       （一行 = 一个分布；与 EntropyBonus 的自然计数一致）。 */
+    Reduction reduction = Reduction::Sum;
 
     /* 数值 (double 累加; 批求和, 不做批平均) */
     double sumValue(const Tensor &pred, const Tensor &target, const Tensor *mask = nullptr) const
@@ -64,7 +69,8 @@ public:
     float value(const Tensor &pred, const Tensor &target,
                 const Tensor *mask = nullptr) const override
     {
-        return (float)sumValue(pred, target, mask);
+        const double s = sumValue(pred, target, mask);
+        return (float)(s / reductionDivisor(reduction, detail::rowsOf(pred)));
     }
 
     Tensor grad(const Tensor &pred, const Tensor &target,
@@ -77,12 +83,16 @@ public:
         const float *pp = in.pred.data();
         const float *tp = in.target.data();
         const int64_t n = d.numel();
+        const float norm =
+            (reduction == Reduction::Sum) ? 1.0f
+                                          : (float)(1.0 / reductionDivisor(
+                                                               reduction, detail::rowsOf(in.pred)));
         for (int64_t i = 0; i < n; ++i) {
             if (!detail::maskOn(in.maskPtr, i) || !(tp[i] > 0.0f)) {
                 dp[i] = 0.0f;   /* 掩掉的位置与 t=0 的位置: 精确的 0 */
                 continue;
             }
-            dp[i] = -(tp[i] / prob(pp[i]));
+            dp[i] = -(tp[i] / prob(pp[i])) * norm;
         }
         return d;
     }

@@ -23,6 +23,7 @@
 
 #include "data/tensor.h"
 #include "loss/loss.h"
+#include "loss/reduction.h"
 
 namespace RL {
 namespace loss {
@@ -30,7 +31,8 @@ namespace loss {
 class Huber : public iLoss
 {
 public:
-    explicit Huber(float delta = 1.0f) : m_delta(delta)
+    explicit Huber(float delta = 1.0f, Reduction r = Reduction::Mean) : m_delta(delta),
+                                                                        reduction(r)
     {
         if (!(m_delta > 0.0f)) {
             throw std::invalid_argument("RL::loss::Huber: delta 必须为正");
@@ -39,6 +41,7 @@ public:
 
     const char *name() const override { return "Huber"; }
     float delta() const { return m_delta; }
+    Reduction reduction = Reduction::Mean;   /* [C6] 默认 = 改动前口径（按合法元素数取均值） */
 
     float value(const Tensor &pred, const Tensor &target,
                 const Tensor *mask = nullptr) const override
@@ -58,7 +61,7 @@ public:
             const double a = std::fabs(r);
             acc += (a <= delta) ? 0.5 * r * r : delta * (a - 0.5 * delta);
         }
-        return (float)(acc / (double)cnt);
+        return (float)(acc / reductionDivisor(reduction, cnt));
     }
 
     Tensor grad(const Tensor &pred, const Tensor &target,
@@ -76,7 +79,7 @@ public:
             for (int64_t i = 0; i < n; ++i) { dp[i] = 0.0f; }
             return d;
         }
-        const float inv = 1.0f / (float)cnt;
+        const float inv = (reduction == Reduction::Sum) ? 1.0f : (1.0f / (float)cnt);
         for (int64_t i = 0; i < n; ++i) {
             if (!detail::maskOn(in.maskPtr, i)) {
                 dp[i] = 0.0f;

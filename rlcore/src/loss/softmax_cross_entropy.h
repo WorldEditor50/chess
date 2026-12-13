@@ -39,7 +39,9 @@ namespace loss {
 class SoftmaxCrossEntropy : public CrossEntropy
 {
 public:
-    explicit SoftmaxCrossEntropy(float floor = detail::kCeFloor) : CrossEntropy(floor) {}
+    /* [C6] 归约标签沿用父类的成员（默认 Sum = 改动前口径） */
+    explicit SoftmaxCrossEntropy(float floor = detail::kCeFloor, Reduction r = Reduction::Sum)
+        : CrossEntropy(floor, r) {}
 
     const char *name() const override { return "SoftmaxCrossEntropy"; }
 
@@ -83,7 +85,8 @@ public:
                 const Tensor *mask = nullptr) const override
     {
         const Tensor pi = probabilities(pred, mask);
-        return (float)sumValue(pi, target, mask);
+        const double s = sumValue(pi, target, mask);
+        return (float)(s / reductionDivisor(reduction, detail::rowsOf(pi)));
     }
 
     Tensor grad(const Tensor &pred, const Tensor &target,
@@ -98,6 +101,8 @@ public:
         const float *pp = pi.data();
         const float *tp = t.data();
         float *dp = d.data();
+        /* [C6] 归约: Sum 时 norm = 1.0f（与原实现逐位相同），Mean 时 1/rows */
+        const float norm = (float)(1.0 / reductionDivisor(reduction, rows));
         for (int64_t b = 0; b < rows; ++b) {
             const int64_t off = b * width;
             /* Σt 按**整行**累加 (与设备侧 row_sum 的口径一致: 全列都算, 含掩掉的位置) */
@@ -110,7 +115,7 @@ public:
                     dp[idx] = 0.0f;   /* 非法列: 梯度严格 0 */
                     continue;
                 }
-                dp[idx] = pp[idx] * st - tp[idx];
+                dp[idx] = (pp[idx] * st - tp[idx]) * norm;
             }
         }
         return d;

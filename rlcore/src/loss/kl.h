@@ -24,6 +24,7 @@
 
 #include "data/tensor.h"
 #include "loss/loss.h"
+#include "loss/reduction.h"
 
 namespace RL {
 namespace loss {
@@ -31,7 +32,9 @@ namespace loss {
 class KlDiv : public iLoss
 {
 public:
-    explicit KlDiv(float floor = detail::kCeFloor) : m_floor(floor)
+    /* [C6] 归约标签：默认 Sum（= 改动前的口径，逐位不变）；Mean 时按**行数**平均 */
+    explicit KlDiv(float floor = detail::kCeFloor, Reduction r = Reduction::Sum)
+        : m_floor(floor), reduction(r)
     {
         if (!(m_floor > 0.0f)) {
             throw std::invalid_argument("RL::loss::KlDiv: floor 必须为正");
@@ -40,6 +43,7 @@ public:
 
     const char *name() const override { return "KlDiv"; }
     float floor() const { return m_floor; }
+    Reduction reduction = Reduction::Sum;
 
     float value(const Tensor &pred, const Tensor &target,
                 const Tensor *mask = nullptr) const override
@@ -57,7 +61,7 @@ public:
             kl += (double)tp[i] * std::log((double)tp[i] / pi);
         }
         if (kl < 0.0) { kl = 0.0; }   /* 浮点噪声; 与 diag.h 同处理 */
-        return (float)kl;
+        return (float)(kl / reductionDivisor(reduction, detail::rowsOf(in.pred)));
     }
 
     Tensor grad(const Tensor &pred, const Tensor &target,
@@ -70,12 +74,13 @@ public:
         const float *pp = in.pred.data();
         const float *tp = in.target.data();
         const int64_t n = d.numel();
+        const float norm = (float)(1.0 / reductionDivisor(reduction, detail::rowsOf(in.pred)));
         for (int64_t i = 0; i < n; ++i) {
             if (!detail::maskOn(in.maskPtr, i) || !(tp[i] > 0.0f)) {
                 dp[i] = 0.0f;
                 continue;
             }
-            dp[i] = -(tp[i] / prob(pp[i]));
+            dp[i] = -(tp[i] / prob(pp[i])) * norm;
         }
         return d;
     }

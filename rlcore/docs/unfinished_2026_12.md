@@ -24,7 +24,10 @@
 ### 第三档 · 结构性重构（单独排期）
 
 - **C5** `layers/` 切 `policies/` 标签（切换点见台账 C5 行：`activation.h:31/113/123`、`transformer.h:56/110/134`、`token_moe.h:62`）
-- **C6** `loss` 的归约标签接入（会动 6 个 loss 头）
+- ~~**C6** `loss` 的归约标签接入~~ —— **✅ 已完成（台账 G38）**：新增 `loss/reduction.h`（`Reduction{Mean,Sum}`
+  + `reductionDivisor`），六个 loss 各带 `reduction` 成员，**默认值 = 改动前口径**（Mse/Huber/Entropy=Mean、
+  CE/SoftmaxCE/KlDiv=Sum）⇒ 行为不变；`test_rlcore_loss` 新增 [E] 节 19 项钉住"Sum 与 Mean 只差自然计数"
+  （Mse/Huber value rel 3.09e-08 / 2.74e-08，分布型 rel 0），该套 **69 项 / 0 失败**
 - ~~**C7** `EvalPlan` 偏移打包 / 分支合并建模~~ —— **✅ 评估完成（G34）：偏移打包收益为 0**
   （两分支+合并的图 `peak/bound = 1536/1536 = 1.0000`、递减链 `768/768 = 1.0000`），
   槽级 best-fit 复用已达理论下界；剩余只可能是"多区间生命周期"或层级分支合并建模，当前无动因
@@ -72,6 +75,7 @@
    以及**任何** `X = Y;` 之后紧跟 `X[...] = …` 的写法 —— 这三类覆盖了目前全部五处。
 9. **断言写错与实现写错长得一样**：`test_mamba_fd` 的"零输入 ⇒ y=tanh(b)"（有输入投影时 `x_proj = b_in ≠ 0`）与 `test_sacaz` 的"h0 与 h1 相同"（v2 共享输出缓冲）都是**假失败**。判据：把断言两侧的值印出来，再问"这个不变量在**这个形状**下真的成立吗"。
 10. **"用脚本批量改一行"这次又把文件毁了（我违反了规则 1）**：给 `test_ppomcts_main.cpp` 的 24 个 `runSection("N …")` 补节号时，我用 `Get-Content -Raw`（按 ANSI 解码）→ `-replace` → `Set-Content -Encoding utf8` 写回，结果整份文件**95% 的中文注释变成双重编码**、还多了 BOM（`check_text_encoding.ps1` 当场报 `[MOJIBAKE 95%]`）。**唯一救回来的是 git**（前一轮刚提交过，`git checkout --` 一条命令复原），这正好印证规则 1 与规则 2 是同一条：**"读全文 → 内存里改 → 原地写回"这个模式**在 PowerShell 里同样致命，哪怕只改一个 token。此后一律走 `edit`（锚点不匹配就报错、失败不落盘）。
+11. **"全部通过"可能来自退化输入：C6 的 [E] 节第一版就是 `0 == 0`**：检查"Sum 与 Mean 只差自然计数"时，KlDiv 用的是"每行元素落在 (0,1) 但**行和不为 1**"的张量（`fillDeterministic` 直接当概率用）⇒ Σ t·ln(t/p) 为**负**、被 `kl.h` 的"负值截 0"吃掉，于是 `value(Mean)=value(Sum)=0`、`grad=0`，两项断言都"通过"。一眼看出问题的恰好是规则 4 要求打印的**两侧值**（`mean=0 sum=0`）——只印 `rel=0.00e+00` 就会被当成完美。修法：给 KlDiv 单独造**逐行归一化**的输入（`makeRowProb()`），并加一条"非退化闸门"断言 `KL > 1e-3`。**判据**：闸门里任何"期望非零"的量，都要同时断言它确实非零；"通过"不等于"被验证"。
 
 ## 五、当前可复跑的基线（任何改动后按此对照）
 
@@ -80,7 +84,7 @@
 | chinesechess 全量构建 | **FAILED 0 / error 0** |
 | chinesechess `ctest -j 4 -E "test_ppomcts\|test_dqnmcts$\|test_sacaz$\|test_sacaz_aligned\|test_sacaz_aligned_seq\|test_match"` | **40/40**（606 s，含新增 `test_mamba_fd`；三个 SACAZ 变体与 match/ppomcts/dqnmcts 单列） |
 | SACAZ 系（G32/G33 之后逐套单跑） | `test_sacaz` **476 项 / 0 失败 / 1:06:10**；`test_sacaz_aligned` **482 项 / 0 失败 / 1:07:23**；`test_sacaz_aligned_seq` **482 项 / 0 失败 / 2:36** |
-| rlcore `ctest` | **44/44**（10.96 s，含 GPU 四条：Transformer 40 / MoE 384 / TokenMoE 290 / ConvResNet 143 项） |
+| rlcore `ctest` | **44/44**（10.40 s，含 GPU 四条：Transformer 40 / MoE 384 / TokenMoE 290 / ConvResNet 143 项；loss 套 **69 项**含 C6 的 [E] 节） |
 | `ctest -L slow -j1` | test_pg 105 s / test_dqn 497 s / **test_dqnmcts 960 s** / test_evab 402 s 全通过；`test_ppomcts` 未收口 |
 | 棋侧 FD 闸门 | `test_sac` **49/0**（含 critic 差分）、`test_mamba_fd` **21/0**（BPTT 差分） |
-| 编码闸门 | 810 文件全绿 |
+| 编码闸门 | 814 文件全绿 |

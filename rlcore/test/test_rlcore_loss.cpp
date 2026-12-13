@@ -176,6 +176,23 @@ static Tensor makeProb(int64_t n, unsigned seed)
     return t;
 }
 
+/* 逐行归一化的正概率张量 (每行和为 1, 每个元素 > 0)。
+   KlDiv 必须用这种输入: 如果只是"每行元素都落在 (0,1)"而**行和不为 1**,
+   t_i < p_i 的项会让 Σ t·ln(t/p) 为负, 被 kl.h 的"负值截 0"吃掉 ——
+   实测这正是 [E] 段第一次跑出来的样子 (value mean=sum=0, grad=0),
+   两个标签都是 0, 检查退化成 "0 == 0" 的假通过。 */
+static Tensor makeRowProb(int64_t rows, int64_t width, unsigned seed)
+{
+    Tensor t(Shape{(int)rows, (int)width});
+    fillDeterministic(t, seed, 0.05f, 1.0f);
+    for (int64_t r = 0; r < rows; ++r) {
+        double s = 0.0;
+        for (int64_t c = 0; c < width; ++c) { s += (double)t.at(r, c); }
+        for (int64_t c = 0; c < width; ++c) { t.at(r, c) = (float)((double)t.at(r, c) / s); }
+    }
+    return t;
+}
+
 /* 中心差分: 对 base 的每个元素扰动, 得到 dL/dbase (逐元素) */
 /* 中心差分 (double 域): 对 base 的每个元素扰动, 用**参考值函数** valueFn 求导。
    ⚠ 为什么在 double 域做: 在 float 张量上扰动时, `p ± eps` 的 float 舍入误差会被
@@ -721,6 +738,96 @@ static void testBatchRows()
     compareValue("熵(批) = 逐行平均", (double)ent.value(pi, Tensor()), -hsum / rows, 1e-6);
 }
 
+/* ============================================================================
+ *  [E] 归约标签 (C6): Mean 与 Sum 必须只差一个自然计数
+ * ============================================================================
+ *  每个 loss 都有一个 `Reduction` 成员，默认值 = **改动前的口径**（见 reduction.h
+ *  的表）。这一节钉住标签的**语义**：同一个损失、同一组输入，
+ *     value(Sum) == value(Mean) × 自然计数，  grad(Sum) == grad(Mean) × 自然计数
+ *  自然计数：逐元素损失 (Mse/Huber) = 合法元素数；分布型 (CE/SoftmaxCE/KlDiv/Entropy)
+ *  = 行数。这条成立，"换归约"就只是换一个已知因子，不会把 A/B 读数悄悄变成 "n 倍"
+ *  （这正是 C6 / D2'' 的动机）。
+ */
+static void testReductionLabels()
+{
+    std::printf("\n[E] 归约标签 (C6): Sum / Mean 只差自然计数\n");
+    const int rows = 4, width = 6;
+    const int64_t n = (int64_t)rows * width;
+
+    /* 逐元素损失用 (pred, target) 同形；概率型用概率张量 */
+    Tensor pred(Shape{rows, width});
+    fillDeterministic(pred, 0xD1u, 0.05f, 0.95f);
+    Tensor target(Shape{rows, width});
+    fillZero(target);
+    for (int r = 0; r < rows; ++r) { target.at(r, r % width) = 1.0f; }
+
+    double worstValueRel = 0.0;
+    auto checkPair = [&](const char *tag, const iLoss &mean, const iLoss &sum, double count,
+                         const Tensor &p, const Tensor &t) {
+        const double vm = (double)mean.value(p, t);
+        const double vs = (double)sum.value(p, t);
+        const Tensor gm = mean.grad(p, t);
+        const Tensor gs = sum.grad(p, t);
+        double worstG = 0.0, worstCrit = 0.0;
+        int64_t wi = 0;
+        for (int64_t i = 0; i < (int64_t)gs.numel(); ++i) {
+            const double want = (double)gm.data()[i] * count;
+            const double d = std::fabs((double)gs.data()[i] - want);
+            const double crit = 2e-7 + 2e-5 * std::fabs(want);
+            if (d / crit > worstCrit) {
+                worstCrit = d / crit;
+                worstG = d;
+                wi = i;
+            }
+        }
+        const double vRel = std::fabs(vs - vm * count) / (1.0 + std::fabs(vs));
+        worstValueRel = std::max(worstValueRel, vRel);
+        std::printf("    %-20s value mean=%.9g sum=%.9g (sum/(mean*%g)=%.9f rel=%.2e) | "
+                    "grad max|Δ|=%.3e @%lld (判据比 %.2f)\n",
+                    tag, vm, vs, count, vm != 0.0 ? vs / (vm * count) : 0.0, vRel, worstG,
+                    (long long)wi, worstCrit);
+        CHECK(vRel <= 1e-5);
+        CHECK(worstCrit <= 1.0);
+    };
+
+    checkPair("Mse(逐元素)", Mse(Reduction::Mean), Mse(Reduction::Sum), (double)n, pred, target);
+    checkPair("Huber(逐元素)", Huber(1.0f, Reduction::Mean), Huber(1.0f, Reduction::Sum),
+              (double)n, pred, target);
+
+    /* 分布型: 自然计数 = 行数 */
+    Tensor prob(Shape{rows, width});
+    fillDeterministic(prob, 0xD2u, 0.05f, 0.95f);
+    Tensor ptarget(Shape{rows, width});
+    fillDeterministic(ptarget, 0xD3u, 0.0f, 0.3f);
+
+    checkPair("CrossEntropy(按行)", CrossEntropy(detail::kCeFloor, Reduction::Mean),
+              CrossEntropy(detail::kCeFloor, Reduction::Sum), (double)rows, prob, ptarget);
+    checkPair("SoftmaxCE(按行)", SoftmaxCrossEntropy(detail::kCeFloor, Reduction::Mean),
+              SoftmaxCrossEntropy(detail::kCeFloor, Reduction::Sum), (double)rows, prob,
+              ptarget);
+    checkPair("EntropyBonus(按行)", EntropyBonus(1.0f, Reduction::Mean),
+              EntropyBonus(1.0f, Reduction::Sum), (double)rows, prob, ptarget);
+    /* KlDiv 用**逐行归一化**的分布: 上面的 prob/ptarget 行和不为 1, Σ t·ln(t/p) 会为负、
+       被 kl.h 截到 0, 于是两个标签都是 0 —— 那样这一节的 KlDiv 一行就是假通过。 */
+    Tensor kprob = makeRowProb(rows, width, 0xE1u);
+    Tensor ktarget = makeRowProb(rows, width, 0xE2u);
+    const iLoss &klMean = KlDiv(detail::kCeFloor, Reduction::Mean);
+    const iLoss &klSum = KlDiv(detail::kCeFloor, Reduction::Sum);
+    checkPair("KlDiv(按行)", klMean, klSum, (double)rows, kprob, ktarget);
+    const double klSumValue = (double)klSum.value(kprob, ktarget);
+    CHECK(klSumValue > 1e-3);   /* 非退化闸门: KL 必须真的是正数, 否则上面只剩 "0==0" */
+
+    /* 默认值必须是**改动前的口径**（标签不是"新行为"，而是"把已有口径写出来"） */
+    CHECK(Mse().reduction == Reduction::Mean);
+    CHECK(Huber().reduction == Reduction::Mean);
+    CHECK(EntropyBonus().reduction == Reduction::Mean);
+    CHECK(CrossEntropy().reduction == Reduction::Sum);
+    CHECK(SoftmaxCrossEntropy().reduction == Reduction::Sum);
+    CHECK(KlDiv().reduction == Reduction::Sum);
+    std::printf("    默认标签: Mse/Huber/Entropy=Mean, CE/SoftmaxCE/KlDiv=Sum (=改动前口径)\n");
+    std::printf("    值口径最坏相对误差 = %.2e (判据 1e-5)\n", worstValueRel);
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -730,6 +837,7 @@ int main()
     testSparseTargetSemantics();
     testMaskSemantics();
     testBatchRows();
+    testReductionLabels();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
