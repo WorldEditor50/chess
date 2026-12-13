@@ -105,6 +105,25 @@ struct Identity
     }
 };
 
+/*
+ *  GeluErf —— **精确 erf 口径**的标签（与 tanh 近似版的 `Gelu` 并存，不要混用）。
+ *  存在的理由见 `layers/activation.h` 的 `GeluErf` 注释：legacy/棋侧的 GELU 是 erf 版，
+ *  两者差 4.73e-4 @x=2.7，混用会把对拍容差逼到 1e-3。名字用 `gelu-erf`，
+ *  与 `layers::actSpec(ActKind::GeluErf).policyName` 一致（C5 的闸门会逐项核对）。
+ */
+struct GeluErf
+{
+    static constexpr const char *name() { return "gelu-erf"; }
+    static float f(float x) { return RL::linalg::geluErfF(x); }
+    static float df(float x) { return RL::linalg::geluErfDeriv(x); }
+    static void applyTo(Tensor &y) { RL::linalg::geluErfTo(y); }
+    static void backwardTo(Tensor &out, const Tensor &x, const Tensor &y, const Tensor &dy)
+    {
+        (void)y;
+        RL::linalg::geluErfBackwardTo(out, x, dy);   /* erf 版 gelu' 也要输入 x */
+    }
+};
+
 /* ============================== 门控标签 ============================== */
 /*
  *  MoE 的门控: 专家维度上做 softmax (或标准 logistic), 再取 top-k。

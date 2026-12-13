@@ -28,7 +28,7 @@ namespace RL {
 namespace layers {
 
 /* 激活的种类标签 (组装用; 变体靠"换标签/换类", 不在热路径里堆分支) */
-enum class ActKind { Tanh = 0, Relu = 1, Gelu = 2 };
+enum class ActKind { Tanh = 0, Relu = 1, Gelu = 2, GeluErf = 3 };
 
 /* 三个激活共用的骨架: 前向 = 拷贝输入 -> 就地变换; 反向 = 逐元素乘导数 */
 class iActivation : public iLayer
@@ -132,25 +132,58 @@ protected:
     }
 };
 
-/* 按标签造激活 (组装层用: FFN / Transformer 的隐层激活可配) */
-inline std::unique_ptr<iActivation> makeActivation(ActKind kind)
+/*
+ *  按标签造激活 = **一张表**（台账 C5 形态 B：把 `switch` 收成数据）。
+ *
+ *  为什么是表而不是模板：`iActivation` 是虚接口、调用点拿的是 `unique_ptr<iActivation>`，
+ *  模板化会把类型挤进 FFN/Transformer 的成员与所有调用点（C5 评估 §二 的形态 A），
+ *  而这里真正的需求只是"标签 → 实现"的**唯一出处**。表还能被测试直接逐项对拍：
+ *  `actSpec(k).label` / `actSpec(k).policyName` / `actSpec(k).make()` 三列都可断言。
+ *
+ *  ⚠ 两列名字是**故意不同**的：
+ *    * `label`      —— 大写驼峰（"Gelu"），`actKindName()` 返回它，是**枚举路径**的名字；
+ *    * `policyName` —— 小写（"gelu"），`policies::Gelu::name()` 返回它，是**标签路径**的
+ *      名字。`test_rlcore_policies` 就是在钉这两条路"名字不同、数值相同"，所以两列都要留。
+ *
+ *  `GeluErf` 是 2026-12 补的第 4 项（枚举值追加在末尾 ⇒ 0/1/2 序号不变，
+ *  `backends/gpu/token_moe` 那份"int = ActKind 序号"的映射照旧成立）。
+ */
+struct ActSpec
 {
-    switch (kind) {
-    case ActKind::Tanh: return std::unique_ptr<iActivation>(new Tanh());
-    case ActKind::Relu: return std::unique_ptr<iActivation>(new Relu());
-    case ActKind::Gelu: return std::unique_ptr<iActivation>(new Gelu());
+    const char *label;                        /* 枚举路径的名字（大写驼峰） */
+    const char *policyName;                   /* policies 标签的名字（小写） */
+    std::unique_ptr<iActivation> (*make)();
+};
+
+inline const ActSpec &actSpec(ActKind kind)
+{
+    static const ActSpec kTable[] = {
+        { "Tanh", "tanh",
+          []() -> std::unique_ptr<iActivation> { return std::unique_ptr<iActivation>(new Tanh()); } },
+        { "Relu", "relu",
+          []() -> std::unique_ptr<iActivation> { return std::unique_ptr<iActivation>(new Relu()); } },
+        { "Gelu", "gelu",
+          []() -> std::unique_ptr<iActivation> { return std::unique_ptr<iActivation>(new Gelu()); } },
+        { "GeluErf", "gelu-erf",
+          []() -> std::unique_ptr<iActivation> { return std::unique_ptr<iActivation>(new GeluErf()); } },
+    };
+    const int idx = (int)kind;
+    if (idx < 0 || idx >= (int)(sizeof(kTable) / sizeof(kTable[0]))) {
+        throw std::invalid_argument("RL::layers::actSpec: 未知激活种类（序号 " +
+                                    std::to_string(idx) + "）");
     }
-    throw std::invalid_argument("RL::layers::makeActivation: 未知激活种类");
+    return kTable[idx];
 }
 
+/* 按标签造激活 (组装层用: FFN / Transformer 的隐层激活可配) */
+inline std::unique_ptr<iActivation> makeActivation(ActKind kind) { return actSpec(kind).make(); }
+
+/* 名字查询**不抛异常**（保持改动前的行为：越界给 "?"）—— 它是被打进日志/名字串里的
+   只读访问器，不该因为一个坏枚举值把训练打断。造对象那条路（makeActivation）才响亮失败。 */
 inline const char *actKindName(ActKind kind)
 {
-    switch (kind) {
-    case ActKind::Tanh: return "Tanh";
-    case ActKind::Relu: return "Relu";
-    case ActKind::Gelu: return "Gelu";
-    }
-    return "?";
+    const int idx = (int)kind;
+    return (idx >= 0 && idx < (int)ActKind::GeluErf + 1) ? actSpec(kind).label : "?";
 }
 
 }  // namespace layers

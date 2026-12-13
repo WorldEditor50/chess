@@ -9,11 +9,11 @@
 | 读数 | 值 | 取法 |
 |---|---|---|
 | `policies/policies.h` 现有标签 | 4 个激活（`Gelu`/`Relu`/`Tanh`/`Identity`）+ 2 个门控（`GateSoftmax`/`GateLogistic`）+ 2 个归约（`ReductionSum`/`ReductionMean`）+ 1 个裁剪（`ClipNone`） | 读头文件（211 行） |
-| `ActKind::` 引用总数 | **18 处** | `rg 'ActKind::'` 全仓 |
+| `ActKind::` 引用总数 | **18 处**（C5 形态 B 落地后仍是 18 —— 表只换了"标签→实现"的出处，没动调用点） | `rg 'ActKind::'` 全仓 |
 | 引用到它的文件数 | **9 个** | 同上按文件去重 |
-| `makeActivation(` 调用点 | **5 处**：`rlcore/src/laycore/activation.h:136`（自己）、`layers/transformer.h:60`、`nn/layer_graph.cpp:183`、`alg/bc.h:240`、`alg/dqn.h:584` | `rg 'makeActivation\('` |
-| `activation.h` 里的 `switch` | **6 处**（`f`/`df`/`fInPlace` 等按 `ActKind` 分派） | `rg 'switch \(m_act` |
-| `moe.h` 里 `GateActivation::`/`GateStructure::` | **13 处** | `rg 'GateActivation::|GateStructure::'` |
+| `makeActivation(` 调用点 | **5 处**：`rlcore/src/layers/activation.h`（自己）、`layers/transformer.h:60`、`nn/layer_graph.cpp:183`、`alg/bc.h:240`、`alg/dqn.h:584` | `rg 'makeActivation\('` |
+| `activation.h` 里的分支 | **2 个 `switch` / 6 个 `case`**（`makeActivation`、`actKindName`）—— 2026-12 收口轮**已换成一张表**（`actSpec()`），见 §五 | `rg 'switch \(kind\)'` |
+| `moe.h` 里 `GateActivation::`/`GateStructure::` | **13 处**（其中 4 处是 `if (m_gateAct == Softmax)` 的分支：前向、反向、两种 aux 梯度） | `rg 'GateActivation::|GateStructure::'` |
 | 其余切换点 | `transformer.h:56/110/134`、`token_moe.h:62`、`transformer_encoder.h:65`、`seq_transformer.h:77`（都是 `ActKind` 透传） | 台账 C5 行 |
 
 **关键事实**：生产侧真正"选激活"的地方只有 5 个调用点，其余全是**透传**。
@@ -64,7 +64,16 @@
 ## 五、本轮结论
 
 * **不做 A**（模板化）：动因不足（19 处开关）+ 破坏权重兼容 + 6–10 个提交。
-* **B 可做**：1 个提交、只动 `activation.h`，且能顺手把 `moe.h` 的 13 处门控分支
-  收成同一套表（门控表 + 激活表各一张）。建议下一轮开头做，做之前先补一条
-  "表与 switch 逐位相同"的对拍闸门。
-* 本文档只做评估，**未改任何代码**（规则 10 的边界）。
+* **B 已落地一半（G44）**：`activation.h` 的 2 个 `switch` / 6 个 `case` 换成一张
+  `actSpec(ActKind)` 表（三列：`label` / `policyName` / `make()`），并补了第 4 个标签
+  `ActKind::GeluErf`（追加在末尾 ⇒ 0/1/2 序号不变，`token_moe` 的 int 映射照旧）与
+  `policies::GeluErf`。闸门在 `test_rlcore_policies` 的 [G] 节（12 项）：
+  两列名字与 `policies::*::name()` 逐项一致、`makeActivation(k)` 与直接构造的类
+  **前向/反向逐位相同**（`memcmp`，不是容差）、未知序号 `makeActivation` 抛异常而
+  `actKindName` 仍返回 `"?"`。该套 **93 项 / 0 失败**，rlcore `ctest` **45/45**。
+* **B 的下半部分（`moe.h` 的 4 处门控分支）仍待做**：同样可以收成一张
+  `gateFns(GateActivation)` 表；它只是"少 4 个分支"，收益小于风险（门控在热路径上，
+  且 `GateStructure` 的线性/MLP 分支是**结构性**的，属于形态 A 的范围，不该混进来）。
+  建议与"确实要新增门控变体"时一起做。
+* 本文档最初的四段评估保留，只更正了 §一 的两处实测数字（原写"`activation.h` 6 处
+  switch"，实际是 2 个 switch / 6 个 case；`moe.h` 的 13 处里有 4 处是分支）。

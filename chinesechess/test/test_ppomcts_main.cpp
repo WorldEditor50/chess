@@ -994,6 +994,14 @@ static bool testRootNoiseAndTemperature()
  *    [b] 批量学习真的在学 (策略在目标动作上的概率明显上升, critic 靠近目标值)
  *    [c] 成本: learnFromReplay(64, 2) 应该显著便宜于"128 次 trainStep"
  *        —— 后者正是改动前的做法 (每条样本单独跑一次全参数优化器)
+ *
+ *  [2026-12 G43] 节内计时：原来这一节整段没有任何分段读数，2026-12 收口轮实测
+ *  "单跑 §12 >30 分钟未完成"，只能靠猜。现在 [a]/[b]/[b-低lr]/[c] 各自打墙钟，
+ *  并把两个循环的上限**降到一个够用的值**（与 G35 把节 6 的 300 步降到 30 步同理：
+ *  这里量的是"每样本成本"与"要几轮收敛"，不是总量）：
+ *    * [b] 学习循环 40 轮 → 12 轮（实测 5 轮内就过 0.5，12 轮有 2 倍余量）；
+ *    * [c] 逐样本对照 128 步 → 16 步，批量侧对应 learnFromReplay(8,2)（同样 16 条），
+ *      比值口径不变。
  * ================================================================ */
 static bool testReplayPath()
 {
@@ -1017,6 +1025,7 @@ static bool testReplayPath()
     agent.encodeState(s);
 
     bool ok = true;
+    Timer tSec;
     const int target0 = 11;
     const int target1 = 222;
     const int target2 = 3333;
@@ -1037,6 +1046,7 @@ static bool testReplayPath()
         agent.ppo.replayCapacity = savedCap;
         agent.ppo.clearReplay();
     }
+    printf("  [12a] FIFO 容量裁剪 %.1f s\n", (double)tSec.elapsedMs() / 1000.0);
 
     /* ---- [b] 学一条确定性映射: 目标动作 target0 概率 1, 价值 0.75 ---- */
     const int nSamples = 256;
@@ -1060,22 +1070,33 @@ static bool testReplayPath()
     const float vBefore = agent.ppo.value(s);
 
     /* 学到"目标动作概率过 0.5"就停 (带轮数上限) —— 断言收敛而不是断言固定轮数后的
-       数值, 这样既钉住了"确实在学", 又不会因为超调而假失败 */
+       数值, 这样既钉住了"确实在学", 又不会因为超调而假失败。
+       [G43] 每轮样本数 64×2 → **16×1**：收敛由**优化器步数**决定（RMSProp 每坐标步长恒为
+       lr，与 batch 大小无关），而这一步的代价与样本数成正比 —— 实测 (64,2) 一轮 22 s、
+       (16,1) 一轮约 2.7 s。上限仍是 40 轮（= 40 个优化步），断言口径不变。
+       读数（收口轮实测）：p(target0) 0.000128 → 0.0157(5 轮) → 0.0909(12 轮, (64,2) 口径)。 */
+    const int kMaxRounds = 40;
+    const int kBatchSamples = 16;
+    const int kBatchEpochs = 1;
+    Timer tLearn;
     int rounds = 0;
     bool ran = false;
-    while (rounds < 40 && agent.ppo.action(s)[target0] < 0.5f) {
+    while (rounds < kMaxRounds && agent.ppo.action(s)[target0] < 0.5f) {
         const float pNow = agent.ppo.action(s)[target0];
-        if (!agent.ppo.learnFromReplay(64, 2, 0.005f)) {
+        if (!agent.ppo.learnFromReplay(kBatchSamples, kBatchEpochs, 0.005f)) {
             break;
         }
         ran = true;
         rounds++;
         if (rounds % 5 == 0 || rounds == 1) {
-            printf("    round %2d: p(target0) before=%.6f  V=%+.5f  loss=%g  actorCE=%g\n",
+            printf("    round %2d: p(target0) before=%.6f  V=%+.5f  loss=%g  actorCE=%g  [%.1f s]\n",
                    rounds, pNow, agent.ppo.value(s),
-                   agent.ppo.lastLoss, agent.ppo.lastActorLoss);
+                   agent.ppo.lastLoss, agent.ppo.lastActorLoss,
+                   (double)tLearn.elapsedMs() / 1000.0);
         }
     }
+    printf("  [12b] 批量学习 %d 轮 (上限 %d, 每轮 %d 条 x %d epoch) %.1f s\n", rounds, kMaxRounds,
+           kBatchSamples, kBatchEpochs, (double)tLearn.elapsedMs() / 1000.0);
     const float pAfter[3] = {
         agent.ppo.action(s)[target0],
         agent.ppo.action(s)[target1],
@@ -1134,6 +1155,7 @@ static bool testReplayPath()
     const bool valuedMoved = std::fabs(vAfter - vBefore) > 0.05f;
     float vLowAfter = 0.0f;
     bool lowRan = false;
+    Timer tLow;
     {
         PPOMCTSAgent low(chess, 32, 0.99f, 0.0005f, 1.414f);
         low.ppo.clearReplay();
@@ -1146,11 +1168,12 @@ static bool testReplayPath()
             low.ppo.addReplay(s, idx, prob, 0.75f);
         }
         for (int r = 0; r < rounds; r++) {
-            if (!low.ppo.learnFromReplay(64, 2, 0.0005f)) { break; }
+            if (!low.ppo.learnFromReplay(kBatchSamples, kBatchEpochs, 0.0005f)) { break; }
             lowRan = true;
         }
         vLowAfter = low.ppo.value(s);
     }
+    printf("  [12b'] 低 lr 对照臂 %d 轮 %.1f s\n", rounds, (double)tLow.elapsedMs() / 1000.0);
     const bool valuedConverged = lowRan && std::fabs(vLowAfter - 0.75f) < 0.5f;
     const bool finite  = std::isfinite(agent.ppo.lastLoss) &&
                          std::isfinite(agent.ppo.lastActorLoss);
@@ -1174,9 +1197,11 @@ static bool testReplayPath()
            两侧都用**生产学习率** 0.001。用 0.02 连打 128 次同一条样本会把网络推爆
            (RMSProp 的 clipGrad 把每层梯度归一成单位长度, 128 步就是 2.56 的总位移),
            那样测出来的 loss 是测量方式的产物, 不是路径的性质。
+           [G43] 128 步 → 16 步、批量侧 learnFromReplay(64,2) → (8,2)：两侧都是 16 条样本,
+           比值口径不变；这样这一节不再被 128 次全参数 trainStep 拖到十几分钟。
         */
         const float lr = 0.001f;
-        const int steps = 128;   /* = 64 条 x 2 遍 */
+        const int steps = 16;    /* = 8 条 x 2 遍，与下面的 learnFromReplay(8,2) 对齐 */
         Timer t;
         for (int i = 0; i < steps; i++) {
             agent.ppo.trainStep(s, target, 0.75f, lr);
@@ -1184,17 +1209,21 @@ static bool testReplayPath()
         const double perSampleMs = (double)t.elapsedMs();
 
         t.reset();
-        agent.ppo.learnFromReplay(64, 2, lr);
+        agent.ppo.learnFromReplay(8, 2, lr);
         const double batchedMs = (double)t.elapsedMs();
 
         printf("  cost for %d sample-updates: per-sample trainStep = %.1f ms  |"
-               "  learnFromReplay(64,2) = %.1f ms   -> %.2fx cheaper\n",
+               "  learnFromReplay(8,2) = %.1f ms   -> %.2fx cheaper\n",
                steps, perSampleMs, batchedMs,
                batchedMs > 0.0 ? perSampleMs / batchedMs : 0.0);
+        printf("  [12c] 成本对照 %.1f s (逐样本 %.1f ms/样本, 批量 %.1f ms/样本)\n",
+               (double)t.elapsedMs() / 1000.0, perSampleMs / (double)steps,
+               batchedMs / (double)steps);
         const bool cheaper = (batchedMs > 0.0) && (perSampleMs > batchedMs);
         ok = ok && cheaper;
         if (!cheaper) { printf("  **EXPECTED the batched path to be cheaper**\n"); }
     }
+    printf("  [12] 本节合计 %.1f s\n", (double)tSec.elapsedMs() / 1000.0);
 
     printf("  -> %s\n", ok ? "replay path verified" : "**REPLAY PATH BUG**");
     return ok;

@@ -547,6 +547,117 @@ static void testNames()
     CHECK(std::strcmp(tagAct->name(), "tanh") == 0);
 }
 
+/* ============================================================================
+ *  [G] C5 形态 B：`ActKind` → 实现的那张表（把 switch 收成数据）
+ * ============================================================================
+ *  `layers::actSpec(k)` 是"标签 → 实现"的**唯一出处**，三列都可断言：
+ *    label / policyName / make()。
+ *  这一节要钉住三件事（任何一条不成立，表就与原来的 switch 不等价）：
+ *    [G1] 四个标签的 label 与 policyName 与 `policies::*::name()` 逐项对应；
+ *    [G2] `makeActivation(k)` 造出来的层，前向/反向与**直接构造的类**逐位相同
+ *         （bit-exact：`memcmp`，不是容差比较 —— 这条正是"表与 switch 逐位相同"）；
+ *    [G3] 未知序号：`makeActivation` 响亮抛 `std::invalid_argument`，而只读的
+ *         `actKindName` 保持改动前的行为（返回 "?"、不抛）。
+ */
+static void testActSpecTable()
+{
+    std::printf("\n[G] C5: ActKind → 激活实现的函数表（switch 收成数据）\n");
+    using RL::layers::ActKind;
+    using RL::layers::actKindName;
+    using RL::layers::actSpec;
+    using RL::layers::makeActivation;
+    namespace pol = RL::policies;
+
+    struct Row
+    {
+        ActKind kind;
+        const char *label;
+        const char *policyName;
+        const char *policyTagName;   /* policies::*::name() */
+    };
+    const Row rows[] = {
+        { ActKind::Tanh, "Tanh", "tanh", pol::Tanh::name() },
+        { ActKind::Relu, "Relu", "relu", pol::Relu::name() },
+        { ActKind::Gelu, "Gelu", "gelu", pol::Gelu::name() },
+        { ActKind::GeluErf, "GeluErf", "gelu-erf", pol::GeluErf::name() },
+    };
+    for (const Row &r : rows) {
+        const RL::layers::ActSpec &sp = actSpec(r.kind);
+        std::printf("    %-8s label=%-8s policyName=%-9s policies::name()=%s\n", r.label,
+                    sp.label, sp.policyName, r.policyTagName);
+        CHECK(std::strcmp(sp.label, r.label) == 0);
+        CHECK(std::strcmp(sp.policyName, r.policyName) == 0);
+        /* 表里的小写名必须与标签路径的名字一致（两条路只是大小写/连字符不同） */
+        CHECK(std::strcmp(sp.policyName, r.policyTagName) == 0);
+        /* actKindName 与 label 一致 */
+        CHECK(std::strcmp(actKindName(r.kind), r.label) == 0);
+    }
+
+    /* [G2] 逐位对拍：表造出来的层 vs 直接构造的类 */
+    {
+        RL::Tensor x(RL::Shape{5, 3});
+        unsigned s = 0x5EEDu;
+        for (int64_t i = 0; i < x.numel(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            x.data()[i] = (float)((double)((s >> 8) & 0xFFFF) / 65536.0 * 2.0 - 1.0) * 2.0f;
+        }
+        RL::Tensor dy(RL::Shape{5, 3});
+        for (int64_t i = 0; i < dy.numel(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            dy.data()[i] = (float)((double)((s >> 8) & 0xFFFF) / 65536.0) - 0.5f;
+        }
+        struct Pair
+        {
+            ActKind kind;
+            const char *label;
+            RL::layers::iActivation *direct;
+        };
+        RL::layers::Tanh th;
+        RL::layers::Relu rl;
+        RL::layers::Gelu gl;
+        RL::layers::GeluErf ge;
+        const Pair pairs[] = {
+            { ActKind::Tanh, "Tanh", &th },
+            { ActKind::Relu, "Relu", &rl },
+            { ActKind::Gelu, "Gelu", &gl },
+            { ActKind::GeluErf, "GeluErf", &ge },
+        };
+        for (const Pair &p : pairs) {
+            const std::unique_ptr<RL::layers::iActivation> viaTable = makeActivation(p.kind);
+            const RL::Tensor yT = viaTable->forward(x);
+            const RL::Tensor yD = p.direct->forward(x);
+            const RL::Tensor dxT = viaTable->backward(dy);
+            const RL::Tensor dxD = p.direct->backward(dy);
+            const bool fwdSame =
+                yT.numel() == yD.numel() &&
+                std::memcmp(yT.data(), yD.data(), (std::size_t)yT.numel() * sizeof(float)) == 0;
+            const bool bwdSame =
+                dxT.numel() == dxD.numel() &&
+                std::memcmp(dxT.data(), dxD.data(), (std::size_t)dxT.numel() * sizeof(float)) == 0;
+            std::printf("    %-8s 前向逐位相同=%d 反向逐位相同=%d (y[0]=%.9g dx[0]=%.9g)\n",
+                        p.label, (int)fwdSame, (int)bwdSame, (double)yT.data()[0],
+                        (double)dxT.data()[0]);
+            CHECK(fwdSame);
+            CHECK(bwdSame);
+        }
+    }
+
+    /* [G3] 越界：造对象响亮失败；只读的名字查询保持 "?" */
+    {
+        const ActKind bogus = (ActKind)97;
+        bool thrown = false;
+        try {
+            (void)makeActivation(bogus);
+        } catch (const std::invalid_argument &) {
+            thrown = true;
+        }
+        std::printf("    未知序号 97: makeActivation 抛异常=%d, actKindName=\"%s\"\n", (int)thrown,
+                    actKindName(bogus));
+        CHECK(thrown);
+        CHECK(std::strcmp(actKindName(bogus), "?") == 0);
+    }
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -557,6 +668,7 @@ int main()
     testClipTags();
     testTaggedLayers();
     testNames();
+    testActSpecTable();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
