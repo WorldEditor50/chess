@@ -188,6 +188,10 @@ struct Cfg {
     int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
     /* [2026-11 V2] 叶子价值缩放 (逐侧; -1 = 不动, 见 ppomcts_agent.h 的 leafValueScale) */
     float vscaleA = -1.0f, vscaleB = -1.0f;
+    /* [2026-12 棋力评估] 手工评估混进叶子值 (逐侧; -1 = 不动, 0 = 显式关)
+       见 ppomcts_agent.h 的 leafHandBlend; 读数见 docs/agent_strength_eval_2026_12.md */
+    float handBlendA = -1.0f, handBlendB = -1.0f;
+    float handKA = -1.0f, handKB = -1.0f;   /* 分子力折到 [−1,1] 的尺度 (>0 才生效) */
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
     bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
     bool thinkA = false, thinkB = false;       /* 思考头 (改权重, 需重训) */
@@ -1106,6 +1110,10 @@ static void parseArgs(int argc, char **argv)
     */
     else if (const char *v = val("--vscale-ppo-a")) { g_cfg.vscaleA = (float)std::atof(v); }
     else if (const char *v = val("--vscale-ppo-b")) { g_cfg.vscaleB = (float)std::atof(v); }
+    else if (const char *v = val("--hand-blend-ppo-a")) { g_cfg.handBlendA = (float)std::atof(v); }
+    else if (const char *v = val("--hand-blend-ppo-b")) { g_cfg.handBlendB = (float)std::atof(v); }
+    else if (const char *v = val("--hand-k-ppo-a")) { g_cfg.handKA = (float)std::atof(v); }
+    else if (const char *v = val("--hand-k-ppo-b")) { g_cfg.handKB = (float)std::atof(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
     else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
     else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
@@ -1310,6 +1318,35 @@ int main(int argc, char **argv)
         std::printf("  [叶子价值] A: scale=%.3f | B: scale=%.3f  (只缩网络给出的 V, 不缩终局 ±1)\n",
                     (double)((g_cfg.vscaleA >= 0.0f) ? g_cfg.vscaleA : 1.0f),
                     (double)((g_cfg.vscaleB >= 0.0f) ? g_cfg.vscaleB : 1.0f));
+    }
+    /*
+       [2026-12 棋力评估] 手工评估混进叶子值 (EVAB 式 blend)。同样**只对 PPO 侧**有意义,
+       给到非 PPO 侧就响亮失败。默认 (不传) 一个字节都不动: `leafHandBlend` 默认 0。
+       读数与用法: chinesechess/docs/agent_strength_eval_2026_12.md §6 候选 1。
+    */
+    if (g_cfg.handBlendA >= 0.0f) {
+        if (!A.ppo) {
+            std::printf("[错误] --hand-blend-ppo-a 只对 PPO agent 有效 (A = %s)\n", A.label.c_str());
+            std::exit(1);
+        }
+        A.ppo->leafHandBlend = g_cfg.handBlendA;
+        if (g_cfg.handKA > 0.0f) { A.ppo->leafHandK = g_cfg.handKA; }
+    }
+    if (g_cfg.handBlendB >= 0.0f) {
+        if (!B.ppo) {
+            std::printf("[错误] --hand-blend-ppo-b 只对 PPO agent 有效 (B = %s)\n", B.label.c_str());
+            std::exit(1);
+        }
+        B.ppo->leafHandBlend = g_cfg.handBlendB;
+        if (g_cfg.handKB > 0.0f) { B.ppo->leafHandK = g_cfg.handKB; }
+    }
+    if (g_cfg.handBlendA >= 0.0f || g_cfg.handBlendB >= 0.0f) {
+        std::printf("  [手工评估混入] A: b=%.3f K=%.0f | B: b=%.3f K=%.0f"
+                    "  (v = (1-b)·V_nn + b·tanh(v_hand/K); b=0 = 原行为)\n",
+                    (double)((g_cfg.handBlendA >= 0.0f) ? g_cfg.handBlendA : 0.0f),
+                    (double)((g_cfg.handKA > 0.0f) ? g_cfg.handKA : 400.0f),
+                    (double)((g_cfg.handBlendB >= 0.0f) ? g_cfg.handBlendB : 0.0f),
+                    (double)((g_cfg.handKB > 0.0f) ? g_cfg.handKB : 400.0f));
     }
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",

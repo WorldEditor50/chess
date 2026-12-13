@@ -1018,11 +1018,35 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
                 n.priorValues        = probs;
                 n.priorCached        = true;
                 m_fusedLeafEvals++;
-                return (double)v * (double)leafValueScale;
+                return blendHandEval((double)v * (double)leafValueScale);
             }
         }
     }
-    return (double)ppo.value(leafStateScratch) * (double)leafValueScale;
+    return blendHandEval((double)ppo.value(leafStateScratch) * (double)leafValueScale);
+}
+
+/*
+ * blendHandEval - 把手工评估按 leafHandBlend 混进网络叶子值（默认 b=0 = 原样返回）
+ *
+ * 口径（与 `Chess::evaluate()` 的注释逐条对齐）:
+ *   * `evaluate()` 返回的是 **黑方视角** 的子力+位置分（正 = 黑有利），量纲 ~10³；
+ *   * 搜索需要的是 **叶子走棋方** 视角 ⇒ 红走时取负；
+ *   * critic 的 V 在 [−1,1] 量级 ⇒ 用 `tanh(v_hand / leafHandK)` 折到同量纲；
+ *   * 终局值（±1/0）**不走这里** —— 它们是真值，混进来等于改规则（与 leafValueScale
+ *     的第 1 条口径相同）。
+ *
+ * b=0 时**直接返回 vNet**（一次乘法都不做），保证默认路径逐位不变。
+ */
+double PPOMCTSAgent::blendHandEval(double vNet) const
+{
+    if (!(leafHandBlend > 0.0f)) { return vNet; }
+    double w = (double)leafHandBlend;
+    if (w > 1.0) { w = 1.0; }
+    const double s = chess.evaluate();   /* 黑方视角: 正 = 黑有利 */
+    const double vSide = (chess.sideToMove == Stone::COLOR_BLACK) ? s : -s;
+    const double k = (leafHandK > 1e-6f) ? (double)leafHandK : 400.0;
+    const double hand = std::tanh(vSide / k);
+    return (1.0 - w) * vNet + w * hand;
 }
 
 double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
@@ -1037,7 +1061,7 @@ double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
         return (winner == chess.sideToMove) ? 1.0 : -1.0;
     }
     encodeState(leafStateScratch);
-    return (double)ppo.value(leafStateScratch) * (double)leafValueScale;
+    return blendHandEval((double)ppo.value(leafStateScratch) * (double)leafValueScale);
 }
 
 /*
