@@ -1,5 +1,6 @@
 #include <iostream>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <cstdio>
@@ -21,6 +22,11 @@
  *    2. 自对弈训练测试 (少量迭代验证算法正确性)
  *    3. 对比随机走棋测试
  *    4. 与传统MCTS性能对比
+ *
+ *  [2026-12 G29] 节级进度: 这一套是分钟级的，上一轮在 1660 CPU 秒后"CPU 时间几乎
+ *  不涨"被人工终止，但**不知道停在哪一节**（整套 18 节的输出是交错在各自函数里的）。
+ *  现在 main() 用 `runSection()` 逐节包一层：开始/结束各打一行带时间戳，
+ *  于是"卡在哪一节"永远可见，且每节的墙钟读数可以直接对照（规则 3：只比同轮）。
  * ================================================================ */
 
 static void printBoard(Chess &chess)
@@ -3552,35 +3558,69 @@ int main()
     printf("  MCTS\xe6\x9b\xbf\xe4\xbb\xa3\xe9\x9a\x8f\xe6\x9c\xbarollout\n");
     printf("========================================\n");
 
-    testInference();
-    testSelfPlay();
-    testVsRandom();
-    testVsTraditionalMCTS();
-    testSparseMoeBackbone();
-    testComputeBudget();
-    const bool signOk = testValueTargetSign();
-    const bool targetOk = testVisitDistributionTarget();
-    const bool puctOk = testPuctSign();
-    const bool loadOk = testLoadModelReportsFailure();
-    const bool noiseOk = testRootNoiseAndTemperature();
-    const bool replayOk = testReplayPath();
-    const bool mirrorOk = testMirrorAugmentation();
-    const bool sparseOk = testSparsePolicyHead();
-    const bool reuseOk = testTreeReuse();
+    /*
+       [2026-12 G29] 节级跑表: 开始/结束各一行，带墙钟与 CPU 用时。
+       `std::clock()` 是**进程** CPU 时间 —— 上一轮"CPU 时间停滞"那个读数就是这么
+       来的，所以这里把两者并排打出来：墙钟在走而 CPU 不走 ⇒ 阻塞；两者都在走 ⇒ 慢
+       但不是卡死。
+    */
+    using Clock = std::chrono::steady_clock;
+    const auto tAll0 = Clock::now();
+    const std::clock_t cAll0 = std::clock();
+    auto runSection = [](const char *name, auto &&fn) -> bool {
+        const auto t0 = Clock::now();
+        const std::clock_t c0 = std::clock();
+        std::printf("\n[RUN ] %-24s ...\n", name);
+        bool ok = true;
+        /* 前 6 节是 void（它们只打印读数），后面那些返回 bool（进退出码） */
+        using Ret = std::invoke_result_t<decltype(fn)>;
+        if constexpr (std::is_same_v<Ret, void>) {
+            fn();
+        } else {
+            ok = static_cast<bool>(fn());
+        }
+        const double wall = std::chrono::duration<double>(Clock::now() - t0).count();
+        const double cpu = (double)(std::clock() - c0) / (double)CLOCKS_PER_SEC;
+        std::printf("[DONE] %-24s 墙钟 %8.1f s | CPU %8.1f s -> %s\n", name, wall, cpu,
+                    ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
+    runSection("1 推理", testInference);
+    runSection("2 自对弈", testSelfPlay);
+    runSection("3 vs 随机", testVsRandom);
+    runSection("4 vs 传统 MCTS", testVsTraditionalMCTS);
+    runSection("5 稀疏 MoE 骨干", testSparseMoeBackbone);
+    runSection("6 计算预算", testComputeBudget);
+    const bool signOk = runSection("7 价值目标符号", testValueTargetSign);
+    const bool targetOk = runSection("8 访问分布目标", testVisitDistributionTarget);
+    const bool puctOk = runSection("9 PUCT 符号", testPuctSign);
+    const bool loadOk = runSection("10 载入失败上报", testLoadModelReportsFailure);
+    const bool noiseOk = runSection("11 根噪声/温度", testRootNoiseAndTemperature);
+    const bool replayOk = runSection("12 回放路径", testReplayPath);
+    const bool mirrorOk = runSection("13 镜像增广", testMirrorAugmentation);
+    const bool sparseOk = runSection("14 稀疏策略头", testSparsePolicyHead);
+    const bool reuseOk = runSection("15 树复用", testTreeReuse);
     /* [2026-11 C1] 最佳变化线 (PV): 非空 / 第一项==走出的手 / 逐手合法 / N 单调不增 */
-    const bool pvOk = testBestLine();
-    const bool maskedOk = testMaskedTrainHead();
-    const bool moeBalanceOk = testPpoMoeLoadBalance();
-    const bool valueProbeOk = testValueProbe();
-    const bool learnSearchOk = testLearnFromSearch();
-    const bool freezeOk = testFreezeCritic();
+    const bool pvOk = runSection("16 最佳变化线", testBestLine);
+    const bool maskedOk = runSection("17 掩码训练头", testMaskedTrainHead);
+    const bool moeBalanceOk = runSection("18 MoE 负载均衡", testPpoMoeLoadBalance);
+    const bool valueProbeOk = runSection("19 估值探针", testValueProbe);
+    const bool learnSearchOk = runSection("20 从搜索学习", testLearnFromSearch);
+    const bool freezeOk = runSection("21 冻结 critic", testFreezeCritic);
     /* [2026-11 C7] 完整思维链 (C1/C2/C3/C6) 在 **token-MoE 骨干**上逐项验收 */
-    const bool cotMoeOk = testCotOnTokenMoe();
+    const bool cotMoeOk = runSection("22 思维链@tokenMoE", testCotOnTokenMoe);
     /* [2026-11 O17] actor/critic 共享 trunk 在 agent 级的两条判据
        (参数量 / 每模拟骨干前向 2 -> 1) + 思维链接线 */
-    const bool sharedOk = testSharedTrunkAgent();
+    const bool sharedOk = runSection("23 共享 trunk", testSharedTrunkAgent);
     /* [2026-11] 第一档思维链档位在 MLP 专家骨干上 (界面新 agent AGENT_PPOMCTS_MLP_COT 的骨干) */
-    const bool cotMlpOk = testCotOnMlp();
+    const bool cotMlpOk = runSection("24 思维链@MLP", testCotOnMlp);
+
+    {
+        const double wall = std::chrono::duration<double>(Clock::now() - tAll0).count();
+        const double cpu = (double)(std::clock() - cAll0) / (double)CLOCKS_PER_SEC;
+        std::printf("\n[SUM ] 全程 墙钟 %.1f s | CPU %.1f s\n", wall, cpu);
+    }
 
     printf("\n========================================\n");
     printf("  PPO+MCTS Agent \xe6\xb5\x8b\xe8\xaf\x95\xe5\xae\x8c\xe6\x88\x90!\n");
