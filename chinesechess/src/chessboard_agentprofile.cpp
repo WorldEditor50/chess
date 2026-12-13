@@ -844,6 +844,43 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
     }
     if (sp->thinkControl) { ag->thinkControl = true; }
     if (sp->fuseLeafEval) { ag->fuseLeafEval = true; }
+    /*
+       ================================================================
+       [2026-12 棋力评估] **叶子估值的手工评估混入**（`leafHandBlend`，默认关）
+       ================================================================
+       口径与读数见 `chinesechess/docs/agent_strength_eval_2026_12.md` §2.2 / §6：
+         * b=0（默认）= 现行为：叶子值 = critic 的 V ×leafValueScale，一个字节都不变；
+         * b=1.0 = 叶子值换成 `Chess::evaluate()` 的 tanh 归一（策略先验仍来自网络）；
+         * 实测（等模拟数、40 局、确定性协议）：agent 对纯 MCTS 由 **22.5% → 50.0%**
+           （CI 不重叠）；但**对 AB 仍 2.5%** ⇒ 它治的是"叶子排序不可信"这一层。
+       ⚠ **默认不启用**：这改的是"旗舰 agent 的下棋方式"（推理时不再依赖 critic），
+         属产品决策而非无风险优化。想试时用环境变量；不试时行为与改动前逐位相同：
+             set CHESS_PPO_HAND_BLEND=1.0     （可选 CHESS_PPO_HAND_K=400）
+       ⚠ 生效时**响亮度报告一行**（stderr）：静默改棋风是本工程反复栽过的坑。
+       ================================================================
+    */
+    {
+        const char *hb = std::getenv("CHESS_PPO_HAND_BLEND");
+        if (hb != nullptr && *hb != '\0') {
+            float b = (float)std::atof(hb);
+            if (b < 0.0f) { b = 0.0f; }
+            if (b > 1.0f) { b = 1.0f; }
+            float k = 400.0f;
+            const char *hk = std::getenv("CHESS_PPO_HAND_K");
+            if (hk != nullptr && *hk != '\0') {
+                k = (float)std::atof(hk);
+                if (!(k > 1.0f)) { k = 400.0f; }
+            }
+            ag->leafHandBlend = b;
+            ag->leafHandK = k;
+            if (b > 0.0f) {
+                std::fprintf(stderr,
+                             "[PPOMCTS] 叶子估值手工混入已启用: b=%.2f K=%.0f"
+                             "（v=(1-b)·V_nn + b·tanh(v_hand/K)，见 docs/agent_strength_eval_2026_12.md）\n",
+                             (double)b, (double)k);
+            }
+        }
+    }
     return ag;
 }
 
