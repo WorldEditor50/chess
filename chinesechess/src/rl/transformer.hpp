@@ -393,6 +393,12 @@ public:
        `ffn_up≈3.5` vs `wq≈7e-4`) —— 这正是"按范数归一化会把最重要的信息抹掉"
        那件事的读数来源 (见 rl/optimize.h 的 GradClipMode)。
     */
+    /*
+       [2026-12] 延迟权重梯度：转发给本块的 MHA（`deferDWGrad()` 打开时才有内容）。
+       见 `attention.hpp` 顶部那段说明与 `rlcore/docs/gemm_n1_fastpath_2026_12.md` §3.2e。
+    */
+    void flushDeferredGrad() override { attn.flushDeferredGrad(); }
+
     double gradNorm2() const override
     {
         return gradNorm2Of(g1.gamma) + gradNorm2Of(g1.beta)

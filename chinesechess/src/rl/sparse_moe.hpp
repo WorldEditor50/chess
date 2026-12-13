@@ -890,6 +890,17 @@ public:
        E=4 / top-1 时一条样本只让 1 个专家有梯度, 另外 3 个贡献 0。
        全局裁剪用的是**总和**而不是均值, 所以这个 0 不会把范数算错。
     */
+    /*
+       [2026-12] 延迟权重梯度：把 flush 转发给每个专家（专家是 TransformerBlock，
+       它再转发给 MultiHeadAttention）。见 `attention.hpp` 顶部 `deferDWGrad()`。
+    */
+    void flushDeferredGrad() override
+    {
+        for (int i = 0; i < NumExperts; i++) {
+            experts[i].flushDeferredGrad();
+        }
+    }
+
     double gradNorm2() const override
     {
         double s = gradNorm2Of(g_wg) + gradNorm2Of(g_bg);
@@ -904,8 +915,7 @@ public:
     }
     void scaleGrad(float s) override
     {
-        scaleTensorGrad(g_wg, s);
-        scaleTensorGrad(g_bg, s);
+        scaleTensorGrad(g_wg, s);        scaleTensorGrad(g_bg, s);
         if (gateStruct == GateStructure::Mlp) {
             scaleTensorGrad(g_wg1, s);
             scaleTensorGrad(g_bg1, s);

@@ -1391,6 +1391,12 @@ public:
        调用点: `learnFromReplay` / `learnSelfPlay` / `trainStep` 在 `applyGradients` 之前。
     */
     void finalizeMoeBatch();
+    /*
+       [2026-12] 把 `deferDWGrad()` 期间 MHA 攒下的权重梯度一次性刷进 g.*
+       （遍历 actor / critic / sharedTrunk 三条链的 `flushDeferredGrad()`）。
+       调用点: `learnFromReplay` 的批尾（在 `applyGradients` 之前）。
+    */
+    void flushDeferredGradAll();
     /* 只做偏置控制回路那一半 (可单独调用; 见 finalizeMoeBatch 的说明) */
     void applyMoeBiasUpdate();
     /*

@@ -192,6 +192,45 @@ FFN down (360 -> 1710)               0.101     0.884    8.72
 即 ~4 GB/s 的带宽占用 —— 再往下需要**改数据流**（把 15 个头的 dW 合并成一次按输出维
 的累加，或调大 `unitDim`），不是加一条 `if` 能解决的，留给下一轮。
 
+### 3.2e 结构性改动：**延迟权重梯度**（批内只碰一次 `g.w`）
+
+上一段判断"要改数据流"，这一轮就改了。核心事实：**权重梯度本来就是对样本求和的**，
+逐样本各写一遍 46 MB 的梯度矩阵纯属浪费（读改写 ⇒ ~92 MB 有效访存/样本）。
+
+做法（`attention.hpp` + `ilayer.h` + `transformer.hpp` + `sparse_moe.hpp` + `ppo.cpp`）：
+
+| 环节 | 内容 |
+|---|---|
+| `iLayer` | 新增 `virtual void flushDeferredGrad() {}`（默认空 ⇒ 既有层行为不变） |
+| `RL::deferDWGrad()` | `thread_local` 开关（默认 **false**）；打开时 MHA 走延迟口径 |
+| `ScaledDotProduct::backward` | 三个 `matmulNtAcc(g.w*, d, x)` 改成"抄进调用方的 (S×d_k) 槽位"（`dwDQ/dwDK/dwDV` 指针非空时），否则原样 |
+| `MultiHeadAttention::backward` | 开启时把 `x/e/a` 存进 (S×dim) 缓冲、按"头优先"布局给每个头指定槽位，并**跳过** `g.wo += e·aᵀ` |
+| `MultiHeadAttention::flushDeferredGrad` | 每个头一次 `matmulTnAcc(g.wq_i, DQ(S×d_k), X(S×inputDim))`（K=S ≥ 32 ⇒ 走 `mm_kikj` 分块内核）+ 一次 `matmulTnAcc(g.wo, E(S×d), A(S×d))` |
+| `TransformerBlock` / `SparseMoE` | 各加一个转发（容器把 flush 传给 MHA / 专家） |
+| `PPO::learnFromReplay` | 开批前 `deferDWGrad() = (sharedTrunk_ == nullptr) && env开关`；批尾（`applyGradients` 之前）`flushDeferredGradAll()` 再复位 |
+
+**读数（同一轮、成对 A/B，`bench_ppo_backbone_tb --backbone=tb`）**：
+
+| 口径 | 批学习 |
+|---|---|
+| 延迟关（`CHESS_DEFER_DW=0`，= 上一轮的行为） | **4233.3 ms/批** |
+| 延迟开（默认） | **3441.9 ms/批** |
+| 比值 | **1.23×** |
+
+累计：训练从最初的 11167 ms/批 → **3442**（**3.24×**），离 main（2501）**1.38×**。
+
+**口径与边界（写清，免得后人误判）**：
+
+1. **与旧实现非逐位**：累加顺序从"逐样本外积"变成"一次 K=S 的 GEMM"（同 C3，
+   验收用容差闸门：`test_grad` / `test_ppo_backbone` / `test_ppomcts`）。
+2. **默认开、可用 `CHESS_DEFER_DW=0` 强制关**（对齐旧口径 / 排查用）。
+3. **共享 trunk 口径下不开**：`SharedTrunkNet` 没有 `flushDeferredGrad()` 钩子，
+   开了会**静默漏梯度**（比慢更糟）⇒ 代码里显式 `(sharedTrunk_ == nullptr) &&`。
+4. 只影响**训练**（推理不调 backward）：权重文件格式、推理数值、`PPO_SIMS` 全都不变。
+5. 内存：每层 MHA 的缓冲 ≈ `numHeads × S × d_k × 3` + `S×(inputDim+2·d_model)` 个 float，
+   S=64 时 TB<15,360> 约 **1.8 MB/层**（actor+critic 各 4 个专家 ⇒ ~14 MB 上限，
+   按需增长、不用就不分配）。
+
 
 ### 3.3 修后没有改变任何决策
 

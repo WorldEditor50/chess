@@ -2437,6 +2437,19 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
 
     resetMoeBatchStats();
     /*
+       [2026-12] **打开延迟权重梯度**（只在本批有效；批尾 `flushDeferredGradAll()`
+       一次性刷进 g.w* 并复位）。不打开时（默认）MHA 的 backward 走原来的逐样本
+       `g.w += d·xᵀ`，行为逐位相同。
+       `CHESS_DEFER_DW=0` 可强制关掉（对齐旧口径 / 排查用）。
+    */
+    {
+        static const bool kDeferEnabled = []() {
+            const char *v = std::getenv("CHESS_DEFER_DW");
+            return !(v != nullptr && *v == '0');
+        }();
+        deferDWGrad() = (sharedTrunk_ == nullptr) && kDeferEnabled;
+    }
+    /*
        每个 epoch **重新抽** batchSize 条 (注意 `pick` 在内层循环里), 所以一次更新看到
        的是 batchSize×epochs 条经验, 而优化器只在最后调一次。
        两种写法要分清:
@@ -2479,9 +2492,38 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
             accumulateGrad(state, target, s.valueTarget);
         }
     }
+    /*
+       [2026-12] **延迟权重梯度**（`RL::deferDWGrad()`）：本批的每个样本都只把
+       (dq,dk,dv,x,e,a) 攒进 MHA 的缓冲，这里一次性用 K=S 的 GEMM 把整批累加进 g.w*。
+       收益：g.w* 的写放大从"每样本一次"降到"每批一次"（S=64 ⇒ 1/64 的访存）。
+       必须在 applyGradients 之前、且必须在本函数内恢复标志（异常/早退时不留脏状态）。
+       口径：累加顺序变了 ⇒ 与旧实现非逐位（同 C3，容差闸门验收）。
+    */
+    deferDWGrad() = false;
+    flushDeferredGradAll();
     finalizeMoeBatch();
     applyGradients(lr);
     return true;
+}
+
+/* 遍历三条链，把延迟攒下的 MHA 权重梯度一次性刷进去（见 learnFromReplay 的说明） */
+void RL::PPO::flushDeferredGradAll()
+{
+    /* `Net` 的 `operator[]` / `size()` 是公开的（`layers` 本身是 protected） */
+    for (std::size_t i = 0; i < actorP.size(); i++) {
+        iLayer *l = actorP[i];
+        if (l != nullptr) { l->flushDeferredGrad(); }
+    }
+    for (std::size_t i = 0; i < critic.size(); i++) {
+        iLayer *l = critic[i];
+        if (l != nullptr) { l->flushDeferredGrad(); }
+    }
+    /*
+       ⚠ `sharedTrunk_` 没有 `flushDeferredGrad()`（它是 `SharedTrunkNet` 这层包装，
+       不继承 iLayer）。所以**共享 trunk 口径下不开延迟**（见 learnFromReplay 里
+       `deferDWGrad() = (sharedTrunk_ == nullptr);` 的那一行）—— 否则它的 MHA 梯度
+       会攒着不刷 = 静默漏梯度，比慢得多更糟。
+    */
 }
 
 void RL::PPO::learnSelfPlay(std::vector<Step>& trajectory,

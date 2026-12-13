@@ -120,6 +120,18 @@ public:
         return o;
     }
     virtual void backward(const Tensor& x, Tensor &ei){}
+    /*
+       [2026-12] **延迟权重梯度**的刷新钩子（默认空实现 ⇒ 所有既有层行为不变）。
+
+       谁需要它：持有 `MultiHeadAttention` 的容器（`TransformerBlock` / `SparseMoE`）。
+       为什么：MHA 的权重梯度 `g.w += d·xᵀ` 在**逐样本**反向里对 4 张
+       (1710×1710) 的矩阵各写一遍（~46 MB 写放大/样本）。`RL::deferDWGrad()` 打开时
+       MHA 只把 (dq,dk,dv,x,e,a) 按样本攒进缓冲，一批学完后由
+       `PPO::learnFromReplay` 调本钩子，用 **K=样本数 的 GEMM** 一次性累加 ⇒
+       写放大从"每样本一次"变成"每批一次"。
+       读数与口径见 `rlcore/docs/gemm_n1_fastpath_2026_12.md` §3.2e。
+    */
+    virtual void flushDeferredGrad(){}
     virtual void cacheError(const Tensor &e){}
     virtual void SGD(float lr){}
     virtual void RMSProp(float lr, float rho, float decay, bool clipGrad){}

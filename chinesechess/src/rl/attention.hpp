@@ -15,6 +15,35 @@ namespace RL {
 
 /*
  * =====================================================================
+ * [2026-12] MHA **延迟权重梯度**开关（thread_local）
+ * =====================================================================
+ * 为什么需要它（读数见 `rlcore/docs/gemm_n1_fastpath_2026_12.md` §3.2c/§3.2e）：
+ *   TB<15,360> 单样本反向 17.6 ms 里 **94% 在 MultiHeadAttention**；`probe_tb_segments`
+ *   把它拆开看，最大的一块是**权重梯度**：`g.wq/wk/wv` 每头 3 张 (114×1710) + `g.wo`
+ *   一张 (1710×1710)，形状都是 K=1 的外积 ⇒ 每样本对 ~46 MB 的梯度矩阵各写一遍
+ *   （读改写 ⇒ 约 92 MB 有效访存）。而"每样本都写一遍"在数学上完全没必要 ——
+ *   权重梯度本来就是**对样本求和**的。
+ *
+ *   打开本开关时：`MultiHeadAttention::backward` **不更新** g.w*，只把
+ *   (dq,dk,dv)（每头）与 (x,e,a) 按样本攒进缓冲；一批学完后由
+ *   `PPO::learnFromReplay` 调 `flushDeferredGrad()`，用 **K=样本数 的 GEMM**
+ *   一次性累加 ⇒ 写放大从"每样本一次"变成"每批一次"（S=64 ⇒ 1/64 次），
+ *   并且走 `mm_kikj` 分块内核（K=64 ≥ 32）。
+ *
+ * 口径边界（三条）：
+ *   1. 累加顺序变了（逐样本外积 → 一次 GEMM）⇒ 与旧实现**非逐位**，同 C3，
+ *      验收用容差闸门（`test_grad` / `test_ppo_backbone` / `test_ppomcts`）。
+ *   2. **默认关**（`deferDWGrad()` 默认 false）⇒ 不打开时逐位相同。
+ *   3. 只影响**训练**（推理不调用 backward）；权重格式与推理路径完全不变。
+ * ===================================================================== */
+inline bool &deferDWGrad()
+{
+    thread_local bool v = false;
+    return v;
+}
+
+/*
+ * =====================================================================
  * fp16 常驻权重的注意力辅助（2026-12 R1.11）
  * =====================================================================
  * 为什么需要它: Part 13 的 profile 显示一次前向占每模拟 ~85%（探针口径）/67%
@@ -228,6 +257,14 @@ public:
     ScaledDotProductGrad g;
     ScaledDotProductGrad gv;
     ScaledDotProductGrad gm;
+    /*
+       [2026-12] 延迟权重梯度：由 `MultiHeadAttention` 在 `deferDWGrad()` 打开时
+       指向它自己的 (S×d_k) 缓冲里"本样本、本头"那一段；非空时 `backward` 只把
+       dq/dk/dv 抄过去，**不**更新 g.w*（g.w* 留到 flush 时一次 GEMM 累加）。
+    */
+    float *dwDQ = nullptr;
+    float *dwDK = nullptr;
+    float *dwDV = nullptr;
 public:
     ScaledDotProduct(){}
 
@@ -372,9 +409,21 @@ public:
         linalg::matmulTnAcc(ei, wv, dv);
 
         /* Step 6: Parameter gradients */
-        linalg::matmulNtAcc(g.wq, dq, x);    // g.wq += dq · x^T
-        linalg::matmulNtAcc(g.wk, dk, x);    // g.wk += dk · x^T
-        linalg::matmulNtAcc(g.wv, dv, x);    // g.wv += dv · x^T
+        if (dwDQ != nullptr) {
+            /*
+               [2026-12] 延迟口径：只把 dq/dk/dv 抄给调用方的 (S×d_k) 缓冲，
+               `g.wq/wk/wv` 的 `+= d·xᵀ` 留到 `MultiHeadAttention::flushDeferredGrad()`
+               里用一次 K=S 的 GEMM 累加（写放大从每样本一次降到每批一次）。
+            */
+            const std::size_t n = (std::size_t)outputDim;
+            if (dwDK != nullptr) { std::memcpy(dwDK, dk.data(), sizeof(float) * n); }
+            if (dwDV != nullptr) { std::memcpy(dwDV, dv.data(), sizeof(float) * n); }
+            std::memcpy(dwDQ, dq.data(), sizeof(float) * n);
+        } else {
+            linalg::matmulNtAcc(g.wq, dq, x);    // g.wq += dq · x^T
+            linalg::matmulNtAcc(g.wk, dk, x);    // g.wk += dk · x^T
+            linalg::matmulNtAcc(g.wv, dv, x);    // g.wv += dv · x^T
+        }
 
         /* Clear cached state */
         q.fill(0.0f);
@@ -844,6 +893,21 @@ public:
     MHAGrad g;
     MHAGrad v;
     MHAGrad m;
+    /*
+       =====================================================================
+       [2026-12] **延迟权重梯度**缓冲（`deferDWGrad()` 打开时才用；默认空/不分配）
+       =====================================================================
+       布局一律"头优先"：第 i 头第 r 个样本在 `dwQ[i*dwCap*d_k + r*d_k]`。
+       这样 flush 时每个头的 (S×d_k) 是**连续**的，可以直接喂给 `matmulTnAcc`
+       （K=S ≥ 32 ⇒ 走 `mm_kikj` 分块内核）。
+       x/e/a 是"(S × dim)"，dim 分别是 inputDim / d_model / d_model。
+       =====================================================================
+    */
+    int dwRows = 0;                 /* 本批已攒的样本数 */
+    int dwCap = 0;                  /* 容量（按样本数） */
+    std::vector<float> dwQ, dwK, dwV;   /* numHeads × dwCap × d_k */
+    std::vector<float> dwX;             /* dwCap × inputDim */
+    std::vector<float> dwE, dwA;        /* dwCap × d_model */
 public:
     MultiHeadAttention(){}
     explicit MultiHeadAttention(int inputDim_, int d_model_, bool withGrad)
@@ -1011,12 +1075,29 @@ public:
            it to ei would double-count / corrupt the input gradient. The input
            gradient below comes solely from each head's backward(). */
         /* Backprop through each head into ei */
+        const bool defer = deferDWGrad();
+        if (defer) { dwBeginSample(x); }
         for (int i = 0; i < numHeads; i++) {
             /*
                 Distribute the output gradient to each head for subsequent gradient()
                 ∂L/∂head_i = block(Wo^T · e, i*d_k, d_k)
             */
             heads[(std::size_t)i].e = da.slice(0, i*d_k, i*d_k + d_k).clone();   /* v1: da.block(...) 是深拷贝 */
+            if (defer) {
+                /*
+                   [2026-12] 延迟口径：给这个头指定"本样本、本头"的 (d_k) 槽位；
+                   `ScaledDotProduct::backward` 看到非空就只抄 dq/dk/dv，不改 g.w*。
+                */
+                const std::size_t off = ((std::size_t)i * (std::size_t)dwCap +
+                                         (std::size_t)(dwRows - 1)) * (std::size_t)d_k;
+                heads[(std::size_t)i].dwDQ = dwQ.data() + off;
+                heads[(std::size_t)i].dwDK = dwK.data() + off;
+                heads[(std::size_t)i].dwDV = dwV.data() + off;
+            } else {
+                heads[(std::size_t)i].dwDQ = nullptr;
+                heads[(std::size_t)i].dwDK = nullptr;
+                heads[(std::size_t)i].dwDV = nullptr;
+            }
             heads[(std::size_t)i].backward(x, ei);   /* accumulates ∂L/∂x_head into ei */
         }
 
@@ -1024,7 +1105,9 @@ public:
             g.Wo += e · a^T
             For each head i: head_i.gradient(x, y)
         */
-        linalg::matmulNtAcc(g.wo, e, a);
+        if (!defer) {
+            linalg::matmulNtAcc(g.wo, e, a);
+        }
 
         o.fill(0.0f);
         e.fill(0.0f);
@@ -1091,6 +1174,78 @@ public:
             heads[i].clamp(c0, cn);
         }
         return;
+    }
+
+    /* ================================================================
+       [2026-12] 延迟权重梯度的两个入口（见文件顶 `deferDWGrad()` 的说明）
+       ================================================================ */
+
+    /* 本样本开始：扩容 + 记下 x / e / a，返回"本样本的行号" */
+    void dwBeginSample(const Tensor &x)
+    {
+        dwEnsure(dwRows + 1);
+        const int r = dwRows++;
+        const std::size_t offX = (std::size_t)r * (std::size_t)inputDim;
+        const std::size_t offM = (std::size_t)r * (std::size_t)d_model;
+        std::memcpy(dwX.data() + offX, x.data(), sizeof(float) * (std::size_t)inputDim);
+        std::memcpy(dwE.data() + offM, e.data(), sizeof(float) * (std::size_t)d_model);
+        std::memcpy(dwA.data() + offM, a.data(), sizeof(float) * (std::size_t)d_model);
+    }
+    int dwCurRow() const { return dwRows - 1; }
+
+    /* 把整批攒下的 dq/dk/dv/(x,e,a) 用 K=S 的 GEMM 一次累加进 g.*，然后清空 */
+    void flushDeferredGrad() override
+    {
+        if (dwRows <= 0) { return; }
+        const int S = dwRows;
+        const int M = d_k;
+        const int N = inputDim;
+        Tensor xT = Tensor::zeros(Shape({S, N}));
+        std::memcpy(xT.data(), dwX.data(), sizeof(float) * (std::size_t)S * (std::size_t)N);
+        Tensor dT = Tensor::zeros(Shape({S, M}));
+        for (int i = 0; i < numHeads; i++) {
+            const std::size_t base = (std::size_t)i * (std::size_t)dwCap * (std::size_t)d_k;
+            const std::size_t bytes = sizeof(float) * (std::size_t)S * (std::size_t)M;
+            std::memcpy(dT.data(), dwQ.data() + base, bytes);
+            linalg::matmulTnAcc(heads[(std::size_t)i].g.wq, dT, xT);   /* += dqᵀ·x */
+            std::memcpy(dT.data(), dwK.data() + base, bytes);
+            linalg::matmulTnAcc(heads[(std::size_t)i].g.wk, dT, xT);
+            std::memcpy(dT.data(), dwV.data() + base, bytes);
+            linalg::matmulTnAcc(heads[(std::size_t)i].g.wv, dT, xT);
+        }
+        Tensor eT = Tensor::zeros(Shape({S, d_model}));
+        Tensor aT = Tensor::zeros(Shape({S, d_model}));
+        std::memcpy(eT.data(), dwE.data(), sizeof(float) * (std::size_t)S * (std::size_t)d_model);
+        std::memcpy(aT.data(), dwA.data(), sizeof(float) * (std::size_t)S * (std::size_t)d_model);
+        linalg::matmulTnAcc(g.wo, eT, aT);                             /* += eᵀ·a */
+        dwRows = 0;
+    }
+
+    void dwEnsure(int need)
+    {
+        if (need <= dwCap) { return; }
+        int cap = (dwCap > 0) ? dwCap : 32;
+        while (cap < need) { cap *= 2; }
+        const std::size_t rowsOld = (std::size_t)dwRows;
+        const std::size_t nQ = (std::size_t)numHeads * (std::size_t)cap * (std::size_t)d_k;
+        std::vector<float> nq(nQ), nk(nQ), nv(nQ);
+        for (int i = 0; i < numHeads; i++) {
+            const std::size_t src = (std::size_t)i * (std::size_t)dwCap * (std::size_t)d_k;
+            const std::size_t dst = (std::size_t)i * (std::size_t)cap * (std::size_t)d_k;
+            if (rowsOld > 0) {
+                const std::size_t bytes = sizeof(float) * rowsOld * (std::size_t)d_k;
+                std::memcpy(nq.data() + dst, dwQ.data() + src, bytes);
+                std::memcpy(nk.data() + dst, dwK.data() + src, bytes);
+                std::memcpy(nv.data() + dst, dwV.data() + src, bytes);
+            }
+        }
+        dwQ.swap(nq);
+        dwK.swap(nk);
+        dwV.swap(nv);
+        dwX.resize((std::size_t)cap * (std::size_t)inputDim);
+        dwE.resize((std::size_t)cap * (std::size_t)d_model);
+        dwA.resize((std::size_t)cap * (std::size_t)d_model);
+        dwCap = cap;
     }
 
     void copyTo(iLayer* layer) override
