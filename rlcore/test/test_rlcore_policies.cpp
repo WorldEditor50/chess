@@ -474,15 +474,19 @@ static void testTaggedLayers()
         std::printf("    TaggedActivation<Gelu>::name() = %s\n", ta.name());
     }
 
-    /* Transformer: 只换 FFN 段 (走既有 FFNFactory 钩子), 注意力/LN/残差完全复用 */
+    /*
+     *  Transformer: 只换 FFN 段（编译期标签 vs 同一个标签走 FFNFactory 钩子）。
+     *  C5-A2 之后 `Transformer` 是模板、不再接受 `ActKind`，所以这里两边的对照是
+     *  "聚合（装配层按枚举造，实际落到同一标签）" vs "钩子（工厂显式给标签）"。
+     */
     {
         const int B = 2, T = 3, dim = 8, heads = 2, ffn = 16;
         const float eps = 1e-5f;
         const unsigned seed = 0x400u;
-        Transformer ref(dim, heads, ffn, ActKind::Gelu, true, eps, seed);
+        Transformer<pol::Gelu> ref(dim, heads, ffn, true, eps, seed);
         const std::unique_ptr<iLayer> tag =
             makeTaggedTransformer<pol::Gelu>(dim, heads, ffn, true, eps, seed);
-        std::printf("    Transformer: paramCount 标签版 %lld / ActKind 版 %lld\n",
+        std::printf("    Transformer: paramCount 标签版 %lld / 枚举装配层 %lld\n",
                     (long long)tag->paramCount(), (long long)ref.paramCount());
         CHECK(tag->paramCount() == ref.paramCount());
 

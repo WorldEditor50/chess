@@ -118,7 +118,6 @@ public:
                                            /*causal=*/false, /*usePos=*/false,
                                            /*finalNorm=*/false, eps,
                                            seed ? seed : 0u, /*attnBias=*/true));
-
         rebuildParamLists();
     }
 

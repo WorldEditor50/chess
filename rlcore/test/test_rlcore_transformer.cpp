@@ -216,7 +216,7 @@ static void testFfandBlockGates()
     }
     std::printf("[C] Transformer 有限差分闸门 (pre-LN, causal)\n");
     {
-        Transformer blk(8, 2, 6, ActKind::Gelu, true, 1e-5f, 33u);
+        Transformer<RL::policies::Gelu> blk(8, 2, 6, true, 1e-5f, 33u);
         Tensor x{1, 3, 8};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         fdGate("Block(d=8,h=2,ffn=6,causal)", blk, x, 1e-3, true);
@@ -230,13 +230,13 @@ static void testCausalMask()
     const int T = 4, D = 8;
 
     auto build = [&](bool causal) {
-        std::unique_ptr<Transformer> blk(
-            new Transformer(D, 2, 6, ActKind::Gelu, causal, 1e-5f, 44u));
+        std::unique_ptr<Transformer<RL::policies::Gelu>> blk(
+            new Transformer<RL::policies::Gelu>(D, 2, 6, causal, 1e-5f, 44u));
         return blk;
     };
 
     for (const bool causal : { true, false }) {
-        std::unique_ptr<Transformer> blk = build(causal);
+        std::unique_ptr<Transformer<RL::policies::Gelu>> blk = build(causal);
         Tensor x{1, T, D};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         const Tensor y0 = blk->forward(x);
@@ -290,11 +290,11 @@ static void testCausalMask()
 static void testErrors()
 {
     std::printf("[E] 错误路径\n");
-    CHECK_THROWS((Transformer(8, 3)), std::invalid_argument);   /* 8 % 3 != 0 */
+    CHECK_THROWS((Transformer<RL::policies::Gelu>(8, 3)), std::invalid_argument);   /* 8 % 3 != 0 */
     CHECK_THROWS((FeedForward<RL::policies::Gelu>(0, 4)), std::invalid_argument);
     CHECK_THROWS((FeedForward<RL::policies::Gelu>(4, 0)), std::invalid_argument);
 
-    Transformer blk(8, 2, 6, ActKind::Relu, true, 1e-5f, 55u);
+    Transformer<RL::policies::Relu> blk(8, 2, 6, true, 1e-5f, 55u);
     Tensor bad{8};                                     /* 秩 1 */
     CHECK_THROWS(blk.forward(bad), std::invalid_argument);
     Tensor good{1, 3, 8};
@@ -305,7 +305,7 @@ static void testErrors()
     CHECK_THROWS(blk.backward(badDy), std::invalid_argument);
     CHECK(y.rank() == 3);
 
-    Transformer fresh(8, 2, 6, ActKind::Relu, true, 1e-5f, 56u);
+    Transformer<RL::policies::Relu> fresh(8, 2, 6, true, 1e-5f, 56u);
     CHECK_THROWS(fresh.backward(y), std::logic_error);   /* 先 forward 才能 backward */
 
     /* setCausal 可在构造后切换 (装配期用) */

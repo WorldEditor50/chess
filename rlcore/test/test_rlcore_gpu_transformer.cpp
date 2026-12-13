@@ -234,8 +234,8 @@ static void runParity(const Cfg &cfg, bool causal)
 {
     std::printf("\n==== 对拍 D=%d H=%d F=%d T=%d causal=%d ====\n", cfg.D, cfg.H, cfg.F, cfg.T,
                 (int)causal);
-    RL::layers::Transformer cpu(cfg.D, cfg.H, cfg.F, RL::layers::ActKind::Gelu, causal, 1e-5f, 7u,
-                                false);
+    RL::layers::Transformer<RL::policies::Gelu> cpu(cfg.D, cfg.H, cfg.F, causal, 1e-5f, 7u,
+                                                      false);
     std::vector<Tensor *> ps = cpu.params();
     std::printf("  参数张量 %zu 个, paramCount=%lld\n", ps.size(), (long long)cpu.paramCount());
     const bool shapeOk = ps.size() == 13 && ps[0]->numel() == cfg.D && ps[1]->numel() == cfg.D &&
@@ -445,8 +445,8 @@ static void runTrainStep(const Cfg &cfg, float lr, float rho, float eps, int ite
         std::printf("  [读数] 单次启动代价: vec_add %.1f us | mm_nt %.1f us | copy_cols %.1f us\n",
                     usVec, usMm, usCp);
     }
-    RL::layers::Transformer cpu(cfg.D, cfg.H, cfg.F, RL::layers::ActKind::Gelu, false, 1e-5f, 7u,
-                                false);
+    RL::layers::Transformer<RL::policies::Gelu> cpu(cfg.D, cfg.H, cfg.F, false, 1e-5f, 7u,
+                                                      false);
     std::vector<Tensor *> ps = cpu.params();
     std::vector<std::vector<float>> v;
     bindParams(ps, v);
@@ -670,8 +670,8 @@ static void runTiming(const Cfg &cfg, int iters)
 {
     std::printf("\n==== 计时 D=%d H=%d F=%d T=%d (iters=%d) ====\n", cfg.D, cfg.H, cfg.F, cfg.T,
                 iters);
-    RL::layers::Transformer cpu(cfg.D, cfg.H, cfg.F, RL::layers::ActKind::Gelu, false, 1e-5f, 7u,
-                                false);
+    RL::layers::Transformer<RL::policies::Gelu> cpu(cfg.D, cfg.H, cfg.F, false, 1e-5f, 7u,
+                                                      false);
     const std::size_t n = (std::size_t)cfg.T * cfg.D;
     std::vector<float> xh(n), dyh(n);
     fillRandom(xh, 1234u, -1.0f, 1.0f);

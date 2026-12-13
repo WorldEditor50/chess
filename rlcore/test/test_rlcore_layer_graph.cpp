@@ -171,8 +171,8 @@ static void testParamCount()
         RL::nn::makeTransformerStack(dim, heads, blocks, ActKind::Gelu, ffn, true, 1e-5f, 0x400u);
     int64_t stackManual = 0;
     for (int i = 0; i < blocks; ++i) {
-        stackManual += RL::layers::Transformer(dim, heads, ffn, ActKind::Gelu, true, 1e-5f,
-                                              0x400u + (unsigned)i)
+        stackManual += RL::layers::Transformer<RL::policies::Gelu>(
+                            dim, heads, ffn, true, 1e-5f, 0x400u + (unsigned)i)
                            .paramCount();
     }
     std::printf("    makeTransformerStack(%d,%d,%d): paramCount=%lld, 手写=%lld\n", dim, heads,
@@ -396,8 +396,8 @@ static void testTransformerStack()
     /* 手工通道: 逐块自己 new (同一个种子方案: 第 i 块 seed+i) */
     std::vector<std::unique_ptr<iLayer>> manual;
     for (int i = 0; i < blocks; ++i) {
-        manual.emplace_back(new RL::layers::Transformer(dim, heads, ffn, ActKind::Gelu, true,
-                                                        1e-5f, seed + (unsigned)i));
+        manual.emplace_back(new RL::layers::Transformer<RL::policies::Gelu>(
+            dim, heads, ffn, true, 1e-5f, seed + (unsigned)i));
     }
 
     RL::evaluate::EvalPlan plan;

@@ -195,8 +195,9 @@ std::unique_ptr<layers::iLayer> makeTransformerStack(int dim, int heads, int lay
     }
     std::vector<std::unique_ptr<layers::iLayer>> stages;
     for (int i = 0; i < layers; ++i) {
-        stages.push_back(std::unique_ptr<layers::iLayer>(new layers::Transformer(
-            dim, heads, ffnHidden, act, causal, eps, seed + (unsigned)i)));
+        /* C5-A2: `Transformer` 已模板化 ⇒ 走装配层按 ActKind 分派一次 */
+        stages.push_back(layers::makeTransformer(act, dim, heads, ffnHidden, causal, eps,
+                                                 seed + (unsigned)i));
     }
     return std::unique_ptr<layers::iLayer>(new layers::Sequential(std::move(stages)));
 }

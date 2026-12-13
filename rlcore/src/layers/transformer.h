@@ -52,12 +52,24 @@ namespace layers {
 
 /* ============================ Transformer ============================ */
 /*
- *  FFN 可插拔: `ffnFactory` 为 nullptr 时用共享 `FeedForward`（默认）；
- *  传工厂就能把 FFN 段换成 `TokenMoEFFN`（token 级 MoE，见 layers/token_moe.h）
- *  —— "换 FFN"因此是唯一变量（token_moe_design.md §2 的纪律）。
+ *  C5 形态 A 第 2 步：`Transformer` 按**激活标签**模板化。
+ *
+ *      Transformer<policies::Gelu>          —— 生产默认（GELU tanh 近似）
+ *      Transformer<policies::GeluErf>       —— legacy/棋侧口径（精确 erf）
+ *      Transformer<policies::Relu/Tanh>     —— 其余变体
+ *
+ *  唯一的运行期入口是 `makeTransformer(ActKind, …)`（装配层，全工程唯一按激活枚举
+ *  分派的地方）；`ActKind` 从此不进这个类。
+ *
+ *  FFN 仍可插拔（`ffnFactory`）: 为 nullptr 时用 `FeedForward<ActTag>`（默认）；
+ *  传工厂就把 FFN 段换成别的东西（`TokenMoEFFN`，见 layers/token_moe.h）。
+ *  两种形态的**构造点不同**（工厂是运行期多态、默认是编译期类型），但对外都是
+ *  `iLayer*`，所以 `Transformer` 的实现里看不到任何"是哪种 FFN"的分支
+ *  —— "换 FFN"仍是唯一变量（token_moe_design.md §2 的纪律）。
  */
 using FFNFactory = std::function<std::unique_ptr<iLayer>(int dim, int hidden)>;
 
+template <class ActTag = policies::Gelu>
 class Transformer : public iLayer
 {
 public:
@@ -68,9 +80,8 @@ public:
      *  也让既有闸门读数不变); 序列 Transformer (`SeqTransformer`) 按设计文档 §4.1 的口径
      *  传 true —— 那 3×tokDim 个参数正是 91,731 与 91,347 的差。
      */
-    Transformer(int dim, int heads, int ffnHidden = 0, ActKind act = ActKind::Gelu,
-                     bool causal = true, float eps = 1e-5f, unsigned seed = 0u,
-                     bool attnBias = false, FFNFactory ffnFactory = nullptr)
+    Transformer(int dim, int heads, int ffnHidden = 0, bool causal = true, float eps = 1e-5f,
+                unsigned seed = 0u, bool attnBias = false, FFNFactory ffnFactory = nullptr)
         : m_dim(dim), m_heads(heads),
           m_ln1(dim, eps),
           m_attn(dim, heads, attnBias),
@@ -84,8 +95,8 @@ public:
             m_ffn = ffnFactory(dim, ffnHiddenEff);
             if (!m_ffn) { throw std::invalid_argument("RL::layers::Transformer: ffnFactory 返回空指针"); }
         } else {
-            /* C5-A1: FFN 走**装配层** —— 全工程唯一按激活枚举分派的地方 */
-            m_ffn = makeFeedForward(act, dim, ffnHiddenEff, seed ? seed + 1u : 1u);
+            /* 默认 FFN: 激活在**编译期**由 ActTag 定死（无枚举、无 switch） */
+            m_ffn.reset(new FeedForward<ActTag>(dim, ffnHiddenEff, seed ? seed + 1u : 1u));
         }
         m_attn.setCausal(causal);
         m_modules = { &m_ln1, &m_attn, m_ffn.get(), &m_ln2 };
@@ -181,6 +192,46 @@ private:
     std::vector<Tensor *> m_paramFlat;
     std::vector<Tensor *> m_gradFlat;
 };
+
+/* ---------------------------------------------------------------------------
+ *  装配层: 按标签直接造（编译期已知激活的调用方用这个，不经过任何枚举）
+ * ------------------------------------------------------------------------- */
+template <class ActTag>
+inline std::unique_ptr<iLayer> makeTransformerOf(int dim, int heads, int ffnHidden = 0,
+                                                 bool causal = true, float eps = 1e-5f,
+                                                 unsigned seed = 0u, bool attnBias = false)
+{
+    return std::unique_ptr<iLayer>(
+        new Transformer<ActTag>(dim, heads, ffnHidden, causal, eps, seed, attnBias));
+}
+
+/* ---------------------------------------------------------------------------
+ *  装配层: 运行期枚举 -> 标签。**全工程唯一**按激活枚举分派 Transformer 的地方
+ *  （与 `makeFeedForward` 一起构成"枚举只在这里出现一次"的收口点；C5-A6 会把它
+ *  写进架构文档的 §「装配」小节）。未知枚举值响亮抛异常。
+ * ------------------------------------------------------------------------- */
+inline std::unique_ptr<iLayer> makeTransformer(ActKind kind, int dim, int heads, int ffnHidden = 0,
+                                               bool causal = true, float eps = 1e-5f,
+                                               unsigned seed = 0u, bool attnBias = false,
+                                               FFNFactory ffnFactory = nullptr)
+{
+    switch (kind) {
+    case ActKind::Tanh:
+        return std::unique_ptr<iLayer>(new Transformer<policies::Tanh>(
+            dim, heads, ffnHidden, causal, eps, seed, attnBias, ffnFactory));
+    case ActKind::Relu:
+        return std::unique_ptr<iLayer>(new Transformer<policies::Relu>(
+            dim, heads, ffnHidden, causal, eps, seed, attnBias, ffnFactory));
+    case ActKind::Gelu:
+        return std::unique_ptr<iLayer>(new Transformer<policies::Gelu>(
+            dim, heads, ffnHidden, causal, eps, seed, attnBias, ffnFactory));
+    case ActKind::GeluErf:
+        return std::unique_ptr<iLayer>(new Transformer<policies::GeluErf>(
+            dim, heads, ffnHidden, causal, eps, seed, attnBias, ffnFactory));
+    }
+    throw std::invalid_argument("RL::layers::makeTransformer: 未知激活种类（序号 " +
+                                std::to_string((int)kind) + "）");
+}
 
 }  // namespace layers
 }  // namespace RL

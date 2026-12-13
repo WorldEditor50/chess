@@ -38,6 +38,7 @@
 #define RLCORE_LAYERS_TRANSFORMER_ENCODER_H
 
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -48,8 +49,8 @@
 #include "layers/layernorm.h"
 #include "layers/layer.h"
 #include "model/param_initializer.h"
-#include "layers/token_moe.h"
 #include "layers/transformer.h"
+#include "layers/token_moe.h"   /* 必须在 transformer.h 之后: 它只依赖 ffn.h */
 
 namespace RL {
 namespace layers {
@@ -85,25 +86,54 @@ public:
          */
         FFNFactory factory = nullptr;
         if (m_moeExperts > 0) {
+            /* C5-A2: 工厂**直接**登记产出物（不再从 iLayer 上 dynamic_cast —— 栈里存的是
+               按标签实例化的 `Transformer<ActTag>`，`iLayer` 没有 `ffn()` 访问器）。 */
             factory = [this, act](int d, int hidden) -> std::unique_ptr<iLayer> {
-                return std::unique_ptr<iLayer>(new TokenMoEFFN(d, hidden, m_moeExperts,
-                                                               m_moeTopK, act,
-                                                               m_moeSeed));
+                std::unique_ptr<iLayer> e(new TokenMoEFFN(d, hidden, m_moeExperts,
+                                                          m_moeTopK, act,
+                                                          m_moeSeed));
+                m_tokenMoes.push_back(dynamic_cast<TokenMoEFFN *>(e.get()));
+                return e;
             };
         }
         m_stack.reserve((std::size_t)layers);
+        m_causalSetters.reserve((std::size_t)layers);
         for (int i = 0; i < layers; ++i) {
-            m_stack.emplace_back(new Transformer(
-                dim, heads, m_ffn, act, causal, eps, s0 + 1009u * (unsigned)(i + 1), attnBias,
-                factory));
-            if (m_moeExperts > 0) {
-                TokenMoEFFN *moe = dynamic_cast<TokenMoEFFN *>(&m_stack.back()->ffn());
-                if (moe == nullptr) {
-                    throw std::logic_error("RL::layers::TransformerEncoder: tokenMoE 工厂没有产出 TokenMoEFFN");
-                }
-                m_tokenMoes.push_back(moe);
+            const unsigned layerSeed = s0 + 1009u * (unsigned)(i + 1);
+            /*
+             *  C5-A2: `Transformer` 按标签模板化 ⇒ 这里按运行期 `act` 分派一次，
+             *  之后整条栈的激活就是**编译期类型**（`unique_ptr<iLayer>` 存的是
+             *  `Transformer<policy::*>`, 内部 FFN 也是同一标签）。
+             */
+            switch (act) {
+            case ActKind::Tanh:
+                pushLayer<Transformer<policies::Tanh>>(m_stack, m_causalSetters,
+                    new Transformer<policies::Tanh>(dim, heads, m_ffn, causal, eps,
+                                                    layerSeed, attnBias, factory));
+                break;
+            case ActKind::Relu:
+                pushLayer<Transformer<policies::Relu>>(m_stack, m_causalSetters,
+                    new Transformer<policies::Relu>(dim, heads, m_ffn, causal, eps,
+                                                    layerSeed, attnBias, factory));
+                break;
+            case ActKind::GeluErf:
+                pushLayer<Transformer<policies::GeluErf>>(m_stack, m_causalSetters,
+                    new Transformer<policies::GeluErf>(dim, heads, m_ffn, causal, eps,
+                                                       layerSeed, attnBias, factory));
+                break;
+            case ActKind::Gelu:
+                pushLayer<Transformer<policies::Gelu>>(m_stack, m_causalSetters,
+                    new Transformer<policies::Gelu>(dim, heads, m_ffn, causal, eps,
+                                                    layerSeed, attnBias, factory));
+                break;
             }
         }
+        /*
+         *  C5-A2 的已知边界（写在这里免得后人误判）: 上面四个 case 里 pushLayer 的
+         *  模板实参必须与 `act` 一致 —— 这是全工程**唯一**"枚举与标签必须对上"的地方。
+         *  闸门 `test_rlcore_transformer` 的 [G] 节用不同 act 构造编码器并对拍手写栈，
+         *  映射写错会立刻表现为"两边激活不同"。
+         */
         if (m_finalNorm) { m_lnFinal.reset(new LayerNorm(dim, eps)); }
         buildParamLists();
     }
@@ -123,7 +153,8 @@ public:
     void setCausal(bool on)
     {
         m_causal = on;
-        for (auto &l : m_stack) { l->setCausal(on); }
+        /* 走构造期登记的闭包（栈里的具体类型是 Transformer<ActTag>，iLayer 没有 setCausal） */
+        for (auto &s : m_causalSetters) { s(on); }
     }
     /* 位置嵌入与其梯度（诊断/不变量测试用；usePos=false 时为空张量） */
     Tensor &positional() { return m_pos; }
@@ -146,7 +177,10 @@ public:
         if (m_finalNorm) { m_lnFinal->zeroGrad(); }
     }
 
-    Transformer &layer(int i) { return *m_stack[(std::size_t)i]; }
+    /* 逐层访问（诊断/闸门用）。返回 `iLayer` 是因为栈里存的是按标签实例化的
+       `Transformer<ActTag>`（C5-A2：激活在编译期定死，类型不再是单一的非模板类）。 */
+    iLayer &layer(int i) { return *m_stack[(std::size_t)i]; }
+    const iLayer &layer(int i) const { return *m_stack[(std::size_t)i]; }
 
     /* ---------------- token 级 MoE 的转发（未启用时全部空操作） ---------------- */
     int tokenMoECount() const { return (int)m_tokenMoes.size(); }
@@ -273,6 +307,21 @@ public:
     }
 
 private:
+    /*
+     *  把一个按标签实例化的 block 收进栈，并登记"怎么切它的因果掩码"。
+     *  为什么需要这个闭包: 栈的静态类型是 `unique_ptr<iLayer>`（四种 ActTag 混在
+     *  同一条栈里），而 `iLayer` 没有 `setCausal`（那是 Transformer 的成员，不是
+     *  组件契约）。用一层 `std::function` 把**具体类型**关进闭包，`setCausal`
+     *  就不必为了这个去污染 `iLayer` 契约。
+     */
+    template <class Blk>
+    static void pushLayer(std::vector<std::unique_ptr<iLayer>> &stack,
+                          std::vector<std::function<void(bool)>> &setters, Blk *blk)
+    {
+        stack.emplace_back(blk);
+        setters.push_back([blk](bool on) { blk->setCausal(on); });
+    }
+
     void buildParamLists()
     {
         m_params.clear();
@@ -308,7 +357,8 @@ private:
     int m_T = 0, m_B = 0, m_posLen = 0;
     bool m_was2d = true;
 
-    std::vector<std::unique_ptr<Transformer>> m_stack;
+    std::vector<std::unique_ptr<iLayer>> m_stack;   /* 实际是 Transformer<ActTag>（运行期按 act 分派） */
+    std::vector<std::function<void(bool)>> m_causalSetters;   /* C5-A2: 具体类型的 setCausal */
     std::vector<TokenMoEFFN *> m_tokenMoes;   /* 非拥有: 指向某层的 FFN 段 */
     std::unique_ptr<LayerNorm> m_lnFinal;
     Tensor m_pos;              /* (T,D) 可学位置嵌入 */

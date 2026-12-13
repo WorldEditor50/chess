@@ -72,13 +72,9 @@ inline std::unique_ptr<iLayer> makeTaggedTransformer(int dim, int heads, int ffn
     FFNFactory factory = [ffnSeed](int d, int h) {
         return std::unique_ptr<iLayer>(new TaggedFeedForward<ActTag>(d, h, ffnSeed));
     };
-    /*
-     *  这里的 `ActKind::Gelu` 只是**占位**：factory 非空时 Transformer 不会用它
-     *  （见 Transformer 构造里的 `if (ffnFactory) … else makeFeedForward(...)`）。
-     *  形态 A 第 2 步会把 Transformer 模板化，这个占位参数随之消失。
-     */
-    return std::unique_ptr<iLayer>(new Transformer(dim, heads, ffnHidden, ActKind::Gelu, causal, eps,
-                                                   seed, attnBias, factory));
+    /* C5-A2: `Transformer` 已按标签模板化 ⇒ 这里不再需要 `ActKind` 占位参数 */
+    return std::unique_ptr<iLayer>(new Transformer<ActTag>(dim, heads, ffnHidden, causal, eps, seed,
+                                                           attnBias, factory));
 }
 
 }  // namespace layers
