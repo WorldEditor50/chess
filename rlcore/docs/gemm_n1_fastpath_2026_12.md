@@ -96,19 +96,47 @@ if (N == 1 && simdops::gemv_ikkj(c, M, a, K, b)) { return; }
 说明训练侧的大头不在这里 —— 但它是对的（每个 (i,j) 只有一项乘积 ⇒ 与标量逐位相同），
 留着并标注"不是瓶颈"。
 
+### 3.1b 续修：`matmulAcc` 的 M==1 与 `matmulTnAcc` 的 N==1（AXPY）
+
+反向前向的两条"单样本"形状**同样过不了 `mmShapeOk`**，且它们是反向里的主项：
+
+| 形状 | 出处 | 快路径（本轮新增） |
+|---|---|---|
+| `C(1×N) += A(1×K)·B(K×N)` | `Linear::backward` 的 `dX = dY·W` | 逐 k 做 SAXPY：`c[j] += a[k]·B_row_k[j]`（B 行连续 ⇒ 可向量化） |
+| `C(M×1) += A(K×M)ᵀ·B(K×1)` | MHA/门控反向的 `ei += wqᵀ·dq` | 逐 k 做 SAXPY：`c[i] += b[k]·A_row_k[i]`（A 行连续） |
+
+两条都按"直接累加到 c"实现（累加顺序与标量版不同 ⇒ 非逐位，与同文件其它 SIMD 路径同属 C3，
+验收用容差闸门）。**实测 TB 训练 7868 → 4920 ms/批（1.60×）**、MLP 267 → 200 ms/批。
+
 ### 3.2 修复后读数（同一轮、交替）
 
 | 读法 | main | current 修前 | current 修后 | 修后/main |
 |---|---|---|---|---|
-| TB 搜索 ms/模拟 | 4.49 | 29.41 | **4.96** | **1.10×** |
+| TB 搜索 ms/模拟 | 4.49 | 29.41 | **4.90** | **1.09×** |
 | MLP 搜索 ms/模拟 | 0.104 | 0.301 | 0.237 | 2.3× |
-| `bench_ppo_vs_ab` ms/步（sims=40） | 185–192 | 1244 | **202–211** | **1.09×** |
-| TB 训练 ms/批 | 2501 | 11167 | 7868 | **3.15×** |
-| MLP 训练 ms/批 | 81 | — | 267 | 3.3× |
+| `bench_ppo_vs_ab` ms/步（sims=40） | 185–192 | 1244 | **201–210** | **1.09×** |
+| TB 训练 ms/批（24 批 × 批 64） | 2501 | 11167 | **4920** | **1.97×** |
+| MLP 训练 ms/批 | 81 | — | **200** | 2.5× |
 
-**推理侧已回到与 main 持平（1.09×）**；训练侧仍有 **3.15×** 待查（下一个候选：
-`matmulAcc` 的 **M==1 且 N>1** 形状 —— 反向里 `dX = dY·W` 就是它；以及 MHA 反向的
-softmax 雅可比；见 §5）。
+**推理侧已回到与 main 持平（1.09×）**；**训练侧从 4.47× 降到 1.97×**。
+训练剩下的 1.97× 已定位到**反向**，见下。
+
+### 3.2b 训练侧剩下的 1.97×：在反向（`probe_tb_fwd_bwd`）
+
+```
+probe_tb_fwd_bwd（生产形状 actor/critic = MoE<TB<15,360>,E=4/top-1>(1710) -> Tanh(1710->64) -> head）
+  [1] 单样本耗时（中位数）: actor 前向 4.946 ms | 反向 30.568 ms (bwd/fwd = 6.18)
+                            critic 前向 4.596 ms | 反向 29.347 ms (bwd/fwd = 6.38)
+  [2] learnFromReplay(64, 1): 4884.2 ms/批 ⇒ 前向+反向占 91%
+```
+
+* **前向 4.95 ms 已经与 main 同档**（§3.2 的 4.90 ms/模拟 ≈ 一次前向）。
+* **反向 30.6 ms = 前向的 6.2×**，是剩下那 1.97× 的全部来源。
+* 反向里还有三处单样本退化形状**本轮没动**（都在 `attention.hpp` / `layer.h` 的 v2 重写里）：
+  `matmulNtAcc` 的 `M==1 且 N>1`（`dz_hat = e·vᵀ`）、`Softmax::jacobian` 的稠密 `dk×dk`
+  （dk=420 ⇒ 176k 项）若仍被调用、以及每层 `Tensor::zeros(Shape{…})` 的临时分配
+  （v2 的 Shape 是 `std::vector<int64_t>`，反向每步几十次 ⇒ 堆压力）。
+
 
 ### 3.3 修后没有改变任何决策
 
@@ -142,11 +170,20 @@ bench_ppo_sims.exe       --games=4 --sims-a=40 --sims-b=40 --plies=60 --opening=
 
 ## 5. 还没做完的（按预期收益排序）
 
-1. **训练侧 3.15×**：反向里 `dX = dY·W` 是 `C(1×N) += A(1×K)·B(K×N)`（M==1、N>1），
-   同样过不了 `mmShapeOk`（zRow=1）。要么加"行向量 × 矩阵"的 gemv+转置内核，
-   要么让 `Linear::backward` 用 `matmulNtAcc`（需要权重转置视图）。
-2. **MHA 反向的 softmax 雅可比**：`Softmax::jacobian` 是 `dk×dk` 稠密（dk=420 ⇒ 176k 项），
-   而生产只用到它的转置乘 —— `jacobian_transpose_mul` 已经是 O(N)，检查 TB 反向是否仍走稠密版。
-3. **`PPO_SIMS = 1600` 与单次模拟成本的乘积**：即使回到 main 的 4.5 ms/模拟，
+1. **训练侧剩 1.97×（全在反向）**：`probe_tb_fwd_bwd` 把账摊开了 —— 前向 4.95 ms 已与
+   main 同档，**反向 30.6 ms**。三个候选（按我读代码的判断排序）：
+   a. `matmulNtAcc` 的 `M==1 且 N>1`（`dz_hat = e·vᵀ`，MHA 反向）：`mm_ikjk` 的
+      `mmShapeOk` 要求 zRow≥32 ⇒ M=1 掉标量；可加"行向量 × 矩阵"的 axpy 路径
+      （对 B 的行做 SAXPY，同 §3.1b 的写法方向相反）；
+   b. `Softmax::jacobian` 的稠密 `dk×dk`（420² = 176k 项，且用的是带边界检查的 `.at()`）——
+      先确认 `MultiHeadAttention::backward` 是否还调它（`backward_jacobian` 是遗留路径，
+      注释写着"用 backward() 代替"）；
+   c. 每层 `Tensor::zeros(Shape{…})` 的临时分配（v2 的 Shape 是 `std::vector<int64_t>`，
+      单样本反向每步几十次）。
+2. **`PPO_SIMS = 1600` 与单次模拟成本的乘积**：即使回到 main 的 4.5 ms/模拟，
    TB 骨干一步也要 7 s。界面若按时间预算，应显式换算成"预算内能完成的模拟数"，
    并把"实际做了多少次模拟"打进诊断（已有 `m_priorCacheMisses` 这类计数可复用）。
+3. **棋力本身**：等模拟数下 current 与 main 一致，两者都还输给 `AB(depth=2)` 与纯 MCTS ——
+   那一层是 critic 排序不可信（ρ=0.31–0.39），见
+   `chinesechess/docs/agent_strength_eval_2026_12.md`（`leafHandBlend=1.0` 那一条已把
+   agent 从 22.5% 提到 50.0%）。速度修好之后，"训练得更久"才真正有意义。

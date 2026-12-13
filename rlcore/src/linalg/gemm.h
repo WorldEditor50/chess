@@ -125,6 +125,23 @@ inline void matmulAcc(Tensor &C, const Tensor &A, const Tensor &B)
      *  （SIMD dot，累加顺序与标量**非逐位**；同 C3 ⇒ 验收用容差闸门）。
      */
     if (N == 1 && simdops::gemv_ikkj(c, M, a, K, b)) { return; }
+    /*
+     *  M == 1 快路径（2026-12 续）:  C(1×N) += A(1×K) · B(K×N)
+     *      ⇒ 逐 k 做一次 **SAXPY**:  c[0..N) += a[k] · B_row_k
+     *  B 的行是连续的（row-major），所以这是纯向量加乘，可被自动向量化；
+     *  而标量三重循环在这里是"K 次带步长的逐元素乘加"，实测慢 3–5 倍。
+     *  形状来源：`Linear::backward` 的 `dX = dY·W`（单样本 ⇒ M=1、N=in）。
+     *  ⚠ 累加顺序与标量版不同（直接累加到 c，而不是先攒 acc）⇒ 非逐位，
+     *  与同文件其它 SIMD 路径同一口径（C3，容差闸门）。
+     */
+    if (M == 1) {
+        for (std::size_t k = 0; k < K; ++k) {
+            const float ak = a[k];
+            const float *bk = b + k * N;
+            for (std::size_t j = 0; j < N; ++j) { c[j] += ak * bk[j]; }
+        }
+        return;
+    }
     if (simdops::mm_ikkj(c, M, N, a, M, K, b, K, N)) { return; }
     detail::mulAccScalar(c, M, N, a, K, b);
 }
@@ -224,6 +241,21 @@ inline void matmulTnAcc(Tensor &C, const Tensor &A, const Tensor &B)
             const float ai = a0[i];
             float *ci = c + i * N;
             for (std::size_t j = 0; j < N; ++j) { ci[j] += ai * b0[j]; }
+        }
+        return;
+    }
+    /*
+     *  N == 1 快路径（2026-12 续）:  C(M×1) += A(K×M)ᵀ · B(K×1)
+     *      ⇒ 逐 k 做一次 SAXPY:  c[0..M) += b[k] · A_row_k
+     *  A 的行连续（row-major）⇒ 向量加乘；标量三重循环这里是"K 次带步长取列"。
+     *  形状来源：`ei += wqᵀ·dq` 这类"权重转置乘向量"（MHA 反向 / 门控反向的主形状）。
+     *  累加顺序与标量版不同（直接累加到 c）⇒ 非逐位，同 C3。
+     */
+    if (N == 1) {
+        for (std::size_t k = 0; k < K; ++k) {
+            const float bk = b[k];
+            const float *ak = a + k * M;
+            for (std::size_t i = 0; i < M; ++i) { c[i] += bk * ak[i]; }
         }
         return;
     }
