@@ -3,24 +3,24 @@
  *  rlcore/layers/policy_layers.h - 用 policies 标签实例化的层
  * ============================================================================
  *
- *  `layers::FeedForward` / `layers::Transformer` 的激活原本是运行期枚举 `ActKind`
- *  (一个 `switch` 造激活对象)。这里给出**编译期**版本:
+ *  [C5 形态 A 第 1 步] 本文件原来自己复制了一份标签版 FFN（`TaggedFeedForward`），
+ *  与 `layers::FeedForward` 各写一遍前向/反向 —— 两份实现意味着**两条数值路径**，
+ *  一旦有人只改一边就会静默漂（这正是 D2'' 清单里"口径差异静默"的那类坑）。
+ *  现在标签版是 `layers/ffn.h` 里 `FeedForward<Act>` 的**派生薄类**（只改名字），
+ *  实现只有一份 ⇒ `test_rlcore_policies` 的 [E] 节从"1e-6 容差对拍"变成
+ *  "同一份实现的两条入口"，容差对拍的门槛因此只会更容易过、不会更松。
  *
- *      TaggedActivation<policy::Gelu>       ~ layers::Gelu
- *      TaggedFeedForward<policy::Gelu>      ~ layers::FeedForward(dim, hidden, ActKind::Gelu)
- *      makeTaggedTransformer<policy::Gelu>()~ layers::Transformer(..., ActKind::Gelu)
+ *      TaggedActivation<Act>        —— 已搬到 `layers/ffn.h`（与 FeedForward 同处）
+ *      TaggedFeedForward<Act>       = FeedForward<Act> 的派生类（name() 不同）
+ *      makeTaggedTransformer<Act>() —— 走 Transformer 的 FFNFactory 钩子
  *
- *  两条路**都保留** (文档 §2.4 / §4 R4):
- *    * `ActKind` 枚举路径不动 (向后兼容, 现有调用点与读数不变);
- *    * 新代码用标签: `FeedForward` 的激活在编译期就定死, 热路径里没有 `switch`,
- *      也没有"哪个枚举值对应哪个算子"的隐式约定。
+ *  两条路都保留（文档 §2.4 / §4 R4）:
+ *    * `ActKind` 枚举路径仍能编、读数不变（装配层 `makeFeedForward` 负责分派一次）;
+ *    * 标签路径的激活在编译期定死，热路径没有 `switch`。
  *
- *  ⚠ 种子方案与 `layers::FeedForward` **逐字一致** (`seed?seed:0xC0FFEE`,
- *    `seed?seed+65537:65537`), 所以同一个 seed 造出来的两种 FeedForward 权重逐位相同 ——
- *    测试就是靠这一点做 1e-6 对拍的 (权重不同的话比出来的是"另一张网")。
- *
- *  `makeTaggedTransformer` 走 `layers::Transformer` 已有的 `FFNFactory` 钩子:
- *  只换 FFN 段 (唯一变量), 注意力/LayerNorm/残差一律复用同一份实现。
+ *  ⚠ 种子方案与 `FeedForward<Act>` **逐字一致**（`seed?seed:0xC0FFEE`、
+ *    `seed?seed+65537:65537`），所以同一个 seed 造出来的两条路权重逐位相同 ——
+ *    测试就是靠这一点做逐位对拍的。
  * ============================================================================
  */
 #ifndef RLCORE_LAYERS_POLICY_LAYERS_H
@@ -32,6 +32,7 @@
 
 #include "data/tensor.h"
 #include "layers/activation.h"
+#include "layers/ffn.h"
 #include "layers/layer.h"
 #include "layers/linear.h"
 #include "layers/transformer.h"
@@ -40,87 +41,21 @@
 namespace RL {
 namespace layers {
 
-/* 把激活标签包成 iActivation (名字 = 标签的 name(), 日志里能一眼看出走的是哪条路) */
+/*
+ *  与 `FeedForward<Act>` 同一份实现, 只把 `name()` 换成 "TaggedFeedForward"
+ *  （日志/闸门靠名字区分走的是标签路还是枚举路 —— 但数值是同一条路径）。
+ *  ⚠ 不重复实现 forward/backward: 派生 + 复用是这里唯一可接受的写法。
+ */
 template <class ActTag>
-class TaggedActivation : public iActivation
-{
-public:
-    const char *name() const override { return ActTag::name(); }
-
-protected:
-    void apply(Tensor &y) override { ActTag::applyTo(y); }
-    void applyBackward(Tensor &out, const Tensor &dY) override
-    {
-        ActTag::backwardTo(out, m_x, m_y, dY);
-    }
-};
-
-template <class ActTag>
-inline std::unique_ptr<iActivation> makeTaggedActivation()
-{
-    return std::unique_ptr<iActivation>(new TaggedActivation<ActTag>());
-}
-
-/* 与 layers::FeedForward 同结构, 激活在编译期定死 */
-template <class ActTag>
-class TaggedFeedForward : public iLayer
+class TaggedFeedForward : public FeedForward<ActTag>
 {
 public:
     TaggedFeedForward(int dim, int hidden, unsigned seed = 0u)
-        : m_dim(dim), m_hidden(hidden),
-          m_up(dim, hidden, true, seed ? seed : 0xC0FFEEu),
-          m_down(hidden, dim, true, seed ? seed + 65537u : 65537u)
+        : FeedForward<ActTag>(dim, hidden, seed)
     {
-        if (dim <= 0 || hidden <= 0) {
-            throw std::invalid_argument("RL::layers::TaggedFeedForward: 维度必须为正");
-        }
-        m_modules = {&m_up, &m_act, &m_down};
-        for (iLayer *m : m_modules) {
-            const std::vector<Tensor *> ps = m->params();
-            for (Tensor *p : ps) { m_paramFlat.push_back(p); }
-            const std::vector<Tensor *> &gs = m->grads();
-            for (Tensor *g : gs) { m_gradFlat.push_back(g); }
-        }
     }
 
     const char *name() const override { return "TaggedFeedForward"; }
-    int64_t paramCount() const override { return m_up.paramCount() + m_down.paramCount(); }
-
-    Tensor forward(const Tensor &x) override
-    {
-        detail::requireInput(x, 2, "TaggedFeedForward::forward");
-        const Tensor h = m_up.forward(x);
-        const Tensor a = m_act.forward(h);
-        return m_down.forward(a);
-    }
-
-    Tensor backward(const Tensor &dY) override
-    {
-        const Tensor da = m_down.backward(dY);
-        const Tensor dh = m_act.backward(da);
-        return m_up.backward(dh);
-    }
-
-    std::vector<Tensor *> params() override { return m_paramFlat; }
-    const std::vector<Tensor *> &grads() const override { return m_gradFlat; }
-    void zeroGrad() override
-    {
-        for (iLayer *m : m_modules) { m->zeroGrad(); }
-    }
-
-    int dim() const { return m_dim; }
-    int hidden() const { return m_hidden; }
-    const char *activationName() const { return ActTag::name(); }
-    Linear &up() { return m_up; }
-    Linear &down() { return m_down; }
-
-private:
-    int m_dim, m_hidden;
-    Linear m_up, m_down;
-    TaggedActivation<ActTag> m_act;
-    std::vector<iLayer *> m_modules;
-    std::vector<Tensor *> m_paramFlat;
-    std::vector<Tensor *> m_gradFlat;
 };
 
 /*
@@ -137,6 +72,11 @@ inline std::unique_ptr<iLayer> makeTaggedTransformer(int dim, int heads, int ffn
     FFNFactory factory = [ffnSeed](int d, int h) {
         return std::unique_ptr<iLayer>(new TaggedFeedForward<ActTag>(d, h, ffnSeed));
     };
+    /*
+     *  这里的 `ActKind::Gelu` 只是**占位**：factory 非空时 Transformer 不会用它
+     *  （见 Transformer 构造里的 `if (ffnFactory) … else makeFeedForward(...)`）。
+     *  形态 A 第 2 步会把 Transformer 模板化，这个占位参数随之消失。
+     */
     return std::unique_ptr<iLayer>(new Transformer(dim, heads, ffnHidden, ActKind::Gelu, causal, eps,
                                                    seed, attnBias, factory));
 }

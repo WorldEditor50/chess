@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "data/tensor.h"
+#include "layers/ffn.h"            /* C5-A1: FeedForward<Act> 搬到这里 */
 #include "layers/layernorm.h"
 #include "layers/transformer.h"
 #include "layers/transformer_encoder.h"
@@ -207,7 +208,8 @@ static void testFfandBlockGates()
 {
     std::printf("[B] FeedForward 有限差分闸门\n");
     {
-        FeedForward f(6, 5, ActKind::Gelu, 21u);
+        /* C5-A1: 激活在编译期由标签定死（原本是运行期 ActKind::Gelu） */
+        FeedForward<RL::policies::Gelu> f(6, 5, 21u);
         Tensor x{2, 6};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         fdGate("FeedForward(6->5->6, Gelu)", f, x, 1e-3, true);
@@ -289,8 +291,8 @@ static void testErrors()
 {
     std::printf("[E] 错误路径\n");
     CHECK_THROWS((Transformer(8, 3)), std::invalid_argument);   /* 8 % 3 != 0 */
-    CHECK_THROWS((FeedForward(0, 4)), std::invalid_argument);
-    CHECK_THROWS((FeedForward(4, 0)), std::invalid_argument);
+    CHECK_THROWS((FeedForward<RL::policies::Gelu>(0, 4)), std::invalid_argument);
+    CHECK_THROWS((FeedForward<RL::policies::Gelu>(4, 0)), std::invalid_argument);
 
     Transformer blk(8, 2, 6, ActKind::Relu, true, 1e-5f, 55u);
     Tensor bad{8};                                     /* 秩 1 */

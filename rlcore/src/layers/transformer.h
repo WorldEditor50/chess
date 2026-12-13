@@ -22,6 +22,10 @@
  *  layers::{Linear,LayerNorm,MultiHeadAttention,激活} 和 linalg::* 里，
  *  本文件不出现任何矩阵循环（架构文档 §3.6 的成员边界）。
  *
+ *  [C5 形态 A 第 1 步] `FeedForward` 已搬到 `layers/ffn.h` 并**模板化**
+ *  （激活在编译期由 policies 标签定死）；本文件只 include 它，装配层用的
+ *  `makeFeedForward(ActKind, …)` 是全工程唯一按激活枚举分派的地方。
+ *
  *  因果掩码: `Transformer(dim, heads, ..., causal=true)` 时把注意力设为因果
  *  （scores 上三角置 −1e30 ⇒ softmax 严格 0）。掩码作用于 logits, 反向无需补代码。
  * ============================================================================
@@ -37,6 +41,7 @@
 
 #include "data/tensor.h"
 #include "layers/activation.h"
+#include "layers/ffn.h"
 #include "layers/layer.h"
 #include "layers/layernorm.h"
 #include "layers/linear.h"
@@ -44,74 +49,6 @@
 
 namespace RL {
 namespace layers {
-
-/* ============================== FFN ============================== */
-/*
- *  dim -> hidden (act) -> dim。chess 里是 `Layer<Gelu> ffn_up` + `Layer<Linear> ffn_down`，
- *  语义完全相同 (FC 后紧跟激活)。
- */
-class FeedForward : public iLayer
-{
-public:
-    FeedForward(int dim, int hidden, ActKind act = ActKind::Gelu, unsigned seed = 0u)
-        : m_dim(dim), m_hidden(hidden),
-          m_up(dim, hidden, true, seed ? seed : 0xC0FFEEu),
-          m_down(hidden, dim, true, seed ? seed + 65537u : 65537u),
-          m_act(makeActivation(act)),
-          m_kind(act)
-    {
-        if (dim <= 0 || hidden <= 0) {
-            throw std::invalid_argument("RL::layers::FeedForward: 维度必须为正");
-        }
-        m_modules = { &m_up, m_act.get(), &m_down };
-        for (iLayer *m : m_modules) {
-            const std::vector<Tensor *> ps = m->params();
-            for (Tensor *p : ps) { m_paramFlat.push_back(p); }
-            const std::vector<Tensor *> &gs = m->grads();
-            for (Tensor *g : gs) { m_gradFlat.push_back(g); }
-        }
-    }
-
-    const char *name() const override { return "FeedForward"; }
-    int64_t paramCount() const override { return m_up.paramCount() + m_down.paramCount(); }
-
-    Tensor forward(const Tensor &x) override
-    {
-        detail::requireInput(x, 2, "FeedForward::forward");     /* (rows, dim) */
-        const Tensor h = m_up.forward(x);
-        const Tensor a = m_act->forward(h);
-        return m_down.forward(a);
-    }
-
-    Tensor backward(const Tensor &dY) override
-    {
-        const Tensor da = m_down.backward(dY);
-        const Tensor dh = m_act->backward(da);
-        return m_up.backward(dh);
-    }
-
-    std::vector<Tensor *> params() override { return m_paramFlat; }
-    const std::vector<Tensor *> &grads() const override { return m_gradFlat; }
-    void zeroGrad() override
-    {
-        for (iLayer *m : m_modules) { m->zeroGrad(); }
-    }
-
-    int dim() const { return m_dim; }
-    int hidden() const { return m_hidden; }
-    const char *activationName() const { return actKindName(m_kind); }
-    Linear &up() { return m_up; }
-    Linear &down() { return m_down; }
-
-private:
-    int m_dim, m_hidden;
-    Linear m_up, m_down;
-    std::unique_ptr<iActivation> m_act;
-    ActKind m_kind;
-    std::vector<iLayer *> m_modules;
-    std::vector<Tensor *> m_paramFlat;
-    std::vector<Tensor *> m_gradFlat;
-};
 
 /* ============================ Transformer ============================ */
 /*
@@ -147,7 +84,8 @@ public:
             m_ffn = ffnFactory(dim, ffnHiddenEff);
             if (!m_ffn) { throw std::invalid_argument("RL::layers::Transformer: ffnFactory 返回空指针"); }
         } else {
-            m_ffn.reset(new FeedForward(dim, ffnHiddenEff, act, seed ? seed + 1u : 1u));
+            /* C5-A1: FFN 走**装配层** —— 全工程唯一按激活枚举分派的地方 */
+            m_ffn = makeFeedForward(act, dim, ffnHiddenEff, seed ? seed + 1u : 1u);
         }
         m_attn.setCausal(causal);
         m_modules = { &m_ln1, &m_attn, m_ffn.get(), &m_ln2 };

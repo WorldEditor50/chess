@@ -10,7 +10,8 @@
  *    [C] 归约标签 (sum/mean) 与手算 double 对拍;
  *    [D] 裁剪标签 (per-tensor / global / none) 与 `optim::clipGrads(枚举)` 逐位对拍,
  *        并验证"per-tensor 之后每个张量范数≈1 / global 之后总范数==阈值";
- *    [E] 标签版 FeedForward / Transformer 与 `ActKind` 版前向+反向 1e-6 对拍
+ *    [E] 标签版 FeedForward / Transformer 与装配层 `makeFeedForward(ActKind, …)` 对拍
+ *        （C5-A1 之后两条路是**同一份实现**，闸门因此钉的是"枚举→标签的分派正确"）
  *        (同一个 seed ⇒ 权重逐位相同, 差别只能来自"激活怎么被选中");
  *    [F] `name()` 字符串稳定 (日志/存盘要靠它认模式)。
  *
@@ -383,7 +384,7 @@ static void testClipTags()
                 pol::ClipGlobal::name());
 }
 
-/* ---------------- [E] 标签版层 vs ActKind 版 ---------------- */
+/* ---------------- [E] 标签版层 vs 装配层（同一份实现的两条入口） ---------------- */
 static double worstDiff(const char *tag, const Tensor &a, const Tensor &b)
 {
     if (a.numel() != b.numel()) {
@@ -414,13 +415,17 @@ static void compareFeedForward(const char *label, ActKind kind)
 {
     const int rows = 4, dim = 8, hidden = 16;
     const unsigned seed = 0x1234u;
-    FeedForward ff(dim, hidden, kind, seed);
+    /*
+     *  C5-A1 之后 `FeedForward` 是模板（激活编译期定死），枚举路只剩**装配层**
+     *  `makeFeedForward(ActKind, …)` 一个入口。这条闸门因此变成"装配层的分派结果
+     *  与直接指定标签的结果逐位相同" —— 比原来更强：它同时钉住了 switch 的映射。
+     */
+    const std::unique_ptr<iLayer> ff = makeFeedForward(kind, dim, hidden, seed);
     TaggedFeedForward<Tag> tff(dim, hidden, seed);
 
-    std::printf("  -- %s (paramCount: 标签版 %lld / ActKind 版 %lld, 激活名 %s vs %s)\n", label,
-                (long long)tff.paramCount(), (long long)ff.paramCount(), tff.activationName(),
-                ff.activationName());
-    CHECK(tff.paramCount() == ff.paramCount());
+    std::printf("  -- %s (paramCount: 标签版 %lld / ActKind 版 %lld, 名字 %s vs %s)\n", label,
+                (long long)tff.paramCount(), (long long)ff->paramCount(), tff.name(), ff->name());
+    CHECK(tff.paramCount() == ff->paramCount());
 
     Tensor x(Shape{rows, dim});
     fillDeterministic(x, 0x9u, 1.0f);
@@ -428,16 +433,16 @@ static void compareFeedForward(const char *label, ActKind kind)
     fillDeterministic(dY, 0xAu, 1.0f);
 
     const Tensor y1 = tff.forward(x);
-    const Tensor y2 = ff.forward(x);
+    const Tensor y2 = ff->forward(x);
     CHECK(worstDiff("FeedForward forward", y1, y2) <= 1e-6);
 
     const Tensor d1 = tff.backward(dY);
-    const Tensor d2 = ff.backward(dY);
+    const Tensor d2 = ff->backward(dY);
     CHECK(worstDiff("FeedForward backward dX", d1, d2) <= 1e-6);
 
     /* 参数梯度逐项 */
     const std::vector<Tensor *> g1 = tff.grads();
-    const std::vector<Tensor *> g2 = ff.grads();
+    const std::vector<Tensor *> g2 = ff->grads();
     CHECK(g1.size() == g2.size());
     double worst = 0.0;
     for (std::size_t i = 0; i < g1.size() && i < g2.size(); ++i) {
@@ -450,7 +455,7 @@ static void compareFeedForward(const char *label, ActKind kind)
 
 static void testTaggedLayers()
 {
-    std::printf("\n[E] 标签版 FeedForward / Transformer 与 ActKind 版对拍 (1e-6)\n");
+    std::printf("\n[E] 标签版 FeedForward / Transformer 与装配层 makeFeedForward 对拍 (1e-6)\n");
     compareFeedForward<pol::Gelu>("TaggedFeedForward<Gelu>", ActKind::Gelu);
     compareFeedForward<pol::Relu>("TaggedFeedForward<Relu>", ActKind::Relu);
     compareFeedForward<pol::Tanh>("TaggedFeedForward<Tanh>", ActKind::Tanh);

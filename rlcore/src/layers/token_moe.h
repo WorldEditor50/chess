@@ -43,9 +43,9 @@
 
 #include "data/tensor.h"
 #include "layers/activation.h"
+#include "layers/ffn.h"          /* C5-A1: FFN 已搬到自己的头文件并模板化 */
 #include "layers/layer.h"
 #include "model/param_initializer.h"
-#include "layers/transformer.h"   /* 复用 FeedForward 作为单专家 */
 #include "linalg/gemm.h"
 #include "linalg/softmax.h"
 
@@ -77,8 +77,10 @@ public:
 
         m_exp.reserve((std::size_t)m_experts);
         for (int i = 0; i < m_experts; ++i) {
-            m_exp.emplace_back(new FeedForward(m_dim, m_hidden, act,
-                                               s0 + 7919u * (unsigned)(i + 1)));
+            /* C5-A1: 专家 = 装配层的 FFN（激活标签在 `makeFeedForward` 里定死） */
+            std::unique_ptr<iLayer> ff = makeFeedForward(act, m_dim, m_hidden,
+                                                         s0 + 7919u * (unsigned)(i + 1));
+            m_exp.emplace_back(std::move(ff));
         }
         m_usageTotal.assign((std::size_t)m_experts, 0);
         m_usageBatch.assign((std::size_t)m_experts, 0);
@@ -535,7 +537,7 @@ private:
     int m_rows = 0;
     bool m_was2d = true;
     Tensor m_Wg, m_bg, m_bias;      /* 门控 / 门控 bias / loss-free 偏置（非参数） */
-    std::vector<std::unique_ptr<FeedForward>> m_exp;
+    std::vector<std::unique_ptr<iLayer>> m_exp;
     std::vector<std::vector<int>> m_groupTok;
     std::vector<int> m_sel;          /* (rows, topK) */
     std::vector<Tensor> m_expIn, m_expOut, m_expDY;
