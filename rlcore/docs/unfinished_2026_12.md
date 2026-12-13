@@ -32,7 +32,10 @@
 - **A1** LayerNorm 的 γ/β 与 3 个 bias 仍在主机标量（GPU 侧，和设备直通路径一起做）
 - **A2** 内核启动 10–19 µs 偏高（已 −29%，再压需大内核或命令缓冲）
 - **B4** 设备侧 `TransformerEncoder` / `SeqTransformer` 的组装与对拍（B5/B6 已完成，见 G30）
-- **D2''** 口径差异清单余项（GELU 已补 `layers::GeluErf`）
+- ~~**D2''** 口径差异清单余项~~ —— **部分完成**：② MoE 的 top-k **重归一化**已做成显式口径
+  （`layers::Moe::setGateRenormalize`，前向 `g/Σg` + 反向 `(⟨dY,e_k⟩−⟨dY,y⟩)/Σg`），
+  闸门在 `test_rlcore_moe` 的 [R] 节（恒等专家 ⇒ y≡x、正对照 |y_on−y_off|=0.3981、dX 对中心差分）；
+  余项：③ aux 损失"逐 token 精确 vs 批均值平均场"仍未对齐
 - **D3** 棋侧接线试点：`SparseMoE` → `layers::Moe`、`ConvResNetExpert` → `layers::ConvResNet`
 - **D1b** `ppo.cpp` / `seq_transformer.hpp` 改走"只在编译不过处最小改动"
 
