@@ -39,6 +39,18 @@ inline void forEach(const Tensor &t, Visitor &&visit)
     const float *base = t.data();
     const int r = t.rank();
     if (r == 0) { visit(base[0]); return; }
+    /*
+       [2026-12 G36] **连续张量走线性快路径**：下面的下标行走对每个元素都要重算
+       `Σ ids[d]·stride[d]`，在 52 M 参数的张量上把 `norm2` 拖成每元素数纳秒级
+       （RMSProp 的裁剪路径每层都要算一次）。连续时按 base[0..numel) 线性走，
+       **访问顺序与下标行走完全相同（行主序）** ⇒ 累加顺序不变 ⇒ 逐位相同
+       （`probe_rmsprop_exact` 的 clipGrad=true 一组钉住）。
+    */
+    if (t.isContiguous()) {
+        const int64_t n = t.numel();
+        for (int64_t i = 0; i < n; ++i) { visit(base[i]); }
+        return;
+    }
     int ids[kMaxRank] = {0};
     for (;;) {
         int64_t off = 0;

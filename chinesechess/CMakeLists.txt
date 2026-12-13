@@ -3368,8 +3368,53 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(probe_gpu_moe)
 
-    # ------------------- 设备侧完整 TransformerBlock 专家 ([2026-11] P1 TB 块)
-    # 对照生产层 TransformerBlock<15,360,true>：LN1→MHA→残差→LN2→FFN(GeLU)→残差 的前向与反向。
+    # ------------------- Optimize::RMSProp 的逐位对拍 + 计时 (台账 G36, 秒级)
+    # 定位结果: trainStep 的 97.6% 是优化器 (6941/7114 ms), 因为 RMSProp 的内层循环
+    # 用 `Tensor::operator[]`(→ 非内联 flat(), 每元素 6 次函数调用) 访问 w/v/g。
+    # 修这个热点必须**逐位不变** ⇒ 本探针先 golden 再 check。
+    # 运行: cmake --build <build> --target probe_rmsprop_exact
+    #       <build>\probe_rmsprop_exact.exe golden   (改之前)
+    #       <build>\probe_rmsprop_exact.exe check    (改之后)
+    add_executable(probe_rmsprop_exact
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_rmsprop_exact_main.cpp)
+    target_include_directories(probe_rmsprop_exact PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_rmsprop_exact PRIVATE RL_CORE)
+    target_compile_options(probe_rmsprop_exact PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_rmsprop_exact PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_rmsprop_exact)
+
+    # ------------------- PPO::trainStep 的单步成本拆分 (台账 G36, 秒级)
+    # 背景: test_ppomcts 节 6 量到 trainStep = 7207 ms/步, 而前向只占 60 ms、
+    # 优化器 234 ms ⇒ 反向 ≈6.9 s (前向的 115 倍)。本探针逐段计时
+    # (actor/critic 的 forward / backward / applyGradients / 整步), 用来判断
+    # 慢在"网络参数多"还是"某个内核退化成标量"。
+    # 运行: cmake --build <build> --target probe_ppo_trainstep_split
+    #       <build>\probe_ppo_trainstep_split.exe [iters]
+    add_executable(probe_ppo_trainstep_split
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_ppo_trainstep_split_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/sacazmoetbagent.cpp
+        ${SRC_DIR}/sacazmoemlpagent.cpp
+        ${SRC_DIR}/sacazagent.cpp
+        ${SRC_DIR}/sacazlegacyagent.cpp)
+    target_include_directories(probe_ppo_trainstep_split PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_ppo_trainstep_split PRIVATE RL_CORE)
+    target_compile_options(probe_ppo_trainstep_split PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_ppo_trainstep_split PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_ppo_trainstep_split)
+
+    # ------------------- 设备侧完整 TransformerBlock 专家 ([2026-11] P1 TB 块)    # 对照生产层 TransformerBlock<15,360,true>：LN1→MHA→残差→LN2→FFN(GeLU)→残差 的前向与反向。
     # 运行: cmake --build <build> --target probe_gpu_tb && <build>\probe_gpu_tb.exe
     add_executable(probe_gpu_tb
         ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_gpu_tb_main.cpp)

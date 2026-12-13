@@ -156,17 +156,31 @@ inline void RMSProp(Tensor &w, Tensor &v, Tensor &dw,
         simdops::div(dw.data(), dw.data(), dwNorm, (std::size_t)dw.numel());
     }
     /*
+       [2026-12 G36] **把裸指针提到循环外**（逐位不变）。
+       原来的内层循环写成 `v[i] = ...; w[i] = ...;`，而 `Tensor::operator[]` 是
+       `flat()[i]`，`flat()` 是**非内联**函数（查连续性、否则抛异常）⇒ 每个元素 6 次
+       函数调用。实测 n=2.92 M 的 Wq 层：**195 ms/步（≈66 ns/元素）**，比应有的
+       ~1 ns 慢约 60 倍；而在 52.4 M 参数的 TB 专家骨干上，一次 `trainStep` 的
+       优化器占 **6941/7114 ms = 97.6%**（台账 G36）。
+       改成一次 `flat()` 取基址后，逐元素的**运算与顺序一字未改** ⇒ 结果逐位相同
+       （`probe_rmsprop_exact` 用 golden 文件钉住这条，clipGrad 开/关两组都对拍）。
+    */
+    const std::size_t n = (std::size_t)w.numel();
+    float *wp = w.flat();
+    float *vp = v.flat();
+    float *gp = dw.flat();
+    /*
        [调试] `RL_DEBUG_OPT=1` 时逐元素检查：第一次算出非有限值就打印
        `i / w / v / dw / dwNorm` 四件套再返回。零成本（环境变量未设时不进分支），
        用来定位 `test_scaledconcat` 那条"输入全有限、输出 NaN"的 flaky。
     */
     const bool dbg = std::getenv("RL_DEBUG_OPT") != nullptr;
-    for (std::size_t i = 0; i < w.numel(); i++) {
-        v[i] = rho*v[i] + (1 - rho)*dw[i]*dw[i];
-        w[i] = (1 - gamma)*w[i] - lr*dw[i]/(std::sqrt(v[i]) + 1e-9);
-        if (dbg && !std::isfinite((float)w[i])) {
+    for (std::size_t i = 0; i < n; i++) {
+        vp[i] = rho*vp[i] + (1 - rho)*gp[i]*gp[i];
+        wp[i] = (1 - gamma)*wp[i] - lr*gp[i]/(std::sqrt(vp[i]) + 1e-9);
+        if (dbg && !std::isfinite((float)wp[i])) {
             std::printf("[RL_DEBUG_OPT] RMSProp 产出非有限: i=%zu n=%zu w=%.6g v=%.6g dw=%.6g\n",
-                        i, (std::size_t)w.numel(), (double)w[i], (double)v[i], (double)dw[i]);
+                        i, n, (double)wp[i], (double)vp[i], (double)gp[i]);
             std::fflush(stdout);
             return;
         }
@@ -185,12 +199,19 @@ inline void Adam(Tensor &w, Tensor &v, Tensor &m, Tensor &dw,
         const float dwNorm = linalg::norm2(dw) + 1e-8f;
         simdops::div(dw.data(), dw.data(), dwNorm, (std::size_t)dw.numel());
     }
-    for (std::size_t i = 0; i < w.numel(); i++) {
-        m[i] = alpha*m[i] + (1 - alpha)*dw[i];
-        v[i] = beta*v[i] + (1 - beta)*dw[i]*dw[i];
-        float m_ = m[i]/(1 - alpha_);
-        float v_ = v[i]/(1 - beta_);
-        w[i] = (1 - gamma)*w[i] - lr*m_/(std::sqrt(v_) + 1e-9);
+    /* [2026-12 G36] 同 RMSProp：裸指针提到循环外（逐位不变；golden 对拍见
+       probe_rmsprop_exact 的 Adam 两组）。 */
+    const std::size_t n = (std::size_t)w.numel();
+    float *wp = w.flat();
+    float *vp = v.flat();
+    float *mp = m.flat();
+    float *gp = dw.flat();
+    for (std::size_t i = 0; i < n; i++) {
+        mp[i] = alpha*mp[i] + (1 - alpha)*gp[i];
+        vp[i] = beta*vp[i] + (1 - beta)*gp[i]*gp[i];
+        float m_ = mp[i]/(1 - alpha_);
+        float v_ = vp[i]/(1 - beta_);
+        wp[i] = (1 - gamma)*wp[i] - lr*m_/(std::sqrt(v_) + 1e-9);
     }
     return;
 }
