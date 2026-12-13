@@ -96,6 +96,14 @@ static bool allFinite(const Tensor &t)
     return true;
 }
 
+/* 元素绝对值的最大值（G42 的闸门用它做"脏块"读数：修复前会出现 1e+13 量级） */
+static double maxAbs(const Tensor &t)
+{
+    double m = 0.0;
+    for (std::size_t i = 0; i < t.numel(); i++) { m = std::max(m, std::fabs((double)t[i])); }
+    return m;
+}
+
 /*
  * 中心差分核对一个参数张量。
  *
@@ -1114,6 +1122,99 @@ static void part10()
 }
 
 /* ============================================================
+ *  [6b] 回归闸门 (台账 G42): `xSum` 的**首次分配**必须清零
+ * ============================================================
+ *  症状（2026-12 实测）：`test_sparse_moe` 大约 1/6 概率在 [6] 节失败，失败读数是
+ *    `dL_aux/dwg |ana|max = 1.73e+13 / 1.06e+28`（有限但离谱），紧接着再跑一次又回到
+ *    2.00e-01 —— 典型的**未初始化读**。
+ *  根因：v1 的 `Tensor(rows, cols)` 是零填充，v2 的 `Tensor(shape)` 只分配不填充
+ *    （迁移陷阱 A / G13）。`SparseMoE` 的 `xSum = Tensor(d_model, 1)` 没清零，而 forward
+ *    里是 `xSum[j] += x[j]` ⇒ 本批第一个样本加到一块未初始化的堆内存上，
+ *    `addAuxGradient` 的 `xBar = xSum/n` 就把垃圾带进了 `g_wg`。
+ *  复现装置：造几块与 `xSum` 同尺寸的 Tensor 写成 1e30 再释放，随后立刻构造 SparseMoE ——
+ *    下一次同尺寸分配极可能拿到那块脏内存（与 `test_rlcore_tokenmoe` 的 [4b] 同一手法）。
+ *  判据：aux 梯度与"按定义算的 L_aux 的中心差分"一致（相对误差 < 1e-3），且梯度有限。
+ *    修复前：只要一个实例的 xSum 拿到脏块，读数就是 1e+13 量级 ⇒ 立刻 FAIL；
+ *    修复后：6 个实例全部落在 1e-5 量级。
+ */
+static void part6b()
+{
+    std::printf("\n[6b] 回归闸门 G42: xSum 首次分配清零 (撒脏块 + 有限差分)\n");
+    const int D = 40, E = 4, TOP = 1;
+    const float coef = 0.25f;
+    double worstRatio = 0.0;
+    double worstAna = 0.0;
+    bool finiteOk = true;
+    int wi = -1, wj = -1;
+    double wNum = 0.0, wGot = 0.0;
+
+    for (int trial = 0; trial < 6; ++trial) {
+        /* 撒脏: 8 块与 xSum 同尺寸的内存 */
+        for (int i = 0; i < 8; ++i) {
+            Tensor poison(D, 1);
+            poison.fill(1e30f * (float)(i + 1));
+        }
+        Net net(std::make_shared<SparseMoE<MlpExpert, E, TOP> >(D, true, 8));
+        SparseMoE<MlpExpert, E, TOP> *lay = dynamic_cast<SparseMoE<MlpExpert, E, TOP>*>(net[0]);
+        lay->wg = randTensor(E, D, 3131u + (unsigned)trial);
+        lay->bg = randTensor(E, 1, 6262u + (unsigned)trial);
+        Tensor x = randTensor(D, 1, 909090u + (unsigned)trial, 1.0f);
+
+        net.forward(x, true);
+        lay->addAuxGradient(coef);
+        finiteOk = finiteOk && allFinite(lay->g_wg) && allFinite(lay->g_bg);
+        worstAna = std::max(worstAna, maxAbs(lay->g_wg));
+
+        /* 参考: 单样本一次前向 ⇒ f_i = 1{被选中}/TOP；
+           L_aux(coef) = coef·E·Σ_i f_i·gate_i = coef·E·gate[sel]/TOP */
+        auto lossAt = [&](void) -> double {
+            Tensor &oo = net.forward(x, true);
+            (void)oo;
+            return (double)coef * (double)E * ((double)lay->gate[lay->selected[0]] / (double)TOP);
+        };
+        const double eps = 1e-2;
+        for (int i = 0; i < E; ++i) {
+            for (int j = 0; j < D; ++j) {
+                const float orig = lay->wg[i * D + j];
+                const int sel0 = lay->selected[0];
+                lay->wg[i * D + j] = orig + (float)eps;
+                const int selPlus = lay->selected[0];
+                const double lp = lossAt();
+                const int selPlus2 = lay->selected[0];
+                lay->wg[i * D + j] = orig - (float)eps;
+                const double lm = lossAt();
+                const int selMinus = lay->selected[0];
+                lay->wg[i * D + j] = orig;
+                /* 扰动把 top-1 的选择翻掉了 ⇒ 不可微，这个样本不算数 */
+                if (sel0 != selPlus || sel0 != selPlus2 || sel0 != selMinus) { continue; }
+                const double num = (lp - lm) / (2.0 * eps);
+                const double got = (double)lay->g_wg[i * D + j];
+                /* 判据 atol 1e-3 + rtol 1e-2：float32 上的中心差分在 eps=1e-2 时噪声就在
+                   1e-5 量级（|wg|≈0.5、float 舍入 6e-8 ÷ 2eps），而本闸门要抓的是
+                   **1e+13 量级的未初始化垃圾** —— 两个数量级的判别力足够了（另有显式的
+                   "|g|max < 1e3" 断言）。 */
+                const double den = std::max(std::fabs(num), std::fabs(got));
+                const double ratio = std::fabs(num - got) / (1e-3 + 1e-2 * den);
+                if (ratio > worstRatio) {
+                    worstRatio = ratio;
+                    wi = i;
+                    wj = j;
+                    wNum = num;
+                    wGot = got;
+                }
+            }
+        }
+    }
+    std::printf("    6 个实例: aux 梯度 |g|max = %.4g (修复前会出现 1e+13 量级),"
+                " 与差分的最坏判据比 = %.2f (判据 atol 1e-3 + rtol 1e-2, eps=1e-2)\n", worstAna,
+                worstRatio);
+    std::printf("    最坏点 g_wg[%d][%d]: 差分=%.9g 解析=%.9g\n", wi, wj, wNum, wGot);
+    CHECK(finiteOk, "aux 梯度有限");
+    CHECK(worstAna < 1e3, "G42: aux 梯度没有 1e+13 量级的堆垃圾（|g|max < 1e3）");
+    CHECK(worstRatio <= 1.0, "G42: xSum 清零后 aux 梯度与差分一致（撒脏块也成立）");
+}
+
+/* ============================================================
  *  [11] 实时路由探针 MoERouteProbe (界面"哪个专家在工作"的呼吸灯)
  * ============================================================
  *  这个读数的**唯一**用途是显示, 所以它坏了不会有任何功能症状 —— 只会让界面安静地
@@ -1354,6 +1455,7 @@ int main()
     std::printf("[4/11]\n"); part4();
     std::printf("[5/11]\n"); part5();
     std::printf("[6/11]\n"); part6();
+    part6b();
     std::printf("[7/11]\n"); part7();
     std::printf("[8/11]\n"); part8();
     std::printf("[9/11]\n"); part9();

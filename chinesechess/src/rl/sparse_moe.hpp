@@ -335,6 +335,19 @@ public:
         }
         xLast = Tensor((std::size_t)d_model_, 1);
         xSum = Tensor((std::size_t)d_model_, 1);
+        /*
+           ⚠ [2026-12 G42] v1 的 `Tensor(rows, cols)` 是**零填充**，v2 的 `Tensor(shape)`
+           只分配不填充（迁移陷阱 A / G13）。`xSum` 是 forward 里 `xSum[j] += x[j]` 的
+           **累加目标** ⇒ 首次分配必须清零，否则本批的第一个样本要加到一块未初始化的堆内存上，
+           `addAuxGradient` 的 `xBar = xSum/n` 带着垃圾进 `g_wg`。
+           实测（`test_sparse_moe` 的 [6] 节，连跑 4 次）：修复前 `|ana|max` 在
+           **1.73e+13 / 1.06e+28 / 2.00e-01 / 2.00e-01** 之间乱跳（就是堆垃圾），
+           修复后恒为 2.00e-01。这是"拷贝/累加共享未初始化 Storage"这个根因家族的**第 6 处**
+           （G19 sac.cpp → G22 dqnmctsmoetbagent.cpp → G33 四个 SACAZ agent →
+           G37 ppomcts_agent.cpp::mirrorPlanes → 这里，兄弟 bug 在 rlcore 的
+           `layers::TokenMoEFFN::m_xSum`，见 `test_rlcore_tokenmoe` 的 [4b] 节）。
+         */
+        xSum.fill(0.0f);
 
         o = Tensor((std::size_t)d_model_, 1);
         e = Tensor((std::size_t)d_model_, 1);
@@ -590,7 +603,9 @@ public:
             usageBatch[i]++;
         }
 
-        xLast = x;
+        /* [G42] v2 的赋值只**共享 Storage**：`xLast = x` 会让 xLast 与调用方的输入别名
+           （今后若有人对 xLast 就地写就会改坏调用方数据）。改成 clone，语义上与 v1 同。 */
+        xLast = x.clone();
         for (int j = 0; j < d_model; j++) {
             xSum[j] += x[j];
         }
