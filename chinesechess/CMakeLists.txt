@@ -3247,6 +3247,21 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(probe_tb_fwd_bwd)
 
+    # [2026-12] TB 专家的**分段**耗时（MHA / FFN up / FFN down / 两次 LN）——
+    # `probe_tb_fwd_bwd` 只到"整层前向 vs 整层反向"，分段才能回答"30 ms 花在哪一段"。
+    # 运行: cmake --build <build> --target probe_tb_segments && <build>\probe_tb_segments.exe
+    add_executable(probe_tb_segments
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_tb_segments_main.cpp)
+    target_include_directories(probe_tb_segments PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_tb_segments PRIVATE RL_CORE)
+    target_compile_options(probe_tb_segments PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_tb_segments PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_tb_segments)
+
     # ------------------- FP16 权重存储的收益与代价 ([2026-11] P1' 验证)
     # [1] fp32 vs fp16 存储的 GEMV 带宽（AVX2+F16C）  [2] 量化漂移  [3] 权重文件读取速率
     # 运行: cmake --build <build> --target probe_fp16 && <build>\probe_fp16.exe（在仓库根目录跑，找 weights/）

@@ -187,6 +187,29 @@ inline void matmulNtAcc(Tensor &C, const Tensor &A, const Tensor &B)
      *  同一口径 (C3), 验收用容差闸门而不是 memcmp。
      */
     if (M == 1 && simdops::gemv_ikkj(c, N, b, K, a)) { return; }
+    /*
+     *  K == 1 快路径（2026-12 续，与 `matmulTnAcc` 的 K==1 那条**成对**）:
+     *
+     *      C(M×N) += A(M×1) · B(N×1)ᵀ   ⇒   C[i][j] += a[i] · b[j]      （外积累加）
+     *
+     *  这是**权重梯度**的形状（`g.w += dY·xᵀ`，单样本 ⇒ K=1）。`mm_ikjk` 的
+     *  `mmShapeOk` 要求 x1Col(=K) ≥ 内核步长 ⇒ K=1 必然不满足 ⇒ 掉进标量三重循环。
+     *  实测这一条是 MHA 反向的大头（`probe_tb_segments`）：
+     *      `g.wq/wk/wv` 每头 3 张 (114×1710) + `g.wo` 一张 (1710×1710)
+     *      ⇒ 15 头 × 3 × 195 k + 2.92 M ≈ 11.6 M 次标量乘加。
+     *  内层 j 对 b 与 c 都连续 ⇒ 可自动向量化。
+     *  每个 (i,j) 只有**一项**乘积（K=1）⇒ 与标量回退**逐位相同**。
+     */
+    if (K == 1) {
+        const float *a0 = a;          /* M×1（连续） */
+        const float *b0 = b;          /* N×1（连续） */
+        for (std::size_t i = 0; i < M; ++i) {
+            const float ai = a0[i];
+            float *ci = c + i * N;
+            for (std::size_t j = 0; j < N; ++j) { ci[j] += ai * b0[j]; }
+        }
+        return;
+    }
     if (simdops::mm_ikjk(c, M, N, a, M, K, b, N, K)) { return; }
     detail::mulNtAccScalar(c, M, N, a, K, b);
 }
