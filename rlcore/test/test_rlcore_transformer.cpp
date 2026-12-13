@@ -317,12 +317,32 @@ static void testErrors()
 }
 
 /* ================= [G] 完整编码器 TransformerEncoder ================= */
+/*
+ *  C5-A4 之后 `TransformerEncoder` 按激活标签模板化，运行期入口是装配层
+ *  `makeTransformerEncoder(ActKind, …) -> unique_ptr<iLayer>`。本套测试要拿
+ *  具体类型的访问器（posLength / positional / positionalGrad），所以走装配层之后
+ *  就地转回 `<policies::Gelu>` 那支 —— 转换失败就响亮抛（不静默回退）。
+ */
+static std::unique_ptr<TransformerEncoder<RL::policies::Gelu>> makeEnc(
+    int dim, int heads, int layers, int ffn, ActKind kind, bool causal, bool usePos, bool finalNorm,
+    float eps, unsigned seed)
+{
+    std::unique_ptr<iLayer> base = makeTransformerEncoder(kind, dim, heads, layers, ffn, causal,
+                                                          usePos, finalNorm, eps, seed);
+    TransformerEncoder<RL::policies::Gelu> *e =
+        dynamic_cast<TransformerEncoder<RL::policies::Gelu> *>(base.get());
+    if (e == nullptr) { throw std::runtime_error("makeEnc: 装配层给出的类型不符"); }
+    base.release();
+    return std::unique_ptr<TransformerEncoder<RL::policies::Gelu>>(e);
+}
+
 static void testEncoder()
 {
     std::printf("[G] TransformerEncoder (完整编码器: 位置嵌入 + N 层 + 最终 LN)\n");
     const int D = 8, H = 2, L = 2, F = 6, T = 4;
-    TransformerEncoder enc(D, H, L, F, ActKind::Gelu, /*causal=*/false, /*usePos=*/true,
-                           /*finalNorm=*/true, 1e-5f, 91u);
+    auto encOwn = makeEnc(D, H, L, F, ActKind::Gelu, /*causal=*/false, /*usePos=*/true,
+                          /*finalNorm=*/true, 1e-5f, 91u);
+    auto &enc = *encOwn;
     Tensor x{T, D};
     for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
     const Tensor y = enc.forward(x);
@@ -338,7 +358,8 @@ static void testEncoder()
     CHECK(enc.paramCount() == expect);
 
     /* 关掉最终 LN ⇒ 少 2D 个参数 */
-    TransformerEncoder noLn(D, H, L, F, ActKind::Gelu, false, true, false, 1e-5f, 91u);
+    auto noLnOwn = makeEnc(D, H, L, F, ActKind::Gelu, false, true, false, 1e-5f, 91u);
+    auto &noLn = *noLnOwn;
     Tensor x2{T, D};
     x2.fill(0.5f);
     (void)noLn.forward(x2);
@@ -350,8 +371,10 @@ static void testEncoder()
     CHECK_THROWS(enc.forward(xLong), std::invalid_argument);
 
     /* (T,D) 与 (1,T,D) 结果逐位相同 */
-    TransformerEncoder a(D, H, L, F, ActKind::Gelu, false, true, true, 1e-5f, 77u);
-    TransformerEncoder b(D, H, L, F, ActKind::Gelu, false, true, true, 1e-5f, 77u);
+    auto aOwn = makeEnc(D, H, L, F, ActKind::Gelu, false, true, true, 1e-5f, 77u);
+    auto &a = *aOwn;
+    auto bOwn = makeEnc(D, H, L, F, ActKind::Gelu, false, true, true, 1e-5f, 77u);
+    auto &b = *bOwn;
     Tensor x3{1, T, D};
     for (int64_t i = 0; i < x3.numel(); ++i) { x3.data()[i] = nextRand(-1.0f, 1.0f); }
     const Tensor y2d = a.forward(x3.view(RL::Shape{T, D}));
@@ -364,7 +387,8 @@ static void testEncoder()
 
     /* 有限差分闸门: 输入梯度 + 抽样参数 + **位置嵌入梯度** */
     {
-        TransformerEncoder e(D, H, L, F, ActKind::Gelu, false, true, true, 1e-5f, 92u);
+        auto eOwn = makeEnc(D, H, L, F, ActKind::Gelu, false, true, true, 1e-5f, 92u);
+        auto &e = *eOwn;
         Tensor xx{T, D};
         for (int64_t i = 0; i < xx.numel(); ++i) { xx.data()[i] = nextRand(-1.0f, 1.0f); }
         fdGate("TransformerEncoder(d=8,L=2)", e, xx, 1e-3, true);
@@ -397,7 +421,8 @@ static void testEncoder()
 
     /* 因果性（完整编码器层面） */
     {
-        TransformerEncoder c(D, H, L, F, ActKind::Gelu, /*causal=*/true, true, true, 1e-5f, 93u);
+        auto cOwn = makeEnc(D, H, L, F, ActKind::Gelu, /*causal=*/true, true, true, 1e-5f, 93u);
+        auto &c = *cOwn;
         Tensor xx{T, D};
         for (int64_t i = 0; i < xx.numel(); ++i) { xx.data()[i] = nextRand(-1.0f, 1.0f); }
         const Tensor y0 = c.forward(xx);

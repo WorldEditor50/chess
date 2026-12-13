@@ -561,9 +561,10 @@ static void testEncoderIntegration()
 {
     std::printf("[5] TransformerEncoder + token MoE (每层 FFN 换成 TokenMoEFFN)\n");
     const int D = 8, H = 2, L = 2, F = 6, T = 4, E = 3;
-    TransformerEncoder enc(D, H, L, F, ActKind::Gelu, /*causal=*/false, /*usePos=*/true,
-                           /*finalNorm=*/true, 1e-5f, 61u, /*attnBias=*/false,
-                           /*tokenMoEExperts=*/E, /*tokenMoETopK=*/1);
+    std::unique_ptr<iLayer> encBase = makeTransformerEncoder(
+        ActKind::Gelu, D, H, L, F, /*causal=*/false, /*usePos=*/true, /*finalNorm=*/true, 1e-5f, 61u,
+        /*attnBias=*/false, /*tokenMoEExperts=*/E, /*tokenMoETopK=*/1);
+    auto &enc = dynamic_cast<TransformerEncoder<RL::policies::Gelu> &>(*encBase);
     CHECK(enc.tokenMoECount() == L);
     CHECK(enc.tokenMoEExperts() == E);
     std::printf("  tokenMoE 层数=%d, 每层专家=%d, topK=%d, 参数量=%lld\n", enc.tokenMoECount(),

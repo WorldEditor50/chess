@@ -55,6 +55,7 @@
 namespace RL {
 namespace layers {
 
+template <class ActTag = policies::Gelu>
 class TransformerEncoder : public iLayer
 {
 public:
@@ -64,7 +65,7 @@ public:
      *  usePos: 关掉用于不变量测试（关掉后整栈对 token 置换等变）。
      */
     TransformerEncoder(int dim, int heads, int layers, int ffnHidden = 0,
-                       ActKind act = ActKind::Gelu, bool causal = false, bool usePos = true,
+                       bool causal = false, bool usePos = true,
                        bool finalNorm = true, float eps = 1e-5f, unsigned seed = 0u,
                        bool attnBias = false, int tokenMoEExperts = 0, int tokenMoETopK = 0)
         : m_dim(dim), m_heads(heads), m_layers(layers),
@@ -86,11 +87,11 @@ public:
          */
         FFNFactory factory = nullptr;
         if (m_moeExperts > 0) {
-            /* C5-A3: 工厂走装配层 `makeTokenMoeFFN`（按 act 分派一次），并把产出的
-               `iTokenMoE*`（类型擦除的控制面接口）登记下来 —— 上层不需要知道激活标签。 */
-            factory = [this, act](int d, int hidden) -> std::unique_ptr<iLayer> {
-                std::unique_ptr<iLayer> e = makeTokenMoeFFN(act, d, hidden, m_moeExperts,
-                                                            m_moeTopK, m_moeSeed);
+            /* C5-A3: 工厂走装配层 `makeTokenMoeFFN`（按 ActTag 直接实例化，无枚举分派），
+               并把产出的 `iTokenMoE*`（类型擦除的控制面接口）登记下来。 */
+            factory = [this](int d, int hidden) -> std::unique_ptr<iLayer> {
+                std::unique_ptr<iLayer> e(new TokenMoEFFN<ActTag>(d, hidden, m_moeExperts,
+                                                                  m_moeTopK, m_moeSeed));
                 iTokenMoE *ctrl = dynamic_cast<iTokenMoE *>(e.get());
                 if (ctrl == nullptr) {
                     throw std::logic_error("RL::layers::TransformerEncoder: tokenMoE 工厂没有产出 iTokenMoE");
@@ -104,38 +105,18 @@ public:
         for (int i = 0; i < layers; ++i) {
             const unsigned layerSeed = s0 + 1009u * (unsigned)(i + 1);
             /*
-             *  C5-A2: `Transformer` 按标签模板化 ⇒ 这里按运行期 `act` 分派一次，
-             *  之后整条栈的激活就是**编译期类型**（`unique_ptr<iLayer>` 存的是
-             *  `Transformer<policy::*>`, 内部 FFN 也是同一标签）。
+             *  C5-A4: 整条栈的激活就是**本模板参数** `ActTag`（构造期不再有 switch：
+             *  枚举 → 标签的分派已经上移到装配层 `makeTransformerEncoder`）。
              */
-            switch (act) {
-            case ActKind::Tanh:
-                pushLayer<Transformer<policies::Tanh>>(m_stack, m_causalSetters,
-                    new Transformer<policies::Tanh>(dim, heads, m_ffn, causal, eps,
-                                                    layerSeed, attnBias, factory));
-                break;
-            case ActKind::Relu:
-                pushLayer<Transformer<policies::Relu>>(m_stack, m_causalSetters,
-                    new Transformer<policies::Relu>(dim, heads, m_ffn, causal, eps,
-                                                    layerSeed, attnBias, factory));
-                break;
-            case ActKind::GeluErf:
-                pushLayer<Transformer<policies::GeluErf>>(m_stack, m_causalSetters,
-                    new Transformer<policies::GeluErf>(dim, heads, m_ffn, causal, eps,
-                                                       layerSeed, attnBias, factory));
-                break;
-            case ActKind::Gelu:
-                pushLayer<Transformer<policies::Gelu>>(m_stack, m_causalSetters,
-                    new Transformer<policies::Gelu>(dim, heads, m_ffn, causal, eps,
-                                                    layerSeed, attnBias, factory));
-                break;
-            }
+            pushLayer<Transformer<ActTag>>(m_stack, m_causalSetters,
+                new Transformer<ActTag>(dim, heads, m_ffn, causal, eps, layerSeed, attnBias,
+                                        factory));
         }
         /*
-         *  C5-A2 的已知边界（写在这里免得后人误判）: 上面四个 case 里 pushLayer 的
-         *  模板实参必须与 `act` 一致 —— 这是全工程**唯一**"枚举与标签必须对上"的地方。
-         *  闸门 `test_rlcore_transformer` 的 [G] 节用不同 act 构造编码器并对拍手写栈，
-         *  映射写错会立刻表现为"两边激活不同"。
+         *  C5-A4 之后这里**不再有**枚举分派：`ActTag` 就是整条栈的激活。
+         *  枚举 → 标签的那一次映射上移到装配层 `makeTransformerEncoder`；
+         *  `test_rlcore_transformer` 的 [G] 节仍按旧签名（`ActKind` 参数）构造，
+         *  它走的就是装配层，所以映射写错依然会在"两边激活不同"处暴露。
          */
         if (m_finalNorm) { m_lnFinal.reset(new LayerNorm(dim, eps)); }
         buildParamLists();
@@ -360,8 +341,8 @@ private:
     int m_T = 0, m_B = 0, m_posLen = 0;
     bool m_was2d = true;
 
-    std::vector<std::unique_ptr<iLayer>> m_stack;   /* 实际是 Transformer<ActTag>（运行期按 act 分派） */
-    std::vector<std::function<void(bool)>> m_causalSetters;   /* C5-A2: 具体类型的 setCausal */
+    std::vector<std::unique_ptr<iLayer>> m_stack;   /* 实际是 Transformer<ActTag>（编译期定死） */
+    std::vector<std::function<void(bool)>> m_causalSetters;   /* 具体类型的 setCausal */
     std::vector<iTokenMoE *> m_tokenMoes;   /* 非拥有: 指向某层的 FFN 段 */
     std::unique_ptr<LayerNorm> m_lnFinal;
     Tensor m_pos;              /* (T,D) 可学位置嵌入 */
@@ -372,6 +353,36 @@ private:
     std::vector<Tensor *> m_params;
     std::vector<Tensor *> m_grads;
 };
+
+/* ---------------------------------------------------------------------------
+ *  装配层: `ActKind` -> 标签。**全工程唯一**按激活枚举分派编码器的地方。
+ * ------------------------------------------------------------------------- */
+inline std::unique_ptr<iLayer> makeTransformerEncoder(
+    ActKind kind, int dim, int heads, int layers, int ffnHidden = 0, bool causal = false,
+    bool usePos = true, bool finalNorm = true, float eps = 1e-5f, unsigned seed = 0u,
+    bool attnBias = false, int tokenMoEExperts = 0, int tokenMoETopK = 0)
+{
+    switch (kind) {
+    case ActKind::Tanh:
+        return std::unique_ptr<iLayer>(new TransformerEncoder<policies::Tanh>(
+            dim, heads, layers, ffnHidden, causal, usePos, finalNorm, eps, seed, attnBias,
+            tokenMoEExperts, tokenMoETopK));
+    case ActKind::Relu:
+        return std::unique_ptr<iLayer>(new TransformerEncoder<policies::Relu>(
+            dim, heads, layers, ffnHidden, causal, usePos, finalNorm, eps, seed, attnBias,
+            tokenMoEExperts, tokenMoETopK));
+    case ActKind::Gelu:
+        return std::unique_ptr<iLayer>(new TransformerEncoder<policies::Gelu>(
+            dim, heads, layers, ffnHidden, causal, usePos, finalNorm, eps, seed, attnBias,
+            tokenMoEExperts, tokenMoETopK));
+    case ActKind::GeluErf:
+        return std::unique_ptr<iLayer>(new TransformerEncoder<policies::GeluErf>(
+            dim, heads, layers, ffnHidden, causal, usePos, finalNorm, eps, seed, attnBias,
+            tokenMoEExperts, tokenMoETopK));
+    }
+    throw std::invalid_argument("RL::layers::makeTransformerEncoder: 未知激活种类（序号 " +
+                                std::to_string((int)kind) + "）");
+}
 
 }  // namespace layers
 }  // namespace RL

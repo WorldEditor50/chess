@@ -78,17 +78,30 @@ static double lossOf(const Tensor &y)
     return s;
 }
 
+
+/*
+ *  C5-A5 之后 SeqTransformer 按激活标签模板化，运行期入口是装配层
+ *  makeSeqTransformer(ActKind, …) -> unique_ptr<iLayer>。本套测试只要 iLayer 接口
+ *  （paramCount/params/grads/forward/backward），所以这里统一走装配层再转成 iLayer&。
+ */
+static std::unique_ptr<iLayer> makeSeq(int stateDim, int seqLen, int tokDim, int heads, int blocks,
+                                       int dff, bool usePos, ActKind kind, float eps, unsigned seed)
+{
+    return makeSeqTransformer(kind, stateDim, seqLen, tokDim, heads, blocks, dff, usePos, eps, seed);
+}
+
 /* ================= [1] 参数量与设计文档对齐 ================= */
 static void testParamCount()
 {
     std::printf("[1] 参数量与设计文档 §4.1 对齐\n");
-    SeqTransformer st(1710, 90, 64, 4, 2, 192, true, ActKind::Gelu, 1e-5f, 1u);
+    std::unique_ptr<iLayer> stOwn = makeSeq(1710, 90, 64, 4, 2, 192, true, ActKind::Gelu, 1e-5f, 1u);
+    iLayer &st = *stOwn;
     const int64_t pc = st.paramCount();
     const int64_t expect = 91731;
     std::printf("  stateDim=1710 seqLen=90 tokDim=64 heads=4 blocks=2 dff=192 -> 参数 %lld"
                 " (设计文档 %lld)\n", (long long)pc, (long long)expect);
     CHECK(pc == expect);
-    CHECK(st.featDim() == 19);
+    CHECK(dynamic_cast<SeqTransformer<RL::policies::Gelu> &>(st).featDim() == 19);
     CHECK(st.params().size() == st.grads().size());
     /* 参数张量个数: embed(W,b) 2 + pos 1 + 2 块 × 16 + outProj(W,b) 2 = 37。
        每块 16 个 = ln1(γ,β) 2 + 注意力 8 (q/k/v/o 各 W+b, 设计文档 §4.1 的口径
@@ -102,7 +115,8 @@ static void testFdGates()
 {
     std::printf("[2] 有限差分闸门 (小配置: stateDim=12, seqLen=4, tokDim=8, heads=2,"
                 " blocks=2, dff=6)\n");
-    SeqTransformer st(12, 4, 8, 2, 2, 6, true, ActKind::Gelu, 1e-5f, 7u);
+    std::unique_ptr<iLayer> stOwn = makeSeq(12, 4, 8, 2, 2, 6, true, ActKind::Gelu, 1e-5f, 7u);
+    iLayer &st = *stOwn;
     Tensor x{12};
     for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
 
@@ -198,7 +212,8 @@ static void testInvariants()
     /* ---- [3] 关位置嵌入 ⇒ 置换等变 ---- */
     std::printf("[3] 关位置嵌入 ⇒ 对 token 置换等变\n");
     {
-        SeqTransformer st(stateDim, T, 8, 2, 2, 6, /*usePos=*/false, ActKind::Gelu, 1e-5f, 11u);
+        std::unique_ptr<iLayer> stOwn = makeSeq(stateDim, T, 8, 2, 2, 6, /*usePos=*/false, ActKind::Gelu, 1e-5f, 11u);
+        iLayer &st = *stOwn;
         Tensor x{stateDim};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         /* 置换 perm: 把 token t 搬到槽 perm[t]; t=4 时 (3t+1)%4 是双射 */
@@ -229,7 +244,8 @@ static void testInvariants()
     /* ---- [4] 常量 token ⇒ 各 token 输出逐位相同 ---- */
     std::printf("[4] 常量 token ⇒ 输出逐位相同 (按行 softmax 的判别式)\n");
     {
-        SeqTransformer st(stateDim, T, 8, 2, 2, 6, /*usePos=*/false, ActKind::Gelu, 1e-5f, 12u);
+        std::unique_ptr<iLayer> stOwn = makeSeq(stateDim, T, 8, 2, 2, 6, /*usePos=*/false, ActKind::Gelu, 1e-5f, 12u);
+        iLayer &st = *stOwn;
         Tensor x{stateDim};
         for (int f = 0; f < F; ++f) {
             const float v = nextRand(-1.0f, 1.0f);
@@ -255,7 +271,8 @@ static void testInvariants()
     /* ---- [5] 正对照: 开位置嵌入 ⇒ 置换不等变 ---- */
     std::printf("[5] 正对照: 开位置嵌入 ⇒ 置换不等变\n");
     {
-        SeqTransformer st(stateDim, T, 8, 2, 2, 6, /*usePos=*/true, ActKind::Gelu, 1e-5f, 13u);
+        std::unique_ptr<iLayer> stOwn = makeSeq(stateDim, T, 8, 2, 2, 6, /*usePos=*/true, ActKind::Gelu, 1e-5f, 13u);
+        iLayer &st = *stOwn;
         Tensor x{stateDim};
         for (int64_t i = 0; i < x.numel(); ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
         int perm[8];
@@ -285,13 +302,14 @@ static void testInvariants()
 static void testErrors()
 {
     std::printf("[6] 错误路径\n");
-    CHECK_THROWS(SeqTransformer(13, 4, 8, 2, 1), std::invalid_argument);   /* 13 % 4 != 0 */
-    CHECK_THROWS(SeqTransformer(12, 4, 8, 3, 1), std::invalid_argument);   /* 8 % 3 != 0 */
-    CHECK_THROWS(SeqTransformer(0, 4, 8, 2, 1), std::invalid_argument);
-    CHECK_THROWS(SeqTransformer(12, 0, 8, 2, 1), std::invalid_argument);
-    CHECK_THROWS(SeqTransformer(12, 4, 8, 2, 0), std::invalid_argument);
+    CHECK_THROWS((makeSeqTransformer(ActKind::Gelu, 13, 4, 8, 2, 1)), std::invalid_argument);   /* 13 % 4 != 0 */
+    CHECK_THROWS((makeSeqTransformer(ActKind::Gelu, 12, 4, 8, 3, 1)), std::invalid_argument);   /* 8 % 3 != 0 */
+    CHECK_THROWS((makeSeqTransformer(ActKind::Gelu, 0, 4, 8, 2, 1)), std::invalid_argument);
+    CHECK_THROWS((makeSeqTransformer(ActKind::Gelu, 12, 0, 8, 2, 1)), std::invalid_argument);
+    CHECK_THROWS((makeSeqTransformer(ActKind::Gelu, 12, 4, 8, 2, 0)), std::invalid_argument);
 
-    SeqTransformer st(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 21u);
+    std::unique_ptr<iLayer> stOwn = makeSeq(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 21u);
+    iLayer &st = *stOwn;
     Tensor wrong{11};
     wrong.fill(0.0f);
     CHECK_THROWS(st.forward(wrong), std::invalid_argument);
@@ -306,12 +324,15 @@ static void testErrors()
     CHECK_THROWS(st.backward(badDy), std::invalid_argument);
     CHECK(y.numel() == 12);
 
-    SeqTransformer fresh(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 22u);
+    std::unique_ptr<iLayer> freshOwn = makeSeq(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 22u);
+    iLayer &fresh = *freshOwn;
     CHECK_THROWS(fresh.backward(y), std::logic_error);
 
     /* (1,stateDim) 与 (stateDim,) 等价 */
-    SeqTransformer a(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 23u);
-    SeqTransformer b(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 23u);
+    std::unique_ptr<iLayer> aOwn = makeSeq(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 23u);
+    iLayer &a = *aOwn;
+    std::unique_ptr<iLayer> bOwn = makeSeq(12, 4, 8, 2, 1, 6, true, ActKind::Gelu, 1e-5f, 23u);
+    iLayer &b = *bOwn;
     Tensor x2d{1, 12};
     for (int i = 0; i < 12; ++i) { x2d.data()[i] = 0.1f * (float)(i + 1); }
     Tensor x1d = x2d.view(RL::Shape{12});

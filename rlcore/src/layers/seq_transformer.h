@@ -66,6 +66,7 @@
 namespace RL {
 namespace layers {
 
+template <class ActTag = policies::Gelu>
 class SeqTransformer : public iLayer
 {
 public:
@@ -75,8 +76,7 @@ public:
      *  整层对 token 置换应当等变）。
      */
     SeqTransformer(int stateDim, int seqLen, int tokDim, int heads, int blocks,
-                   int dff = 0, bool usePos = true, ActKind act = ActKind::Gelu,
-                   float eps = 1e-5f, unsigned seed = 0u)
+                   int dff = 0, bool usePos = true, float eps = 1e-5f, unsigned seed = 0u)
         : m_stateDim(stateDim), m_seqLen(seqLen),
           m_featDim((seqLen > 0) ? (stateDim / seqLen) : 0),
           m_tokDim(tokDim), m_heads(heads), m_blocksN(blocks),
@@ -114,10 +114,11 @@ public:
          *  位置嵌入与 embed/outProj 仍归本类管，这样参数量与设计文档 §4.1 的
          *  91,731 保持逐项一致（编码器那边若加了 pos/finalLN 就会变 91,731+）。
          */
-        m_enc.reset(new TransformerEncoder(tokDim, heads, blocks, m_dff, act,
-                                           /*causal=*/false, /*usePos=*/false,
-                                           /*finalNorm=*/false, eps,
-                                           seed ? seed : 0u, /*attnBias=*/true));
+        /* C5-A5: 激活就是本模板参数 ActTag（不再有运行期枚举分派） */
+        m_enc.reset(new TransformerEncoder<ActTag>(tokDim, heads, blocks, m_dff,
+                                                   /*causal=*/false, /*usePos=*/false,
+                                                   /*finalNorm=*/false, eps,
+                                                   seed ? seed : 0u, /*attnBias=*/true));
         rebuildParamLists();
     }
 
@@ -313,7 +314,7 @@ private:
 
     Linear m_embed;
     Tensor m_pos;
-    std::unique_ptr<TransformerEncoder> m_enc;   /* 层栈 (位置嵌入/embed/outProj 仍归本类) */
+    std::unique_ptr<TransformerEncoder<ActTag>> m_enc;   /* 层栈 (位置嵌入/embed/outProj 仍归本类) */
     Linear m_outProj;
 
     Tensor m_x;      /* forward 的输入 (stateDim,) */
@@ -326,6 +327,34 @@ private:
     Tensor m_gPosStore;      /* 位置嵌入的梯度 (非子层, 自己管) */
     Tensor *m_gPos = nullptr;
 };
+
+/* ---------------------------------------------------------------------------
+ *  装配层: `ActKind` -> 标签。`SeqTransformer` 的调用方大多把"激活"从配置里读出来
+ *  （运行期枚举），所以这里保留一个按枚举分派的入口 —— 与 `makeFeedForward` /
+ *  `makeTransformer` / `makeTransformerEncoder` 同一个收口点，**类里**不再出现 ActKind。
+ * ------------------------------------------------------------------------- */
+inline std::unique_ptr<iLayer> makeSeqTransformer(ActKind kind, int stateDim, int seqLen, int tokDim,
+                                                  int heads, int blocks, int dff = 0,
+                                                  bool usePos = true, float eps = 1e-5f,
+                                                  unsigned seed = 0u)
+{
+    switch (kind) {
+    case ActKind::Tanh:
+        return std::unique_ptr<iLayer>(new SeqTransformer<policies::Tanh>(
+            stateDim, seqLen, tokDim, heads, blocks, dff, usePos, eps, seed));
+    case ActKind::Relu:
+        return std::unique_ptr<iLayer>(new SeqTransformer<policies::Relu>(
+            stateDim, seqLen, tokDim, heads, blocks, dff, usePos, eps, seed));
+    case ActKind::Gelu:
+        return std::unique_ptr<iLayer>(new SeqTransformer<policies::Gelu>(
+            stateDim, seqLen, tokDim, heads, blocks, dff, usePos, eps, seed));
+    case ActKind::GeluErf:
+        return std::unique_ptr<iLayer>(new SeqTransformer<policies::GeluErf>(
+            stateDim, seqLen, tokDim, heads, blocks, dff, usePos, eps, seed));
+    }
+    throw std::invalid_argument("RL::layers::makeSeqTransformer: 未知激活种类（序号 " +
+                                std::to_string((int)kind) + "）");
+}
 
 }  // namespace layers
 }  // namespace RL

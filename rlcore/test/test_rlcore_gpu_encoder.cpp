@@ -104,8 +104,12 @@ void runParity(const Cfg &cfg, bool usePos, bool finalNorm, bool causal)
 {
     std::printf("\n---- 对拍: D=%d H=%d F=%d T=%d L=%d usePos=%d finalNorm=%d causal=%d ----\n",
                 cfg.D, cfg.H, cfg.F, cfg.T, cfg.L, (int)usePos, (int)finalNorm, (int)causal);
-    RL::layers::TransformerEncoder enc(cfg.D, cfg.H, cfg.L, cfg.F, RL::layers::ActKind::Gelu,
-                                       causal, usePos, finalNorm, 1e-5f, 12345u);
+    /* C5-A4: 编码器已按标签模板化；本套测试要 positional()/layer 等具体访问器，
+       所以装配层建完就地转回 <Gelu> 那支（转换失败响亮抛）。 */
+    std::unique_ptr<RL::layers::iLayer> encBase =
+        RL::layers::makeTransformerEncoder(RL::layers::ActKind::Gelu, cfg.D, cfg.H, cfg.L, cfg.F,
+                                          causal, usePos, finalNorm, 1e-5f, 12345u);
+    auto &enc = dynamic_cast<RL::layers::TransformerEncoder<RL::policies::Gelu> &>(*encBase);
 
     const std::size_t n = (std::size_t)cfg.T * (std::size_t)cfg.D;
     std::vector<float> xh(n), dyh(n);
