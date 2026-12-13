@@ -217,6 +217,24 @@ public:
     Tensor &gateWeightGrad() { return *m_gWg; }
     Tensor &gateBiasGrad() { return *m_gbg; }
 
+    /*
+        ---------------- top-k 权重是否重归一化 (D2'' ②) ----------------
+        `legacy` 侧（`nn_net.cpp` 那条老路径）做的是 `g/Σ_{i∈S} g_i`，而框架里
+        `Moe` / `TokenMoEFFN` 直接用 g 本身 ⇒ 同一组权重、同一个局面，输出差
+        20~40%，而且**不报任何错**（这正是 D2'' 清单里"口径差异静默"的那一条）。
+        这里把两种口径都做成**显式开关**（默认关 = 与改动前逐位相同）：
+          * `off`（默认）:  y = Σ_{i∈S} g_i·e_i            （现有训练路径）
+          * `on`          :  y = Σ_{i∈S} (g_i/Sg)·e_i      （legacy 口径）
+        反向也要跟着改（不是"前向换了、反向没换"）：设 y = Σ (g_k/Sg)e_k、Sg = Σ g，
+        则 ∂y/∂g_k = (e_k − y)/Sg ⇒
+            d_gate_k = (⟨dY, e_k⟩ − ⟨dY, y⟩)/Sg
+        （`⟨dY,y⟩` 每个 k 都要减，正是"归一化的分母也在变"那一项），
+        再照常过激活的雅可比。专家路径按同样的 (g_i/Sg) 缩放。
+        ⚠ 必须在任何 forward 之前设置（与 `enableMlpGate` 同一条纪律）。
+    */
+    void setGateRenormalize(bool on) { m_renormGate = on; }
+    bool gateRenormalize() const { return m_renormGate; }
+
     /* ---------------- 门控变体 ---------------- */
     void setGateActivation(GateActivation a) { m_gateAct = a; }
     GateActivation gateActivation() const { return m_gateAct; }
@@ -405,10 +423,18 @@ public:
         m_out = Tensor{1, m_dim};
         m_out.fill(0.0f);
         float *op = m_out.data();
+        /* [D2''] 重归一化口径: 先把选中专家的门控概率求和 (Sg)，权重用 g_i/Sg */
+        float gScale = 1.0f;
+        if (m_renormGate) {
+            double sg = 0.0;
+            for (int s = 0; s < m_nSelected; ++s) { sg += (double)gp[m_selected[(std::size_t)s]]; }
+            gScale = (sg > 0.0) ? (float)(1.0 / sg) : 0.0f;
+        }
+        m_gateScale = gScale;
         for (int s = 0; s < m_nSelected; ++s) {
             const int i = m_selected[(std::size_t)s];
             m_expertOut[(std::size_t)i] = m_expertsOwned[(std::size_t)i]->forward(m_xRow);
-            const float gi = gp[i];
+            const float gi = gp[i] * gScale;
             const float *eo = m_expertOut[(std::size_t)i].data();
             for (int j = 0; j < m_dim; ++j) { op[j] += gi * eo[j]; }
             m_usageTotal[(std::size_t)i]++;
@@ -452,6 +478,21 @@ public:
             for (int j = 0; j < m_dim; ++j) { acc += dy[j] * eo[j]; }
             dg[i] = acc;
         }
+        /*
+           [D2''] 重归一化口径的反向: y = Σ (g_k/Sg)·e_k ⇒ ∂y/∂g_k = (e_k − y)/Sg
+           ⇒ d_gate_k = (⟨dY,e_k⟩ − ⟨dY,y⟩)/Sg。**漏掉 ⟨dY,y⟩ 这一项**是这条口径
+           最容易写错的地方（前向改了、反向只除以 Sg，看起来"也能学"）。
+        */
+        if (m_renormGate) {
+            float dotY = 0.0f;
+            const float *yo = m_out.data();
+            for (int j = 0; j < m_dim; ++j) { dotY += dy[j] * yo[j]; }
+            const float sc = m_gateScale;
+            for (int s = 0; s < m_nSelected; ++s) {
+                const int i = m_selected[(std::size_t)s];
+                dg[i] = (dg[i] - dotY) * sc;
+            }
+        }
 
         /* ---- 经激活的雅可比 ---- */
         Tensor dz{m_experts};
@@ -470,7 +511,7 @@ public:
         float *dx = dX.data();
         for (int s = 0; s < m_nSelected; ++s) {
             const int i = m_selected[(std::size_t)s];
-            const float gi = gp[i];
+            const float gi = gp[i] * m_gateScale;   /* [D2''] 重归一化时用 g_i/Sg */
             Tensor scaled = dyRow.clone();
             float *sp = scaled.data();
             for (int j = 0; j < m_dim; ++j) { sp[j] = gi * dy[j]; }
@@ -656,6 +697,8 @@ private:
     int m_topK = 0;
     GateActivation m_gateAct = GateActivation::Softmax;
     GateStructure m_gateStruct = GateStructure::Linear;
+    bool m_renormGate = false;   /* [D2''] top-k 权重是否按 Σg 重归一化 (默认关) */
+    float m_gateScale = 1.0f;    /* 最近一次 forward 的 1/Σg (反向往用) */
     int m_gateHidden = 0;
 
     /* 门控参数 (线性) */

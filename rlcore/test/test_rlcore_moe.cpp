@@ -629,6 +629,65 @@ static void testErrors()
     CHECK(std::memcmp(y1.data(), y2.data(), 4 * sizeof(float)) == 0);
 }
 
+/* ================= [R] D2'': top-k 权重重归一化 (g/Σg) ================= */
+/*
+ * 背景（D2'' ②）：legacy 那条路径把 top-k 的门控概率按 `g/Σ_{i∈S} g_i` 归一，
+ * 而框架的 `Moe`/`TokenMoEFFN` 直接用 g ⇒ 同一组权重、同一个输入，输出差 20~40%
+ * **且不报错**。这一节钉三件事：
+ *   [R1] 恒等专家 + 重归一化 ⇒ 输出**恒等于输入**（与门控取值无关的强不变量）;
+ *   [R2] 关/开两种口径的输出必须**明显不同**（正对照: 否则 [R1] 在任何"没接上开关"
+ *        的实现上也会通过 —— 那正是 D2'' 里"静默差异"的形态）;
+ *   [R3] 反向: 重归一化层的门控权重梯度 / 输入梯度对**中心差分**（fdGateMoe 同一套
+ *        闸门）—— 这条专门钉 `∂y/∂g_k = (e_k − y)/Sg` 里那个 `⟨dY,y⟩` 项：
+ *        漏掉它时前向仍"能学"，只有差分才抓得住。
+ */
+static void testGateRenormalize()
+{
+    std::printf("[R] D2'': top-k 权重重归一化 (g/Σg)\n");
+    const int D = 10, E = 4, K = 2;
+
+    Tensor x{D};
+    for (int i = 0; i < D; ++i) { x.data()[i] = nextRand(-1.0f, 1.0f); }
+
+    /* [R1] 恒等专家: Σ (g_i/Sg)·x = x */
+    {
+        Moe moe(D, E, K, identityFactory(), 4242u);
+        moe.setGateRenormalize(true);
+        CHECK(moe.gateRenormalize());
+        const Tensor y = moe.forward(x);
+        std::vector<float> want((std::size_t)D);
+        for (int i = 0; i < D; ++i) { want[(std::size_t)i] = x.data()[i]; }
+        const Worst w = compareVec("y(恒等专家+重归一化) = x", y.data(), want.data(), D, 1e-6, 1e-6);
+        CHECK(w.maxErr <= 1.0);
+    }
+
+    /* [R2] 正对照: 关掉重归一化后输出必须明显不同（否则这一节是自证的） */
+    double maxDiff = 0.0;
+    {
+        Moe on(D, E, K, identityFactory(), 4242u);
+        Moe off(D, E, K, identityFactory(), 4242u);
+        on.setGateRenormalize(true);
+        on.zeroGrad();
+        off.zeroGrad();
+        const Tensor yOn = on.forward(x).clone();
+        const Tensor yOff = off.forward(x).clone();
+        for (int i = 0; i < D; ++i) {
+            maxDiff = std::max(maxDiff, std::fabs((double)yOn.data()[i] - (double)yOff.data()[i]));
+        }
+        std::printf("  口径差 max|y_on − y_off| = %.4g (门控 top-%d 之和 Σg 决定)\n", maxDiff, K);
+        CHECK(maxDiff > 1e-3);
+    }
+
+    /* [R3] 反向: 用 MlpExpert 的 MoE 跑同一个差分闸门 (fdGateMoe 同时验 dX 与 g_Wg) */
+    {
+        const int H = 6;
+        Moe moe(D, E, K,
+                [H](int d) { return std::unique_ptr<iLayer>(new MlpExpert(d, H, 31u)); }, 909u);
+        moe.setGateRenormalize(true);
+        fdGateMoe("renorm=true (MlpExpert)", moe, x, 1e-3);
+    }
+}
+
 int main()
 {
     std::printf("==== RL::layers::Moe + softmax/激活 闸门 (M1-M4) ====\n");
@@ -638,6 +697,7 @@ int main()
     testFdGates();
     testAuxAndBias();
     testLogisticStarving();
+    testGateRenormalize();
     testErrors();
     std::printf("\n==== 结果: %d 通过 / %d 失败 ====\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
