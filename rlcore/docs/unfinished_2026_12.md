@@ -160,7 +160,7 @@
 | P3 | **`leafHandBlend` 默认仍为 0**；剂量口径已做成自动（`leafHandKAuto`）；**`b ≥ 1` 已跳过 critic 前向**（`leafHandOnly()`，同轮 A/B：**154.2 → 34.5 ms/步 = 4.47×**） | 64 sims：22.5%→**50.0%**（CI 不重）；**800 sims：b=0 15.0% / K=400 5.0% / K=2000 25.0% / auto-K 29.2%（inconclusive，CI 跨 50%）**；等时 150 ms：12.5%→17.5%；对 AB 仍 2.5%。⇒ **`leafHandKAuto` 按 `K = 400·sqrt(sims/64)` 自动放大，把深搜下的反转修回来了**（5.0% → 29.2%）；短路之后等时口径下 b=1.0 能搜到 ~4.5× 的模拟数（"等时下 A 只拿到 517 次"那一半原因已消掉） | **待拍板**：GUI 默认是否启用（现由 `CHESS_PPO_HAND_BLEND` 控制，默认关）；**待补读数**：① 800 sims 要 40–60 局才能定"打平还是仍落后"（1.5–2.5 h/格）；② **等时（如 1040 ms）在短路之后要复测** |
 | P4 | **棋力瓶颈仍是 critic 排序** | ρ(A0,Q)=0.31@64 / 0.39@256、top-1 5–7%、**网络首选==搜索首选 0%**；已试无效：加 sims、`leafValueScale` 三档、等权 blend、换骨干 | 差值得出（regret/advantage 头）或改监督；见 `heads_policy_value_regret_2026_12.md` §6 的 T2/T3 |
 | P5 | **SAC / DQN 家族没有检查点** ⇒ "所有 agent"覆盖不到 | `weights/` 里只有 `_temp_*`（测试临时文件）；台架只认 `sac/ppo/mcts/ab` | 补检查点，或扩 `bench_agent_arena` 的 `Kind`（装置改动） |
-| P6 | **台架默认不可复现** | 不传 `--seed-mcts-rng` 时同一命令两次 18.8% vs 31.2%（MCTS 基线走未播种的 `std::rand()`） | 把 `std::srand(seed)` 并进 `--seed`，或至少打印"未播种 ⇒ 不可复跑"的警告 |
+| P6 | **台架默认不可复现**（**已修**：默认播种） | 不传 `--seed-mcts-rng` 时同一命令两次 18.8% vs 31.2%（MCTS 基线走未播种的 `std::rand()`） | **已做**：`seedPlainRng` 默认 `true`（用 `--seed` 播种），新增 `--unseed-mcts-rng` 才退回旧行为且**打印显式警告**；`--seed-mcts-rng` 仍被接受（向后兼容）。验收：同一条命令（不带 `--seed-mcts-rng`）连跑两次得分率 **50.0% / 50.0%** 逐位一致；`--unseed-mcts-rng` 时报告里出现"未播种 ⇒ 不可复现" |
 | P7 | **门控梯度仍是逐样本写** | 只优化了 MHA 的 4 张大矩阵；`SparseMoE` 的 gate (E×dim) 没走延迟 | 收益按 E×dim 与 S 的比例估 <5%，可不动 |
 | P8 | **共享 trunk 口径下延迟 dW 关闭** | `SharedTrunkNet` 没有 `flushDeferredGrad()` 钩子 ⇒ 开了会**静默漏梯度** | 给 `SharedTrunkNet` 加转发（内部那条链同样是 TB+MHA），再放开 `(sharedTrunk_ == nullptr) &&` |
 

@@ -262,9 +262,12 @@ struct Cfg {
          * `pairedOpenings=1`: 用 `test/opening_book.h` 预生成 games 个开局 (局部
            `std::mt19937_64`, 只由 seed/index 决定), 每局用其中一个, 并打印开局集
            **FNV 指纹** —— 指纹变了 = 开局集变了, 两次读数不可比。
-         * `seedPlainRng=1`: `MCTS` 基线的 rollout 走 `std::rand()`, 而它的播种是
+         * `seedPlainRng`: `MCTS` 基线的 rollout 走 `std::rand()`, 而它的播种是
            `std::srand(time(nullptr))` (**一次/进程**, 见 mcts.cpp 的构造函数) ⇒ 基线
-           本身跨运行不可复现。打开它 = 用 `--seed` 显式播种, 于是同一命令**逐位可复现**。
+           本身跨运行不可复现（实测：同一条命令两次 **18.8% vs 31.2%**）。
+           **[2026-12 P6] 现在默认就播种**（用 `--seed`，于是同一命令逐位可复现）；
+           要退回旧行为用 `--unseed-mcts-rng`，那样报告里会打印一行显式警告。
+           `--seed-mcts-rng` 仍被接受（向后兼容，等价于默认）。
     */
     /*
        [2026-11 R4] SPRT 的开关与目标。
@@ -275,7 +278,7 @@ struct Cfg {
     bool  sprt = false;
     float sprtP1 = 0.55f;
     bool pairedOpenings = false;
-    bool seedPlainRng = false;
+    bool seedPlainRng = true;   /* [2026-12 P6] 默认播种（可复现）; --unseed-mcts-rng 退回 */
     std::vector<Opening> book;
     unsigned long long bookFnv = 0;
     int sacHidden = 64;
@@ -1359,6 +1362,9 @@ static void parseArgs(int argc, char **argv)
                  || std::strcmp(a, "--paired-openings=1") == 0) { g_cfg.pairedOpenings = true; }
         else if (std::strcmp(a, "--seed-mcts-rng") == 0
                  || std::strcmp(a, "--seed-mcts-rng=1") == 0) { g_cfg.seedPlainRng = true; }
+        /* [2026-12 P6] 退回"不播种 MCTS 的 std::rand()"（跨运行不可复现，会打印警告） */
+        else if (std::strcmp(a, "--unseed-mcts-rng") == 0
+                 || std::strcmp(a, "--seed-mcts-rng=0") == 0) { g_cfg.seedPlainRng = false; }
         /* [2026-11 R4] SPRT */
         else if (std::strcmp(a, "--sprt") == 0 || std::strncmp(a, "--sprt=", 7) == 0) {
             g_cfg.sprt = true;
@@ -1667,8 +1673,12 @@ int main(int argc, char **argv)
             std::printf("          (指纹变了 = 开局集变了, 两次运行**不可比**)\n");
         }
         if (g_cfg.seedPlainRng) {
-            std::printf("基线 RNG: std::srand(%u) (MCTS rollout 显式播种 => 可复现)\n",
+            std::printf("基线 RNG: std::srand(%u) (MCTS rollout 显式播种 => 可复现; 默认口径)\n",
                         g_cfg.seed);
+        } else {
+            std::printf("基线 RNG: **未播种** (MCTS rollout 用 time(nullptr) ⇒ "
+                        "**同一条命令跨运行不可复现**, 实测能差 18.8%% vs 31.2%%;\n"
+                        "          去掉 --unseed-mcts-rng 即恢复默认的可复现口径)\n");
         }
         std::printf("\n");
     }
