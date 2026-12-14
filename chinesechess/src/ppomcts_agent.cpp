@@ -11,6 +11,7 @@
 #include <cstdio>         /* selfCheckReport / printSortedRoot: std::snprintf */
 #include <random>         /* P0.1: 随机开局 (playRandomOpening) */
 #include <cstdlib>        /* std::getenv —— 训练进度诊断 (见 ppoTrainTrace) */
+#include <chrono>         /* [2026-12 P2 尾] 时间闸 (timeBudgetMs) 用的 steady_clock */
 #include <cstdarg>
 
 /* ================================================================
@@ -3727,9 +3728,30 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
     */
     lastSelectSims = (simulations > 0) ? simulations : 1;
 
+    /*
+       [2026-12 P2 收尾] **时间闸**（`timeBudgetMs > 0` 才生效，默认 0 = 关）。
+       从这里开始计时：把 `simulations` 退化成上限, 到时间就停 (见头文件里那段
+       为什么必须有的说明: 用"标定 sims"做等时只能到 ±40%, 而 40% 能把结论方向
+       翻过来)。`lastUsedSims` 记**真的**跑了多少次模拟。
+       ⚠ `overBudget()` 每次模拟查一次 steady_clock (~20 ns), 相对一次模拟的
+       ≥0.1 ms 可以忽略 —— 不需要"每 N 次查一次"的折中, 那样反而会在 N 很大时
+       让实际时长超出预算。
+    */
+    const bool useTimeBox = (timeBudgetMs > 0.0f);
+    const auto timeBoxStart = std::chrono::steady_clock::now();
+    const auto overBudget = [&]() -> bool {
+        if (!useTimeBox) { return false; }
+        const double el = (double)std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - timeBoxStart)
+                              .count();
+        return el >= (double)timeBudgetMs * 1000.0;
+    };
+    int usedSims = 0;
+
     /* 这个局面没有合法走法 (被将死/困毙): 返回"无效走法"让调用方自己判负。
        acquireRoot 已经把棋盘恢复原样 (它只临时对齐 sideToMove 算哈希)。 */
     if (rootID < 0) {
+        lastUsedSims = 0;
         return Step();
     }
 
@@ -3845,7 +3867,9 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
             if (warm > simulations) { warm = simulations; }
         }
         for (int sim = 0; sim < warm; sim++) {
+            if (overBudget()) { break; }   /* [时间闸] 默认关 ⇒ 一次都不跳 */
             runOneSimulation(rootID, simScratch);
+            usedSims++;
         }
         /* [2026-11] 顺序是硬约束: **先建带, 再让将军延伸往里加**。
            第一版把延伸写在建带之前, 于是它 push 进 m_band 的东西被
@@ -3935,14 +3959,19 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
             }
         }
         for (int sim = warm; sim < simulations; sim++) {
+            if (overBudget()) { break; }
             runOneSimulation(rootID, simScratch);
+            usedSims++;
         }
         m_band.clear();          /* 带宽只服务这一次搜索 (C2 的复核会以孩子为临时根) */
     } else {
         for (int sim = 0; sim < simulations; sim++) {
+            if (overBudget()) { break; }
             runOneSimulation(rootID, simScratch);
+            usedSims++;
         }
     }
+    lastUsedSims = usedSims;   /* [时间闸] 读数: 真的跑了多少次模拟 */
 
     /* ---- Select the best move ---- */
     /*

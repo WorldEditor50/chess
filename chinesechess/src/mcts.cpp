@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <algorithm>
+#include <chrono>   /* [2026-12 P2 尾] 时间闸 (timeBudgetMs) 的 steady_clock */
 #include <limits>
 #include <string>
 
@@ -318,7 +319,21 @@ Step MCTS::findBestMove(int color, int iterations)
     /* --------------------------------------------------------
      * Main MCTS loop
      * -------------------------------------------------------- */
+    /*
+       [2026-12 P2 尾] 时间闸（`timeBudgetMs > 0` 才生效；默认 0 = 关 ⇒ 逐位相同）。
+       每次迭代查一次 steady_clock（~20 ns，相对一次 rollout 的 ~1.3 ms 可忽略）。
+    */
+    const bool useTimeBox = (timeBudgetMs > 0.0f);
+    const auto timeBoxStart = std::chrono::steady_clock::now();
+    int usedIters = 0;
     for (int iter = 0; iter < iterations; iter++) {
+        if (useTimeBox) {
+            const double el =
+                (double)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - timeBoxStart)
+                    .count();
+            if (el >= (double)timeBudgetMs * 1000.0) { break; }
+        }
         std::vector<int> path;
         path.push_back(rootID);
 
@@ -353,7 +368,9 @@ Step MCTS::findBestMove(int color, int iterations)
             const Step &s = nodes[path[i]].step;
             chess.moveBack(&s, dummyReward);
         }
+        usedIters++;
     }
+    lastUsedSims = usedIters;   /* [时间闸] 读数 */
 
     /* --------------------------------------------------------
      * Choose the best move: the child of the root with the

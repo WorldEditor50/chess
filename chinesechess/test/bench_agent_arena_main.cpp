@@ -202,6 +202,18 @@ struct Cfg {
        所以换了叶子估值来源就该重扫这个常数。见 agent_strength_eval §6 候选。
     */
     float cpuctPpoA = -1.0f, cpuctPpoB = -1.0f;
+    /*
+       [2026-12 P2 收尾] 逐侧**时间闸**（`--timebox-a/--timebox-b=MS`，0 = 关）。
+       与 `--budget-*` 的区别:
+         * `--budget`：先标定 ms/模拟 → 反推一个**固定的 sims**（可复现，但每步成本
+           随局面浮动 3–4× ⇒ 实际时长只能到 ±40%）；
+         * `--timebox`：直接把墙钟预算交给搜索（每步时长 ±5%，但**模拟数随机器浮动**
+           ⇒ 不可逐位复现）。
+       两者都设时以 timebox 为准（它才是真的等时）。
+    */
+    float timeBoxA = 0.0f, timeBoxB = 0.0f;
+    /* 时间闸模式下的 sims 上限（到时间就停；上限只是"别忘了别跑太久"的兜底） */
+    int timeBoxSimsCap = 20000;
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
     bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
     bool thinkA = false, thinkB = false;       /* 思考头 (改权重, 需重训) */
@@ -511,7 +523,24 @@ struct Agent {
        所以这里加一个**逐侧覆盖**。
     */
     int simsOverride = 0;
+    /*
+       [2026-12 P2 收尾] **时间闸**（opt-in）: > 0 时把该侧 agent 的
+       `timeBudgetMs` 置上，并把 sims 给一个上限（`--timebox-sims-cap`）。
+       为什么: "标定 ms/模拟 → 反推 sims"只能到 ±40%，而 40% 足以把结论方向翻过来。
+       本字段记的是**请求值**；实际跑了多少看 `usedSims()`（读 agent 的 lastUsedSims）。
+    */
+    float timeBoxMs = 0.0f;
     bool trainable() const { return kind == Kind::SAC || kind == Kind::PPO; }
+
+    /* 最近一次 move 真的跑了多少次模拟（时间闸读数）；拿不到就返回 0 */
+    int usedSims() const
+    {
+        switch (kind) {
+        case Kind::PPO:  return ppo ? ppo->lastUsedSims : 0;
+        case Kind::MCTS: return mcts ? mcts->lastUsedSims : 0;
+        default:         return 0;
+        }
+    }
 
     Step move(int color, int sims)
     {
@@ -970,8 +999,17 @@ static GameStat playGame(Chess &c, Agent &A, Agent &B, int aColor, int sims,
         const double ms = nowMs() - t0;
         const long long missUsed = mover.ppo ? (mover.ppo->azPriorCacheMisses() - miss0) : 0;
 
-        if (aTurn) { aMsSum += ms; aMoves++; g.aNodes += (mover.simsOverride > 0) ? mover.simsOverride : sims; }
-        else       { bMsSum += ms; bMoves++; g.bNodes += (mover.simsOverride > 0) ? mover.simsOverride : sims; }
+        /*
+           [2026-12 P2 尾] `aNodes/bNodes` 记"真的搜了多少次模拟"。时间闸下请求值是
+           上限（20000）⇒ 直接加它会把节点数虚报几十倍；优先用 agent 的 `lastUsedSims`。
+        */
+        {
+            const int used = mover.usedSims();
+            const int counted = (used > 0) ? used
+                                           : ((mover.simsOverride > 0) ? mover.simsOverride : sims);
+            if (aTurn) { aMsSum += ms; aMoves++; g.aNodes += counted; }
+            else       { bMsSum += ms; bMoves++; g.bNodes += counted; }
+        }
         mover.pollLoss(aTurn ? g.aReported : g.bReported,
                        aTurn ? aFirst : bFirst,
                        aTurn ? aLast : bLast);
@@ -996,12 +1034,18 @@ static GameStat playGame(Chess &c, Agent &A, Agent &B, int aColor, int sims,
         }
 
         if (g_cfg.verbose) {
+            /*
+               [2026-12 P2 尾] `sims=` 原来打的是**请求值**（`simsOverride`）。开了时间闸
+               之后请求值是"上限(20000)"、实际跑的次数完全不同 ⇒ 两个都打出来：
+               `sims=上限 used=实际`（`used` 取 agent 的 `lastUsedSims`）。
+            */
             std::printf("      ply %3d %-5s (%d,%d)->(%d,%d) %8.1f ms  [%s]"
-                        " 先验前向=%lld sims=%d\n",
+                        " 先验前向=%lld sims=%d used=%d\n",
                         g.plies + 1, (turn == Stone::COLOR_RED) ? "RED" : "BLACK",
                         s.pos.x, s.pos.y, s.nextPos.x, s.nextPos.y, ms,
                         aTurn ? A.label.c_str() : B.label.c_str(),
-                        missUsed, mover.simsOverride > 0 ? mover.simsOverride : sims);
+                        missUsed, mover.simsOverride > 0 ? mover.simsOverride : sims,
+                        mover.usedSims());
         }
 
         double dummy = 0.0;
@@ -1463,6 +1507,9 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--hand-k-ppo-b")) { g_cfg.handKB = (float)std::atof(v); }
     else if (const char *v = val("--cpuct-ppo-a")) { g_cfg.cpuctPpoA = (float)std::atof(v); }
     else if (const char *v = val("--cpuct-ppo-b")) { g_cfg.cpuctPpoB = (float)std::atof(v); }
+    else if (const char *v = val("--timebox-a")) { g_cfg.timeBoxA = (float)std::atof(v); }
+    else if (const char *v = val("--timebox-b")) { g_cfg.timeBoxB = (float)std::atof(v); }
+    else if (const char *v = val("--timebox-sims-cap")) { g_cfg.timeBoxSimsCap = std::atoi(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
     else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
     else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
@@ -1724,6 +1771,32 @@ int main(int argc, char **argv)
                     (double)((g_cfg.cpuctPpoB >= 0.0f) ? g_cfg.cpuctPpoB : 1.414f));
     }
     /*
+       [2026-12 P2 收尾] **时间闸**：与 `--budget` 互斥（都设时以 timebox 为准）。
+       设了 timebox 就把该侧的 sims 抬到上限（到时间自然停），并在报告里把
+       "请求值 / 实际跑了多少次" 分开打印（`lastUsedSims` vs 入参）。
+    */
+    auto applyTimeBox = [&](Agent &ag, float ms, const char *tag) {
+        if (ms <= 0.0f) { return; }
+        ag.timeBoxMs = ms;
+        if (ag.ppo != nullptr) { ag.ppo->timeBudgetMs = ms; }
+        else if (ag.mcts != nullptr) { ag.mcts->timeBudgetMs = ms; }
+        else {
+            std::printf("[错误] --timebox-%s 只对 PPO / mcts 侧有效 (该侧 = %s)\n",
+                        tag, ag.label.c_str());
+            std::exit(1);
+        }
+        ag.simsOverride = g_cfg.timeBoxSimsCap;
+        std::printf("  [时间闸] %s: %.1f ms/步（上限 %d 次模拟；实际模拟数随局面浮动）\n",
+                    tag, (double)ms, g_cfg.timeBoxSimsCap);
+    };
+    applyTimeBox(A, g_cfg.timeBoxA, "a");
+    applyTimeBox(B, g_cfg.timeBoxB, "b");
+    if ((g_cfg.timeBoxA > 0.0f || g_cfg.timeBoxB > 0.0f) &&
+        (g_cfg.budgetA > 0.0 || g_cfg.budgetB > 0.0)) {
+        std::printf("  [警告] --timebox 与 --budget 同时给了 ⇒ **以 timebox 为准**"
+                    "（--budget 的标定会被 timebox 的 sims 上限覆盖）\n");
+    }
+    /*
        [2026-12 棋力评估] **等时对局**：`--budget-a/--budget-b=MS` 把"每步想花多少毫秒"
        换算成"这一步能做多少次模拟"。为什么要它：
          * 单次模拟的代价在不同骨干之间差 40×（MlpExpert 0.10 ms vs TB 4.5 ms，
@@ -1761,8 +1834,9 @@ int main(int argc, char **argv)
                         cb.tConfirm);
             return cb;
         };
-        if (g_cfg.budgetA > 0) { derive(A, g_cfg.budgetA, "A"); }
-        if (g_cfg.budgetB > 0) { derive(B, g_cfg.budgetB, "B"); }
+        /* [2026-12] 该侧已给时间闸 ⇒ 不再标定（timebox 才是真的等时；两者都设会互相打架） */
+        if (g_cfg.budgetA > 0 && g_cfg.timeBoxA <= 0.0f) { derive(A, g_cfg.budgetA, "A"); }
+        if (g_cfg.budgetB > 0 && g_cfg.timeBoxB <= 0.0f) { derive(B, g_cfg.budgetB, "B"); }
     }
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
