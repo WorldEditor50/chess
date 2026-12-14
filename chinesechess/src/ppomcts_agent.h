@@ -917,6 +917,19 @@ public:
      * ---------------------------------------------------------------- */
     float leafHandBlend = 0.0f;
     float leafHandK = 400.0f;
+    /*
+       [2026-12] **K 随搜索预算自动放大**（`leafHandKAuto` 默认 true）。
+       为什么：`tanh(v_hand/K)` 在 K 小时会把"1 个子"和"4 个子"的领先压成同一个数 ——
+       浅搜（64 模拟）时这一步无关紧要（实测 K=200/400/800 逐局相同），
+       深搜（800 模拟）时它直接抹掉量级信息：b=1.0 K=400 只有 5.0%，K=2000 回到 25.0%。
+       规则：`K = leafHandKBase · sqrt(sims / 64)`（sims 取 `selectMove` 的入参，
+       由 `lastSelectSims` 带进来；下限 8、上限 8·KBase）。
+       ⚠ 外部显式给了 `leafHandK`（台架的 `--hand-k-ppo-*`）时会把 `leafHandKAuto`
+       置 false ⇒ 用你给的那个数，不被本规则覆盖。
+    */
+    float leafHandKBase = 400.0f;
+    bool leafHandKAuto = true;
+    int lastSelectSims = 64;      /* selectMove 设进来，供 blendHandEval 算 K */
     /* 把 v_net 按 leafHandBlend/leafHandK 混上手工评估（b=0 时原样返回） */
     double blendHandEval(double vNet) const;
 

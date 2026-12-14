@@ -1044,7 +1044,22 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
     if (w > 1.0) { w = 1.0; }
     const double s = chess.evaluate();   /* 黑方视角: 正 = 黑有利 */
     const double vSide = (chess.sideToMove == Stone::COLOR_BLACK) ? s : -s;
-    const double k = (leafHandK > 1e-6f) ? (double)leafHandK : 400.0;
+    /*
+       [2026-12] K 的来源：`leafHandKAuto` 时按本次选点的模拟数放大
+       （`K = base·sqrt(sims/64)`，夹在 [8, 8·base]）—— 否则深搜下 `tanh` 会把
+       大子力差压平（800 模拟实测：K=400 → 5.0%，K=2000 → 25.0%）。
+       显式给了 `leafHandK`（台架 `--hand-k-ppo-*`）时 `leafHandKAuto` 已被置 false。
+    */
+    double k = (leafHandK > 1e-6f) ? (double)leafHandK : 400.0;
+    if (leafHandKAuto) {
+        const double base = (leafHandKBase > 1e-6f) ? (double)leafHandKBase : 400.0;
+        double sims = (double)(lastSelectSims > 0 ? lastSelectSims : 64);
+        double r = sims / 64.0;
+        if (r < 0.25) { r = 0.25; }
+        k = base * std::sqrt(r);
+        if (k < 8.0) { k = 8.0; }
+        if (k > 8.0 * base) { k = 8.0 * base; }
+    }
     const double hand = std::tanh(vSide / k);
     return (1.0 - w) * vNet + w * hand;
 }
@@ -3696,6 +3711,15 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
        打开它只为诊断 A/B ("Dirichlet 有效性": 同一局面开/关噪声, 看吃子着拿到多少访问)。
     */
     const int rootID = acquireRoot(color, evalRootNoise);
+
+    /*
+       [2026-12] 记录本次选点的模拟数 —— `blendHandEval` 用它把手工评估的 `K`
+       随预算放大（`leafHandKAuto`）。实测依据：800 模拟下 K=400 时 b=1.0 只有 5.0%
+       （`tanh(v/K)` 把 1~4 个子力的差压成同一个数），K=2000 时回到 25.0%；
+       而 64 模拟下 K=400 就够了（50.0%）。见
+       `chinesechess/docs/agent_strength_eval_2026_12.md` §2.6.1。
+    */
+    lastSelectSims = (simulations > 0) ? simulations : 1;
 
     /* 这个局面没有合法走法 (被将死/困毙): 返回"无效走法"让调用方自己判负。
        acquireRoot 已经把棋盘恢复原样 (它只临时对齐 sideToMove 算哈希)。 */

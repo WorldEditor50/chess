@@ -1394,7 +1394,7 @@ int main(int argc, char **argv)
             std::exit(1);
         }
         A.ppo->leafHandBlend = g_cfg.handBlendA;
-        if (g_cfg.handKA > 0.0f) { A.ppo->leafHandK = g_cfg.handKA; }
+        if (g_cfg.handKA > 0.0f) { A.ppo->leafHandK = g_cfg.handKA; A.ppo->leafHandKAuto = false; }
     }
     if (g_cfg.handBlendB >= 0.0f) {
         if (!B.ppo) {
@@ -1402,7 +1402,7 @@ int main(int argc, char **argv)
             std::exit(1);
         }
         B.ppo->leafHandBlend = g_cfg.handBlendB;
-        if (g_cfg.handKB > 0.0f) { B.ppo->leafHandK = g_cfg.handKB; }
+        if (g_cfg.handKB > 0.0f) { B.ppo->leafHandK = g_cfg.handKB; B.ppo->leafHandKAuto = false; }
     }
     if (g_cfg.handBlendA >= 0.0f || g_cfg.handBlendB >= 0.0f) {
         std::printf("  [手工评估混入] A: b=%.3f K=%.0f | B: b=%.3f K=%.0f"
