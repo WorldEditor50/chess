@@ -195,6 +195,13 @@ struct Cfg {
        见 ppomcts_agent.h 的 leafHandBlend; 读数见 docs/agent_strength_eval_2026_12.md */
     float handBlendA = -1.0f, handBlendB = -1.0f;
     float handKA = -1.0f, handKB = -1.0f;   /* 分子力折到 [−1,1] 的尺度 (>0 才生效) */
+    /*
+       [2026-12] **逐侧 PUCT 常数**（`--cpuct-ppo-a/b`，默认 −1 = 不动 = `c_puct=1.414`）。
+       为什么要它: b=1.0 之后叶子值是**手工评估**（tanh(v/K)，量级与网络 V 不同），
+       而 PUCT 的探索项是 `c·P·√N/(1+n)` —— 探索强度是相对 Q 的量级定的，
+       所以换了叶子估值来源就该重扫这个常数。见 agent_strength_eval §6 候选。
+    */
+    float cpuctPpoA = -1.0f, cpuctPpoB = -1.0f;
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
     bool hierA = false, hierB = false;         /* 分层动作分解 (改权重, 需重训) */
     bool thinkA = false, thinkB = false;       /* 思考头 (改权重, 需重训) */
@@ -1443,6 +1450,8 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--hand-blend-ppo-b")) { g_cfg.handBlendB = (float)std::atof(v); }
     else if (const char *v = val("--hand-k-ppo-a")) { g_cfg.handKA = (float)std::atof(v); }
     else if (const char *v = val("--hand-k-ppo-b")) { g_cfg.handKB = (float)std::atof(v); }
+    else if (const char *v = val("--cpuct-ppo-a")) { g_cfg.cpuctPpoA = (float)std::atof(v); }
+    else if (const char *v = val("--cpuct-ppo-b")) { g_cfg.cpuctPpoB = (float)std::atof(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
     else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
     else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
@@ -1679,6 +1688,29 @@ int main(int argc, char **argv)
                     (double)((g_cfg.handKA > 0.0f) ? g_cfg.handKA : 400.0f),
                     (double)((g_cfg.handBlendB >= 0.0f) ? g_cfg.handBlendB : 0.0f),
                     (double)((g_cfg.handKB > 0.0f) ? g_cfg.handKB : 400.0f));
+    }
+    /*
+       [2026-12] 逐侧 PUCT 常数（必须放在 `--budget` 之前 —— 它改变每步成本结构，
+       标定必须在最终配置上做，这条顺序上的教训见 §2.5.1 病灶 1）。
+    */
+    if (g_cfg.cpuctPpoA >= 0.0f) {
+        if (!A.ppo) {
+            std::printf("[错误] --cpuct-ppo-a 只对 PPO agent 有效 (A = %s)\n", A.label.c_str());
+            std::exit(1);
+        }
+        A.ppo->c_puct = g_cfg.cpuctPpoA;
+    }
+    if (g_cfg.cpuctPpoB >= 0.0f) {
+        if (!B.ppo) {
+            std::printf("[错误] --cpuct-ppo-b 只对 PPO agent 有效 (B = %s)\n", B.label.c_str());
+            std::exit(1);
+        }
+        B.ppo->c_puct = g_cfg.cpuctPpoB;
+    }
+    if (g_cfg.cpuctPpoA >= 0.0f || g_cfg.cpuctPpoB >= 0.0f) {
+        std::printf("  [PUCT] A: c=%.3f | B: c=%.3f  (默认 1.414; 探索项 c·P·√N/(1+n))\n",
+                    (double)((g_cfg.cpuctPpoA >= 0.0f) ? g_cfg.cpuctPpoA : 1.414f),
+                    (double)((g_cfg.cpuctPpoB >= 0.0f) ? g_cfg.cpuctPpoB : 1.414f));
     }
     /*
        [2026-12 棋力评估] **等时对局**：`--budget-a/--budget-b=MS` 把"每步想花多少毫秒"

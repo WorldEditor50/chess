@@ -164,13 +164,16 @@
 | P7 | **门控梯度仍是逐样本写** | 只优化了 MHA 的 4 张大矩阵；`SparseMoE` 的 gate (E×dim) 没走延迟 | 收益按 E×dim 与 S 的比例估 <5%，可不动 |
 | P8 | **共享 trunk 口径下延迟 dW 关闭**（**已查清：不是问题**） | 补上 `SharedTrunkNet::flushDeferredGrad()` 之后实测：共享口径只有 `SeqTokenMoeShared` 一支，骨干是 `PPOSeqExpert` —— 它**自己**持有 `wq/wk/wv/wo`、**不用 `RL::MultiHeadAttention`** ⇒ 延迟在这条链上**没有可延迟的对象**（真吃延迟的是 TB 骨干的 `TransformerBlock::attn`） | **已做**：① `SharedTrunkNet::flushDeferredGrad()`（转发五段 Net）+ `learnFromReplay` 放开 `(sharedTrunk_ == nullptr) &&`；② `test_shared_trunk` 新增 **[5b]** 闸门：两支（defer+flush vs 逐样本）梯度范数**逐位相同**（相对差 0.000e+00，当前 65 项 0 失败）—— 哪天共享口径换成 TB 骨干，这条会变成"刷后 > 刷前"而**不再**逐位相同，提醒你改成 1e-3 容差口径 |
 
-### 6.1 本轮新增的三个开关（都在默认路径之外，不传就逐位不变）
+### 6.1 本轮新增的开关（都在默认路径之外，不传就逐位不变）
 
 | 开关 | 作用 | 默认 |
 |---|---|---|
-| `--budget-a/--budget-b=MS`（`bench_agent_arena`） | 逐侧**时间**预算：标定 ms/模拟后反推 sims（等时对局） | 关（用 `--sims`） |
+| `--budget-a/--budget-b=MS`（`bench_agent_arena`） | 逐侧**时间**预算：热测法标定 + 夹逼插值后反推 sims（等时对局） | 关（用 `--sims`） |
 | `CHESS_PPO_HAND_BLEND` / `CHESS_PPO_HAND_K` | GUI 侧把手工评估混进叶子值（`leafHandBlend`） | **关**（b=0） |
 | `CHESS_DEFER_DW=0` | 关掉 MHA 的延迟权重梯度（回到逐样本 `g.w += d·xᵀ`） | 开（延迟累积） |
+| `--cpuct-ppo-a/b=F`（`bench_agent_arena`） | 逐侧 PUCT 常数 `c_puct`（探索项 `c·P·√N/(1+n)`） | 关（用 1.414） |
+| `--unseed-mcts-rng` | 退回"不播种 MCTS 的 `std::rand()`"（跨运行不可复现，会打印警告） | 关（**默认播种**） |
+| `CHESS_CALIB_TRACE=1` | 打印标定每次 walk 的每步耗时与先验前向数（诊断用） | 关 |
 
 > 另：`leafHandBlend >= 1.0` 时叶子估值**不再跑 critic 前向**（`leafHandOnly()`，返回值与
 > 原来逐位相同，只是省掉那次被 ×0 丢掉的前向）。同轮 A/B 每步 154.2 → **34.5 ms**（4.47×）。
