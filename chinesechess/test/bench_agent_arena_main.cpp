@@ -592,31 +592,185 @@ static void randomOpening(Chess &c, int &turn, int plies)
 /* ============================================================
  *  [2026-12 棋力评估] 标定"一次模拟多少毫秒"（等时对局用）
  *
- *  口径与 `bench_ppo_backbone_tb` 的"小标定"一致：同一局面下测 lo 次与 hi 次，
- *  差分掉根建立等固定开销：
- *      ms/模拟 = (t(hi) − t(lo)) / (hi − lo)
- *  两个测量用**同一个局面**（`Chess` 拷贝一份），避免开局不同带来的偏差。
+ *  **历史**：原来只有 `calibrateMsPerSim(lo=8, hi=40)`，口径是
+ *      ms/模拟 = (t(hi) − t(lo)) / (hi − lo)      —— 差掉固定开销
+ *  它只给斜率、不给截距，因此等时对局无法把"每步固定开销"算进预算（见下）。
+ *  两点差分现在是三点最小二乘拟合的**退化情形**，函数已合并进 calibrateBudget
+ *  （`bench_ppo_backbone_tb` 里那份独立的小标定不受影响，仍走两点口径）。
  * ============================================================ */
-static double calibrateMsPerSim(Agent &ag, int lo, int hi)
+
+/* ============================================================
+ *  [2026-12 棋力评估 P2] 带**截距**的标定：每步时间 = 固定开销 + 模拟数 × ms/模拟
+ *
+ *  为什么必须补（实测）：请求 150 ms/步，A 实际跑了 189.7 ms/步 ——
+ *  `calibrateMsPerSim` 只给斜率，而每步还有**固定开销**（根建立 + 首次先验前向，
+ *  实测 ≈ 40 ms/步，占预算的 27%）。等时对局的"等"就不成立。
+ *
+ *  做法：同一局面测三个点（lo / mid / hi 次模拟），最小二乘拟合
+ *      t(s) = fixed + perSim · s
+ *  再用 `sims = round((budget − fixed) / perSim)` 反推。
+ *  三点都打印出来（规则 4 的精神：读数必须自带自变量），拟合失败（斜率 ≤ 0）
+ *  时退回旧口径（fixed=0，用 t(hi)/hi 当斜率，偏保守）。
+ * ============================================================ */
+struct BudgetCalib
 {
-    if (lo <= 0) { lo = 8; }
-    if (hi <= lo) { hi = lo * 5; }
-    Chess c1;
-    c1.reset();
+    double perSim  = 1.0;   /* ms/模拟（斜率，三点拟合） */
+    double fixedMs = 0.0;   /* 每步固定开销（截距，三点拟合） */
+    int    lo = 8, mid = 40, hi = 80;
+    double tLo = 0.0, tMid = 0.0, tHi = 0.0;
+    bool   fitted = false;  /* true = 三点最小二乘拟合成功 */
+    int    sims = 8;        /* 最终采用的模拟数 */
+    double tFinal = 0.0;    /* 最终 sims 下的**实测** ms/步 */
+    double tConfirm = 0.0;  /* 同 sims 复测（诊断冷启动） */
+    bool   converged = false;
+    int    iters = 0;
+    int    traceS[8] = {0};
+    double traceT[8] = {0.0};
+};
+
+/*  「热」测法：在**对局用的那块棋盘**上连续走 kMoves 步，返回**去掉第一步**的平均 ms/步。
+ *
+ *  ⚠ 这里踩过一个坑（2026-12，必须写下来）：第一版自己造了一块 `Chess c` 来"走棋"，
+ *  而 agent 内部持有的是**对局那块 `board`**（`buildAgent` 时绑的）—— 于是
+ *  `ag.move()` 一直在搜**初始局面**，我的 `c.moveForward()` 对它毫无影响。
+ *  读数于是变成"初始局面的 67 次模拟 = 162.8 ms"，而真实对局同 sims 只有
+ *  **25 ms/步**（6×），"等时"差了一个数量级。⇒ 标定必须用**同一块棋盘**。 */
+static double timeMoveWarm(Agent &ag, Chess &board, int sims, int kMoves,
+                           double *firstOut = nullptr)
+{
+    board.reset();
     int turn = Stone::COLOR_RED;
-    randomOpening(c1, turn, 4);
-    Chess c2 = c1;
+    randomOpening(board, turn, 4);
+    double sum = 0.0;
+    int n = 0;
+    const bool trace = (std::getenv("CHESS_CALIB_TRACE") != nullptr);
+    for (int i = 0; i < kMoves; ++i) {
+        if (board.getResult(turn) != Chess::RESULT_ONGOING) { break; }
+        const double t0 = nowMs();
+        const long long miss0 = ag.ppo ? ag.ppo->azPriorCacheMisses() : 0;
+        const Step s = ag.move(turn, sims);
+        const double ms = nowMs() - t0;
+        if (trace) {
+            const long long miss1 = ag.ppo ? ag.ppo->azPriorCacheMisses() : 0;
+            std::printf("      [标定trace] warm i=%d sims=%d turn=%d legal?=%d "
+                        "先验前向=%lld => %.1f ms\n",
+                        i, sims, turn, (int)s.valid, miss1 - miss0, ms);
+        }
+        if (i == 0) { if (firstOut) { *firstOut = ms; } }
+        else { sum += ms; ++n; }
+        if (!s.valid) { break; }
+        double dummy = 0.0;
+        board.moveForward(&s, dummy);
+        turn = (turn == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
+    }
+    if (n <= 0) { return (firstOut != nullptr) ? *firstOut : 0.0; }
+    return sum / (double)n;
+}
+
+/*  「多点择优」打分：离预算越近越好，**超预算要罚**（超时比少搜更不可接受） */
+static double budgetScore(double t, double budget)
+{
+    const double d = t - budget;
+    return std::fabs(d) + ((d > 0.0) ? 0.5 * d : 0.0);
+}
+
+static BudgetCalib calibrateBudget(Agent &ag, Chess &board, double budgetMs)
+{
+    BudgetCalib cb;
+    cb.lo = 8; cb.mid = 40; cb.hi = 80;
+    /* 三点标定也用**对局那块棋盘**（见 timeMoveWarm 的坑） */
+    board.reset();
+    {
+        int turn = Stone::COLOR_RED;
+        randomOpening(board, turn, 4);
+    }
     const double t0 = nowMs();
-    (void)ag.move(c1.sideToMove, lo);
+    (void)ag.move(board.sideToMove, cb.lo);
     const double t1 = nowMs();
-    (void)ag.move(c2.sideToMove, hi);
+    (void)ag.move(board.sideToMove, cb.mid);
     const double t2 = nowMs();
-    const double dLo = t1 - t0;
-    const double dHi = t2 - t1;
-    const double per = (dHi - dLo) / (double)(hi - lo);
-    /* 差分可能因噪声为负 ⇒ 退回"用 hi 那次直接除"（含固定开销，偏大 ⇒ 预算偏保守） */
-    if (!(per > 1e-6)) { return (dHi > 1e-6) ? (dHi / (double)hi) : 1.0; }
-    return per;
+    (void)ag.move(board.sideToMove, cb.hi);
+    const double t3 = nowMs();
+    cb.tLo = t1 - t0; cb.tMid = t2 - t1; cb.tHi = t3 - t2;
+
+    /* 三点最小二乘: y = a + b·x */
+    const double xs[3] = {(double)cb.lo, (double)cb.mid, (double)cb.hi};
+    const double ys[3] = {cb.tLo, cb.tMid, cb.tHi};
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        sx += xs[i]; sy += ys[i]; sxx += xs[i] * xs[i]; sxy += xs[i] * ys[i];
+    }
+    const double den = 3.0 * sxx - sx * sx;
+    double b = 0.0, a = 0.0;
+    bool ok = false;
+    if (den > 1e-9) {
+        b = (3.0 * sxy - sx * sy) / den;
+        a = (sy - b * sx) / 3.0;
+        ok = (b > 1e-6);
+    }
+    if (ok) {
+        cb.perSim = b;
+        /* 截距理论上 > 0（根建立 + 首次先验前向）；负的只能是噪声 ⇒ 夹到 0 */
+        cb.fixedMs = (a > 0.0) ? a : 0.0;
+        cb.fitted = true;
+    } else {
+        /* 拟合失败：退回旧口径（用最大点直接除，含固定开销 ⇒ 预算偏保守） */
+        cb.perSim = (cb.tHi > 1e-6) ? (cb.tHi / (double)cb.hi) : 1.0;
+        cb.fixedMs = 0.0;
+        cb.fitted = false;
+    }
+
+    int s = 8;
+    if (cb.perSim > 0.0) {
+        const double usable = budgetMs - cb.fixedMs;   /* 留给"模拟"的那部分时间 */
+        if (usable > 0.0) { s = (int)std::lround(usable / cb.perSim); }
+    }
+    if (s < 8) { s = 8; }
+    if (s > 20000) { s = 20000; }
+    cb.sims = s;
+
+    /*
+       ★ 定点迭代（2026-12 P2 补）：三点斜率在"真实对局"里**不同档**。
+      实测现场（`--budget-a=150 --hand-blend-ppo-a=1.0`，短路之后）：标定给出
+      2.55 ms/模拟 ⇒ 59 模拟/步，而 A 真实只跑 **22.8 ms/步**，mcts 150 ms/步
+      ⇒ "等时"差 6.6×。原因有三：选项应用顺序、标定用的不是对局那块棋盘、
+      冷树 vs 热树（详见 agent_strength_eval_2026_12.md §2.5.1）。
+      ⇒ 用**热测法 + 比例修正**把标定钉在目标时间上，并且：
+          · 每个候选 s 测 **2 遍**（各 4 步、去掉第一步）取**较大值** ——
+            单位置的 4 步样本噪声极大：实测同一候选 s 两次测出 181.6 与 623.6 ms；
+          · 只接受 `t ≤ budget`；增长时留 10% 余量（`s ← s·0.9·budget/t`）；
+          · 最多 6 轮，每轮 (s, t) 都记进 trace 一起打印。
+    */
+    {
+        double bestT = 1e30, bestScore = 1e30;
+        int bestS = s;
+        const int kMaxIter = 6;
+        int cur = s;
+        for (int it = 0; it < kMaxIter; ++it) {
+            const double t1 = timeMoveWarm(ag, board, cur, 4);
+            const double t2 = timeMoveWarm(ag, board, cur, 4);
+            const double tb = (t2 > t1) ? t2 : t1;   /* 取较大值 = 保守 */
+            cb.iters = it + 1;
+            if (it < 8) { cb.traceS[it] = cur; cb.traceT[it] = tb; }
+            const double sc = budgetScore(tb, budgetMs);
+            if (sc < bestScore) { bestScore = sc; bestT = tb; bestS = cur; }
+            if (tb <= budgetMs && tb >= 0.80 * budgetMs) { break; }
+            if (!(tb > 1e-6)) { break; }
+            int nxt = (int)std::lround(0.9 * (double)cur * budgetMs / tb);
+            if (nxt < 8) { nxt = 8; }
+            if (nxt > 20000) { nxt = 20000; }
+            if (nxt == cur) { break; }
+            cur = nxt;
+        }
+        cb.sims = bestS;
+        cb.tFinal = bestT;
+        cb.converged = (bestT <= budgetMs && bestT >= 0.80 * budgetMs);
+        /* 复测一次（同 sims）三个样本里取最大，作为"真实对局上界"的估计 */
+        const double c1 = timeMoveWarm(ag, board, bestS, 4);
+        const double c2 = timeMoveWarm(ag, board, bestS, 4);
+        cb.tConfirm = (c2 > c1) ? c2 : c1;
+    }
+    return cb;
 }
 
 /* ============================================================
@@ -657,8 +811,10 @@ static GameStat playGame(Chess &c, Agent &A, Agent &B, int aColor, int sims,
         Agent &mover = aTurn ? A : B;
 
         const double t0 = nowMs();
+        const long long miss0 = mover.ppo ? mover.ppo->azPriorCacheMisses() : 0;
         const Step s = mover.move(turn, sims);
         const double ms = nowMs() - t0;
+        const long long missUsed = mover.ppo ? (mover.ppo->azPriorCacheMisses() - miss0) : 0;
 
         if (aTurn) { aMsSum += ms; aMoves++; g.aNodes += (mover.simsOverride > 0) ? mover.simsOverride : sims; }
         else       { bMsSum += ms; bMoves++; g.bNodes += (mover.simsOverride > 0) ? mover.simsOverride : sims; }
@@ -686,10 +842,12 @@ static GameStat playGame(Chess &c, Agent &A, Agent &B, int aColor, int sims,
         }
 
         if (g_cfg.verbose) {
-            std::printf("      ply %3d %-5s (%d,%d)->(%d,%d) %8.1f ms  [%s]\n",
+            std::printf("      ply %3d %-5s (%d,%d)->(%d,%d) %8.1f ms  [%s]"
+                        " 先验前向=%lld sims=%d\n",
                         g.plies + 1, (turn == Stone::COLOR_RED) ? "RED" : "BLACK",
                         s.pos.x, s.pos.y, s.nextPos.x, s.nextPos.y, ms,
-                        aTurn ? A.label.c_str() : B.label.c_str());
+                        aTurn ? A.label.c_str() : B.label.c_str(),
+                        missUsed, mover.simsOverride > 0 ? mover.simsOverride : sims);
         }
 
         double dummy = 0.0;
@@ -1332,35 +1490,6 @@ int main(int argc, char **argv)
     A.simsOverride = g_cfg.simsA;
     B.simsOverride = g_cfg.simsB;
     /*
-       [2026-12 棋力评估] **等时对局**：`--budget-a/--budget-b=MS` 把"每步想花多少毫秒"
-       换算成"这一步能做多少次模拟"。为什么要它：
-         * 单次模拟的代价在不同骨干之间差 40×（MlpExpert 0.10 ms vs TB 4.5 ms，
-           见 bench_ppo_backbone_tb），所以"等模拟数"和"等时间"是两个完全不同的问题；
-         * 界面按固定 sims 跑（PPO_SIMS=1600），而人类感知的是**每步多久**；
-         * 本工程唯一测出过棋力的杠杆是模拟次数 ⇒ 要把"时间预算"变成"模拟数"再比。
-       做法（与 bench_ppo_backbone_tb 的"小标定"同口径）：
-         ms/模拟 = (t(hi 次) − t(lo 次)) / (hi − lo)   —— 差掉根建立等固定开销；
-         sims    = clamp(round(budget / ms/模拟), 8, 20000)。
-       不传则完全不动（`simsOverride` 仍取 `--sims-a/--sims-b`/`--sims`）。
-    */
-    if (g_cfg.budgetA > 0 || g_cfg.budgetB > 0) {
-        auto derive = [](Agent &ag, double budgetMs, const char *tag) {
-            const double msPerSim = calibrateMsPerSim(ag, 8, 40);
-            int sims = 8;
-            if (msPerSim > 0.0) {
-                sims = (int)std::lround(budgetMs / msPerSim);
-            }
-            if (sims < 8) { sims = 8; }
-            if (sims > 20000) { sims = 20000; }
-            ag.simsOverride = sims;
-            std::printf("  [等时预算] %s: %.1f ms/步预算 -> %.4f ms/模拟 => **%d 次模拟/步**\n",
-                        tag, budgetMs, msPerSim, sims);
-            return msPerSim;
-        };
-        if (g_cfg.budgetA > 0) { derive(A, g_cfg.budgetA, "A"); }
-        if (g_cfg.budgetB > 0) { derive(B, g_cfg.budgetB, "B"); }
-    }
-    /*
        [2026-11 V2] 叶子价值缩放: 只对 PPO 侧有意义。给到非 PPO 侧就**响亮失败** ——
        "旋钮打错边、现象是没差别"正是第一轮 1.00x 差点被误读的那条教训。
     */
@@ -1411,6 +1540,46 @@ int main(int argc, char **argv)
                     (double)((g_cfg.handKA > 0.0f) ? g_cfg.handKA : 400.0f),
                     (double)((g_cfg.handBlendB >= 0.0f) ? g_cfg.handBlendB : 0.0f),
                     (double)((g_cfg.handKB > 0.0f) ? g_cfg.handKB : 400.0f));
+    }
+    /*
+       [2026-12 棋力评估] **等时对局**：`--budget-a/--budget-b=MS` 把"每步想花多少毫秒"
+       换算成"这一步能做多少次模拟"。为什么要它：
+         * 单次模拟的代价在不同骨干之间差 40×（MlpExpert 0.10 ms vs TB 4.5 ms，
+           见 bench_ppo_backbone_tb），所以"等模拟数"和"等时间"是两个完全不同的问题；
+         * 界面按固定 sims 跑（PPO_SIMS=1600），而人类感知的是**每步多久**；
+         * 本工程唯一测出过棋力的杠杆是模拟次数 ⇒ 要把"时间预算"变成"模拟数"再比。
+       做法（**P2 之后**：三点最小二乘 + 热测法定点迭代）：
+         t(s) = 固定开销 + ms/模拟 · s   （同一局面测 8 / 40 / 80 三次模拟）
+         sims = clamp(round((budget − 固定开销) / ms/模拟), 8, 20000)
+         再用"连续走 4 步的平均耗时"按比例修正，直到 |t − budget| ≤ 12%。
+       ⚠ **位置很关键**：必须放在 vscale / hand-blend **之后** —— 第一版放在它们之前，
+       实测（`--hand-blend-ppo-a=1.0 --budget-a=150`）标定跑的是 b=0 的口径（每步还要
+       一次 critic 前向），给出 2.55 ms/模拟 ⇒ 59 模拟/步，而真实对局（b=1.0 短路了
+       critic 前向）只花 **22.8 ms/步**，对手 mcts 却是 150 ms/步 —— "等时"差 6.6×。
+       不传则完全不动（`simsOverride` 仍取 `--sims-a/--sims-b`/`--sims`）。
+    */
+    if (g_cfg.budgetA > 0 || g_cfg.budgetB > 0) {
+        auto derive = [&board](Agent &ag, double budgetMs, const char *tag) {
+            const BudgetCalib cb = calibrateBudget(ag, board, budgetMs);
+            ag.simsOverride = cb.sims;
+            std::printf("  [等时预算] %s: 预算 %.1f ms/步 | 三点标定 "
+                        "t(8)=%.2f t(40)=%.2f t(80)=%.2f ms "
+                        "=> 斜率 %.4f ms/模拟 + **固定 %.2f ms/步** (%s)\n",
+                        tag, budgetMs, cb.tLo, cb.tMid, cb.tHi,
+                        cb.perSim, cb.fixedMs,
+                        cb.fitted ? "三点最小二乘" : "拟合失败, 退回 t(hi)/hi");
+            std::printf("             定点迭代 %d 轮:", cb.iters);
+            for (int i = 0; i < cb.iters && i < 8; ++i) {
+                std::printf(" [s=%d ⇒ %.1f ms]", cb.traceS[i], cb.traceT[i]);
+            }
+            std::printf("  => **%d 次模拟/步**（实测上界 %.1f ms/步，%s）复测上界 %.1f ms/步\n",
+                        cb.sims, cb.tFinal,
+                        cb.converged ? "落在 [0.8,1.0]×预算" : "未收敛: 取最接近预算的一档",
+                        cb.tConfirm);
+            return cb;
+        };
+        if (g_cfg.budgetA > 0) { derive(A, g_cfg.budgetA, "A"); }
+        if (g_cfg.budgetB > 0) { derive(B, g_cfg.budgetB, "B"); }
     }
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
