@@ -689,9 +689,15 @@ static double budgetScore(double t, double budget)
     return std::fabs(d) + ((d > 0.0) ? 0.5 * d : 0.0);
 }
 
-/*  造一个"固定开局"的局面当标定基准（两块：主基准 + 复核基准）。
+/*  造一个"固定开局"的局面当标定基准（**五块**：从开局到中局）。
  *  为什么必须固定：见 timeMoveWarm 的注释 —— 每个候选 s 若从不同局面出发，
- *  候选之间就不可比（实测同一 s 两次差 3.4×）。 */
+ *  候选之间就不可比（实测同一 s 两次差 3.4×）。
+ *  ⚠ 为什么要五块而不是两块：只用开局两块时，标定说"1210 模拟 = 145 ms"，
+ *  而去掉开局后**整局实测平均 288.9 ms/步**（2×，中局分支多、新增节点多）；
+ *  且随机出来的三块本身抖动大（同一预算下两次运行分别定出 514 与 1308 模拟）。
+ *  最终复测对五块各走一遍取**最大**值 ⇒ 等于按"最贵的那类局面"定预算（保守）。*/
+static const int kCalibBasePlies[5] = {4, 8, 16, 24, 40};
+
 static void makeCalibBase(Chess &out, int plies)
 {
     out.reset();
@@ -705,8 +711,10 @@ static BudgetCalib calibrateBudget(Agent &ag, Chess &board, double budgetMs)
     BudgetCalib cb;
     cb.lo = 8; cb.mid = 40; cb.hi = 80;
     Chess base1, base2;
-    makeCalibBase(base1, 4);
-    makeCalibBase(base2, 6);
+    makeCalibBase(base1, kCalibBasePlies[0]);
+    makeCalibBase(base2, kCalibBasePlies[1]);
+    Chess bases[5];
+    for (int i = 0; i < 5; ++i) { makeCalibBase(bases[i], kCalibBasePlies[i]); }
     /* 三点标定也用**对局那块棋盘**、且从同一个基准局面出发（见 timeMoveWarm 的坑） */
     board = base1;
     const double t0 = nowMs();
@@ -892,21 +900,24 @@ static BudgetCalib calibrateBudget(Agent &ag, Chess &board, double budgetMs)
         }
         if (chosen < 8) { chosen = 8; }
         if (chosen > 20000) { chosen = 20000; }
-        /* ④ 换一个基准局面（base2）复测：把"换局面"的离散度也量出来；
-              若仍超 25%，按比例收一次。 */
-        double c1 = timeMoveWarm(ag, board, base1, chosen, 4);
-        double c2 = timeMoveWarm(ag, board, base2, chosen, 4);
-        if (c1 > c2) { c2 = c1; }
-        if (c2 > 1.25 * budgetMs && c2 > 1e-6) {
+        /* ④ 换局面复测（**五块基准** 4/8/16/24/40 手，取**最大**值）：等于按"最贵
+              的那类局面"定预算（保守）；超 25% 按比例收，最多收两轮。 */
+        auto confirmMax = [&](int ss) -> double {
+            double m = 0.0;
+            for (int i = 0; i < 5; ++i) {
+                const double t = timeMoveWarm(ag, board, bases[i], ss, 4);
+                if (t > m) { m = t; }
+            }
+            return m;
+        };
+        double c2 = confirmMax(chosen);
+        for (int shr = 0; shr < 2 && c2 > 1.25 * budgetMs && c2 > 1e-6; ++shr) {
             int shrunk = (int)std::lround((double)chosen * budgetMs / c2);
             if (shrunk < 8) { shrunk = 8; }
-            if (shrunk < chosen) {
-                chosen = shrunk;
-                c1 = timeMoveWarm(ag, board, base1, chosen, 4);
-                c2 = timeMoveWarm(ag, board, base2, chosen, 4);
-                if (c1 > c2) { c2 = c1; }
-                cb.shrunkAgain = true;
-            }
+            if (shrunk >= chosen) { break; }
+            chosen = shrunk;
+            c2 = confirmMax(chosen);
+            cb.shrunkAgain = true;
         }
         cb.sims = chosen;
         cb.tFinal = chosenT;
