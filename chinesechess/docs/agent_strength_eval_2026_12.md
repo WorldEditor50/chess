@@ -306,6 +306,40 @@ K = leafHandKBase · sqrt(sims / 64)        （sims = selectMove 的入参, 由 
 * 剂量口径现在**不需要人手调**：`leafHandKAuto` 按 `sqrt(sims/64)` 自动放大，
   浅搜 ⇒ K=400，深搜 ⇒ K 跟着涨。
 
+#### 2.6.4 `b ≥ 1` 时**跳过 critic 前向**（`leafHandOnly()`，2026-12 新增）
+
+`b = 1.0` 的语义是"叶子值完全由手工评估给出"，但实现上原来仍然**先跑一遍 critic 前向**
+（`ppo.value(...)` / `encodeState(...)`）再把它的结果乘以 `1 − b = 0` 扔掉 —— 每步白烧
+一次网络前向。现在 `blendHandEval` 前面加了一道短路：
+
+```
+leafHandOnly()  ⟺  leafHandBlend >= 1.0f
+evaluateLeaf() / evaluateLeafAtNode()（非融合路径）
+    命中 leafHandOnly() 时：不 encodeState、不 ppo.value，直接返回
+        blendHandEval(0.0f) = tanh(v_side / K)
+终局（±1 / 0）永不混合、也永不短路
+```
+
+* `b < 1`（含**默认 b = 0**）路径**一个字节没变**：仍然先跑 critic 再把结果混合。
+* `K` 仍走 §2.6.2 的 auto-K，所以短路后的估值与原来 b=1.0 逐位相同 —— 只是**不再算**
+  那份被丢掉的前向。
+
+**同轮 A/B（同一份二进制、同一批命令，`--a=ppo --b=ppo --games=4 --sims=64 --plies=120
+--backbone-ppo-a/b=seq --pos-*-=2d --load-a/b=weights/ppomcts_seq_agent.dat
+--hand-blend-ppo-a=1.0 --seed=20261221 --seed-mcts-rng`）**：
+
+| 侧 | 配置 | 实测 ms/步 | 局分（A 视角） |
+|---|---|---|---|
+| A | `b=1.0` + 短路 | **34.5** | 1 胜 / 0 负 / 3 和（62.5% [21.9, 90.8] inconclusive） |
+| B | `b=0`（默认，仍算 critic） | 154.2 | — |
+
+* **4.47× 的每步成本差**（同一轮内的比值，合规）。代价结构上"b=1.0 该是 2×"，
+  实测 4.47× 是因为 `b=0` 每**次模拟**都要再做一次 critic 前向（4.5 ms/次模拟里的
+  绝大部分），而 `b=1.0` 的每次模拟只剩树操作 + 手工评估（≈0.54 ms/次模拟），
+  先验前向由 `azPriorCache` 摊到每个节点一次。
+* 于是等时口径下 `b=1.0` 现在能搜到原来 **~4.5×** 的模拟数 —— 这正是 §2.6 读法 3
+  （"等时下 A 只拿到 517 次模拟"）的解法。**等时对局的结论待复测**（见遗留表 P3）。
+
 ---
 
 ## 3. 头质量诊断（`bench_value_rank`，这是"为什么弱"的读数）

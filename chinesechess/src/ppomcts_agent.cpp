@@ -1022,6 +1022,11 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
             }
         }
     }
+    /*
+       [2026-12] `b ≥ 1` ⇒ critic 的 V 权重恰为 0 ⇒ **不做这次 critic 前向**
+       （省一半叶子访存：critic 与 actor 各约 47 MB/模拟）。策略先验那条路照旧。
+    */
+    if (leafHandOnly()) { return blendHandEval(0.0); }
     return blendHandEval((double)ppo.value(leafStateScratch) * (double)leafValueScale);
 }
 
@@ -1075,6 +1080,7 @@ double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
         /* 必须按**叶子走棋方**视角给: 此刻 chess.sideToMove 就是叶子的走棋方 */
         return (winner == chess.sideToMove) ? 1.0 : -1.0;
     }
+    if (leafHandOnly()) { return blendHandEval(0.0); }   /* b≥1 ⇒ 不必算 critic 的 V */
     encodeState(leafStateScratch);
     return blendHandEval((double)ppo.value(leafStateScratch) * (double)leafValueScale);
 }

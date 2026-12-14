@@ -930,6 +930,13 @@ public:
     float leafHandKBase = 400.0f;
     bool leafHandKAuto = true;
     int lastSelectSims = 64;      /* selectMove 设进来，供 blendHandEval 算 K */
+    /*
+       [2026-12] `b >= 1` ⇒ critic 的 V 权重恰好为 0 ⇒ **不必做那次 critic 前向**。
+       省下来的正是叶子估值的一半访存（critic 与 actor 各 47 MB/sim）：
+       调用点会跳过 `ppo.value(...)` / `encodeState(...)`，直接返回手工评估归一。
+       （策略先验仍要走网络 —— 那是另一路，且 `azPriorCache` 命中时不会再前向。）
+    */
+    bool leafHandOnly() const { return leafHandBlend >= 1.0f; }
     /* 把 v_net 按 leafHandBlend/leafHandK 混上手工评估（b=0 时原样返回） */
     double blendHandEval(double vNet) const;
 

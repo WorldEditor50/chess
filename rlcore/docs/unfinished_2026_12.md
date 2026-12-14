@@ -157,7 +157,7 @@
 |---|---|---|---|
 | P1 | **训练反向仍比 main 慢 1.38×** | 3442 vs 2501 ms/批（延迟 dW 之后）；TB 反向 17.6 ms 里 **`ei += wᵀ·dq` 仍要读 35 MB/样本**（这块无法靠累加顺序消掉） | 把"5 条 ei 累加"与 flush 的 GEMM 合并成一次 pass，或把激活层也按 S 行批量化；验收 `bench_ppo_backbone_tb` + `probe_tb_segments` |
 | P2 | **`--budget` 标定不含每步固定开销** | 实测：请求 150 ms/步，实际 189.7 ms/步（80 模拟 ×1.87 + **≈40 ms 固定**） | 标定时同时测 1 次与 S 次模拟、线性拟合出 intercept；验收：实际值落在请求值 ±10% |
-| P3 | **`leafHandBlend` 默认仍为 0**；剂量口径已做成自动（`leafHandKAuto`） | 64 sims：22.5%→**50.0%**（CI 不重）；**800 sims：b=0 15.0% / K=400 5.0% / K=2000 25.0% / auto-K 29.2%（inconclusive，CI 跨 50%）**；等时 150 ms：12.5%→17.5%；对 AB 仍 2.5%。⇒ **`leafHandKAuto` 按 `K = 400·sqrt(sims/64)` 自动放大，把深搜下的反转修回来了**（5.0% → 29.2%） | **待拍板**：GUI 默认是否启用（现由 `CHESS_PPO_HAND_BLEND` 控制，默认关）；**待补读数**：800 sims 要 40–60 局才能定"打平还是仍落后"（1.5–2.5 h/格） |
+| P3 | **`leafHandBlend` 默认仍为 0**；剂量口径已做成自动（`leafHandKAuto`）；**`b ≥ 1` 已跳过 critic 前向**（`leafHandOnly()`，同轮 A/B：**154.2 → 34.5 ms/步 = 4.47×**） | 64 sims：22.5%→**50.0%**（CI 不重）；**800 sims：b=0 15.0% / K=400 5.0% / K=2000 25.0% / auto-K 29.2%（inconclusive，CI 跨 50%）**；等时 150 ms：12.5%→17.5%；对 AB 仍 2.5%。⇒ **`leafHandKAuto` 按 `K = 400·sqrt(sims/64)` 自动放大，把深搜下的反转修回来了**（5.0% → 29.2%）；短路之后等时口径下 b=1.0 能搜到 ~4.5× 的模拟数（"等时下 A 只拿到 517 次"那一半原因已消掉） | **待拍板**：GUI 默认是否启用（现由 `CHESS_PPO_HAND_BLEND` 控制，默认关）；**待补读数**：① 800 sims 要 40–60 局才能定"打平还是仍落后"（1.5–2.5 h/格）；② **等时（如 1040 ms）在短路之后要复测** |
 | P4 | **棋力瓶颈仍是 critic 排序** | ρ(A0,Q)=0.31@64 / 0.39@256、top-1 5–7%、**网络首选==搜索首选 0%**；已试无效：加 sims、`leafValueScale` 三档、等权 blend、换骨干 | 差值得出（regret/advantage 头）或改监督；见 `heads_policy_value_regret_2026_12.md` §6 的 T2/T3 |
 | P5 | **SAC / DQN 家族没有检查点** ⇒ "所有 agent"覆盖不到 | `weights/` 里只有 `_temp_*`（测试临时文件）；台架只认 `sac/ppo/mcts/ab` | 补检查点，或扩 `bench_agent_arena` 的 `Kind`（装置改动） |
 | P6 | **台架默认不可复现** | 不传 `--seed-mcts-rng` 时同一命令两次 18.8% vs 31.2%（MCTS 基线走未播种的 `std::rand()`） | 把 `std::srand(seed)` 并进 `--seed`，或至少打印"未播种 ⇒ 不可复跑"的警告 |
@@ -171,3 +171,7 @@
 | `--budget-a/--budget-b=MS`（`bench_agent_arena`） | 逐侧**时间**预算：标定 ms/模拟后反推 sims（等时对局） | 关（用 `--sims`） |
 | `CHESS_PPO_HAND_BLEND` / `CHESS_PPO_HAND_K` | GUI 侧把手工评估混进叶子值（`leafHandBlend`） | **关**（b=0） |
 | `CHESS_DEFER_DW=0` | 关掉 MHA 的延迟权重梯度（回到逐样本 `g.w += d·xᵀ`） | 开（延迟累积） |
+
+> 另：`leafHandBlend >= 1.0` 时叶子估值**不再跑 critic 前向**（`leafHandOnly()`，返回值与
+> 原来逐位相同，只是省掉那次被 ×0 丢掉的前向）。同轮 A/B 每步 154.2 → **34.5 ms**（4.47×）。
+> `b < 1`（含默认 0）路径未变。
