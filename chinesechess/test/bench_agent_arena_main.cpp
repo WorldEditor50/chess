@@ -626,6 +626,8 @@ struct BudgetCalib
     double tFinal = 0.0;    /* 最终 sims 下的**实测** ms/步 */
     double tConfirm = 0.0;  /* 同 sims 复测（诊断冷启动） */
     bool   converged = false;
+    bool   interpolated = false;   /* 用了 log-log 夹逼插值 */
+    bool   shrunkAgain = false;    /* 复测超 30% ⇒ 又收了一次 */
     int    iters = 0;
     int    traceS[8] = {0};
     double traceT[8] = {0.0};
@@ -638,12 +640,15 @@ struct BudgetCalib
  *  `ag.move()` 一直在搜**初始局面**，我的 `c.moveForward()` 对它毫无影响。
  *  读数于是变成"初始局面的 67 次模拟 = 162.8 ms"，而真实对局同 sims 只有
  *  **25 ms/步**（6×），"等时"差了一个数量级。⇒ 标定必须用**同一块棋盘**。 */
-static double timeMoveWarm(Agent &ag, Chess &board, int sims, int kMoves,
-                           double *firstOut = nullptr)
+static double timeMoveWarm(Agent &ag, Chess &board, const Chess &base, int sims,
+                           int kMoves, double *firstOut = nullptr)
 {
-    board.reset();
-    int turn = Stone::COLOR_RED;
-    randomOpening(board, turn, 4);
+    /* ⚠ 每个候选 s 必须从**同一个局面**出发（`base` 是事先定好的开局）：
+       第一版每次都重新 `randomOpening` ⇒ 不同候选测的是不同局面，
+       实测同一 s 的两次复测能差 3.4×（181.6 vs 623.6 ms）、
+       不同 s 之间还会出现"更深的反而更便宜"的假象。 */
+    board = base;
+    int turn = board.sideToMove;
     double sum = 0.0;
     int n = 0;
     const bool trace = (std::getenv("CHESS_CALIB_TRACE") != nullptr);
@@ -677,16 +682,26 @@ static double budgetScore(double t, double budget)
     return std::fabs(d) + ((d > 0.0) ? 0.5 * d : 0.0);
 }
 
+/*  造一个"固定开局"的局面当标定基准（两块：主基准 + 复核基准）。
+ *  为什么必须固定：见 timeMoveWarm 的注释 —— 每个候选 s 若从不同局面出发，
+ *  候选之间就不可比（实测同一 s 两次差 3.4×）。 */
+static void makeCalibBase(Chess &out, int plies)
+{
+    out.reset();
+    int turn = Stone::COLOR_RED;
+    randomOpening(out, turn, plies);
+    (void)turn;
+}
+
 static BudgetCalib calibrateBudget(Agent &ag, Chess &board, double budgetMs)
 {
     BudgetCalib cb;
     cb.lo = 8; cb.mid = 40; cb.hi = 80;
-    /* 三点标定也用**对局那块棋盘**（见 timeMoveWarm 的坑） */
-    board.reset();
-    {
-        int turn = Stone::COLOR_RED;
-        randomOpening(board, turn, 4);
-    }
+    Chess base1, base2;
+    makeCalibBase(base1, 4);
+    makeCalibBase(base2, 6);
+    /* 三点标定也用**对局那块棋盘**、且从同一个基准局面出发（见 timeMoveWarm 的坑） */
+    board = base1;
     const double t0 = nowMs();
     (void)ag.move(board.sideToMove, cb.lo);
     const double t1 = nowMs();
@@ -745,33 +760,151 @@ static BudgetCalib calibrateBudget(Agent &ag, Chess &board, double budgetMs)
           · 最多 6 轮，每轮 (s, t) 都记进 trace 一起打印。
     */
     {
-        double bestT = 1e30, bestScore = 1e30;
-        int bestS = s;
-        const int kMaxIter = 6;
+        /*
+           ★ 定点迭代 + **夹逼插值**（2026-12 P2 二次修）
+           实测（固定局面之后，`--hand-blend-ppo-a=1.0`）A 的每步成本
+           **对模拟数是凸的**（见下），于是"按 budget/t 比例跳"会在两端来回振荡、
+           6 轮都收敛不了：
+
+             s=  189 →   73.1 ms (0.39 ms/模拟)      s= 909 →   93.2 ms (0.10)
+             s= 1268 →  159.3 ms (0.13)              s= 1635 →  530.7 ms (0.32)
+             s= 2084 → 1238.8 ms (0.59)              s= 2994 → 2295.8 ms (0.77)
+             s= 5864 → 2735.6 ms (0.47)
+
+           （原因：模拟越多、树越深 ⇒ **每个模拟摊到的新增节点数上升**，
+             而每个新增节点要一次先验前向。所以没有"每模拟多少钱"这个常数。）
+           ⇒ 改成：把每次实测的 (s, t) 都收着，然后
+              ① 在"最后一个 t ≤ budget 的 s"与"第一个 t > budget 的 s"之间
+                 **按 log-log 插值**求 s*（凸函数两边夹必然夹住根）；
+              ② 没有超预算的点就取最大的那个 s，反之取最小的那个 s；
+              ③ 最后用 base2 复测一次，若仍超 30% 再按比例收一次。
+        */
+        const int kMaxIter = 8;
+        int ps[16] = {0};
+        double pt[16] = {0.0};
+        int np = 0;
+
+        /* 测一次候选 s（同局面两遍取较大值，保守），并把 (s,t) 收进点集/打印 trace */
+        auto probe = [&](int ss) -> double {
+            const double t1 = timeMoveWarm(ag, board, base1, ss, 4);
+            const double t2 = timeMoveWarm(ag, board, base1, ss, 4);
+            const double tb = (t2 > t1) ? t2 : t1;
+            if (cb.iters < 8) { cb.traceS[cb.iters] = ss; cb.traceT[cb.iters] = tb; }
+            cb.iters++;
+            if (np < 16) { ps[np] = ss; pt[np] = tb; ++np; }
+            return tb;
+        };
+        /* 当前夹逼区间：sLo = 最大的"t ≤ budget"点，sHi = 最小的"t > budget"点 */
+        auto bracket = [&](int &loS, double &loT, int &hiS, double &hiT) {
+            loS = 0; hiS = 0; loT = 0.0; hiT = 0.0;
+            for (int i = 0; i < np; ++i) {
+                if (pt[i] <= budgetMs) {
+                    if (ps[i] > loS) { loS = ps[i]; loT = pt[i]; }
+                } else {
+                    if (hiS == 0 || ps[i] < hiS) { hiS = ps[i]; hiT = pt[i]; }
+                }
+            }
+        };
+        /* log-log 插值求"预算点"（返回 0 = 没有夹住） */
+        auto interp = [&](int loS, double loT, int hiS, double hiT) -> int {
+            if (loS <= 0 || hiS <= 0 || !(loT > 1e-6) || !(hiT > loT) || hiS <= loS) {
+                return 0;
+            }
+            const double lx = std::log((double)loS) +
+                              (std::log(budgetMs) - std::log(loT)) *
+                                  (std::log((double)hiS) - std::log((double)loS)) /
+                                  (std::log(hiT) - std::log(loT));
+            int r = (int)std::lround(std::exp(lx));
+            if (r <= loS) { r = loS; }
+            if (r >= hiS) { r = hiS - 1; }
+            return r;
+        };
+
+        /* ① 先把候选拉进预算附近（限幅缩放，避免一次跳到 4 秒） */
         int cur = s;
         for (int it = 0; it < kMaxIter; ++it) {
-            const double t1 = timeMoveWarm(ag, board, cur, 4);
-            const double t2 = timeMoveWarm(ag, board, cur, 4);
-            const double tb = (t2 > t1) ? t2 : t1;   /* 取较大值 = 保守 */
-            cb.iters = it + 1;
-            if (it < 8) { cb.traceS[it] = cur; cb.traceT[it] = tb; }
-            const double sc = budgetScore(tb, budgetMs);
-            if (sc < bestScore) { bestScore = sc; bestT = tb; bestS = cur; }
+            const double tb = probe(cur);
             if (tb <= budgetMs && tb >= 0.80 * budgetMs) { break; }
             if (!(tb > 1e-6)) { break; }
-            int nxt = (int)std::lround(0.9 * (double)cur * budgetMs / tb);
+            int loS = 0, hiS = 0;
+            double loT = 0.0, hiT = 0.0;
+            bracket(loS, loT, hiS, hiT);
+            if (loS > 0 && hiS > 0) { break; }   /* 已经夹住 ⇒ 下面去插值精修 */
+            double ratio = budgetMs / tb;
+            if (ratio > 3.0) { ratio = 3.0; }
+            if (ratio < 0.25) { ratio = 0.25; }
+            int nxt = (int)std::lround((double)cur * ratio);
             if (nxt < 8) { nxt = 8; }
             if (nxt > 20000) { nxt = 20000; }
             if (nxt == cur) { break; }
             cur = nxt;
         }
-        cb.sims = bestS;
-        cb.tFinal = bestT;
-        cb.converged = (bestT <= budgetMs && bestT >= 0.80 * budgetMs);
-        /* 复测一次（同 sims）三个样本里取最大，作为"真实对局上界"的估计 */
-        const double c1 = timeMoveWarm(ag, board, bestS, 4);
-        const double c2 = timeMoveWarm(ag, board, bestS, 4);
-        cb.tConfirm = (c2 > c1) ? c2 : c1;
+        /* ② 夹逼 + 精修：每轮在被夹住的区间里插一个点，把区间收窄
+              （凸函数 ⇒ log-log 插值会**高估** s（给出偏大的模拟数），所以最终
+                还要拿"已测到的最大 t ≤ budget"那个点，不用插值出来的数字） */
+        int chosen = 0;
+        double chosenT = 0.0;
+        for (int ref = 0; ref < 3; ++ref) {
+            int loS = 0, hiS = 0;
+            double loT = 0.0, hiT = 0.0;
+            bracket(loS, loT, hiS, hiT);
+            const int cand = interp(loS, loT, hiS, hiT);
+            if (cand <= 0) { break; }
+            if (cand == loS || cand == hiS) { break; }
+            bool seen = false;
+            for (int i = 0; i < np; ++i) { if (ps[i] == cand) { seen = true; } }
+            if (seen) { break; }
+            const double tc = probe(cand);
+            if (tc <= budgetMs && tc >= 0.85 * budgetMs) { break; }
+        }
+        /* ③ 最终选择：**已测点**里"t ≤ budget 的最大 s"；若一个都没有，取最小的 s
+              （最小超支）；若都远小于预算，取最大的 s。 */
+        {
+            int loS = 0, hiS = 0;
+            double loT = 0.0, hiT = 0.0;
+            bracket(loS, loT, hiS, hiT);
+            if (loS > 0) {
+                chosen = loS; chosenT = loT;
+                /* 预算内还有余量（<80%）且夹逼区间很宽 ⇒ 用插值再要一档（保守 0.9） */
+                if (loT < 0.80 * budgetMs && hiS > 0 && hiT > 0.0) {
+                    const int ci = interp(loS, loT, hiS, hiT);
+                    const int safe = (ci > 0) ? (int)std::lround((double)ci * 0.9) : 0;
+                    if (safe > loS && safe < hiS) { chosen = safe; chosenT = loT; cb.interpolated = true; }
+                }
+            } else if (hiS > 0) {
+                /* 全部超预算：取**最小 s** 的一点（超支最少） */
+                int sm = ps[0];
+                double tm = pt[0];
+                for (int i = 1; i < np; ++i) {
+                    if (ps[i] < sm) { sm = ps[i]; tm = pt[i]; }
+                }
+                chosen = sm; chosenT = tm;
+            } else {
+                chosen = s; chosenT = 0.0;
+            }
+        }
+        if (chosen < 8) { chosen = 8; }
+        if (chosen > 20000) { chosen = 20000; }
+        /* ④ 换一个基准局面（base2）复测：把"换局面"的离散度也量出来；
+              若仍超 25%，按比例收一次。 */
+        double c1 = timeMoveWarm(ag, board, base1, chosen, 4);
+        double c2 = timeMoveWarm(ag, board, base2, chosen, 4);
+        if (c1 > c2) { c2 = c1; }
+        if (c2 > 1.25 * budgetMs && c2 > 1e-6) {
+            int shrunk = (int)std::lround((double)chosen * budgetMs / c2);
+            if (shrunk < 8) { shrunk = 8; }
+            if (shrunk < chosen) {
+                chosen = shrunk;
+                c1 = timeMoveWarm(ag, board, base1, chosen, 4);
+                c2 = timeMoveWarm(ag, board, base2, chosen, 4);
+                if (c1 > c2) { c2 = c1; }
+                cb.shrunkAgain = true;
+            }
+        }
+        cb.sims = chosen;
+        cb.tFinal = chosenT;
+        cb.tConfirm = c2;
+        cb.converged = (chosenT <= budgetMs && chosenT >= 0.80 * budgetMs);
     }
     return cb;
 }
@@ -1578,9 +1711,10 @@ int main(int argc, char **argv)
             for (int i = 0; i < cb.iters && i < 8; ++i) {
                 std::printf(" [s=%d ⇒ %.1f ms]", cb.traceS[i], cb.traceT[i]);
             }
-            std::printf("  => **%d 次模拟/步**（实测上界 %.1f ms/步，%s）复测上界 %.1f ms/步\n",
-                        cb.sims, cb.tFinal,
-                        cb.converged ? "落在 [0.8,1.0]×预算" : "未收敛: 取最接近预算的一档",
+            std::printf("  => **%d 次模拟/步**（%s%s）| 换局面复测上界 %.1f ms/步\n",
+                        cb.sims,
+                        cb.interpolated ? "夹逼插值(保守 0.9)" : "已测点里 t≤预算的最大 s",
+                        cb.shrunkAgain ? " + 复测后按比例再收一次" : "",
                         cb.tConfirm);
             return cb;
         };

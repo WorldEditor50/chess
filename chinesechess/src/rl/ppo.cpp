@@ -2447,7 +2447,8 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
             const char *v = std::getenv("CHESS_DEFER_DW");
             return !(v != nullptr && *v == '0');
         }();
-        deferDWGrad() = (sharedTrunk_ == nullptr) && kDeferEnabled;
+        /* [2026-12 P8] 共享 trunk 口径也能开（`SharedTrunkNet` 现在有 flush 转发） */
+        deferDWGrad() = kDeferEnabled;
     }
     /*
        每个 epoch **重新抽** batchSize 条 (注意 `pick` 在内层循环里), 所以一次更新看到
@@ -2519,11 +2520,11 @@ void RL::PPO::flushDeferredGradAll()
         if (l != nullptr) { l->flushDeferredGrad(); }
     }
     /*
-       ⚠ `sharedTrunk_` 没有 `flushDeferredGrad()`（它是 `SharedTrunkNet` 这层包装，
-       不继承 iLayer）。所以**共享 trunk 口径下不开延迟**（见 learnFromReplay 里
-       `deferDWGrad() = (sharedTrunk_ == nullptr);` 的那一行）—— 否则它的 MHA 梯度
-       会攒着不刷 = 静默漏梯度，比慢得多更糟。
+       [2026-12 P8] 共享 trunk 口径：`SharedTrunkNet` 原本**没有** `flushDeferredGrad()`
+       （它是三张 `Net` 的包装、不继承 `iLayer`），所以那时只能在 `learnFromReplay`
+       里把延迟关掉。现在它有了同语义的转发 ⇒ 共享口径也能吃到延迟累积的加速。
     */
+    if (sharedTrunk_) { sharedTrunk_->flushDeferredGrad(); }
 }
 
 void RL::PPO::learnSelfPlay(std::vector<Step>& trajectory,

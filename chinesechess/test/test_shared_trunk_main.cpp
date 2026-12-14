@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "rl/layer.h"
+#include "rl/attention.hpp"   /* [P8] RL::deferDWGrad() */
 #include "rl/ppo.h"
 #include "rl/shared_trunk.hpp"
 #include "rl/tensor.hpp"
@@ -405,6 +406,97 @@ int main()
             CHECK(moved > 0.0, "骨干权重确实被更新了 (不是空转)");
             CHECK(gsum == 0.0, "优化器之后骨干的梯度已被清零 (不会留到下一批)");
         }
+    }
+
+    /* ================================================================
+     *  [5b] [2026-12 遗留表 P8] 延迟权重梯度在共享口径下**本来就没有对象**
+     * ================================================================
+     *  P8 原来写的是"`SharedTrunkNet` 没有 `flushDeferredGrad()` ⇒ 共享口径下只能
+     *  把延迟关掉"。补上转发之后实测发现**更根本的事实**：
+     *
+     *    共享 trunk 只有 `SeqTokenMoeShared` 一支, 它的骨干是 `PPOSeqExpert`
+     *    (序列 Transformer 专家) —— 它**自己**持有 `wq/wk/wv/wo` 张量,
+     *    **不用 `RL::MultiHeadAttention`**。而延迟权重梯度是 `MultiHeadAttention`
+     *    内部的机制 ⇒ 这一支上 defer 根本没有可延迟的对象。
+     *    （真正吃延迟的是 TB 骨干: `TransformerBlock` 里的 `attn` 是
+     *      `MultiHeadAttention<NumHeads>`。）
+     *
+     *  所以本节的判据是"**逐位相同**"：延迟开 + flush 与逐样本写两条路必须给出
+     *  **一模一样**的梯度范数（相对差 0）。这条闸门有两个用处:
+     *    ① 挡住"共享口径被延迟搞出静默漏梯度";
+     *    ② 哪天共享口径换成 TB 骨干, 这里会立刻变成"刷后 > 刷前"而**不再**逐位相同
+     *       —— 那时就要改成 1e-3 容差的口径, 今天这个断言会提醒你去改。
+     * ================================================================ */
+    std::printf("\n[5b] P8 延迟权重梯度: 共享口径(序列专家)里没有 MultiHeadAttention ⇒ 逐位相同\n");
+    {
+        auto trunkGrad = [](RL::SharedTrunkNet *tn) {
+            double s = 0.0;
+            for (std::size_t i = 0; i < tn->trunk.size(); i++) {
+                RL::iLayer *l = tn->trunk[i];
+                if (l != nullptr) { s += l->gradNorm2(); }
+            }
+            return s;
+        };
+        const int S = 8;
+        std::vector<RL::Tensor> states;
+        std::vector<std::vector<int>> legals, tgtIdx;
+        std::vector<std::vector<float>> tgtProb;
+        std::vector<float> vTgt;
+        for (int k = 0; k < S; k++) {
+            RL::Tensor st(D, 1);
+            for (int i = 0; i < D; i++) {
+                st[(std::size_t)i] = (float)(((i * 7 + k * 13) % 23) - 11) * 0.02f;
+            }
+            states.push_back(st);
+            std::vector<int> lg, ti;
+            std::vector<float> tp;
+            for (int j = 0; j < 12; j++) { lg.push_back((j * 211 + 3 + k * 17) % A); }
+            ti.push_back(lg[1]);
+            ti.push_back(lg[6]);
+            tp.push_back(0.7f);
+            tp.push_back(0.3f);
+            legals.push_back(lg);
+            tgtIdx.push_back(ti);
+            tgtProb.push_back(tp);
+            vTgt.push_back(0.25f * (float)(k - 3));
+        }
+
+        RL::PPO a(D, H, A, TOK, 0.1f, /*withGrad=*/true, RL::PPO::Backbone::SeqTokenMoeShared);
+        RL::PPO b(D, H, A, TOK, 0.1f, /*withGrad=*/true, RL::PPO::Backbone::SeqTokenMoeShared);
+        const std::string dpa = "shared_trunk_defer_a.wgt";
+        const std::string dpc = "shared_trunk_defer_c.wgt";
+        CHECK(a.save(dpa, dpc), "保存 A 的权重（用来把 B 掰成同一份权重）");
+        CHECK(b.load(dpa, dpc), "B 载入 A 的权重（两支必须同权重）");
+
+        RL::deferDWGrad() = true;
+        for (int k = 0; k < S; k++) {
+            a.accumulateGradSparse(states[(std::size_t)k], legals[(std::size_t)k],
+                                   tgtIdx[(std::size_t)k], tgtProb[(std::size_t)k],
+                                   vTgt[(std::size_t)k], std::vector<float>());
+        }
+        const double preA = trunkGrad(a.sharedTrunk());
+        a.flushDeferredGradAll();
+        const double postA = trunkGrad(a.sharedTrunk());
+        RL::deferDWGrad() = false;
+
+        for (int k = 0; k < S; k++) {
+            b.accumulateGradSparse(states[(std::size_t)k], legals[(std::size_t)k],
+                                   tgtIdx[(std::size_t)k], tgtProb[(std::size_t)k],
+                                   vTgt[(std::size_t)k], std::vector<float>());
+        }
+        const double refB = trunkGrad(b.sharedTrunk());
+
+        const double denom = std::max(postA, refB);
+        const double rel = (denom > 0.0) ? std::fabs(postA - refB) / denom : 1e30;
+        std::printf("    A(延迟+flush): 刷前 %.6f → 刷后 %.6f | B(逐样本) %.6f "
+                    "| 相对差 %.3e\n", preA, postA, refB, rel);
+        CHECK(postA > 0.0, "梯度确实存在（不是 0 —— 否则这条闸门什么都没验到）");
+        CHECK(preA == postA, "这一支没有 MHA ⇒ defer + flush 不改变任何东西（逐位相同）");
+        CHECK(rel == 0.0, "与逐样本口径**逐位相同**（延迟在序列专家上是空操作）");
+
+        RL::deferDWGrad() = false;   /* 无论断言结果如何都把标志恢复 */
+        std::remove(dpa.c_str());
+        std::remove(dpc.c_str());
     }
 
     /* ================================================================

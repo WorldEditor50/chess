@@ -181,6 +181,32 @@ public:
                !valueHeadLayers.empty();
     }
 
+    /*
+       ================================================================
+         [2026-12 遗留表 P8] 延迟权重梯度的刷写
+       ================================================================
+        本类**不继承 `iLayer`**（它是"三张 Net 的包装"），所以
+        `PPO::flushDeferredGradAll()` 遍历 `actorP`/`critic` 时刷不到共享口径的
+        MHA 层 —— 于是 `learnFromReplay` 里只能写
+        `deferDWGrad() = (sharedTrunk_ == nullptr) && …`，共享 trunk 的训练
+        **拿不到延迟累积的加速**。
+        这里补一个同语义的转发：把五段 Net（骨干 / 策略头 / 价值头 / from 头 /
+        思考头）里每一层的 `flushDeferredGrad()` 都调一遍。语义与
+        `PPO::flushDeferredGradAll()` 完全一致 ⇒ 调用点仍必须"先清标志、再刷、
+        再 applyGradients"。
+       ================================================================
+    */
+    void flushDeferredGrad()
+    {
+        Net *nets[5] = {&trunk, &policyHead, &valueHead, &fromHead, &thinkHead};
+        for (int k = 0; k < 5; ++k) {
+            for (std::size_t i = 0; i < nets[k]->size(); ++i) {
+                iLayer *l = (*nets[k])[i];
+                if (l != nullptr) { l->flushDeferredGrad(); }
+            }
+        }
+    }
+
     /* 参数量: 三段之和 (**骨干只算一次** —— 这正是"约 1/2"的来源) */
     long long paramCount() const
     {
