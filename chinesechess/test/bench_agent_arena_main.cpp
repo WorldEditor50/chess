@@ -212,6 +212,13 @@ struct Cfg {
        两者都设时以 timebox 为准（它才是真的等时）。
     */
     float timeBoxA = 0.0f, timeBoxB = 0.0f;
+    /*
+       [2026-12 P4-T2] 逐侧**根选点口径**（`--root-pick-ppo-a/b=visits|q|qmin`，默认空 = 不动）。
+       `q` = 按 Q argmax 出招；`qmin` = 只在访问数 ≥ `--root-pick-min-ppo-*=N` 的孩子里按 Q。
+       T2 的"根选点用遗憾匹配"在确定性选点下等价于 `q`（见 ppomcts_agent.h 的 RootPick）。
+    */
+    std::string rootPickA, rootPickB;
+    int rootPickMinA = 3, rootPickMinB = 3;
     /* 时间闸模式下的 sims 上限（到时间就停；上限只是"别忘了别跑太久"的兜底） */
     int timeBoxSimsCap = 20000;
     bool fuseA = false, fuseB = false;         /* 叶子估值与前向融合 (不改权重) */
@@ -1510,6 +1517,10 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--timebox-a")) { g_cfg.timeBoxA = (float)std::atof(v); }
     else if (const char *v = val("--timebox-b")) { g_cfg.timeBoxB = (float)std::atof(v); }
     else if (const char *v = val("--timebox-sims-cap")) { g_cfg.timeBoxSimsCap = std::atoi(v); }
+    else if (const char *v = val("--root-pick-ppo-a")) { g_cfg.rootPickA = v; }
+    else if (const char *v = val("--root-pick-ppo-b")) { g_cfg.rootPickB = v; }
+    else if (const char *v = val("--root-pick-min-ppo-a")) { g_cfg.rootPickMinA = std::atoi(v); }
+    else if (const char *v = val("--root-pick-min-ppo-b")) { g_cfg.rootPickMinB = std::atoi(v); }
         else if (const char *v = val("--fuse-ppo-a"))  { g_cfg.fuseA  = (std::atoi(v) != 0); }
     else if (const char *v = val("--fuse-ppo-b"))  { g_cfg.fuseB  = (std::atoi(v) != 0); }
     else if (const char *v = val("--hier-ppo-a"))  { g_cfg.hierA  = (std::atoi(v) != 0); }
@@ -1791,6 +1802,31 @@ int main(int argc, char **argv)
     };
     applyTimeBox(A, g_cfg.timeBoxA, "a");
     applyTimeBox(B, g_cfg.timeBoxB, "b");
+    /*
+       [2026-12 P4-T2] 根选点口径（必须在 --budget 之前，理由同别的选项）
+    */
+    auto applyRootPick = [](Agent &ag, const std::string &mode, int minV, const char *tag) {
+        if (mode.empty()) { return; }
+        if (ag.ppo == nullptr) {
+            std::printf("[错误] --root-pick-ppo-%s 只对 PPO 侧有效 (该侧 = %s)\n",
+                        tag, ag.label.c_str());
+            std::exit(1);
+        }
+        if (mode == "visits") { ag.ppo->rootPick = PPOMCTSAgent::RootPick::Visits; }
+        else if (mode == "q") { ag.ppo->rootPick = PPOMCTSAgent::RootPick::Q; }
+        else if (mode == "qmin") {
+            ag.ppo->rootPick = PPOMCTSAgent::RootPick::QMinN;
+            ag.ppo->rootPickMinVisits = (minV > 0) ? minV : 3;
+        } else {
+            std::printf("[错误] --root-pick-ppo-%s=%s 不认识 (可选 visits|q|qmin)\n",
+                        tag, mode.c_str());
+            std::exit(1);
+        }
+        std::printf("  [根选点] %s: %s (minVisits=%d)\n", tag, mode.c_str(),
+                    ag.ppo->rootPickMinVisits);
+    };
+    applyRootPick(A, g_cfg.rootPickA, g_cfg.rootPickMinA, "a");
+    applyRootPick(B, g_cfg.rootPickB, g_cfg.rootPickMinB, "b");
     if ((g_cfg.timeBoxA > 0.0f || g_cfg.timeBoxB > 0.0f) &&
         (g_cfg.budgetA > 0.0 || g_cfg.budgetB > 0.0)) {
         std::printf("  [警告] --timebox 与 --budget 同时给了 ⇒ **以 timebox 为准**"

@@ -882,6 +882,38 @@ int PPOMCTSAgent::pickRootChildByVisits(int rootID, float temp)
         return -1;
     }
 
+    /*
+       [2026-12 P4-T2] 根选点改按 Q（opt-in；默认 `Visits` ⇒ 下面这一整段都不执行，
+       与改动前**逐位相同**）。语义见 ppomcts_agent.h 的 `RootPick` 说明。
+       只在**低温柔性**（temp <= 0.1，评测/对局口径）下生效 —— 高温那一支是"按访问
+       分布采样"，它服务于自对弈取数据的探索，不该被这个旋钮改掉。
+    */
+    lastRootPickMode = 0;
+    if (rootPick != RootPick::Visits && temp <= 0.1f) {
+        const int minV = (rootPick == RootPick::QMinN) ? rootPickMinVisits : 1;
+        int bestQid = -1;
+        double bestQ = -1e30;
+        int bestQvisits = -1;
+        for (std::size_t k = 0; k < root.childIDs.size(); k++) {
+            const int childID = root.childIDs[k];
+            const AZNode &child = nodes[(std::size_t)childID];
+            if (child.visitCount < minV) { continue; }
+            const double q = child.getQ();
+            /* 平局时取访问更多的（与 Visits 口径同序），再平局取靠前的孩子 */
+            if (q > bestQ + 1e-12 ||
+                (std::fabs(q - bestQ) <= 1e-12 && child.visitCount > bestQvisits)) {
+                bestQ = q;
+                bestQid = childID;
+                bestQvisits = child.visitCount;
+            }
+        }
+        if (bestQid >= 0) {
+            lastRootPickMode = (rootPick == RootPick::QMinN) ? 2 : 1;
+            return bestQid;
+        }
+        lastRootPickMode = 3;   /* 没有满足 minV 的孩子 ⇒ 退回访问数 argmax */
+    }
+
     if (temp <= 0.1f) {
         return bestChildID;                 /* 低温柔性: 确定性 argmax */
     }

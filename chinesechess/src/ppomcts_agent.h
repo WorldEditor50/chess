@@ -1068,6 +1068,35 @@ public:
      */
     int pickRootChildByVisits(int rootID, float temp);
 
+    /*
+       ================================================================
+        [2026-12 P4-T2] **根选点口径**（opt-in，默认 `Visits` = 与改动前逐位相同）
+       ================================================================
+       为什么把它当成 P4 的第一步：`heads_policy_value_regret_2026_12.md` §6 的 T2
+       是"把'根选点 = 访问 argmax'换成'在 Q̂ 上的遗憾匹配'"——**零新参数、零训练**，
+       而遗憾匹配在确定性选点下的 argmax 恰是 `argmax Q`（`[Q−c]^+` 的 argmax 与
+       `Q` 的 argmax 同解，只要存在 Q > c 的孩子）⇒ T2 的实质就是
+       **"按 Q 出招 vs 按访问数出招"** 这一个单变量对照。
+
+       `Visits` 是 AlphaZero 的标准做法（访问数本身就是"搜索对这一步的信心"），
+       但 T1 已经量过：**价值头的一步展开只能解释约 1/4 的搜索排序**
+       （ρ=0.25–0.39、top-1 5–10%），而 **网络首选 == 搜索首选 0%**。
+       在"排序本就不可信"的前提下，"按 Q 出招"到底更好还是更坏，是实测问题。
+
+       ⚠ 为什么需要 `rootPickMinVisits`：只访问过 1 次的孩子，它的 Q 就是**叶子估值**
+       （b=1.0 时 = 手工评估），拿它跟"访问 500 次的孩子"的累加 Q 比大小并不公平 ——
+       QMinN 就是"只在访问数 ≥ N 的孩子里按 Q 选"。
+    */
+    enum class RootPick {
+        Visits = 0,   /* 默认：访问数 argmax（与改动前逐位相同） */
+        Q,            /* 全部孩子里按 Q argmax（N ≥ 1） */
+        QMinN         /* 只在 N ≥ rootPickMinVisits 的孩子里按 Q argmax（没有就退回 Visits） */
+    };
+    RootPick rootPick = RootPick::Visits;
+    int rootPickMinVisits = 3;
+    /* 只读读数: 最近一次 selectMove 的根选点走了哪个分支（0=visits 1=Q 2=QMinN 3=退回） */
+    int lastRootPickMode = 0;
+
     /* ----------------------------------------------------------------
      *  ---- 叶子估值 (三个搜索入口的唯一口径) ----
      *
