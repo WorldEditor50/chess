@@ -846,39 +846,67 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
     if (sp->fuseLeafEval) { ag->fuseLeafEval = true; }
     /*
        ================================================================
-       [2026-12 棋力评估] **叶子估值的手工评估混入**（`leafHandBlend`，默认关）
+       [2026-12 棋力评估 → **界面默认已启用**] 叶子估值的手工评估混入
+       （`leafHandBlend`，默认 **1.0**）
        ================================================================
-       口径与读数见 `chinesechess/docs/agent_strength_eval_2026_12.md` §2.2 / §6：
-         * b=0（默认）= 现行为：叶子值 = critic 的 V ×leafValueScale，一个字节都不变；
-         * b=1.0 = 叶子值换成 `Chess::evaluate()` 的 tanh 归一（策略先验仍来自网络）；
-         * 实测（等模拟数、40 局、确定性协议）：agent 对纯 MCTS 由 **22.5% → 50.0%**
-           （CI 不重叠）；但**对 AB 仍 2.5%** ⇒ 它治的是"叶子排序不可信"这一层。
-       ⚠ **默认不启用**：这改的是"旗舰 agent 的下棋方式"（推理时不再依赖 critic），
-         属产品决策而非无风险优化。想试时用环境变量；不试时行为与改动前逐位相同：
-             set CHESS_PPO_HAND_BLEND=1.0     （可选 CHESS_PPO_HAND_K=400）
-       ⚠ 生效时**响亮度报告一行**（stderr）：静默改棋风是本工程反复栽过的坑。
+       口径与读数见 `chinesechess/docs/agent_strength_eval_2026_12.md` §2.2 / §5.1 / §2.5.3：
+         * b=0 = 旧行为：叶子值 = critic 的 V ×leafValueScale；
+         * b=1.0 = 叶子值换成 `Chess::evaluate()` 的 tanh 归一（策略先验仍来自网络）。
+       为什么**默认开**（本轮把业主决策落了地）：
+         * agent 对纯 MCTS（等模拟数、40 局）**22.5% → 50.0%**（CI 不重叠）；
+         * **真等时**（时间闸、等时比 1.00×）：150 ms 40 局 **47.5% [32.9, 62.5]**、
+           1056 ms（≈mcts-800）48 局 **41.7% [28.8, 55.7]** —— 同一档在改动前是
+           12.5% / 17.5% 与 15.0% / 5.0%（**决定性落后**）；
+         * 顺带变快：`b >= 1` 时 `leafHandOnly()` 跳过那次**被 ×0 丢掉**的 critic
+           前向（同轮 A/B 每步 **154.2 → 34.5 ms**，4.47×）⇒ 同样时间能多搜 4–10×。
+       ⚠ 已知代价（写在同文档里，不粉饰）：
+         * 对 `AB`(depth 2) **仍 2.5%**（那是另一个量级的问题，这条改动治不了）；
+         * 终局材料稳定净亏 0.6–1.0 子（赢在将杀、输在子力）；
+         * 推理时叶子信号**不再来自 critic** ⇒ "训练 critic 还有没有意义"这个问题
+           （`docs/heads_policy_value_regret_2026_12.md` 的 T3）需要重新回答。
+       回到旧行为只需一个环境变量（不需要改代码）：
+             set CHESS_PPO_HAND_BLEND=0        （可选 CHESS_PPO_HAND_K=400）
+       ⚠ 默认生效时**响亮报告一行**（stderr）：静默改棋风是本工程反复栽过的坑。
        ================================================================
     */
     {
+        float b = 1.0f;      /* [2026-12] 界面默认值：手工评估混入叶子值 */
+        float k = 400.0f;
         const char *hb = std::getenv("CHESS_PPO_HAND_BLEND");
         if (hb != nullptr && *hb != '\0') {
-            float b = (float)std::atof(hb);
+            b = (float)std::atof(hb);
             if (b < 0.0f) { b = 0.0f; }
             if (b > 1.0f) { b = 1.0f; }
-            float k = 400.0f;
-            const char *hk = std::getenv("CHESS_PPO_HAND_K");
-            if (hk != nullptr && *hk != '\0') {
-                k = (float)std::atof(hk);
-                if (!(k > 1.0f)) { k = 400.0f; }
-            }
-            ag->leafHandBlend = b;
-            ag->leafHandK = k;
-            if (b > 0.0f) {
-                std::fprintf(stderr,
-                             "[PPOMCTS] 叶子估值手工混入已启用: b=%.2f K=%.0f"
-                             "（v=(1-b)·V_nn + b·tanh(v_hand/K)，见 docs/agent_strength_eval_2026_12.md）\n",
-                             (double)b, (double)k);
-            }
+        }
+        const char *hk = std::getenv("CHESS_PPO_HAND_K");
+        const bool kGiven = (hk != nullptr && *hk != '\0');
+        if (kGiven) {
+            k = (float)std::atof(hk);
+            if (!(k > 1.0f)) { k = 400.0f; }
+        }
+        ag->leafHandBlend = b;
+        ag->leafHandK = k;
+        /*
+           ⚠ `leafHandK` 只在 `leafHandKAuto == false` 时才被读（auto 时 K 由
+           `leafHandKBase·sqrt(sims/64)` 算，见 blendHandEval）⇒ 显式给了
+           `CHESS_PPO_HAND_K` 必须同时把 auto 关掉，否则这个环境变量是**哑的**
+           （"旋钮打下去没反应"正是本工程反复记过的一类坑）。
+           与台架 `--hand-k-ppo-*` 同一条纪律。
+        */
+        if (kGiven) { ag->leafHandKAuto = false; }
+        if (b > 0.0f) {
+            std::fprintf(stderr,
+                         "[PPOMCTS] 叶子估值手工混入: b=%.2f K=%.0f%s%s"
+                         "（v=(1-b)·V_nn + b·tanh(v_hand/K)；见 docs/agent_strength_eval_2026_12.md）\n",
+                         (double)b, (double)k,
+                         (hb != nullptr && *hb != '\0') ? " [由 CHESS_PPO_HAND_BLEND 覆盖]"
+                                                        : " [界面默认]",
+                         kGiven ? " [K 由 CHESS_PPO_HAND_K 显式指定 ⇒ 自动 K 关闭]"
+                                : " [K 随模拟数自动放大: base·sqrt(sims/64)]");
+        } else {
+            std::fprintf(stderr,
+                         "[PPOMCTS] 叶子估值手工混入**已关闭** (b=0) ⇒ 回到 critic 说话的老路径"
+                         "（CHESS_PPO_HAND_BLEND=0）\n");
         }
     }
     return ag;
