@@ -1067,7 +1067,10 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
  * blendHandEval - 把手工评估按 leafHandBlend 混进网络叶子值（默认 b=0 = 原样返回）
  *
  * 口径（与 `Chess::evaluate()` 的注释逐条对齐）:
- *   * `evaluate()` 返回的是 **黑方视角** 的子力+位置分（正 = 黑有利），量纲 ~10³；
+ *   * `evaluate()` 返回的是 **黑方视角** 的子力+位置分（正 = 黑有利）；
+ *     ⚠⚠ **量纲是 ±4.5、不是 ~10³**（`Stone::value_*`: 車 0.5 / 马 0.3 / 兵 0.1 …, 加 PST
+ *     ≤0.22/子）—— 原先按 ~10³ 取 K=400，使 `tanh(v/K) ≤ 9.9e-3`、手工评估等于没进搜索。
+ *     现在默认 K=2.0，与 `stone.h` 的 `REWARD_POTENTIAL_SCALE` 同源（见头文件的修正说明）；
  *   * 搜索需要的是 **叶子走棋方** 视角 ⇒ 红走时取负；
  *   * critic 的 V 在 [−1,1] 量级 ⇒ 用 `tanh(v_hand / leafHandK)` 折到同量纲；
  *   * 终局值（±1/0）**不走这里** —— 它们是真值，混进来等于改规则（与 leafValueScale
@@ -1083,19 +1086,22 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
     const double s = chess.evaluate();   /* 黑方视角: 正 = 黑有利 */
     const double vSide = (chess.sideToMove == Stone::COLOR_BLACK) ? s : -s;
     /*
-       [2026-12] K 的来源：`leafHandKAuto` 时按本次选点的模拟数放大
-       （`K = base·sqrt(sims/64)`，夹在 [8, 8·base]）—— 否则深搜下 `tanh` 会把
-       大子力差压平（800 模拟实测：K=400 → 5.0%，K=2000 → 25.0%）。
+       [2026-12] K 的来源：**默认 = `leafHandK`（2.0，量纲与 `evaluate()` 对齐）**。
+       `leafHandKAuto` 现在默认 **false**：它的原始依据（"深搜下 tanh 把量级压平"，来自
+       800 模拟下 K=400→5.0% / K=2000→25.0%）在量纲修正后作废 —— 那三格的 tanh 值本来都
+       在 1e-3 量级，差别只是平局打破次序。打开它时为 `K = base·sqrt(sims/64)`，
+       夹在 [base/8, 8·base]。
        显式给了 `leafHandK`（台架 `--hand-k-ppo-*`）时 `leafHandKAuto` 已被置 false。
     */
-    double k = (leafHandK > 1e-6f) ? (double)leafHandK : 400.0;
+    double k = (leafHandK > 1e-6f) ? (double)leafHandK : 2.0;
     if (leafHandKAuto) {
-        const double base = (leafHandKBase > 1e-6f) ? (double)leafHandKBase : 400.0;
+        const double base = (leafHandKBase > 1e-6f) ? (double)leafHandKBase : 2.0;
         double sims = (double)(lastSelectSims > 0 ? lastSelectSims : 64);
         double r = sims / 64.0;
         if (r < 0.25) { r = 0.25; }
         k = base * std::sqrt(r);
-        if (k < 8.0) { k = 8.0; }
+        /* 下限按 base 换算（原来是常数 8 —— 那是 KBase=400 时代的数，见头文件） */
+        if (k < base / 8.0) { k = base / 8.0; }
         if (k > 8.0 * base) { k = 8.0 * base; }
     }
     const double hand = std::tanh(vSide / k);
@@ -3752,11 +3758,10 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
     const int rootID = acquireRoot(color, evalRootNoise);
 
     /*
-       [2026-12] 记录本次选点的模拟数 —— `blendHandEval` 用它把手工评估的 `K`
-       随预算放大（`leafHandKAuto`）。实测依据：800 模拟下 K=400 时 b=1.0 只有 5.0%
-       （`tanh(v/K)` 把 1~4 个子力的差压成同一个数），K=2000 时回到 25.0%；
-       而 64 模拟下 K=400 就够了（50.0%）。见
-       `chinesechess/docs/agent_strength_eval_2026_12.md` §2.6.1。
+       [2026-12] 记录本次选点的模拟数 —— `blendHandEval` 的**自动 K 挡**（`leafHandKAuto`，
+       现在默认关）用它放大 `K`。⚠ 那个挡的依据（"K=400 时 5.0% / K=2000 时 25.0%"）
+       已被量纲修正作废：当时 K 的量纲错了约 200 倍，三格的 tanh 值都在 1e-3 量级
+       ⇒ 差别是平局打破而不是剂量反应。见 `agent_strength_eval_2026_12.md` §2.6.1 与 §9。
     */
     lastSelectSims = (simulations > 0) ? simulations : 1;
 

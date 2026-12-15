@@ -1751,12 +1751,33 @@ int main(int argc, char **argv)
         if (g_cfg.handKB > 0.0f) { B.ppo->leafHandK = g_cfg.handKB; B.ppo->leafHandKAuto = false; }
     }
     if (g_cfg.handBlendA >= 0.0f || g_cfg.handBlendB >= 0.0f) {
-        std::printf("  [手工评估混入] A: b=%.3f K=%.0f | B: b=%.3f K=%.0f"
-                    "  (v = (1-b)·V_nn + b·tanh(v_hand/K); b=0 = 原行为)\n",
-                    (double)((g_cfg.handBlendA >= 0.0f) ? g_cfg.handBlendA : 0.0f),
-                    (double)((g_cfg.handKA > 0.0f) ? g_cfg.handKA : 400.0f),
-                    (double)((g_cfg.handBlendB >= 0.0f) ? g_cfg.handBlendB : 0.0f),
-                    (double)((g_cfg.handKB > 0.0f) ? g_cfg.handKB : 400.0f));
+        /*
+           ⚠ K 的默认值**从 agent 对象里读**，不在打印里写常数：这段原先写死 400.0f，
+           而真默认后来被修正成 2.0（量纲差约 200 倍，见 ppomcts_agent.h 的 [2026-12 修正]）
+           ⇒ 打印与实现会不一致。读数打印必须取实现自己的值（规则 5 的近亲）。
+           非 PPO 侧（mcts/ab/sac）没有这两个成员 ⇒ 打 "(非 PPO 侧)"，不要印一个假的 0.00。
+        */
+        char sa[96];
+        char sb[96];
+        if (A.ppo) {
+            std::snprintf(sa, sizeof(sa), "b=%.3f K=%.2f%s",
+                          (double)((g_cfg.handBlendA >= 0.0f) ? g_cfg.handBlendA : A.ppo->leafHandBlend),
+                          (double)A.ppo->leafHandK,
+                          A.ppo->leafHandKAuto ? " [自动 K]" : "");
+        } else {
+            std::snprintf(sa, sizeof(sa), "(非 PPO 侧, 不适用)");
+        }
+        if (B.ppo) {
+            std::snprintf(sb, sizeof(sb), "b=%.3f K=%.2f%s",
+                          (double)((g_cfg.handBlendB >= 0.0f) ? g_cfg.handBlendB : B.ppo->leafHandBlend),
+                          (double)B.ppo->leafHandK,
+                          B.ppo->leafHandKAuto ? " [自动 K]" : "");
+        } else {
+            std::snprintf(sb, sizeof(sb), "(非 PPO 侧, 不适用)");
+        }
+        std::printf("  [手工评估混入] A: %s | B: %s"
+                    "  (v = (1-b)·V_nn + b·tanh(v_hand/K); b=0 = 原行为;"
+                    " K 的单位 = evaluate() 的子力单位, 默认 2.0)\n", sa, sb);
     }
     /*
        [2026-12] 逐侧 PUCT 常数（必须放在 `--budget` 之前 —— 它改变每步成本结构，

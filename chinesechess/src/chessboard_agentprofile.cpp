@@ -865,13 +865,20 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
          * 推理时叶子信号**不再来自 critic** ⇒ "训练 critic 还有没有意义"这个问题
            （`docs/heads_policy_value_regret_2026_12.md` 的 T3）需要重新回答。
        回到旧行为只需一个环境变量（不需要改代码）：
-             set CHESS_PPO_HAND_BLEND=0        （可选 CHESS_PPO_HAND_K=400）
+             set CHESS_PPO_HAND_BLEND=0        （可选 CHESS_PPO_HAND_K=2.0）
        ⚠ 默认生效时**响亮报告一行**（stderr）：静默改棋风是本工程反复栽过的坑。
        ================================================================
     */
     {
         float b = 1.0f;      /* [2026-12] 界面默认值：手工评估混入叶子值 */
-        float k = 400.0f;
+        /*
+           ⚠⚠ K 的界面默认 **400 → 2.0（2026-12 修正，量纲 bug）**：`Chess::evaluate()` 的
+           单位是子力值（車 0.5 / 兵 0.1，单方全部非将子力 3.5，加 PST 后量程 ±4.5），
+           **不是 ~10³**。K=400 使 `tanh(v/K) ≤ 9.9e-3` ⇒ 手工评估等于没进搜索。
+           2.0 与 `stone.h` 的 `REWARD_POTENTIAL_SCALE` 同源。等时 150 ms、40 局配对实测：
+           K=2 对 K=400 那一档 = **12 胜 0 负 28 和（65.0%，t=+4.49）、材料差 +2.0**。
+        */
+        float k = 2.0f;
         const char *hb = std::getenv("CHESS_PPO_HAND_BLEND");
         if (hb != nullptr && *hb != '\0') {
             b = (float)std::atof(hb);
@@ -882,7 +889,9 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
         const bool kGiven = (hk != nullptr && *hk != '\0');
         if (kGiven) {
             k = (float)std::atof(hk);
-            if (!(k > 1.0f)) { k = 400.0f; }
+            /* 下限从 1.0 放到 0.01：量纲修正后 0.5 / 1.0 都是**合法**的实验档，
+               原写法会把 1.0 及以下静默换回 400 —— 旋钮打下去没反应的老坑。 */
+            if (!(k > 0.01f)) { k = 2.0f; }
         }
         ag->leafHandBlend = b;
         ag->leafHandK = k;
@@ -896,13 +905,14 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
         if (kGiven) { ag->leafHandKAuto = false; }
         if (b > 0.0f) {
             std::fprintf(stderr,
-                         "[PPOMCTS] 叶子估值手工混入: b=%.2f K=%.0f%s%s"
-                         "（v=(1-b)·V_nn + b·tanh(v_hand/K)；见 docs/agent_strength_eval_2026_12.md）\n",
+                         "[PPOMCTS] 叶子估值手工混入: b=%.2f K=%.2f%s%s"
+                         "（v=(1-b)·V_nn + b·tanh(v_hand/K)；K 的单位 = evaluate() 的子力单位；"
+                         "见 docs/agent_strength_eval_2026_12.md §9）\n",
                          (double)b, (double)k,
                          (hb != nullptr && *hb != '\0') ? " [由 CHESS_PPO_HAND_BLEND 覆盖]"
                                                         : " [界面默认]",
-                         kGiven ? " [K 由 CHESS_PPO_HAND_K 显式指定 ⇒ 自动 K 关闭]"
-                                : " [K 随模拟数自动放大: base·sqrt(sims/64)]");
+                         kGiven ? " [K 由 CHESS_PPO_HAND_K 显式指定]"
+                                : (ag->leafHandKAuto ? " [K 随模拟数自动放大]" : " [K 固定]"));
         } else {
             std::fprintf(stderr,
                          "[PPOMCTS] 叶子估值手工混入**已关闭** (b=0) ⇒ 回到 critic 说话的老路径"

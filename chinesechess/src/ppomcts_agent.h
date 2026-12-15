@@ -911,24 +911,52 @@ public:
      *  **叶子走棋方视角**再压到 [−1,1]（与 critic 的 V 同量纲）。
      *
      *  ⚠ **默认 `leafHandBlend = 0` ⇒ 现行为逐位不变**（与 `leafValueScale` 同一纪律:
-     *  不传参的路径一个字节都不动）。`leafHandK` 只是把子力量级（~10³）折到 [−1,1]
-     *  的尺度，需要按权重扫（建议 200/400/800）。读数与用法见
+     *  不传参的路径一个字节都不动）。`leafHandK` 是把 `evaluate()` 的**子力量级**
+     *  折到 [−1,1] 的尺度 —— **量纲见下面那段 [2026-12 修正]（原写法错了约 200 倍）**。读数与用法见
      *  `chinesechess/docs/agent_strength_eval_2026_12.md` §6 候选 1。
      * ---------------------------------------------------------------- */
-    float leafHandBlend = 0.0f;
-    float leafHandK = 400.0f;
     /*
-       [2026-12] **K 随搜索预算自动放大**（`leafHandKAuto` 默认 true）。
-       为什么：`tanh(v_hand/K)` 在 K 小时会把"1 个子"和"4 个子"的领先压成同一个数 ——
-       浅搜（64 模拟）时这一步无关紧要（实测 K=200/400/800 逐局相同），
-       深搜（800 模拟）时它直接抹掉量级信息：b=1.0 K=400 只有 5.0%，K=2000 回到 25.0%。
-       规则：`K = leafHandKBase · sqrt(sims / 64)`（sims 取 `selectMove` 的入参，
-       由 `lastSelectSims` 带进来；下限 8、上限 8·KBase）。
+       ⚠⚠ [2026-12 修正] **`leafHandK` 的量纲原先差了约 200 倍（这是真 bug，不是调参）**
+       `Chess::evaluate()` 的单位是 `Stone::value_*`（`stone.h`）：車 0.5 / 马 0.3 / 炮 0.3 /
+       兵 0.1 / 士 0.2 / 象 0.2，单方全部非将子力 = **3.5**，再加 PST（每子 ≤0.22）
+       ⇒ **量程约 ±4.5**（`stone.h` 的 `REWARD_POTENTIAL_SCALE` 一节也写着同一个数）。
+       原实现按"子力量级 ~10³"取了 K = 400（auto 挡还会放大到 3200）⇒
+       `tanh(v_hand/K)` 的最大值只有 9.9e-3、中局典型值 **5e-4** ⇒
+       **手工评估实际上没有进搜索**：它比终局 ±1 小 2–3 个数量级，也比 PUCT 探索项
+       `c·P·√N/(1+n)` 小约 3 个数量级 ⇒ 那一档搜索退化成"先验 + 探索 + 一步杀检测"，
+       与 b=0（把 critic 关掉）在效果上是同一件事的两种说法。
+
+       读数（同一轮、等时 150 ms、40 局配对开局、`ppomcts_seq_agent.dat` seq/2d）：
+       **K=2 对 K=auto(≈3200) = 12 胜 0 负 28 和（65.0%，配对 t=+4.49，p<0.05）、
+       终局材料差 +2.0 [+1.86, +2.21]**（n=40）。见
+       `chinesechess/docs/agent_strength_eval_2026_12.md` §9。
+
+       ⇒ 现在的默认 K 与仓库既有的势能归一**同源**：`REWARD_POTENTIAL_SCALE = 2.0`
+       （"单个車 0.5 → 0.24、明显优势 3.0 → 0.90"）。
+       ⚠ 顺带作废 §2.6.1 的"tanh 饱和"解释：K=400/2000/auto 三格的 tanh 值都在 1e-3
+       量级 ⇒ 三格之间的差别只是**平局打破的次序**不同，不是剂量反应。
+    */
+    float leafHandBlend = 0.0f;
+    float leafHandK = 2.0f;
+    /*
+       [2026-12] **K 的自动挡**（`leafHandKAuto`，见下：**现在默认关**）。
+       规则（保留给实验）：`K = leafHandKBase · sqrt(sims / 64)`（sims 取 `selectMove`
+       的入参，由 `lastSelectSims` 带进来；夹在 [KBase/8, 8·KBase]）。
+       ⚠ 原来的写法把下限写成常数 8（当时 KBase=400，8 只是"远小于 KBase"）—— KBase 改成
+       2.0 之后那个常数会把 K 抬到 8 ⇒ 值是设计意图的 4 倍，所以下限一并按 KBase 换算。
        ⚠ 外部显式给了 `leafHandK`（台架的 `--hand-k-ppo-*`）时会把 `leafHandKAuto`
        置 false ⇒ 用你给的那个数，不被本规则覆盖。
     */
-    float leafHandKBase = 400.0f;
-    bool leafHandKAuto = true;
+    float leafHandKBase = 2.0f;
+    /*
+       `leafHandKAuto` **默认关**（2026-12 修正）：它的原始依据是"K 小时 tanh 把量级压平"
+       —— 而上一条注释已经算出，那一档的 tanh 值本来就在 1e-3 量级，三格的差别是平局打破
+       而不是剂量反应 ⇒ 自动挡没有可测依据，且实测放大后会更差（等时 150 ms、40 局配对：
+       K=2 对 K=auto = 12 胜 0 负 28 和，材料差 +2.0）。
+       保留开关只为实验（`K = leafHandKBase·sqrt(sims/64)`，夹在 [base/8, 8·base]）。
+       ⚠ 外部显式给了 `leafHandK`（台架 `--hand-k-ppo-*`）时它会被置 false，用你给的那个数。
+    */
+    bool leafHandKAuto = false;
     int lastSelectSims = 64;      /* selectMove 设进来，供 blendHandEval 算 K */
     /*
        [2026-12] `b >= 1` ⇒ critic 的 V 权重恰好为 0 ⇒ **不必做那次 critic 前向**。
