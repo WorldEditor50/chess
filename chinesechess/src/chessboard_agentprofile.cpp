@@ -826,7 +826,28 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
                                     /*withGrad=*/true,
                                     PPOMCTSConvAgent::CONV_COORD_PLANES);
     }
-    PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true,
+    /*
+       [2026-12] `c_puct` 界面默认 **1.414 → 0.7**（与 `PPOMCTSAgent` 构造默认同值）。
+       依据：叶子值修成 `tanh(v_hand/2.0)` 之后 Q 的量级回到 ±1，PUCT 探索项的相对强度变了
+       —— 等时 150 ms 配对实测 **c=0.7 对 c=1.414 = 81.2%（t=+3.42）**、c=2.5 对 1.414 = 25.0%、
+       c=0.35/0.5 对 0.7 不显著 ⇒ 好区间 [0.35, 0.7]。见
+       `docs/agent_strength_eval_2026_12.md` §10。可用 `CHESS_PPO_CPUCT` 覆盖。
+    */
+    float cpuct = 0.7f;
+    {
+        const char *cp = std::getenv("CHESS_PPO_CPUCT");
+        if (cp != nullptr && *cp != '\0') {
+            const float v = (float)std::atof(cp);
+            if (v > 0.0f) {
+                cpuct = v;
+                std::fprintf(stderr, "[PPOMCTS] c_puct 由 CHESS_PPO_CPUCT 覆盖为 %.4f"
+                                     "（界面默认 0.7；1.414 = 修正前的旧默认）\n", (double)cpuct);
+            } else {
+                std::fprintf(stderr, "[PPOMCTS] CHESS_PPO_CPUCT=\"%s\" 无效（须 > 0）⇒ 用默认 0.7\n", cp);
+            }
+        }
+    }
+    PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, cpuct, 64, 0.1f, true,
                                         sp->backbone,
                                         sp->convBlocks, sp->convCoordPlanes,
                                         sp->seqTokDim, sp->seqAdaptive,

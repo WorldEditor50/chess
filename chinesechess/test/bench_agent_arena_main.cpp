@@ -1351,7 +1351,14 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
             std::printf("[loop] 循环深度 loopK=%d (1 块应用 %d 次, 权重共享)%s\n",
                         loopEff, loopEff, loopGiven ? "" : " [默认 A2]");
         }
-        ag.ppo.reset(new PPOMCTSAgent(c, headDim, 0.99f, 0.001f, 1.414f, tokDim, 0.1f, true, bb,
+        /*
+           [2026-12] `c_puct` 台架默认 **1.414 → 0.7**（= `PPOMCTSAgent` 构造默认 = 界面默认）：
+           叶子值修成 `tanh(v_hand/2.0)` 之后 Q 的量级回到 ±1，探索项的相对强度变了。
+           读数：等时 150 ms 配对 **c=0.7 对 1.414 = 81.2%（t=+3.42）**、c=2.5 对 1.414 = 25.0%、
+           c=0.35/0.5 对 0.7 不显著 ⇒ 好区间 [0.35, 0.7]。见 `agent_strength_eval_2026_12.md` §10。
+           ⚠ 复跑 2026-12 之前的读数要显式加 `--cpuct-ppo-a=1.414`。
+        */
+        ag.ppo.reset(new PPOMCTSAgent(c, headDim, 0.99f, 0.001f, 0.7f, tokDim, 0.1f, true, bb,
                                       0, true, 0, seqAdapt,
                                       tokenMoe.e, tokenMoe.k, tokenMoe.lastOnly, 0.0f,
                                       /*hierPolicy=*/isSharedBb && fetchHier,
