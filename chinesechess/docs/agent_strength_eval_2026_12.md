@@ -1176,7 +1176,8 @@ if (sp->convClass) { return new PPOMCTSConvAgent(..., 1.414f, ...); }   /* 提�
 | **seq-plain** | `ppomcts_seqplain_agent.dat` / `seq-plain` + `pos=2d` | **100.0%** | [67.6, 100.0] decisive | **8 胜 0 负 0 和** | **+2.75** [+2.35,+3.15] | **+800** | `9342f2d` |
 | **seq-mlp** | `ppomcts_seqmlp_agent.dat` / `seq-mlp` + `pos=2d` | **100.0%** | [67.6, 100.0] decisive | **8 胜 0 负 0 和** | **+2.4** [+1.79,+3.06] | **+800** | `d2aa73f` |
 | **mlp-cot** | `ppomcts_mlp_cot_agent.dat` / `mlp`（+ `--cot-ppo-a=2`：与界面口径一致的 C2 复核） | **100.0%** | [67.6, 100.0] decisive | **8 胜 0 负 0 和** | **+1.5** [+0.62,+2.36] | **+800** | `e5b1f68` |
-| **mlp-kill** | `ppomcts_mlp_kill_agent.dat` / `mlp` | **100.0%** | [67.6, 100.0] decisive | **8 胜 0 负 0 和** | **+2.5** [+1.98,+3.07] | **+800** | 见下 |
+| **mlp-kill** | `ppomcts_mlp_kill_agent.dat` / `mlp` | **100.0%** | [67.6, 100.0] decisive | **8 胜 0 负 0 和** | **+2.5** [+1.98,+3.07] | **+800** | `df32528` |
+| **tok-moe-kill** | `ppomcts_tokmoe_kill_agent.dat` / `tok-moe` + `pos=2d` | **87.5%** | [52.9, 97.8] decisive | **6 胜 0 负 2 和** | **+2.5** [+1.93,+3.04] | **+338** | 见下 |
 
 **tok-moe 的口径（复跑命令）**：
 
@@ -1246,4 +1247,32 @@ bench_agent_arena.exe --mode=match --a=ppo --b=mcts --games=8 \
 * 与 mlp-cot 对照：**同样是 8-0，但材料 +2.5 vs +1.5** ⇒ 两支的棋风差别（贪婪杀敌 vs
   思维链）在"得分率"上被和棋/将杀吃平，在**材料差**上还能看出来。这条正是"同一族、
   结构相同、口径不同"的一对，读数却不同 —— 说明**每支都要单独量**，不能互相代表。
+
+**tok-moe-kill 对 mcts-800**（`--backbone-ppo-a=tok-moe --pos-ppo-a=2d`，检查点 802,491 参数）：
+
+| 局数 | 得分率 | 95% CI | 局分 | 材料差 | Elo |
+|---|---|---|---|---|---|
+| 8 | **87.5%** | [52.9, 97.8] decisive | **6 胜 0 负 2 和** | **+2.5** [+1.93,+3.04] | **+338** |
+
+### 13.4 六支并账
+
+| agent | 得分率 | 局分 | 材料差 | Elo |
+|---|---|---|---|---|
+| seq-plain | 100.0% | 8-0-0 | +2.75 | +800 |
+| seq-mlp | 100.0% | 8-0-0 | +2.4 | +800 |
+| mlp-cot | 100.0% | 8-0-0 | +1.5 | +800 |
+| mlp-kill | 100.0% | 8-0-0 | +2.5 | +800 |
+| tok-moe | 87.5% | 6-0-2 | +2.65 | +338 |
+| tok-moe-kill | 87.5% | 6-0-2 | +2.5 | +338 |
+| **合计** | **97.9%** | **46 胜 0 负 2 和（48 局）** | 全部 CI 整段为正 | — |
+
+⇒ **"其它 agent 对 mcts-800 胜率低"这条线已经不再成立**：六支全部决定性胜出、
+**48 局 0 负**。这一档的功劳不在这六支各自有什么改动上 —— 而是 §9/§10/§12 那三处默认值
+（量纲、探索常数、局面项）**对同一份 `PPOMCTSAgent` 搜索代码一起生效**，外加 `6dc1048`
+把 conv 那一支的"提前 return 漏口径"补上。
+
+**仍然没有检查点的四支**（属 P5 家族的覆盖缺口，本轮**没有**棋力读数）：
+`AGENT_PPOMCTS_MLP`（`weights/ppomcts_mlp_agent.dat` 盘上不存在）、
+`AGENT_PPOMCTS_TOKMOE_SHARED`、`AGENT_PPOMCTS_SEQLOOP`、`AGENT_PPOMCTS_CONV`
+（新前缀 `ppomcts_conv_dense_agent.dat`）。给它们补权重（BC 或 RL）是另一件事。
 
