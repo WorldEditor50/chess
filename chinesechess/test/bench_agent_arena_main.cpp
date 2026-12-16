@@ -195,6 +195,10 @@ struct Cfg {
        见 ppomcts_agent.h 的 leafHandBlend; 读数见 docs/agent_strength_eval_2026_12.md */
     float handBlendA = -1.0f, handBlendB = -1.0f;
     float handKA = -1.0f, handKB = -1.0f;   /* 分子力折到 [−1,1] 的尺度 (>0 才生效) */
+    /* [2026-12] 叶子手工评估是否用 evaluatePositional()（含将安全/空间/机动性/士象）:
+       -1 = 不传 = 默认关; 0/1 = 显式. 见 ppomcts_agent.h 的 leafHandPositional 与
+       docs/agent_strength_eval_2026_12.md §12 */
+    int handPosA = -1, handPosB = -1;
     /*
        [2026-12] **逐侧 PUCT 常数**（`--cpuct-ppo-a/b`，默认 −1 = 不动 = `c_puct=1.414`）。
        为什么要它: b=1.0 之后叶子值是**手工评估**（tanh(v/K)，量级与网络 V 不同），
@@ -1519,6 +1523,8 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--hand-blend-ppo-b")) { g_cfg.handBlendB = (float)std::atof(v); }
     else if (const char *v = val("--hand-k-ppo-a")) { g_cfg.handKA = (float)std::atof(v); }
     else if (const char *v = val("--hand-k-ppo-b")) { g_cfg.handKB = (float)std::atof(v); }
+    else if (const char *v = val("--hand-pos-ppo-a")) { g_cfg.handPosA = std::atoi(v); }
+    else if (const char *v = val("--hand-pos-ppo-b")) { g_cfg.handPosB = std::atoi(v); }
     else if (const char *v = val("--cpuct-ppo-a")) { g_cfg.cpuctPpoA = (float)std::atof(v); }
     else if (const char *v = val("--cpuct-ppo-b")) { g_cfg.cpuctPpoB = (float)std::atof(v); }
     else if (const char *v = val("--timebox-a")) { g_cfg.timeBoxA = (float)std::atof(v); }
@@ -1756,6 +1762,30 @@ int main(int argc, char **argv)
         }
         B.ppo->leafHandBlend = g_cfg.handBlendB;
         if (g_cfg.handKB > 0.0f) { B.ppo->leafHandK = g_cfg.handKB; B.ppo->leafHandKAuto = false; }
+    }
+    /*
+       [2026-12] `--hand-pos-ppo-a/b=0|1`（叶子手工评估用 `evaluatePositional()` 还是
+       `evaluate()`）**刻意不套在上面的 b 判断里** —— 它是独立旋钮，不传就一个字节不动。
+    */
+    if (g_cfg.handPosA >= 0) {
+        if (!A.ppo) {
+            std::printf("[错误] --hand-pos-ppo-a 只对 PPO agent 有效 (A = %s)\n", A.label.c_str());
+            std::exit(1);
+        }
+        A.ppo->leafHandPositional = (g_cfg.handPosA != 0);
+        std::printf("  [手工评估来源] A: %s\n", A.ppo->leafHandPositional
+                                                ? "evaluatePositional() (材质+PST+局面项)"
+                                                : "evaluate() (材质+PST)");
+    }
+    if (g_cfg.handPosB >= 0) {
+        if (!B.ppo) {
+            std::printf("[错误] --hand-pos-ppo-b 只对 PPO agent 有效 (B = %s)\n", B.label.c_str());
+            std::exit(1);
+        }
+        B.ppo->leafHandPositional = (g_cfg.handPosB != 0);
+        std::printf("  [手工评估来源] B: %s\n", B.ppo->leafHandPositional
+                                                ? "evaluatePositional() (材质+PST+局面项)"
+                                                : "evaluate() (材质+PST)");
     }
     if (g_cfg.handBlendA >= 0.0f || g_cfg.handBlendB >= 0.0f) {
         /*

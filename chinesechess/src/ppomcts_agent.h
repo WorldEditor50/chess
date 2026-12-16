@@ -965,6 +965,27 @@ public:
        （策略先验仍要走网络 —— 那是另一路，且 `azPriorCache` 命中时不会再前向。）
     */
     bool leafHandOnly() const { return leafHandBlend >= 1.0f; }
+    /*
+       [2026-12] 叶子手工评估用哪一份分数（**默认 true** = `evaluatePositional()`）:
+         false: `Chess::evaluate()`            = 材质 + PST（0.10 µs/叶子）
+         true : `Chess::evaluatePositional()`  = 上面那份 + 将安全/空间/机动性/士象（0.65 µs）
+
+       为什么改默认（实测，不是棋理猜测）: K 的量纲修好之后（§9）**叶子评估就是这个搜索的
+       唯一引擎**；局面项是 2026-11 为势能 Φ 写的、刻意比材质小一个量级，**从没进过搜索的
+       叶子**。等时 150 ms、配对开局、两侧 b=1.0 K=2.0 c=0.7 的头对头读数：
+         * seed 20261221、16 局：**87.5%**（12 胜 0 负 4 和、配对 **t=+5.61**、
+           材料 **+1.0** [+0.66,+1.33]）
+         * seed 20270101、24 局：**79.2%**（15 胜 1 负 8 和、配对 **t=+7.00**、
+           材料 **+0.8** [+0.42,+1.21]）
+         ⇒ 并账 **40 局 27 胜 1 负 12 和 = 82.5%**，材料差 CI 两批都整段为正。
+       成本：叶子评估 0.10 → 0.65 µs，相对每次模拟 ≥100 µs 可忽略（且 `b=1.0` 已经省掉了
+       critic 前向）。
+       ⚠ 只影响 `leafHandBlend > 0` 的那条路 —— `b=0`（成员默认）在 `blendHandEval` 第一行
+       就返回，`test_ppomcts` 的默认路径一个字节不变。回到旧行为：`CHESS_PPO_HAND_POS=0`
+       （界面）/ `--hand-pos-ppo-a=0`（台架），不需要改代码。
+       读数与命令见 `chinesechess/docs/agent_strength_eval_2026_12.md` §12。
+    */
+    bool leafHandPositional = true;
     /* 把 v_net 按 leafHandBlend/leafHandK 混上手工评估（b=0 时原样返回） */
     double blendHandEval(double vNet) const;
 

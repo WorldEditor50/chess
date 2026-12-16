@@ -1083,7 +1083,16 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
     if (!(leafHandBlend > 0.0f)) { return vNet; }
     double w = (double)leafHandBlend;
     if (w > 1.0) { w = 1.0; }
-    const double s = chess.evaluate();   /* 黑方视角: 正 = 黑有利 */
+    /*
+       [2026-12] `leafHandPositional`（**默认 true**）: 叶子手工评估用
+       `evaluatePositional()`（材质+PST **+ 将安全/空间/机动性/士象完整**）而不是
+       `evaluate()`。成本 0.10 → 0.65 µs/叶子（相对每次模拟 ≥100 µs 可忽略）。
+       实测（等时 150 ms、配对开局、两侧 b=1.0 K=2.0 c=0.7、头对头）：
+       16 局 **87.5%**（t=+5.61）与 24 局 **79.2%**（t=+7.00），并账 40 局 = **82.5%**、
+       材料差两批 CI 都整段为正。读数见 `agent_strength_eval_2026_12.md` §12。
+    */
+    const double s = leafHandPositional ? chess.evaluatePositional() : chess.evaluate();
+    /* 黑方视角: 正 = 黑有利 */
     const double vSide = (chess.sideToMove == Stone::COLOR_BLACK) ? s : -s;
     /*
        [2026-12] K 的来源：**默认 = `leafHandK`（2.0，量纲与 `evaluate()` 对齐）**。

@@ -924,6 +924,29 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
            与台架 `--hand-k-ppo-*` 同一条纪律。
         */
         if (kGiven) { ag->leafHandKAuto = false; }
+        /*
+           [2026-12] 叶子手工评估的来源：**界面默认 = `evaluatePositional()`**
+           （材质+PST **+ 将安全/空间/机动性/士象**，与 `leafHandPositional` 构造默认同值）。
+           依据（等时 150 ms、配对开局、两侧 b=1.0 K=2.0 c=0.7 的头对头）：16 局 87.5%
+           （t=+5.61）+ 24 局 79.2%（t=+7.00）并账 **82.5%**、材料差两批 CI 都整段为正。
+           ⇒ `evaluate()` 那一格现在是**回退用**的：`set CHESS_PPO_HAND_POS=0`（不改代码）。
+           读数见 docs/agent_strength_eval_2026_12.md §12。
+        */
+        {
+            const char *hp = std::getenv("CHESS_PPO_HAND_POS");
+            if (hp != nullptr && *hp != '\0') {
+                ag->leafHandPositional = (std::atoi(hp) != 0);
+                std::fprintf(stderr, "[PPOMCTS] 叶子手工评估 = %s（CHESS_PPO_HAND_POS=%s）\n",
+                             ag->leafHandPositional
+                                 ? "evaluatePositional()（材质+PST+将安全/空间/机动性/士象）"
+                                 : "evaluate()（材质+PST；局面项关）",
+                             hp);
+            } else {
+                std::fprintf(stderr, "[PPOMCTS] 叶子手工评估 = evaluatePositional()"
+                                     "（界面默认；含将安全/空间/机动性/士象；"
+                                     "CHESS_PPO_HAND_POS=0 可回退）\n");
+            }
+        }
         if (b > 0.0f) {
             std::fprintf(stderr,
                          "[PPOMCTS] 叶子估值手工混入: b=%.2f K=%.2f%s%s"
