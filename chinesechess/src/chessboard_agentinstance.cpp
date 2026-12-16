@@ -25,7 +25,10 @@
 #include <QDir>
 #include <QFile>
 #include <QString>
+#include <QCoreApplication>
 
+#include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -547,10 +550,95 @@ static const DefaultWeightPathEntry kDefaultWeightPathTable[] = {
     { ChessBoard::AGENT_DQNMCTS_MOE, DQNMCTSMOETbAgent::defaultWeightPrefix() },
 };
 
+/*
+   ============================================================================
+    [2026-12] **权重根目录探测**（"从 build 目录启动界面 ⇒ 一个权重都载不到"）
+   ============================================================================
+   为什么要它:`kDefaultWeightPathTable` 里的路径是 `weights/xxx`, **相对进程的当前
+   工作目录**。2026-12 的目录重组把 `weights/` 挪到了 `chinesechess/weights/`, 而
+   `build/Desktop_…/weights/` 里现在只剩测试写的 `_temp_*` ⇒ 从 build 目录启动
+   `chess.exe`（仓库自己的 `tools/verify_*.ps1` 就是这么启的）时**一个权重都不载入**,
+   界面静默地在随机权重上跑 —— selfcheck 只打一行"没有已加载的模型"。
+
+   实测（2026-12-16, `chess.exe` + `QT_QPA_PLATFORM=offscreen`）:
+     * cwd = `build/Desktop_Qt_6_9_2_MSVC2022_64bit-Release`:
+       `[selfcheck] 没有已加载的模型 (weights/ 下没有权重文件…)` —— **没有一行 `[weights] … ms`**
+     * cwd = `chinesechess`（weights 在它下面）:
+       `[weights] PPO+MCTS: 329 ms` / token-MoE+kill 115 / MLP+cot 430 / MLP+kill 429 /
+       seq-mlp 471 / seq+tok-MoE 117 / seq-plain 98 —— 7 组全部载入, 并且每支都印
+       `[PPOMCTS] 叶子估值手工混入: b=1.00 K=2.00` 与 `= evaluatePositional()`
+
+   做法（**只在 cwd 下找不到时才找**, 找到就换根, 一个都没找到就保持老行为逐字不变）:
+     ① `weights/`（cwd 下, 老行为）—— 有文件就用它, **不打印任何东西**;
+     ② 可执行文件目录起算的若干候选（见 kCands）, 第一个"里面确实有某个 agent 权重文件"
+        的目录胜出, 并**响亮打一行** `[weights] 根目录 = …（cwd 下没有 weights/）`;
+     ③ 都没有 ⇒ 返回空根 = 与改动前逐字相同（测试/bench 里的临时权重路径不受影响）。
+
+   ⚠ 探测用 `agentWeightFilesOf()` 的**同一份名字**（不另写一套文件名 —— "启动扫描的
+     名字与 saveModel 写出来的名字必须同源"这条纪律见 lifecycle 里那段教训）。
+     递归保护: 探测时会回调 `defaultWeightPath()`, 所以下面先把 `g_weightRootDone`
+     置真再把结果填进 `g_weightRootResolved`（内层调用看到的是"空根"= 老行为）。
+   ============================================================================ */
+static std::string g_weightRootResolved;
+static bool g_weightRootDone = false;
+
+static std::string weightPathBaseName(const std::string &p)
+{
+    const std::size_t pos = p.find_last_of("/\\");
+    return (pos == std::string::npos) ? p : p.substr(pos + 1);
+}
+
+/* 这个目录（带尾斜杠）里是否**真有**某个 agent 的权重文件 */
+static bool weightDirHasAnyFile(const std::string &dir)
+{
+    for (int t = 0; t < (int)ChessBoard::AGENT_COUNT; t++) {
+        const std::vector<std::string> files =
+            ChessBoard::agentWeightFilesOf((ChessBoard::AgentType)t);
+        for (std::size_t i = 0; i < files.size(); i++) {
+            std::ifstream probe(dir + weightPathBaseName(files[i]), std::ios::binary);
+            if (probe.good()) { return true; }
+        }
+    }
+    return false;
+}
+
+/* 空串 = 沿用老行为（相对 "weights/"）；否则是带尾斜杠的根目录 */
+static const std::string &weightRootResolve()
+{
+    if (g_weightRootDone) { return g_weightRootResolved; }
+    g_weightRootDone = true;
+    g_weightRootResolved.clear();
+    if (weightDirHasAnyFile("weights/")) { return g_weightRootResolved; }   /* 老行为 */
+    const std::string appDir = QCoreApplication::applicationDirPath().toStdString();
+    /* ⚠ 候选里用 `..` 拼出来的路径先 cleanPath（否则日志里印的是
+       `…/Desktop_…/../../weights/` 这种带 `..` 的形式，看起来像没算对） */
+    const std::string kCands[] = {
+        QDir(QString::fromStdString(appDir + "/weights")).absolutePath().toStdString() + "/",
+        QDir(QString::fromStdString(appDir + "/../../weights")).absolutePath().toStdString() + "/",
+        QDir(QString::fromStdString(appDir + "/../../../weights")).absolutePath().toStdString() + "/",
+        QDir(QString::fromStdString(appDir + "/../../../chinesechess/weights")).absolutePath().toStdString() + "/",
+        QDir(QStringLiteral("chinesechess/weights")).absolutePath().toStdString() + "/"
+    };
+    for (const std::string &c : kCands) {
+        if (weightDirHasAnyFile(c)) {
+            g_weightRootResolved = c;
+            std::fprintf(stderr,
+                         "[weights] 根目录 = %s（cwd 下没有 weights/；2026-12 目录重组后"
+                         " weights/ 在 chinesechess/ 下）\n",
+                         c.c_str());
+            return g_weightRootResolved;
+        }
+    }
+    return g_weightRootResolved;   /* 都没找到 ⇒ 与改动前逐字相同 */
+}
+
 std::string ChessBoard::defaultWeightPath(AgentType agentType)
 {
     for (const DefaultWeightPathEntry &e : kDefaultWeightPathTable) {
-        if (e.type == agentType) { return e.value; }
+        if (e.type != agentType) { continue; }
+        const std::string &root = weightRootResolve();
+        if (root.empty()) { return e.value; }                 /* 老行为, 逐字不变 */
+        return root + weightPathBaseName(e.value);
     }
     return std::string();   /* 原 default 分支 */
 }
