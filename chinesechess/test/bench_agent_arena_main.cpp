@@ -2103,6 +2103,21 @@ int main(int argc, char **argv)
      *  match 模式: 载入权重 + 受控对局
      * ============================================================ */
     if (!loadWeights(A, g_cfg.loadA)) {
+        /*
+           [2026-12] 载入失败时的**位置编码提示**：seq 系的检查点各自带位置编码模式，
+           而台架默认不传 `--pos-ppo-a`（= 1d）。实测（2026-12）：
+             * `ppomcts_tokmoe_agent.dat` 1d 时"参数量不匹配 (文件 797,947 vs 网络 802,491)"，
+               **加 `--pos-ppo-a=2d` 就成功**（`ppomcts_seqplain_agent.dat` 同）；
+             * 而那句"参数量不匹配"的正文写着"典型的来源是状态编码改了" —— **会把人带偏**
+               （我自己先按那个提示去查状态编码，绕了一圈）。
+           所以这里在"没给 --pos-ppo-a"时把这条最可能的解释直接印出来。
+        */
+        if (g_cfg.posPpoA.empty()) {
+            std::printf("  [提示] 没有传 --pos-ppo-a。seq 系检查点的位置编码模式是文件自描述的一部分\n"
+                        "         （ppomcts_seq / tokmoe / seqplain 都是 2d，见\n"
+                        "          docs/agent_strength_eval_2026_12.md §1.1）⇒ 先试 --pos-ppo-a=2d。\n"
+                        "         ⚠ 载入失败时打印的\"参数量不匹配\"在这种情形下**不是**状态编码变了。\n");
+        }
         std::printf("VERDICT: FAIL (A 权重载入失败: %s)\n", g_cfg.loadA.c_str());
         return 1;
     }
