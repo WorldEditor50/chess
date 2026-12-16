@@ -226,6 +226,8 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 |---|---|
 | `chinesechess/docs/encoding_safety_for_agents_2026_11.md` | 编码安全（本文件规则 8 的展开） |
 | `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` | 优化台账；Part 17 是唯一权威台账，Part 0 是一句话结论 |
+| `chinesechess/docs/agent_strength_fixes_2026_12.md` | **棋力线一页速查**：问题清单（症状 / 根因 / 优化方法 / 读数 / 提交 / 回退开关）+ 方法学 + 无效方向 + 复跑清单 + 回归闸门 |
+| `chinesechess/docs/agent_strength_eval_2026_12.md` | 棋力线的**原始读数**（§9–§13 是 2026-12 的修复与逐 agent 对局；口径 / CI / 配对检验都在这里） |
 | `rlcore/docs/architecture.md` | rlcore 分层与类契约（本文件规则 9 的展开，参考 MetaNN 组织） |
 | `rlcore/docs/migration_from_srcrl_2026_12.md` | `chinesechess/src/rl` → rlcore 的迁移路线与可行性评估（规则 10 的样板） |
 | `CLAUDE.md` / `README.md` | 构建方式与总体结构 |
