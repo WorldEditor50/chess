@@ -2864,4 +2864,14 @@ private:
     mutable std::atomic<const RL::MoERouteProbe *> m_liveMoeProbe{nullptr};    void backgroundTrainLoop();            /* 训练线程主循环 */
 };
 
+/*
+   [2026-12] **PPO 家族的界面构造点**（实现与那张规格表在 chessboard_agentprofile.cpp）。
+   提到头文件是为了让测试能直接断言"每个 PPO 变体都吃同一份推理口径":
+   2026-12 的 `leafHandBlend=1.0 / leafHandK=2.0 / leafHandPositional / c_puct=0.7`
+   三次默认值改动都只在这一个函数里落地，而 `PPOMCTSConvAgent` 那一支原来提前 `return`
+   ⇒ 静默停在旧口径。回归闸门见 `test/test_gui_seq_wiring_main.cpp` 的 `[12]` 节。
+   ⚠ 构造出来的对象归调用方 delete（返回的是裸指针，与 `makeAgentInstance` 同一约定）。
+*/
+PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type);
+
 #endif // CHESSBOARD_H

@@ -987,6 +987,74 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         ag.shapingDecayEpisodes = 0;   /* 复原 */
     }
 
+    /* ========================================================================
+     *  [12] [2026-12] **每个 PPO 变体都吃同一份推理口径**
+     * ========================================================================
+     *  为什么要有这一节: 2026-12 的三次默认值改动（`leafHandK` 400→2.0 的量纲修正、
+     *  `c_puct` 1.414→0.7、叶子评估换 `evaluatePositional()`）**都只落在
+     *  `makePpomctsVariant()` 这一个函数里** —— 而 `PPOMCTSConvAgent` 那一支原来是
+     *  `if (sp->convClass) return new PPOMCTSConvAgent(..., 1.414f, ...)`，
+     *  **提前 return 把上面三段全跳过了** ⇒ conv agent 静默停在旧口径（b=0、c_puct=1.414、
+     *  叶子评估只走 evaluate()）。"某一支悄悄不吃新口径"这种事只能靠断言钉住。
+     *
+     *  ⚠ 刻意不给 `AGENT_PPOMCTS_TOKMOE_SHARED` 建实例: 它的共享 trunk 是 153 M 参数
+     *  （actor+critic 一起约 1.2 GB）—— 这个快测里建它会把耗时和内存都抬一个量级。
+     *  它不是"口径豁免"，只是这一节不建它（构造路径与其它变体完全相同，见表里那一行）。
+     * ======================================================================== */
+    std::printf("\n--- [12] PPO 变体的推理口径一致 (b=1.0 / K=2.0 / 局面项 / c_puct=0.7) ---\n");
+    {
+        Chess env12;
+        env12.reset();
+        /* 构造默认值（类本身）: b 仍为 0（默认路径不变），其余三项是 2026-12 的新默认 */
+        {
+            PPOMCTSAgent plain(env12, 64, 0.99f, 0.001f, /*cpuct=*/0.7f, 64, 0.1f,
+                               /*withGrad=*/false, RL::PPO::Backbone::MlpExperts);
+            std::printf("     类默认: K=%.2f positional=%d auto=%d b=%.2f\n",
+                        (double)plain.leafHandK, (int)plain.leafHandPositional,
+                        (int)plain.leafHandKAuto, (double)plain.leafHandBlend);
+            check(plain.leafHandK == 2.0f, "类默认 leafHandK == 2.0 (= 势能 REWARD_POTENTIAL_SCALE)");
+            check(plain.leafHandPositional, "类默认 leafHandPositional == true (含将安全/空间/机动性/士象)");
+            check(!plain.leafHandKAuto, "类默认 leafHandKAuto == false (auto 的依据已作废)");
+            check(plain.leafHandBlend == 0.0f, "类默认 leafHandBlend 仍 == 0 (默认路径一个字节不变)");
+        }
+        /* 界面构造点: 每个变体都必须拿到同一份口径 */
+        const ChessBoard::AgentType kTypes[] = {
+            ChessBoard::AGENT_PPOMCTS,             /* seq (2d)              */
+            ChessBoard::AGENT_PPOMCTS_MLP,         /* mlp                   */
+            ChessBoard::AGENT_PPOMCTS_CONV,        /* **独立类** ConvDense  */
+            ChessBoard::AGENT_PPOMCTS_SEQMLP,
+            ChessBoard::AGENT_PPOMCTS_TOKMOE,
+            ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+            ChessBoard::AGENT_PPOMCTS_SEQLOOP,
+            ChessBoard::AGENT_PPOMCTS_MLP_COT,
+            ChessBoard::AGENT_PPOMCTS_MLP_KILL,
+            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL
+        };
+        const int kN = (int)(sizeof(kTypes) / sizeof(kTypes[0]));
+        for (int i = 0; i < kN; i++) {
+            PPOMCTSAgent *ag = makePpomctsVariant(env12, kTypes[i]);
+            if (ag == nullptr) {
+                check(false, "makePpomctsVariant 返回 nullptr");
+                continue;
+            }
+            const double b = (double)ag->leafHandBlend;
+            const double k = (double)ag->leafHandK;
+            const bool pos = ag->leafHandPositional;
+            const double c = (double)ag->c_puct;
+            std::printf("     %-28s b=%.2f K=%.2f 局面项=%d c_puct=%.2f\n",
+                        ChessBoard::agentDisplayNameOf(kTypes[i]).toUtf8().constData(),
+                        b, k, (int)pos, c);
+            /*
+               ⚠ `c_puct` 是 **float** 成员: `(double)0.7f` 是 0.699999988…，与字面 0.7 不等
+               —— 第一版这里就写了 `c == 0.7`，于是 10 个变体**全部假失败**（读数明明都是 0.70）。
+               规则 4 的"两侧的值要印出来"当场就把它看出来了。
+            */
+            check(b == 1.0 && k == 2.0f && pos && std::fabs(c - 0.7) < 1e-6,
+                  "PPO 变体的界面构造点给出同一份推理口径 (b=1/K=2/局面项/c_puct=0.7)");
+            delete ag;
+        }
+    }
+
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
     if (g_fail != 0) {
         std::printf("**接线错了**: 界面那一支的专家不是序列 Transformer —— "

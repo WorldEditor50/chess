@@ -55,7 +55,7 @@ public:
                      int hiddenDim = 64,
                      float gamma_ = 0.99f,
                      float lr = 0.001f,
-                     float cpuct = 1.414f,
+                     float cpuct = 0.7f,   /* [2026-12] 与基类同值（原 1.414f，见 ppomcts_agent.h） */
                      int channels = CONV_CHANNELS,
                      int blocks = CONV_BLOCKS,
                      bool withGrad_ = true,

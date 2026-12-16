@@ -818,20 +818,15 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
                (int)type);
         return nullptr;   /* qFatal 之后的兜底, 让编译器看清 sp 非空 */
     }
-    if (sp->convClass) {
-        /* 独立类: 参数 (通道数 / 残差块 / 坐标通道) 由类自己给全, backbone 列对它是无效值 */
-        return new PPOMCTSConvAgent(env, /*hiddenDim=*/64, 0.99f, 0.001f, 1.414f,
-                                    PPOMCTSConvAgent::CONV_CHANNELS,
-                                    PPOMCTSConvAgent::CONV_BLOCKS,
-                                    /*withGrad=*/true,
-                                    PPOMCTSConvAgent::CONV_COORD_PLANES);
-    }
     /*
        [2026-12] `c_puct` 界面默认 **1.414 → 0.7**（与 `PPOMCTSAgent` 构造默认同值）。
        依据：叶子值修成 `tanh(v_hand/2.0)` 之后 Q 的量级回到 ±1，PUCT 探索项的相对强度变了
        —— 等时 150 ms 配对实测 **c=0.7 对 c=1.414 = 81.2%（t=+3.42）**、c=2.5 对 1.414 = 25.0%、
        c=0.35/0.5 对 0.7 不显著 ⇒ 好区间 [0.35, 0.7]。见
        `docs/agent_strength_eval_2026_12.md` §10。可用 `CHESS_PPO_CPUCT` 覆盖。
+       ⚠ 这一段**必须算在 conv 那一支之前**：原来 conv 提前 `return`，把 c_puct 写死成
+       1.414f，并且跳过下面那段共用的"叶子估值口径" ⇒ **PPOMCTSConvAgent 静默停在旧口径**
+       （c_puct=1.414 且 b=0 = 叶子值全靠 critic）。修法就是让两支共享同一段。
     */
     float cpuct = 0.7f;
     {
@@ -847,24 +842,40 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
             }
         }
     }
-    PPOMCTSAgent *ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, cpuct, 64, 0.1f, true,
-                                        sp->backbone,
-                                        sp->convBlocks, sp->convCoordPlanes,
-                                        sp->seqTokDim, sp->seqAdaptive,
-                                        sp->tokenMoeE, sp->tokenMoeK,
-                                        sp->tokenMoeLastOnly, sp->tokenMoeAuxCoef,
-                                        sp->hierPolicy, sp->thinkingHead,
-                                        /*boundedCriticHead=*/false, /*loopK=*/sp->loopK);
-    if (sp->posMode2d) {
-        applyPpomctsPosMode(*ag);
+    PPOMCTSAgent *ag = nullptr;
+    if (sp->convClass) {
+        /*
+           独立类: 参数 (通道数 / 残差块 / 坐标通道) 由类自己给全, backbone 列对它是无效值。
+           [2026-12] 它**也**吃共享的 c_puct 与下面那段叶子估值口径（原来没有）。
+           ⚠ 这一支现在**没有可用检查点**（前缀 `weights/ppomcts_conv_dense_agent.dat` 盘上
+           没有文件，见 chessboard_agentinstance.cpp 的注释：新结构从空网起步）⇒ 这两处对
+           它只是"口径对齐"，不会改变任何已有读数；要量它的棋力得先训出权重。
+        */
+        ag = new PPOMCTSConvAgent(env, /*hiddenDim=*/64, 0.99f, 0.001f, cpuct,
+                                  PPOMCTSConvAgent::CONV_CHANNELS,
+                                  PPOMCTSConvAgent::CONV_BLOCKS,
+                                  /*withGrad=*/true,
+                                  PPOMCTSConvAgent::CONV_COORD_PLANES);
+    } else {
+        ag = new PPOMCTSAgent(env, 64, 0.99f, 0.001f, cpuct, 64, 0.1f, true,
+                              sp->backbone,
+                              sp->convBlocks, sp->convCoordPlanes,
+                              sp->seqTokDim, sp->seqAdaptive,
+                              sp->tokenMoeE, sp->tokenMoeK,
+                              sp->tokenMoeLastOnly, sp->tokenMoeAuxCoef,
+                              sp->hierPolicy, sp->thinkingHead,
+                              /*boundedCriticHead=*/false, /*loopK=*/sp->loopK);
+        if (sp->posMode2d) {
+            applyPpomctsPosMode(*ag);
+        }
+        switch (sp->reward) {
+        case PpoRewardProfile::None: break;
+        case PpoRewardProfile::Cot:  applyCotProfile(ag, type);       break;
+        case PpoRewardProfile::Kill: applyGreedyKillProfile(ag, type); break;
+        }
+        if (sp->thinkControl) { ag->thinkControl = true; }
+        if (sp->fuseLeafEval) { ag->fuseLeafEval = true; }
     }
-    switch (sp->reward) {
-    case PpoRewardProfile::None: break;
-    case PpoRewardProfile::Cot:  applyCotProfile(ag, type);       break;
-    case PpoRewardProfile::Kill: applyGreedyKillProfile(ag, type); break;
-    }
-    if (sp->thinkControl) { ag->thinkControl = true; }
-    if (sp->fuseLeafEval) { ag->fuseLeafEval = true; }
     /*
        ================================================================
        [2026-12 棋力评估 → **界面默认已启用**] 叶子估值的手工评估混入
