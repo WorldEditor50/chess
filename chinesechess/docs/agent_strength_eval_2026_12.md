@@ -1127,3 +1127,71 @@ Elo +597）；改的只有三处**默认值**（`leafHandK=2.0`、`c_puct=0.7`�
 **剩下的差距在对 AB(depth 2)（仍 0–2.5%）** —— 那是搜索结构（浅层 alpha-beta 复核）
 的事，见 P12。
 
+---
+
+## 13. 2026-12 追记 4：**其它 PPO 变体**对 mcts-800（每个 agent 一次提交）
+
+### 13.1 起点：这条线上的病灶与 seq 那一条**是同一个**
+
+除 conv 之外，界面上所有 PPO 变体（mlp / seq-mlp / tok-moe / seq-plain / seq-loop /
+mlp-cot / mlp-kill / tok-moe-kill / tok-moe-shared）跑的都是**同一份** `PPOMCTSAgent`
+搜索代码 ⇒ §9 / §10 / §12 的三处默认值改动（`leafHandK=2.0`、`c_puct=0.7`、
+`evaluatePositional()`）对它们**一起**生效。所以"其它 agent 对 mcts-800 胜率低"并不是
+各自的独立病 —— 是同一个量纲 bug + 同一个探索常数 + 同一份"没有局面项的叶子评估"。
+
+**唯一的例外是 conv**：`makePpomctsVariant()` 里
+
+```cpp
+if (sp->convClass) { return new PPOMCTSConvAgent(..., 1.414f, ...); }   /* 提前 return */
+```
+
+一次提前 return 把上面三段**全跳过** ⇒ `PPOMCTSConvAgent` 停在旧口径（b=0、c_puct=1.414、
+叶子只走 `evaluate()`）。已在提交 `6dc1048` 修掉（两支共用同一段），并新增
+`test_gui_seq_wiring` **[12]** 节的回归闸门：对 10 个 PPO 变体逐个建实例断言
+`b=1.0 & K=2.0 & 局面项 & c_puct=0.7`（103 断言 / 0 失败 / exit 0）。
+⚠ conv 那一支**没有可用检查点**（前缀 `weights/ppomcts_conv_dense_agent.dat` 盘上没有
+文件，新结构从空网起步）⇒ 该提交只做"口径对齐"，**没有**它的棋力读数；要量得先训权重。
+
+### 13.2 先筛一遍（等时 150 ms、8 局配对、`--hand-blend-ppo-a=1.0`）
+
+| agent | 检查点 | 骨干 / 位置编码 | 得分率 | 局分 | 材料差 |
+|---|---|---|---|---|---|
+| seq（参照臂） | `ppomcts_seq_agent.dat` | `seq` / 2d | 75.0% | 4 胜 0 负 4 和 | +2.5 |
+| seq-mlp | `ppomcts_seqmlp_agent.dat` | `seq-mlp` / 2d | 81.2% | 5 胜 0 负 3 和 | +2.0 |
+| seq-plain | `ppomcts_seqplain_agent.dat` | `seq-plain` / 2d | 68.8% | 3 胜 0 负 5 和 | +2.2 |
+| tok-moe | `ppomcts_tokmoe_agent.dat` | `tok-moe` / 2d | 75.0% | 4 胜 0 负 4 和 | +1.9 |
+| tok-moe-kill | `ppomcts_tokmoe_kill_agent.dat` | `tok-moe` / 2d | 68.8% | 3 胜 0 负 5 和 | +2.3 |
+| mlp-cot | `ppomcts_mlp_cot_agent.dat` | `mlp` | **100.0%** | 8 胜 0 负 0 和 | +2.3 |
+| mlp-kill | `ppomcts_mlp_kill_agent.dat` | `mlp` | 81.2% | 5 胜 0 负 3 和 | +2.6 |
+
+* **8 个 agent 合计 56 局，0 负**（这是"同一个病灶被修好"之后的屏读，n=8 ⇒ 只当筛选用）。
+* 材料差**每一格都 +2 子以上** —— 与 §9 之前"每一批都净亏 0.6–1.1 子"正好相反。
+* 训不动的两支（`mlp-cot` 100%、`mlp-kill` 81.2%）说明 **MLP 骨干在当前口径下也不弱**。
+
+### 13.3 逐个 agent 对 **mcts-800**（等时 1056 ms/步、8 局配对开局、`--plies=120`）
+
+| agent | 检查点 / 骨干 | 得分率 | 95% CI | 局分 | 材料差 | Elo | 提交 |
+|---|---|---|---|---|---|---|---|
+| **tok-moe** | `ppomcts_tokmoe_agent.dat` / `tok-moe` + `pos=2d` | **87.5%** | [52.9, 97.8] decisive | **6 胜 0 负 2 和** | **+2.65** [+2.42,+2.88] | **+338** | 见本提交 |
+
+**tok-moe 的口径（复跑命令）**：
+
+```
+bench_agent_arena.exe --mode=match --a=ppo --b=mcts --games=8 \
+  --timebox-a=1056 --timebox-b=1056 --plies=120 --opening=4 --seed=20261221 \
+  --paired-openings --backbone-ppo-a=tok-moe --pos-ppo-a=2d \
+  --load-a=../../weights/ppomcts_tokmoe_agent.dat --hand-blend-ppo-a=1.0
+```
+
+⚠ **载入陷阱（这次又踩了一遍，已加提示）**：`ppomcts_tokmoe_agent.dat` 的位置编码是
+**2d**（文件自描述的一部分）。不给 `--pos-ppo-a=2d` 时载入失败，而打印出来的是
+
+```
+[weights] ..._actor: 参数量不匹配 (文件 797947 个元素, 当前网络 802491 个)
+          —— 层类型一样但**维度不同**, 典型的来源是状态编码改了 (例如加了规则上下文平面)
+```
+
+—— 那句提示**会把人带偏**（我先按它去查状态编码，绕了一圈才试出 2d）。
+`ppomcts_seqplain_agent.dat` 同（723,191 vs 727,735）。台架现在在"载入失败且没传
+`--pos-ppo-a`"时会多印一条 `[提示] … 先试 --pos-ppo-a=2d`。
+
