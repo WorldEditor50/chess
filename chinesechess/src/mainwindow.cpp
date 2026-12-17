@@ -1366,6 +1366,26 @@ void MainWindow::populateAgentComboBox()
             cb->addItem(QStringLiteral("克隆 %1 (depth=%2)")
                             .arg(ChessBoard::bcTeacherName(d)).arg(d), d);
         }
+        /*
+           ================================================================
+            [2026-12] **更深的老师: ab-agent-5 … 9**（用户口径:"增加 ab-agent-5,6,7,8,9 做 SFT"）
+           ================================================================
+           原来这里只有 4 档 —— 因为界面下拉框里能当**对手**的 AB 只有 AGENT_ALPHABETA(深4)
+           与 L1/L2/L3。而"克隆老师"的深度在代码里本来就是一个自由整数（`bcCollectFromStudent`
+           直接把 depth 交给 `ABAgent::getBestMove(color, depth)`），限制只在这张表。
+           ⚠ **代价是深度指数级**（本机实测, 每手 = 一个标签）:
+               d1 0.2 ms / d2 2.8 ms / d3 12 ms / d4 152 ms / **d5 1.1 s / d6 8.5 s**；
+               外推 d7 ≈ 70 s、d8 ≈ 10 min、d9 ≈ 1.2 h。
+           而界面的 BC 是"**学生每落一手就打一个标签**" ⇒ d7 以上会让界面看起来卡死。
+           所以：把 5..9 都列出来（用户要的就是这几档），名字里直接带"慢"，并在 stderr
+           打一行实测代价提醒；真要跑深老师的批量 SFT，用命令行
+           `train_bc --depth=N --soft=1` 更合适（那里没有 GUI 冻结的问题）。
+           ================================================================
+        */
+        for (int d = 5; d <= 9; d++) {
+            cb->addItem(QStringLiteral("克隆 %1 (depth=%2, 慢)")
+                            .arg(ChessBoard::bcTeacherName(d)).arg(d), d);
+        }
         cb->setCurrentIndex(0);          /* 默认关 (与"动态奖励 / 对手入训"同一个口径) */
         cb->setToolTip(QStringLiteral(
             "对局中行为克隆 (BC): 选一个 **Alpha-Beta 老师**, 学生的每个局面都由它当标签\n\n"
@@ -1478,6 +1498,22 @@ void MainWindow::onBcTeacherChanged(int index)
     qInfo().noquote() << QStringLiteral("[BC] 对局中行为克隆 = %1")
                              .arg(depth > 0 ? ChessBoard::bcTeacherName(depth)
                                             : QStringLiteral("关"));
+    /*
+       [2026-12] 深老师 (5..9) 的代价提醒: 界面的 BC 是"学生每落一手打一个标签",
+       而 AB 的代价是深度指数级 (本机实测: d5 1.1 s / d6 8.5 s, 外推 d7 ≈ 70 s、
+       d8 ≈ 10 min、d9 ≈ 1.2 h) ⇒ 选 7 以上时界面会像卡死。这行让代价**看得见**,
+       而不是让用户去猜"为什么不动了"。
+    */
+    if (depth >= 5) {
+        const char *cost = (depth == 5) ? "约 1.1 s/手"
+                          : (depth == 6) ? "约 8.5 s/手"
+                          : (depth == 7) ? "约 70 s/手（界面会明显发卡）"
+                          : (depth == 8) ? "约 10 min/手（建议改用命令行 train_bc）"
+                                         : "约 1.2 h/手（请用命令行 train_bc）";
+        qWarning().noquote() << QStringLiteral(
+            "[BC] 老师深度 %1 的实测代价 %2 —— 界面 BC 每落一手打一次标签；"
+            "批量深老师 SFT 请用 `train_bc --depth=%1 --soft=1`").arg(depth).arg(QString::fromUtf8(cost));
+    }
     if (ui->selfCheckView != nullptr) {
         ui->selfCheckView->moveCursor(QTextCursor::End);
         ui->selfCheckView->insertPlainText(

@@ -165,7 +165,18 @@ QString ChessBoard::bcTeacherName(int depth)
     case AB_L3_DEPTH: return agentDisplayName(AGENT_AB_L3);
     case AB_DEPTH:    return agentDisplayName(AGENT_ALPHABETA);
     default:
-        /* 0 = 关; 其它值不该出现 (下拉框只给这四个) —— 但不要静默: 报告里要看得出来 */
+        /*
+           [2026-12] **更深的老师 5..9**（用户口径:"增加 ab-agent-5,6,7,8,9 做 SFT"）。
+           界面下拉框里能当**对手**的 AB 只有 4 档, 但"克隆老师"的深度是一个自由整数
+           (`ABAgent::getBestMove(color, depth)` 直接吃它) ⇒ 名字在这里给。
+           ⚠ 实测代价（每手一个标签, 本机）: d5 1.1 s / d6 8.5 s; 外推 d7 ≈ 70 s、
+           d8 ≈ 10 min、d9 ≈ 1.2 h —— 界面的 BC 是"学生每落一手打一个标签", d7 以上
+           会看起来卡死; 批量深老师 SFT 请走命令行 `train_bc --depth=N --soft=1`。
+        */
+        if (depth >= 5 && depth <= 9) {
+            return QStringLiteral("AB深度%1").arg(depth);
+        }
+        /* 0 = 关; 其它值不该出现 —— 但不要静默: 报告里要看得出来 */
         return QStringLiteral("(未选老师)");
     }
 }
