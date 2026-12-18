@@ -1429,6 +1429,26 @@ static void testEndToEndSelfPlay()
         CHECK(g.ppo.auxOppSamples > 0 && g.ppo.auxEvalSamples > 0 &&
                   g.ppo.auxDangerSamples > 0,
               "三个辅助头都在真训练里吃到了样本");
+        /*
+           [2026-12-19 §8 理论分析的可测判据] **危险头是不是退化成了"预测先验"?**
+           标签极度不平衡: 90 格里正的只有 nDangerCells 个 ⇒ 逐格正例率
+           p = nDangerCells / (nDanger × 90)。如果头学到的最好水平只等于"输出常数 p",
+           那么平均 BCE 就是 H(p) —— 这与"什么都不学"没有区别。
+           打印出来, 并只断言"有人真的会丢子"(上面那条), 不对 BCE 小于 H(p) 做断言
+           (因为样本太少, 那不是可靠判据; 这里只把数字摆出来, 免得"loss 掉了"被误读成"学会了")。
+        */
+        if (nDanger > 0) {
+            const double p = (double)nDangerCells / ((double)nDanger * 90.0);
+            const double hConst = -((p > 0.0) ? p * std::log(p) : 0.0)
+                                  - ((p < 1.0) ? (1.0 - p) * std::log(1.0 - p) : 0.0);
+            const double learned = (g.ppo.auxDangerSamples > 0)
+                                       ? (g.ppo.auxDangerLossSum /
+                                          (double)g.ppo.auxDangerSamples)
+                                       : -1.0;
+            std::printf("    危险头逐格正例率 p = %.4f%% | 「输出常数 p」的 BCE 地板 H(p) = %.5f"
+                        " | 实测平均 BCE(含 coef=0.25) = %.5f\n",
+                        100.0 * p, hConst, learned);
+        }
     }
 
     /* ---- (b) 只开 DANGER (不开 OPP): 危险目标仍然要填得出来 ---- */
