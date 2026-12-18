@@ -2067,7 +2067,10 @@ public:
     */
     void enableMixedOpponentTraining(float mctsShare = 0.5f,
                                      int mctsIterations = 800,
-                                     int abMaxDepth = 4);
+                                     int abMaxDepth = 4,
+                                     /* [2026-12-19 §T11] 只放深度 >= abMinDepth 的档
+                                        (默认 1 ⇒ 与改动前逐位相同) */
+                                     int abMinDepth = 1);
     /*
        [2026-10 第七轮] **冻结快照对手**：把一个"已经载入历史权重的 agent 实例"接成
        池子里的一档（`abDepth = -2`，见 `rl/mixed_opponents.hpp` 的约定）。

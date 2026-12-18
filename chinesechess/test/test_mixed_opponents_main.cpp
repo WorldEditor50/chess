@@ -138,6 +138,37 @@ int main()
             CHECK(std::fabs(sum - 1.0) < 1e-6, "权重之和 == 1 (采样按累积权重取, 不和 1 会偏)");
             CHECK(env.stones[0] != nullptr, "棋盘仍然可用 (对手绑定在同一个棋盘上)");
         }
+        /*
+           [2026-12-19 §T11] `abMinDepth`（默认 1 = 老行为）: 只放深度 >= 下界的档。
+           ⚠ 用**独立的一个 agent**（`ag2`）: 这个测试后面几节还用 `ag`，把它的池子改成
+             "只有 AB-L4" 会污染它们（[9] 的两条断言当场就红了）。
+           用例: `(0.5, 8, 4, 4)` ⇒ MCTS 0.5 + **只有 AB-L4** 0.5（深度 1..3 被关掉）;
+                 `(0, 0, 4, 4)` ⇒ 池子里**只有 AB-L4** 一档, 权重 1.0
+                 —— 这就是"对手池只放最强那一档"。
+        */
+        PPOMCTSAgent ag2(env, 64, 0.99f, 0.001f, 1.414f, kExpertHidden, 0.1f, false,
+                         kBackbone);
+        ag2.enableMixedOpponentTraining(0.5f, 8, 4, /*abMinDepth=*/4);
+        const std::vector<PPOMCTSAgent::OpponentUse> poolMin = ag2.trainOpponentUsage();
+        std::printf("    abMin=4: ");
+        for (std::size_t i = 0; i < poolMin.size(); i++) {
+            std::printf("%s=%.3f  ", poolMin[i].name.c_str(), (double)poolMin[i].weight);
+        }
+        std::printf("\n");
+        CHECK(poolMin.size() == 2, "abMin=4 ⇒ 池子只有 MCTS + AB-L4 (深度 1..3 被关掉)");
+        if (poolMin.size() == 2) {
+            CHECK(poolMin[1].name == "AB-L4", "第 2 档名字是 AB-L4");
+            CHECK(std::fabs((double)poolMin[1].weight - 0.5) < 1e-6,
+                  "abMin=4 时唯一那档 AB 拿满 1−mctsShare = 0.5");
+        }
+        ag2.enableMixedOpponentTraining(0.0f, 0, 4, /*abMinDepth=*/4);
+        const std::vector<PPOMCTSAgent::OpponentUse> poolOnly = ag2.trainOpponentUsage();
+        CHECK(poolOnly.size() == 1 && poolOnly[0].name == "AB-L4",
+              "abMin=abMax=4 且 mctsShare=0 ⇒ 池子里**只有 AB-L4**");
+        if (poolOnly.size() == 1) {
+            CHECK(std::fabs((double)poolOnly[0].weight - 1.0) < 1e-6,
+                  "只有一档时它的权重 = 1.0");
+        }
     }
 
     /* ================= [2] 采样直方图 (均匀分布的直接证据) ================= */

@@ -55,12 +55,27 @@ struct Entry
    留在池子里会让读数变成"5 个对手（其中 4 个权重 0）"，而读数必须与"实际会被抽到的
    对手"一一对应（与训练侧那条口径相同）。
 */
+/*
+   [2026-12-19 §T11] `abMinDepth`（默认 **1** ⇒ 与改动前逐位相同）：
+   只把深度 `abMinDepth..abMaxDepth` 的档位放进池子。
+   为什么需要: §7.4 的读数显示"混入深度 1..3 的弱对手"会把策略拉向吃弱对手
+   （对 ab-3 从 31.2% 涨到 50~62.5%，对**教师** ab-4 反而从 37.5% 掉到 6.2~12.5%）。
+   要验证"对手池只放最强那一档"就必须能把 1..3 关掉 —— 原来 `--ab-max-depth=4`
+   永远是 1..4 各 25%，改不了下界。
+   ⚠ 份额仍是 `(1 − mctsShare) / 档位数`：`min=4,max=4` 时那唯一一档拿满 `1−mctsShare`。
+*/
 inline std::vector<Entry> defaultPool(float mctsShare = 0.5f, int abMaxDepth = 4,
-                                      int mctsSims = 800)
+                                      int mctsSims = 800, int abMinDepth = 1)
 {
     if (mctsShare < 0.0f) { mctsShare = 0.0f; }
     if (mctsShare > 1.0f) { mctsShare = 1.0f; }
     if (abMaxDepth < 0) { abMaxDepth = 0; }
+    if (abMinDepth < 1) { abMinDepth = 1; }
+    if (abMaxDepth < 1) {
+        abMinDepth = 1;        /* 没有 AB 档 ⇒ 下界留 1, abCount 会是 0 */
+    } else if (abMinDepth > abMaxDepth) {
+        abMinDepth = abMaxDepth;
+    }
 
     std::vector<Entry> pool;
     if (mctsShare > 0.0f) {
@@ -72,8 +87,10 @@ inline std::vector<Entry> defaultPool(float mctsShare = 0.5f, int abMaxDepth = 4
         e.mctsSims = mctsSims;
         pool.push_back(e);
     }
-    const float abW = (abMaxDepth > 0) ? (1.0f - mctsShare) / (float)abMaxDepth : 0.0f;
-    for (int d = 1; d <= abMaxDepth && abW > 0.0f; d++) {
+    const int abCount = (abMaxDepth >= abMinDepth && abMaxDepth >= 1)
+                            ? (abMaxDepth - abMinDepth + 1) : 0;
+    const float abW = (abCount > 0) ? (1.0f - mctsShare) / (float)abCount : 0.0f;
+    for (int d = abMinDepth; d <= abMaxDepth && abW > 0.0f; d++) {
         Entry e;
         e.name = std::string("AB-L") + std::to_string(d);
         e.weight = abW;

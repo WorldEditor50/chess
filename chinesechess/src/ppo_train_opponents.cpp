@@ -53,7 +53,7 @@ private:
 }  // namespace
 
 void PPOMCTSAgent::enableMixedOpponentTraining(float mctsShare, int mctsIterations,
-                                               int abMaxDepth)
+                                               int abMaxDepth, int abMinDepth)
 {
     /*
        与用户口径逐条对齐（见头文件那一节）：
@@ -66,6 +66,18 @@ void PPOMCTSAgent::enableMixedOpponentTraining(float mctsShare, int mctsIteratio
     if (mctsShare < 0.0f) { mctsShare = 0.0f; }
     if (mctsShare > 1.0f) { mctsShare = 1.0f; }
     if (abMaxDepth < 0) { abMaxDepth = 0; }
+    /*
+       [2026-12-19 §T11] `abMinDepth`（默认 1）: 只建深度 `abMinDepth..abMaxDepth` 的档。
+       用途: "对手池只放最强那一档"（abMin=abMax=4）—— §7.4 的读数显示混入弱对手会把
+       策略拉向吃弱对手。份额仍是 `(1 − mctsShare) / 档位数`。
+       ⚠ 越界同样**纠正到合法区间**（min<1 ⇒ 1; min>max ⇒ max），与上面几条同一条纪律。
+    */
+    if (abMinDepth < 1) { abMinDepth = 1; }
+    if (abMaxDepth < 1) {
+        abMinDepth = 1;               /* 没有 AB 档 (abMaxDepth=0) ⇒ 下界保持在 1, nAb=0 */
+    } else if (abMinDepth > abMaxDepth) {
+        abMinDepth = abMaxDepth;
+    }
     m_mctsShare = mctsShare;
     m_mctsIterations = (mctsIterations > 0) ? mctsIterations : 800;
 
@@ -79,9 +91,10 @@ void PPOMCTSAgent::enableMixedOpponentTraining(float mctsShare, int mctsIteratio
         o.agent = std::make_shared<BudgetMcts>(chess, m_mctsIterations);
         m_opponents.push_back(o);
     }
-    const int nAb = abMaxDepth;
+    const int nAb = (abMaxDepth >= abMinDepth && abMaxDepth >= 1)
+                        ? (abMaxDepth - abMinDepth + 1) : 0;
     const float abW = (nAb > 0) ? (1.0f - mctsShare) / (float)nAb : 0.0f;
-    for (int d = 1; d <= nAb; d++) {
+    for (int d = abMinDepth; d <= abMaxDepth; d++) {
         /*
            **权重为 0 的档位不建** (mctsShare=1 时 AB 的权重全是 0): 采样上它们永远不会
            被抽到, 但留在池子里会让读数变成"5 个对手 (其中 4 个权重 0)" —— 而读数是给人

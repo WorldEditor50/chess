@@ -254,6 +254,9 @@ struct Cfg {
     float mctsShare = 0.5f;
     int opponentMctsSims = 800;   /* = 界面 MCTS agent 的预算 (MCTS_SIMS) */
     int abMaxDepth = 4;
+    /* [2026-12-19 §T11] 只放深度 >= abMinDepth 的 AB 档 (默认 1 = 老行为);
+       `--ab-min-depth=4` ⇒ 对手池**只放最强那一档** */
+    int abMinDepth = 1;
     /*
        ---- [2026-10 第六轮] 训练侧防漂移的三个开关 (全部默认关) ----
        理由与量纲见 `src/ppomcts_agent.h` 同名成员那一节; 这里只放命令行口径:
@@ -395,6 +398,7 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--mcts-share") { g_cfg.mctsShare = (float)std::atof(v.c_str()); }
         else if (k == "--opponent-mcts-sims") { g_cfg.opponentMctsSims = std::atoi(v.c_str()); }
         else if (k == "--ab-max-depth") { g_cfg.abMaxDepth = std::atoi(v.c_str()); }
+        else if (k == "--ab-min-depth") { g_cfg.abMinDepth = std::atoi(v.c_str()); }
         /*
            [2026-10 第六轮] 训练侧防漂移的开关 (见 Cfg 里那一节的说明)。
            `--pfsp` 可以不带值 (不带值 = 打开), 所以同时认 "--pfsp" 与 "--pfsp=1"。
@@ -922,7 +926,7 @@ int main(int argc, char **argv)
     */
     if (g_cfg.mixedOpponents) {
         ag.enableMixedOpponentTraining(g_cfg.mctsShare, g_cfg.opponentMctsSims,
-                                       g_cfg.abMaxDepth);
+                                       g_cfg.abMaxDepth, g_cfg.abMinDepth);
         if (g_cfg.seedMctsRng) {
             ag.plainRngSeed = g_cfg.seed;
             std::printf("  RNG    : --seed-mcts-rng 打开 (对手的 std::rand 每局按 seed 播种, 可复现)\n");
