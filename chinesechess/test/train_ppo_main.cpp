@@ -612,6 +612,14 @@ int main(int argc, char **argv)
                     /*thinkingHead=*/isSharedBb && g_cfg.thinkingHead,
                     /*boundedCriticHead=*/(g_cfg.boundedHead > 0),
                     /*loopK=*/g_cfg.loopK);
+    /*
+       [2026-12-18 §T2/§T3/§T5/§T6] **训练口径的环境变量旋钮**（AWR β / 和棋稠密化 /
+       fan backward / 三个辅助任务 / β 退火）必须在这里也读一次 —— 本工具也是**直接**
+       `PPOMCTSAgent ag(...)` 构造，不走界面的工厂 ⇒ 只写在工厂里的话，这条**常驻训练器**
+       上环境变量是**哑的**（"旋钮打下去没反应"）。环境变量全空时一个字节都不改。
+       ⚠ 三个辅助头是**建网时**决定的层：它们的开关（CHESS_PPO_AUX_*）必须在进程启动前设好。
+    */
+    applyTjongTrainingEnv(&ag);
     if (g_cfg.boundedHead >= 0) {
         std::printf("[配置] critic 头: %s\n",
                     ag.ppo.boundedCriticHead
