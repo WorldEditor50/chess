@@ -65,7 +65,7 @@ Note ("baseline: ab-4 {0} | ab-3 {1}" -f $b4, $b3)
 $arms = @(
     @{ name = 'base';       env = @{} },
     @{ name = 'awr';        env = @{ CHESS_PPO_AWR_BETA = '0.5' } },
-    @{ name = 'reward';     env = @{} },
+    @{ name = 'reward';     env = @{ CHESS_PPO_DRAW_DENSE = '0.30'; CHESS_PPO_FAN_BACK = '0.15' } },
     @{ name = 'all';        env = @{ CHESS_PPO_AWR_BETA = '0.5'; CHESS_PPO_AWR_BETA_START = '1000000';
                                      CHESS_PPO_AWR_ANNEAL_EPISODES = "$Games";
                                      CHESS_PPO_DRAW_DENSE = '0.30'; CHESS_PPO_FAN_BACK = '0.15';
