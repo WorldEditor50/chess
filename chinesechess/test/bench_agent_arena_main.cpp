@@ -1674,6 +1674,9 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     parseArgs(argc, argv);
     RL::Random::setSeed(g_cfg.seed);
+    /* [2026-12-19] std::rand() 那一支 (MCTS/AB 的 ties/随机开局) 也要由 --seed 派生,
+       否则同一检查点跨进程不可复现 (docs §10.7)。 */
+    RL::Random::setLegacySeed(g_cfg.seed);
 
     Kind ka = Kind::NONE, kb = Kind::NONE;
     if (!parseKind(g_cfg.aName, ka) || !parseKind(g_cfg.bName, kb)) {

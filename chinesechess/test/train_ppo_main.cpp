@@ -541,6 +541,9 @@ int main(int argc, char **argv)
     }
 
     RL::Random::setSeed(g_cfg.seed);
+    /* [2026-12-19] 对手池里的 AB/随机开局走 std::rand() ⇒ 也由 --seed 派生
+       (同一个 --seed 的两次训练现在逐位一致; docs §10.7)。 */
+    RL::Random::setLegacySeed(g_cfg.seed);
 
     Chess board;
     /*

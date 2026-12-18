@@ -257,6 +257,9 @@ int main(int argc, char **argv)
     Chess env;
     env.reset();
     RL::Random::setSeed(g_cfg.seed);
+    /* [2026-12-19] 锚点 MCTS 的 EXPANSION/模拟与随机开局走 std::rand() ⇒ 也必须由
+       --seed 派生，否则同一个检查点两次运行读数不同 (docs §10.7 的实测)。 */
+    RL::Random::setLegacySeed(g_cfg.seed);
     PPOMCTSAgent ag(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, /*withGrad=*/true,
                     RL::PPO::Backbone::MlpExperts);
     /*
@@ -335,6 +338,7 @@ int main(int argc, char **argv)
                 "MCTS only", g_cfg.mctsSims, g_cfg.train, g_cfg.trainMoves, g_cfg.ppoSims);
     auto tT = std::chrono::steady_clock::now();
     RL::Random::setSeed(g_cfg.seed);
+    RL::Random::setLegacySeed(g_cfg.seed);
     ag.trainSelfPlay(g_cfg.train, g_cfg.ppoSims, g_cfg.trainMoves, false, 1.0f, 0.1f);
     const double secT = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - tT).count();

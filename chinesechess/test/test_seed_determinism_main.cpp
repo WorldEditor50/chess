@@ -31,12 +31,11 @@ constexpr int kMoves = 8;       /* 走几手 */
 constexpr int kSims = 24;       /* 每手模拟次数 (要 > 分支数才有可区分的选点) */
 constexpr unsigned kSeed = 12345u;
 
-/* 子进程模式: 用固定 seed 的 MCTS 走 kMoves 手, 每手打印 (from,to) */
-int runChild()
+/* 走 kMoves 手 MCTS, 每手打印 (from,to) —— 两段子进程共用这一段序列 */
+int runMctsMoves()
 {
     Chess env;
     MCTS mcts(env);
-    std::string line;
     for (int i = 0; i < kMoves; i++) {
         const Step s = mcts.findBestMove(env.sideToMove, kSims);
         if (!s.valid) {
@@ -49,6 +48,34 @@ int runChild()
         env.moveForward(&s, reward);
     }
     return 0;
+}
+
+/* 子进程模式: 用固定 seed 的 MCTS 走 kMoves 手 (随机流来自 CHESS_SEED) */
+int runChild()
+{
+    return runMctsMoves();
+}
+
+/*
+   子进程模式 3: **只调 setLegacySeed、环境里没有 CHESS_SEED** 的跨进程确定性。
+
+   这一臂对应 2026-12-19 之后所有 bench 工具的写法 (`--seed=N` ⇒
+   `RL::Random::setSeed(N)` + `setLegacySeed(N)`, 环境里不设任何 CHESS_SEED)。
+   之前那种命令 **跨进程不可复现**: 同一个检查点同一条命令行, 4 局跑出过
+   3胜/0负 (+0.600) 与 3胜/1和 (+0.350) —— 见
+   chinesechess/docs/tjong_style_training_2026_12.md §10.7。
+   ⚠ 这一臂的正性不依赖环境: 常量 kSeed 就够; `LEGACY_SEED` 只给阴性对照换种子用。
+*/
+int runChildLegacy()
+{
+    unsigned s = kSeed;
+    const char *alt = std::getenv("LEGACY_SEED");
+    if (alt != nullptr && alt[0] != '\0') {
+        const long v = std::atol(alt);
+        if (v > 0) { s = (unsigned)v; }
+    }
+    RL::Random::setLegacySeed(s);
+    return runMctsMoves();
 }
 
 /* 子进程模式 2: **PPO 一侧**的跨进程确定性 (MCTS 那条只覆盖 std::rand 那一路)。
@@ -100,6 +127,9 @@ int main(int argc, char *argv[])
     }
     if (argc > 1 && std::string(argv[1]) == "--child-ppo") {
         return runChildPpo();
+    }
+    if (argc > 1 && std::string(argv[1]) == "--child-legacy") {
+        return runChildLegacy();
     }
 
     std::printf("=== R1 跨进程可复现性 ===\n");
@@ -162,33 +192,46 @@ int main(int argc, char *argv[])
         const char *file1;
         const char *file2;
         const char *claim;
+        bool clearSeed;          /* true = 子进程环境里没有 CHESS_SEED (测 setLegacySeed) */
     };
-    const Segment segs[2] = {
+    const Segment segs[3] = {
         {"MCTS 走法", "--child", "seed_det_mcts1.txt", "seed_det_mcts2.txt",
-         "两次跨进程运行的 MCTS 走法序列逐字节相同"},
+         "两次跨进程运行的 MCTS 走法序列逐字节相同", false},
         {"PPO 训练", "--child-ppo", "seed_det_ppo1.txt", "seed_det_ppo2.txt",
-         "两次跨进程运行的 PPO 训练读数逐字节相同"},
+         "两次跨进程运行的 PPO 训练读数逐字节相同", false},
+        {"MCTS 走法 (只给 setLegacySeed, 无 CHESS_SEED)", "--child-legacy",
+         "seed_det_leg1.txt", "seed_det_leg2.txt",
+         "不给 CHESS_SEED 时, setLegacySeed(--seed) 也能让两次跨进程运行逐字节相同", true},
     };
 
-    for (int si = 0; si < 2; si++) {
+    for (int si = 0; si < 3; si++) {
         const Segment &g = segs[si];
         std::printf("  ---- %s ----\n", g.name);
         bool rcOk = true;
         for (int k = 0; k < 2; k++) {
+            char alt[64];
             /* 阴性对照: 第二次运行换种子 (子进程继承环境变量) */
             if (negativeArm && k == 1) {
-                char alt[64];
                 std::snprintf(alt, sizeof(alt), "CHESS_SEED=%u", kSeed + 1u);
 #if defined(_WIN32)
                 _putenv(alt);
 #else
                 setenv("CHESS_SEED", alt + 11, 1);
 #endif
+                std::snprintf(alt, sizeof(alt), "LEGACY_SEED=%u", kSeed + 1u);
+#if defined(_WIN32)
+                _putenv(alt);
+#else
+                setenv("LEGACY_SEED", alt + 12, 1);
+#endif
             } else {
 #if defined(_WIN32)
-                _putenv(envBuf);
+                _putenv(g.clearSeed ? (char *)"CHESS_SEED=" : envBuf);
+                _putenv((char *)"LEGACY_SEED=");
 #else
-                setenv("CHESS_SEED", envBuf + 11, 1);
+                if (g.clearSeed) { unsetenv("CHESS_SEED"); }
+                else { setenv("CHESS_SEED", envBuf + 11, 1); }
+                unsetenv("LEGACY_SEED");
 #endif
             }
             const char *out = (k == 0) ? g.file1 : g.file2;

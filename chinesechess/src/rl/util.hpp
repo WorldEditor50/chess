@@ -82,8 +82,34 @@ struct Random {
         if (out != nullptr) { *out = (unsigned)v; }
         return true;
     }
+    /*
+       [2026-12-19] std::rand() 那一支的**显式**种子 —— 让工具能"只给 --seed"就整轮可复现。
+
+       为什么需要它 (实测, chinesechess/docs/tjong_style_training_2026_12.md §10.7):
+       `MCTS` 的 EXPANSION/模拟、`Chess::sample`(随机开局)、`ABAgent` 的 tie-break 全走
+       `std::rand()`，而 `bench_vs_mcts --seed=N` 只调了 `RL::Random::setSeed(N)` ——
+       `std::rand` 那一支仍然由墙钟播种 ⇒ **同一个检查点、同一个 --seed，两次运行的
+       ① 训练前读数不同**（实测 66.7% vs 91.7% vs 91.7%，12 局）。
+       以前只能靠外部 `CHESS_SEED=N` 环境变量; 现在工具里一行 `setLegacySeed(seed)` 就够。
+
+       默认 (没人调用) **完全不变**: `legacySeedRef()` 为 0 ⇒ 走原来的 CHESS_SEED / 墙钟。
+       函数内 static ⇒ inline 语义下全进程只有一份，且不引入 util.cpp 的链接依赖
+       (同 `seedLegacySrand` / `fp16ResidentRef` 的理由)。
+    */
+    inline static std::atomic<unsigned>& legacySeedRef()
+    {
+        static std::atomic<unsigned> v{ 0u };
+        return v;
+    }
+    static void setLegacySeed(unsigned s)
+    {
+        const unsigned v = (s != 0u) ? s : 1u;   /* 0 会被 seedLegacySrand 当成"没设" */
+        legacySeedRef().store(v);
+        std::srand(v);
+    }
     static void seedLegacySrand()
     {
+        if (legacySeedRef().load() != 0u) { return; }  /* 已被 setLegacySeed 显式播过 */
         static bool seeded = false;
         if (seeded) { return; }
         seeded = true;
