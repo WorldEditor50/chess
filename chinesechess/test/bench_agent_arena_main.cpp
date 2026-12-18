@@ -1372,6 +1372,14 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         ag.ppo->fuseLeafEval = (isSharedBb && fetchFuse);
         ag.headDimUsed = headDim;
         /*
+           [2026-12-18 §T2/§T3] **训练口径的环境变量旋钮**（AWR β / 权重裁剪 /
+           和棋稠密化 / fan backward）必须在这里也调一次：台架是**直接**
+           `new PPOMCTSAgent(...)`，不走界面的 `makePpomctsVariant()` 工厂 ⇒ 只写在
+           工厂里的话，调参那条路上环境变量是**哑的**（正是本工程反复栽的
+           "旋钮打下去没反应"）。环境变量全空时这个函数一个字节都不改。
+        */
+        applyTjongTrainingEnv(ag.ppo.get());
+        /*
            [2026-10] 序列专家的两个旋钮。**构造之后、载入权重之前**调用 —— 位置编码模式是
            权重文件自描述的一部分 (`SeqPosEnc::read` 会比对标记), 2d/rope 与 1d 的参数量也
            不同 (91,731 / 87,187 / 85,971), 所以顺序写反了会变成"权重与网不匹配":

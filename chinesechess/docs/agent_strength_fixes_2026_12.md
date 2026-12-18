@@ -23,7 +23,7 @@
 | 6 | 界面（`chess.exe`）**从 build 目录启动时一个权重都不载** | 权重路径是相对 cwd 的 `weights/xxx`；2026-12 目录重组把 `weights/` 挪到 `chinesechess/weights/`，`build/…/weights/` 只剩 `_temp_*` ⇒ 界面**静默跑在随机权重上** | `defaultWeightPath()` 加**根目录探测**（只在 cwd 下找不到时才找；找到打印一行 `[weights] 根目录 = …`；找不到则与改动前逐字相同） | 实测：两种 cwd 都 7 组 PPO 权重全载入，且都印 `b=1.00 K=2.00` / `evaluatePositional()` | `42ae8f5` | —（老路径优先） |
 | 7 | 其它 PPO 变体"对 mcts-800 胜率低" | **同一个** 1/2/3（同一份 `PPOMCTSAgent` 搜索代码） | 无需各自改动 —— 三处默认值对它们一起生效 | 六支并账 **48 局 46 胜 0 负 2 和 = 97.9%**（逐支 87.5–100%） | `ed3a808`…`f03b73c` | 同 1/2/3 |
 | 8 | 想试 MoE-conv+CoT 这一支，但**界面里没有** | 界面 10 个 PPO 变体里 conv 那一支只有"贪婪杀敌"，没有 CoT 档 | 新增 **`AGENT_PPOMCTS_CONV_MOE_COT`**（ConvExperts 1,291,884 参数 / `PpoRewardProfile::Cot` / 复用 `weights/ppomcts_conv_agent.dat` / 预算 `cotMainSims()`=1280 / 显示名「PPO+MCTS (MoE卷积残差+思维链)」） | 对 mcts-800 等时 8 局 **100%（8 胜 0 负 0 和）**、材料 +2.1、Elo +800；界面启动 `[weights] … 212 ms` | `ef817b3` | 界面换回其它档 |
-| 9 | 训练信号的天花板：**终局值只有 +1/0/−1**，而和棋占训练局 **87%**；PPO 的 ratio/clip 在跨轮陈旧样本上脆 | 和棋/胜局的终局目标都是常数 ⇒ critic 学不到东西、优势分不出"优势守和"与"劣势侥幸和"；`p_old` 是入库那一刻算的 | 参考麻将 agent **Tjong**：① **和棋稠密化** `drawDenseScale` ② **fan backward** `fanBackwardScale`（都乘 `finalScoreLastMover = −Φ(s_end+1)`）③ **AWR** `awrLearnFromReplay`（`w=exp(clamp((G−V)/β))`，复用 `bcGradSparse` 的加权 dlogit）④ 唯一分派口 `learnFromReplayDispatch()` | **暂无棋力读数**（本轮只落口径 + 闸门）：`test_reward_diag` §[9] **6 条解析**（和棋 d=0.5 ⇒ +0.297000、胜局 f=0.4 ⇒ +1.227600，与解析值逐位一致）；`test_bc` §[10] **22 条**（β=1e6 ⇒ 权重 0.999999/1.000001；β=0.001 ⇒ 两端真的到 exp(±3)=0.049787/20.085537；P(老师) 0.02155→1.00000） | 本轮（`docs/tjong_style_training_2026_12.md`） | 四个环境变量全默认 0 = 老口径 |
+| 9 | 训练信号的天花板：**终局值只有 +1/0/−1**，而和棋占训练局 **87%**；PPO 的 ratio/clip 在跨轮陈旧样本上脆；辅助任务只有 2 个标量信号的 think 头 | 和棋/胜局的终局目标都是常数 ⇒ critic 学不到东西、优势分不出"优势守和"与"劣势侥幸和"；`p_old` 是入库那一刻算的；没有任何"对手视角"的监督 | 参考麻将 agent **Tjong**：① **和棋稠密化** `drawDenseScale` ② **fan backward** `fanBackwardScale`（都乘 `finalScoreLastMover = −Φ(s_end+1)`）③ **AWR** `awrLearnFromReplay`（`w=exp(clamp((G−V)/β))`，复用 `bcGradSparse` 的加权 dlogit）④ 唯一分派口 `learnFromReplayDispatch()` ⑤ **辅助任务"站在对方位置思考决策"**（`auxOppCoef`：用同一个 h 预测对手下一步的决策分布） | **暂无棋力读数**（本轮只落口径 + 闸门）：`test_reward_diag` §[9] **6 条解析**（和棋 d=0.5 ⇒ +0.297000、胜局 f=0.4 ⇒ +1.227600，与解析值逐位一致）；`test_bc` §[10] **22 条**（β=1e6 ⇒ 权重 0.999999/1.000001；β=0.001 ⇒ 两端真的到 exp(±3)=0.049787/20.085537；P(老师) 0.02155→1.00000）+ §[11] **12 条**（辅助头 137,700 参数、`paramCount` 1,127,333 **不变** ⇒ 权重格式不变、辅助 CE 1.8250→0.0002） | `a0fa61d` + 本轮 | 五个环境变量全默认 0 = 老口径 |
 
 **一句话**：把叶子估值里"手工评估"的**量纲**、**探索常数**、**评估内容**三处口径修对（都是**默认值**
 层面的改动，**没有训练、没有加参数、没有动网络**），对 mcts-800 从 **41.7% → 96.9%**；
@@ -298,7 +298,8 @@ Start-Process chess.exe -WorkingDirectory <build 目录或 chinesechess 目录> 
 |---|---|---|
 | `test_gui_seq_wiring` **[12]** 节 | **10 个 PPO 变体的界面构造点**都给出 `b=1.0 & K=2.0 & 局面项 & c_puct=0.7`；类默认 `leafHandK=2.0 / leafHandPositional / leafHandKAuto=false / leafHandBlend=0` | 107 断言 / 0 失败 |
 | `test_reward_diag` **[9]** 节（本轮新增） | §T3 的终局稠密化：默认全 0 时和棋回报**恰好** 0 / 胜局恰好 γ；`drawDenseScale`、`fanBackwardScale` 的值与解析式逐位一致；fan 不碰和棋、不吃自举局 | **27 项检查 / 0 失败**（`--games=1 --sims=8 --moves=20`） |
-| `test_bc` **[10]** 节（本轮新增） | §T2 的 AWR：`dlogit(w)=w·dlogit(1)`、权重端点、无合法集跳过 + 空批不动优化器、β→∞ 退化成 BC（P(老师) 0.02155→1.00000） | **189 断言 / 0 失败**（原 167 + 22） |
+| `test_bc` **[10]** 节（第二轮新增） | §T2 的 AWR：`dlogit(w)=w·dlogit(1)`、权重端点、无合法集跳过 + 空批不动优化器、β→∞ 退化成 BC（P(老师) 0.02155→1.00000） | **201 断言 / 0 失败**（原 167 + 22 AWR + 12 辅助） |
+| `test_bc` **[11]** 节（第二轮新增） | §T5 的辅助任务：默认不建头、开了头但 `paramCount()` **不变**（权重格式不变）、目标落空跳过、辅助 CE 1.8250→0.0002（头真的在学）、系数 0 时不算一分钱 | 同上 |
 | `test_ppomcts` 全量（24 节） | `leafHandBlend=0` 的**默认路径**与 PUCT 相关断言没被碰坏 | 24/24 PASS / exit 0 / 683–728 s |
 | 快速 `ctest -j 4`（排除 6 个 slow） | 全仓 | **39/40**（唯一失败是既存的 `test_value_head [1]`，已归因 = P18） |
 | 编码闸门 `check_text_encoding.ps1` | 全仓文本 | 852 文件全绿 |
@@ -318,5 +319,6 @@ Start-Process chess.exe -WorkingDirectory <build 目录或 chinesechess 目录> 
 | `CHESS_PPO_AWR_CLIP=f` | AWR 权重的 exp 指数端点裁剪 | 5.0 |
 | `CHESS_PPO_DRAW_DENSE=f` | **和棋稠密化**系数（和棋终局值 += f×`scoreLastMover`） | 0（关） |
 | `CHESS_PPO_FAN_BACK=f` | **fan backward** 系数（分胜负终局 += f×`scoreLastMover`） | 0（关） |
+| `CHESS_PPO_AUX_OPP=f` | **辅助任务**（对手决策预测）系数；头在建网时决定 ⇒ **必须进程启动前设** | 0（关） |
 | `--hand-blend-ppo-a/b` / `--hand-k-ppo-a/b` / `--hand-pos-ppo-a/b` / `--cpuct-ppo-a/b` | 台架逐侧覆盖 | 不传 = 用 agent 默认 |
 | `--timebox-a/b=MS` | 等时时间闸（等时结论一律用它；`--sims` 只管可复现对拍） | 关 |

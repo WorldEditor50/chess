@@ -864,6 +864,16 @@ public:
     float drawDenseScale    = 0.0f;   /* 和棋终局值 += scale × scoreLastMover */
     float fanBackwardScale  = 0.0f;   /* 终局值 += scale × scoreLastMover (仅真终局) */
 
+    /*
+     *  [2026-12-18 §T5] **辅助任务 "站在对方位置思考决策" 的系数**（默认 0 = 关）。
+     *  非 0 ⇒ `commitEpisode` 给每条样本附上"对手在下一步的决策分布 + 那一步的完整
+     *  合法集", `RL::PPO` 用**同一个 h** 多学一份掩码交叉熵（见 ppo.h 的 §T5 段）。
+     *  ⚠ 头是**建网时**决定的 (`CHESS_PPO_AUX_OPP` 必须在构造前设置) —— 构造完再改
+     *    这个成员不会把层建出来 (静默 no-op)。这里保留成员是为了让"这一支到底开没开"
+     *    在 agent 侧可读 (入池处按它决定填不填对手目标)。
+     */
+    float auxOppCoef = 0.0f;
+
     /* 最后一步走子方对"落子后局面"的位置分 (见上面 §T3 的说明), ∈ (−1,1) */
     float finalScoreLastMover(const std::vector<RL::Step> &trajectory) const
     {
@@ -2165,5 +2175,29 @@ public:
     long long gpuLearnSteps() const { return ppo.gpuLearnSteps(); }
     std::string m_gpuDevice;
 };
+
+/*
+ *  ================================================================
+ *   [2026-12-18 §T2/§T3] 训练口径的**环境变量旋钮**（自由函数；实现在 ppomcts_agent.cpp）
+ *  ================================================================
+ *  四个变量, 默认全空 ⇒ **一个字节都不改**（与改动前逐位相同）:
+ *    CHESS_PPO_AWR_BETA=f     AWR 温度 β (>0 才生效; 见 RL::PPO::awrLearnFromReplay)
+ *    CHESS_PPO_AWR_CLIP=f     exp 指数端点裁剪 (默认 5.0)
+ *    CHESS_PPO_DRAW_DENSE=f   和棋稠密化系数 (和棋终局值 += f×scoreLastMover)
+ *    CHESS_PPO_FAN_BACK=f     fan backward 系数 (分胜负终局 += f×scoreLastMover)
+ *  为什么走环境变量: 它们**只影响训练**, 界面/对局里改只会让人以为"棋力变了";
+ *  台架 (`bench_agent_arena` / `bench_vs_mcts`) 直接继承进程环境, A/B 只要各设一次。
+ *  ⚠ **两个调用点**（都不是可选的）:
+ *     1. `ChessBoard::makePpomctsVariant()` —— 界面/实例工厂；
+ *     2. 台架自己 —— `bench_agent_arena` 是**直接** `new PPOMCTSAgent(...)`,
+ *        不走那个工厂 ⇒ 只写在工厂里的话, 调参那条路上环境变量是**哑的**
+ *        (本工程反复记过的"旋钮打下去没反应")。
+ *  ⚠ 它必须声明在这个 **Qt 无关** 的头里: `chessboard.h` 会 include `<QWidget>`，
+ *    台架编不进去 —— 第一版把它放在 chessboard.h 就栽在这里
+ *    (`error C2653: "ChessBoard": 不是类或命名空间名称`)。
+ *  ⚠ 生效时**响亮报告**一行 (stderr): 静默改训练口径会变成"同一个 agent 两套数"。
+ * ================================================================
+ */
+void applyTjongTrainingEnv(PPOMCTSAgent *ag);
 
 #endif // PPOMCTS_AGENT_H

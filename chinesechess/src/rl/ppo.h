@@ -634,8 +634,50 @@ public:
                     ⇒ 所有既有调用方逐位不变。
                     ================================================================
                  */
-                 int loopK = 0);
+                 int loopK = 0,
+                 /*
+                    [2026-12-18 §T5] 建"对手决策预测"辅助头 (hidden → actionDim 一层)。
+                    ⚠ 必须在**构造时**给: 构造完再设成员不会把层建出来 (静默 no-op)。
+                    默认 false ⇒ 与改动前逐位相同。
+                 */
+                 bool auxOppHead = false);
     virtual ~PPO(){}
+
+    /*
+       ================================================================
+       [2026-12-18 §T5] **辅助任务: 站在对方位置思考决策**（默认关）
+       ================================================================
+       用户口径: "辅助任务（如站在对方位置思考决策）"。
+
+       任务定义（本工程的可落地版本 = **对手决策预测**）:
+         输入 = 走子方在 s_t 的骨干特征 h(s_t);
+         目标 = **对手**在该轨迹下一步 (s_{t+1}) 的决策分布 π_opp（就是
+                `trajectory[t+1].action`, 合法集 = `legalPerStep[t+1]`）;
+         损失 = 掩码交叉熵（合法集上 softmax, 与主策略同一条数值路径）。
+       为什么是"预测对手的着法"而不是"把同一盘面按对手视角重新编码再喂同一策略头":
+         后者需要"棋盘 → 规范视角状态"的重编码通道, 代价高得多; 而且自对弈里两侧本就
+         共用同一个 π ⇒ 那件事**已经在发生**了, 它不构成新信号。真正缺的信号是
+         "对手会怎么应" —— 这份监督**就在轨迹里**, 不需要任何额外搜索。
+       ⚠ 已知的口径噪音（必须写下来, 否则读数会被误读）: 目标 π_opp 是**以 a_t 已发生
+         为条件**采到的分布, 而输入 h(s_t) 在 a_t 之前。所以这个任务学的是
+         "对手在这个局面下通常怎么应", 不是"对手在任何我走法之后怎么应"。
+       ⚠ **推理零成本**: 头只在训练时用; `paramCount()` 不含它（它是独立 `Net`,
+         不是 actor/critic 的一部分）⇒ **权重文件格式不变**, 也**不会**被存盘
+         (训练用的辅助头, 训完就丢 —— 明确写在这里, 不是"忘了存")。
+       ⚠ 默认 `auxOppHead=false` ⇒ 不建这个头, 任何既有路径逐位不变。
+       ================================================================
+    */
+    bool auxOppHeadEnabled() const { return auxOppHead_; }
+    /* 辅助损失的系数 (0 = 完全不用它; 默认 0 ⇒ 与改动前逐位相同) */
+    float auxOppCoef = 0.0f;
+    long long auxOppSkipped = 0;   /* 目标没落在合法集里 / 没有 h: 丢弃并计数 */
+    /* 辅助头的规模（测试/自检用）: 0 = 没建 */
+    long long auxOppParamCount() const { return auxOppHead_ ? auxOpp_.paramCount() : 0; }
+    /* 只读累计读数: 参与了辅助损失的样本数 / Σ辅助 CE (口径 = 掩码 CE, 乘以系数) */
+    long long auxOppSamples = 0;
+    double auxOppLossSum = 0.0;
+    /* 本批的辅助样本数 (批边界由 `bcApplyGradients` 复位; 用来决定"要不要动辅助头的优化器") */
+    long long auxOppBatchCount = 0;
 
     /* Forward - returns policy (Softmax) probabilities */
     Tensor &action(const Tensor &state);
@@ -1003,6 +1045,26 @@ public:
            默认 `reuseCap = 0` ⇒ 不读也不写这个计数器 ⇒ 与改动前**逐位相同**。
            ================================================================ */
         std::uint16_t drawCount = 0;
+
+        /*
+           ================================================================
+           [2026-12-18 §T5] **辅助任务的目标**（"站在对方位置思考决策"）
+           ================================================================
+           这条样本是轨迹第 t 步。若调用方给了下面三项, 它们描述的是**对手**
+           在**下一步 (t+1)** 的决策：`oppTargetIdx/oppTargetProb` = 对手那一步的
+           策略目标（稀疏），`oppLegalIdx` = 那个局面的**完整合法集**（掩码 softmax
+           的分母必须是完整合法集, 与主任务同一条纪律）。
+           空 = 这条样本不参与辅助损失（绝大多数既有调用方都留空 ⇒ 逐位不变）。
+           ================================================================
+        */
+        std::vector<int>   oppLegalIdx;
+        std::vector<int>   oppTargetIdx;
+        std::vector<float> oppTargetProb;
+        bool hasOppAux() const
+        {
+            return !oppLegalIdx.empty() && !oppTargetIdx.empty() &&
+                   oppTargetIdx.size() == oppTargetProb.size();
+        }
 
         /*
            ================================================================
@@ -1515,7 +1577,18 @@ public:
                               所以 `weight != 1.0f` 走到回退时**丢弃该样本并计数**
                               (`awrDenseRefused`), 而不是静默按 1.0 学。
                            */
-                           float weight = 1.0f);
+                           float weight = 1.0f,
+                           /*
+                              [2026-12-18 §T5] 辅助任务（"站在对方位置思考决策"）:
+                              四项都可省, 省掉 ⇒ 与改动前**逐位相同**。
+                              给了 ⇒ 在同一次骨干反向上**多加一份** dL/dh（辅助头的
+                              dL/dh 与策略头的 dL/dh 相加后再反传一次 —— 反两次等于
+                              骨干反向成本翻倍）。`auxCoef` 是辅助损失的系数。
+                           */
+                           const std::vector<int> &oppLegalIdx = std::vector<int>(),
+                           const std::vector<int> &oppTargetIdx = std::vector<int>(),
+                           const std::vector<float> &oppTargetProb = std::vector<float>(),
+                           float auxCoef = 0.0f);
     /* 全量口径的 actor 交叉熵 (对照臂 / 稀疏路径不可用时的回退) */
     void bcGradDense(const Tensor &state, const Tensor &target);
     /* 应用累积的 BC 梯度: 只更新 actor, 只写 lastActorLoss */
@@ -1649,6 +1722,28 @@ public:
                               const std::vector<int> &legalIdx,
                               const std::vector<float> &dlogit);
     /*
+       [2026-12-18 §T5] 把一个 FC 头的稀疏梯度**累积**进 `eiAccum`（而不是立刻反传）。
+       为什么要这一层: 辅助头与策略头吃的是**同一个 h**, 于是它们的 dL/dh 必须先相加、
+       再走**一次**骨干反向 —— 分开反两次 = 骨干反向成本翻倍, 而且累加顺序会掩盖
+       "两份梯度是否都进来了"。`sparsePolicyBackward` 就是它的薄包装 (行为逐位不变)。
+    */
+    static void headBackwardSparse(RL::iFcLayer *head, const Tensor &h,
+                                   const std::vector<int> &legalIdx,
+                                   const std::vector<float> &dlogit,
+                                   std::vector<float> &eiAccum);
+    /*
+       [2026-12-18 §T5] 辅助任务 ("站在对方位置思考决策") 的一步梯度:
+       输入 h（已经算好的骨干特征, 由调用方给出）, 目标是**对手下一步**的稀疏策略分布。
+       返回 false = 没建这个头 / 目标没落在合法集里（后者计数, 不学）。
+       ⚠ 它**只**动 `auxOpp_` 的权重梯度与写进 `eiAccum` 的 dL/dh; 不碰 actorP 的策略头。
+    */
+    bool auxOppGradSparse(const Tensor &h,
+                          const std::vector<int> &oppLegalIdx,
+                          const std::vector<int> &oppTargetIdx,
+                          const std::vector<float> &oppTargetProb,
+                          float coef,
+                          std::vector<float> &eiAccum);
+    /*
        [2026-11 O17] dL/dlogit 的**唯一**算法 (ratio 裁剪 + 熵项 + 纯 CE 三种口径)。
 
        抽成独立函数是因为"共享 trunk"这一支也需要同一份 dlogit: 它与分离口径的差别
@@ -1675,7 +1770,15 @@ public:
                      信任域: 采集时策略在 legalIdx 上的概率 (与 legalIdx 等长, 可省)。
                      省略 = 这一条不参与 ratio 裁剪 (退化成纯交叉熵), 调用方应尽量给。
                    */
-                   const std::vector<float> &oldProb = std::vector<float>());
+                   const std::vector<float> &oldProb = std::vector<float>(),
+                   /*
+                      [2026-12-18 §T5] 辅助任务目标（对手在下一步的决策）。三项都可省;
+                      省掉 = 这条样本不参与辅助损失。长度/覆盖性不符会被**丢掉并计数**
+                      (见 ReplaySample::hasOppAux), 不会静默用半份目标去学。
+                   */
+                   const std::vector<int> &oppLegalIdx = std::vector<int>(),
+                   const std::vector<int> &oppTargetIdx = std::vector<int>(),
+                   const std::vector<float> &oppTargetProb = std::vector<float>());
     /*
        从回放池随机采样 batchSize 条、过 epochs 遍, 累积梯度后做**一次**优化器更新。
        返回 false 表示池子不够大或 epochs<=0 (什么都没做)。
@@ -2106,6 +2209,13 @@ public:
 
     Net actorP;      /* Policy network:  state -> actionDim Softmax */
     Net critic;      /* Value network:   state -> 1-dim scalar    */
+    /*
+       [2026-12-18 §T5] 辅助头 (hidden → actionDim, 一层)。**不在** actor/critic 里,
+       所以 `paramCount()` 不含它 ⇒ 权重文件格式不变, 也不会被存盘 (训练用的头, 训完就丢)。
+       默认 `auxOppHead_ = false` ⇒ 连层都不建 ⇒ 任何既有路径逐位不变。
+    */
+    bool auxOppHead_ = false;
+    Net auxOpp_;
 
     /*
        ================================================================

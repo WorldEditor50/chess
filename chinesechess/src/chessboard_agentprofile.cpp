@@ -996,52 +996,8 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
                          "（CHESS_PPO_HAND_BLEND=0）\n");
         }
     }
-    /*
-       ================================================================
-       [2026-12-18 §T2/§T3] Tjong 风格训练的**训练口径**旋钮 (默认全关)
-       ================================================================
-       四个环境变量, 默认值都是"老口径"⇒ 不设就与改动前**逐位相同**:
-         CHESS_PPO_AWR_BETA=f     AWR 温度 β (>0 才生效; 见 ppo.h 的 awrLearnFromReplay)
-         CHESS_PPO_AWR_CLIP=f     exp 指数端点裁剪 (默认 5.0)
-         CHESS_PPO_DRAW_DENSE=f   和棋稠密化系数 (和棋终局值 += f×scoreLastMover)
-         CHESS_PPO_FAN_BACK=f     fan backward 系数 (真终局 += f×scoreLastMover)
-       为什么走环境变量而不是加 CLI/界面选项: 它们**只影响训练**, 对局/GUI 里改它们
-       只会让人以为"棋力变了"。台架 (`bench_agent_arena`) 直接继承进程环境, 于是
-       A/B 只需要在两侧各设一次, 不必改代码 —— 与本文件里 `CHESS_PPO_HAND_*` 同规矩。
-       ⚠ 生效时**必须响亮报告** (stderr 一行): 静默改训练口径是本工程反复栽过的坑
-         (读数会变成"同一个 agent 两套数", 而看不出差别来自哪里)。
-       ================================================================
-    */
-    {
-        float awrBeta = 0.0f, awrClip = 5.0f, drawDense = 0.0f, fanBack = 0.0f;
-        struct EnvKnob { const char *name; float *dst; };
-        EnvKnob knobs[4] = { { "CHESS_PPO_AWR_BETA", &awrBeta },
-                             { "CHESS_PPO_AWR_CLIP", &awrClip },
-                             { "CHESS_PPO_DRAW_DENSE", &drawDense },
-                             { "CHESS_PPO_FAN_BACK", &fanBack } };
-        bool anySet = false;
-        for (int i = 0; i < 4; i++) {
-            const char *v = std::getenv(knobs[i].name);
-            if (v != nullptr && *v != '\0') {
-                *knobs[i].dst = (float)std::atof(v);
-                anySet = true;
-            }
-        }
-        if (!(awrClip > 0.0f)) { awrClip = 5.0f; }
-        ag->awrBeta = awrBeta;
-        ag->awrMaxWeight = awrClip;
-        ag->drawDenseScale = drawDense;
-        ag->fanBackwardScale = fanBack;
-        if (anySet) {
-            std::fprintf(stderr,
-                         "[PPOMCTS] Tjong 风格训练口径: AWR β=%.3f (clip %.2f) / "
-                         "和棋稠密化=%.3f / fan backward=%.3f"
-                         "（环境变量覆盖；默认全 0 = 老口径，见 "
-                         "docs/tjong_style_training_2026_12.md）\n",
-                         (double)awrBeta, (double)awrClip,
-                         (double)drawDense, (double)fanBack);
-        }
-    }
+    /* [2026-12-18 §T2/§T3] 训练口径的环境变量旋钮（实现在 ppomcts_agent.cpp；台架也要调） */
+    applyTjongTrainingEnv(ag);
     return ag;
 }
 

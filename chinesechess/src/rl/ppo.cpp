@@ -287,7 +287,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
              float tokenMoeAuxCoef_,
              bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__,
-             int loopK__)
+             int loopK__, bool auxOppHead__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -297,7 +297,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
      hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
      boundedCriticHead(boundedCriticHead__),
-     loopK(loopK__),
+     loopK(loopK__), auxOppHead_(auxOppHead__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -559,6 +559,33 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
        "构造参数 -> 实际生效的层"只有这一条路。之后调用方随时可以再改 (幂等)。
     */
     setTokenMoeLossFreeBias(tokenMoeLossFreeBias, tokenMoeLossFreeBiasRate);
+
+    /*
+       [2026-12-18 §T5] 辅助头（"站在对方位置思考决策" = 对手决策预测）:
+       一层 Linear(h → actionDim), 输入是**策略头之前的那层特征 h**（分离口径 =
+       Tanh(stateDim→hiddenDim) 的输出, 共享口径 = trunk 输出）⇒ 与策略头吃同一份特征,
+       这才是"辅助任务塑造表示"的前提（自带独立 trunk 的辅助头对主策略毫无作用）。
+       宽度从**策略头自己的 inputDim** 读（不是直接信 hiddenDim 参数）: 两个口径下
+       它们相等, 但读它才是"和策略头同宽"的唯一写法。
+       ⚠ 它**不在** actorP/critic 里 ⇒ `paramCount()` 不含它 ⇒ 权重文件格式不变、
+         **不存盘**（训练用的头, 训完就丢 —— 这是刻意的, 不是漏了）。
+       ⚠ 默认 `auxOppHead=false` ⇒ 连层都不建 ⇒ 任何既有路径逐位不变。
+    */
+    if (auxOppHead_) {
+        RL::iFcLayer *phead = (actorP.size() >= 1)
+                                  ? dynamic_cast<RL::iFcLayer *>(actorP[actorP.size() - 1])
+                                  : nullptr;
+        const int hDim = (phead != nullptr) ? (int)phead->inputDim : hiddenDim;
+        Net::Layers auxL;
+        auxL.push_back(Layer<Linear>::_(hDim, actionDim, true, withGrad));
+        auxOpp_ = Net(auxL);
+        scaleLayerInit(auxOpp_);
+        std::fprintf(stderr,
+                     "[PPO] 辅助头（对手决策预测）已建: h=%d -> %d, %lld 参数"
+                     "（训练用、不进权重文件；见 docs/tjong_style_training_2026_12.md §2.3）\n",
+                     hDim, actionDim, auxOpp_.paramCount());
+        std::fflush(stderr);
+    }
 }
 
 RL::Tensor &RL::PPO::action(const Tensor &state)
@@ -1249,7 +1276,10 @@ void RL::PPO::addReplay(const Tensor &state,
                         const std::vector<float> &actionProb,
                         float valueTarget,
                         const std::vector<int> &legalIdx,
-                        const std::vector<float> &oldProb)
+                        const std::vector<float> &oldProb,
+                        const std::vector<int> &oppLegalIdx,
+                        const std::vector<int> &oppTargetIdx,
+                        const std::vector<float> &oppTargetProb)
 {
     if (actionIdx.empty()) {
         return;
@@ -1259,6 +1289,17 @@ void RL::PPO::addReplay(const Tensor &state,
     s.actionIdx = actionIdx;
     s.actionProb = actionProb;
     s.legalIdx = legalIdx;
+    /*
+       [2026-12-18 §T5] 辅助任务目标 (对手在下一步的决策)。只在**三项都给全**时才收:
+       缺一项就是半份目标, 学它等于拿"没被掩码的概率"当目标 (见 bc.h 第 1/2 条)。
+       省掉这三项 (默认) ⇒ 与改动前逐位相同。
+    */
+    if (!oppLegalIdx.empty() && !oppTargetIdx.empty() &&
+        oppTargetIdx.size() == oppTargetProb.size()) {
+        s.oppLegalIdx = oppLegalIdx;
+        s.oppTargetIdx = oppTargetIdx;
+        s.oppTargetProb = oppTargetProb;
+    }
     /*
        信任域样本: 只在"长度与 legalIdx 一致"时才收 —— 长度不符说明调用方给错了东西,
        宁可不裁剪 (退化成纯交叉熵) 也不能拿错位的分母算 ratio (那会把梯度方向弄反,
@@ -1380,6 +1421,47 @@ bool RL::PPO::sparsePolicyForward(const Tensor &state,
  *  头的权重/偏置梯度只落在合法行; 往下传的梯度 ei = Wᵀ_legal·d 也只由合法行构成,
  *  之后交给 Net::backwardFrom 走骨干 (头那一层不再走通用 backward)。
  */
+/*
+   [2026-12-18 §T5] 抽出来的**头部反向**内核: 累积 head 的 w/b 梯度, 并把
+   dL/dh 累加进 `eiAccum`（**不**立刻反传骨干）。
+   抽出来的唯一理由: 辅助头与策略头吃**同一个 h**, 它们的 dL/dh 必须先相加再反传一次
+   —— 分两次反传 = 骨干反向成本翻倍, 而且"两份梯度是否都进来了"没法断言。
+   `sparsePolicyBackward` 现在就是它的薄包装 ⇒ 行为逐位不变 (同一个累加循环、同一个顺序)。
+*/
+void RL::PPO::headBackwardSparse(RL::iFcLayer *head, const Tensor &h,
+                                 const std::vector<int> &legalIdx,
+                                 const std::vector<float> &dlogit,
+                                 std::vector<float> &eiAccum)
+{
+    if (head == nullptr) {
+        return;
+    }
+    const std::size_t n = dlogit.size();
+    const std::size_t in = head->inputDim;
+    const std::size_t wRow = (std::size_t)head->w.stride()[0];     /* == in (行主序) */
+    const float *hd = h.data();
+    const float *wd = head->w.data();
+    float *gwd = head->g.w.data();
+    float *gbd = head->g.b.data();
+    if (eiAccum.size() < in) { eiAccum.assign(in, 0.0f); }
+    for (std::size_t i = 0; i < n; i++) {
+        const float d = dlogit[i];
+        if (d == 0.0f) {
+            continue;       /* 梯度恰好为 0: 这一行不用动 (常见于 p == t 的槽位) */
+        }
+        const std::size_t a = (std::size_t)legalIdx[i];
+        const float *wrow = wd + a * wRow;
+        float *grow = gwd + a * wRow;
+        for (std::size_t k = 0; k < in; k++) {
+            grow[k] += d * hd[k];
+            eiAccum[k] += wrow[k] * d;
+        }
+        if (head->bias && a < head->g.b.numel()) {
+            gbd[a] += d;
+        }
+    }
+}
+
 void RL::PPO::sparsePolicyBackward(const Tensor &state,
                                    const std::vector<int> &legalIdx,
                                    const std::vector<float> &dlogit)
@@ -1393,28 +1475,13 @@ void RL::PPO::sparsePolicyBackward(const Tensor &state,
     Tensor &h = actorP[headIndex - 1]->o;
 
     const std::size_t in = head->inputDim;
-    const std::size_t wRow = (std::size_t)head->w.stride()[0];     /* == in (行主序) */
-    const float *hd = h.data();
-    const float *wd = head->w.data();
-    float *gwd = head->g.w.data();
-    float *gbd = head->g.b.data();
+    /*
+       [2026-12-18 §T5] 头的权重/偏置梯度与 dL/dh 走**同一份内核** `headBackwardSparse`
+       (辅助任务那一支也用它 ⇒ 两份累加口径不可能漂移)。行为与抽出前**逐位相同**:
+       同一个循环、同一个累加顺序。
+    */
     std::vector<float> ei(in, 0.0f);
-    for (std::size_t i = 0; i < n; i++) {
-        const float d = dlogit[i];
-        if (d == 0.0f) {
-            continue;       /* 梯度恰好为 0: 这一行不用动 (常见于 p == t 的槽位) */
-        }
-        const std::size_t a = (std::size_t)legalIdx[i];
-        const float *wrow = wd + a * wRow;
-        float *grow = gwd + a * wRow;
-        for (std::size_t k = 0; k < in; k++) {
-            grow[k] += d * hd[k];
-            ei[k] += wrow[k] * d;
-        }
-        if (head->bias && a < head->g.b.numel()) {
-            gbd[a] += d;
-        }
-    }
+    headBackwardSparse(head, h, legalIdx, dlogit, ei);
 
     /* ---- 骨干反向: 从头的前一层开始 (头那一层的 backward 已经手工做完) ---- */
     if (headIndex >= 1) {
@@ -1425,6 +1492,89 @@ void RL::PPO::sparsePolicyBackward(const Tensor &state,
         }
         actorP.backwardFrom(headIndex - 1, state);
     }
+}
+
+/*
+ * ------------------------------------------------------------------
+ *  [2026-12-18 §T5] 辅助任务梯度: 用**同一个 h** 预测**对手**的决策分布
+ * ------------------------------------------------------------------
+ *  口径 (与主策略的稀疏路径完全同源, 不是"另写一份 softmax"):
+ *    * 合法集 = 对手那一步的**完整合法集** (`oppLegalIdx`) —— 分母必须覆盖全部合法着法,
+ *      用对手搜索访问过的那几个当分母等于把没访问到的从策略里抹掉 (bc.h 第 1 条);
+ *    * 掩码 softmax -> CE -> `dlogit = coef·(p − t)`;
+ *    * 权重梯度落进 `auxOpp_` 那一层, dL/dh **累加**进 `eiAccum` (由调用方与主任务的
+ *      dL/dh 相加后**一次**反传 ⇒ 骨干反向不翻倍)。
+ *  返回 false = 没建这个头 / 目标没落在合法集里 (后者计数, 不学 —— 目标落空时 CE 恒 0
+ *  而梯度是 π 而不是 0, 那是"用一条没有信息的样本改权重", 与 bcGradSparse 同一条纪律)。
+ * ------------------------------------------------------------------
+ */
+bool RL::PPO::auxOppGradSparse(const Tensor &h,
+                               const std::vector<int> &oppLegalIdx,
+                               const std::vector<int> &oppTargetIdx,
+                               const std::vector<float> &oppTargetProb,
+                               float coef,
+                               std::vector<float> &eiAccum)
+{
+    if (!auxOppHead_ || auxOpp_.size() == 0 || eiAccum.empty()) {
+        return false;
+    }
+    if (!(coef != 0.0f) || oppLegalIdx.empty() || oppTargetIdx.empty() ||
+        oppTargetIdx.size() != oppTargetProb.size()) {
+        return false;
+    }
+    if (!targetCoveredByLegal(oppLegalIdx, oppTargetIdx, oppTargetProb)) {
+        auxOppSkipped++;
+        return false;
+    }
+    std::vector<float> logits;
+    if (!auxOpp_.sparseLogits(h, oppLegalIdx, logits) || logits.size() != oppLegalIdx.size()) {
+        auxOppSkipped++;
+        return false;
+    }
+    const std::size_t n = logits.size();
+    float m = logits[0];
+    for (std::size_t i = 1; i < n; i++) { if (logits[i] > m) { m = logits[i]; } }
+    std::vector<float> probs(n, 0.0f);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        probs[i] = std::exp(logits[i] - m);
+        sum += (double)probs[i];
+    }
+    if (!(sum > 1e-12) || !std::isfinite(sum)) {
+        auxOppSkipped++;
+        return false;
+    }
+    const float inv = (float)(1.0 / sum);
+    for (std::size_t i = 0; i < n; i++) { probs[i] *= inv; }
+
+    /* 目标对齐到合法集的顺序 (与 sparsePolicyForward 同一写法) */
+    std::vector<float> tgt(n, 0.0f);
+    for (std::size_t k = 0; k < oppTargetIdx.size(); k++) {
+        const int a = oppTargetIdx[k];
+        for (std::size_t i = 0; i < n; i++) {
+            if (oppLegalIdx[i] == a) { tgt[i] += oppTargetProb[k]; break; }
+        }
+    }
+    double ce = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        if (tgt[i] > 0.0f) { ce -= (double)tgt[i] * std::log((double)probs[i] + 1e-8); }
+    }
+    std::vector<float> dlogit(n, 0.0f);
+    for (std::size_t i = 0; i < n; i++) { dlogit[i] = coef * (probs[i] - tgt[i]); }
+
+    RL::iFcLayer *auxHead = (auxOpp_.size() >= 1)
+                                ? dynamic_cast<RL::iFcLayer *>(auxOpp_[auxOpp_.size() - 1])
+                                : nullptr;
+    if (auxHead == nullptr || auxHead->inputDim != h.numel()) {
+        /* 形状不符 ⇒ 响亮计数并拒绝 (静默错位会是"辅助头学了别人的特征") */
+        auxOppSkipped++;
+        return false;
+    }
+    headBackwardSparse(auxHead, h, oppLegalIdx, dlogit, eiAccum);
+    auxOppLossSum += ce * (double)coef;
+    auxOppSamples++;
+    auxOppBatchCount++;
+    return true;
 }
 
 /* ------------------------------------------------------------------
@@ -1835,7 +1985,11 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
                                         const std::vector<int> &legalIdx,
                                         const std::vector<int> &targetIdx,
                                         const std::vector<float> &targetProb,
-                                        float weight)
+                                        float weight,
+                                        const std::vector<int> &oppLegalIdx,
+                                        const std::vector<int> &oppTargetIdx,
+                                        const std::vector<float> &oppTargetProb,
+                                        float auxCoef)
 {
     /*
        [2026-12-18 §T2] AWR 的逐样本权重（默认 1.0f ⇒ 与改动前逐位相同）。
@@ -1929,7 +2083,32 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
         }
     }
 
-    sparsePolicyBackward(state, legalIdx, dlogit);
+    /*
+       [2026-12-18 §T5] 辅助任务 ("站在对方位置思考决策"):
+       `auxCoef == 0` 或没给对手目标 ⇒ 走原来的 `sparsePolicyBackward`（逐位不变）。
+       给了 ⇒ 策略头的 dL/dh 与辅助头的 dL/dh **相加后反传一次**（分两次 = 骨干反向
+       成本翻倍）。两条路的头梯度写法是同一个 `headBackwardSparse`。
+    */
+    const bool useAux = (auxCoef != 0.0f) && auxOppHead_ &&
+                        !oppLegalIdx.empty() && !oppTargetIdx.empty();
+    if (!useAux) {
+        sparsePolicyBackward(state, legalIdx, dlogit);
+    } else {
+        Tensor &h = actorP[headIndex - 1]->o;
+        const std::size_t in = head->inputDim;
+        std::vector<float> ei(in, 0.0f);
+        headBackwardSparse(head, h, legalIdx, dlogit, ei);
+        /* 形状不符/目标落空/没建头: `auxOppGradSparse` 内部计数并返回 false (只做主业) */
+        auxOppGradSparse(h, oppLegalIdx, oppTargetIdx, oppTargetProb, auxCoef, ei);
+        if (headIndex >= 1) {
+            Tensor &eiTensor = actorP[headIndex - 1]->e;
+            eiTensor = Tensor(in, 1);
+            for (std::size_t k = 0; k < in; k++) {
+                eiTensor[k] = ei[k];
+            }
+            actorP.backwardFrom(headIndex - 1, state);
+        }
+    }
 
     /*
        [2026-12-18 §T2] 损失账本改成**加权 CE**：`(double)1.0f == 1.0` 逐位精确 ⇒
@@ -1967,6 +2146,16 @@ void RL::PPO::bcApplyGradients(float lr)
         actorGradNorm = actorP.gradNorm();
     }
     actorP.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    /*
+       [2026-12-18 §T5] 辅助头走**自己的**优化器 (同一个 lr/rho/clip 口径):
+       它与 actorP 是两张网 (参数不共享), 所以必须各自更新一次 —— 只更新 actorP 的话
+       辅助头永远停在初始化 (损失不降, 而"辅助任务没用"的结论就会被这个 bug 冒充)。
+       `auxOppSamples == 0` (这一批没有辅助目标) 时**不动它** (与"整批跳过不动优化器"同一条纪律)。
+    */
+    if (auxOppHead_ && auxOppBatchCount > 0 && auxOpp_.size() > 0) {
+        auxOpp_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
+    auxOppBatchCount = 0;
     bcSteps++;
 
     /*
@@ -2059,8 +2248,17 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
             if (x < -weightClip) { x = -weightClip; }
             const float w = (float)std::exp((double)x);
 
+            /*
+               [2026-12-18 §T5] 辅助任务与 AWR 在**同一次**更新里: 这条样本若带对手
+               目标 (`hasOppAux`), 就顺带把"对手下一步会怎么走"那份 CE 一起反传
+               (同一个 h, 一次骨干反向)。`auxOppCoef == 0` ⇒ 与改动前逐位相同。
+            */
             const BcOutcome oc =
-                bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w);
+                (auxOppHead_ && auxOppCoef != 0.0f && s.hasOppAux())
+                    ? bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w,
+                                   s.oppLegalIdx, s.oppTargetIdx, s.oppTargetProb,
+                                   auxOppCoef)
+                    : bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w);
             if (oc != BcOutcome::Sparse) {
                 /* 目标落空 / 无稀疏头: `bcGradSparse` 内部已计数，这里不再计一次权重 */
                 continue;

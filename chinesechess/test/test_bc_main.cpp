@@ -1052,6 +1052,135 @@ static void testAwr()
     }
 }
 
+/* ============================================================
+ *  [11] 辅助任务"站在对方位置思考决策"（对手决策预测, §T5）
+ * ============================================================
+ *  四条承诺:
+ *    1. 默认 (环境变量不设) ⇒ 头**不建**、`paramCount()` 不变 (权重文件格式不变);
+ *    2. 开了 ⇒ 头建出来 (`auxOppHeadEnabled`), 且**不进** `paramCount()` (不进权重文件);
+ *    3. 目标落空的样本**跳过并计数**, 不学 (与 bcGradSparse 同一条纪律);
+ *    4. 端到端: 辅助 CE **真的降** (头在自己学 —— 不降就说明优化器没走到它);
+ *    5. 系数为 0 时一条辅助样本都不走 (与改动前逐位相同)。
+ */
+static void testAuxOpp()
+{
+    std::printf("\n[11] 辅助任务（对手决策预测）: 建头/不进权重格式/跳过/真的在学\n");
+    RL::Random::setSeed(16180u);
+
+    Chess env;
+    env.reset();
+
+    /* 先把"没开辅助头"的对照 agent 造出来 (此时环境变量还没设) */
+    long long baseParams = 0;
+    {
+        PPOMCTSAgent twin(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                          RL::PPO::Backbone::MlpExperts);
+        baseParams = twin.ppo.paramCount();
+        CHECK(!twin.ppo.auxOppHeadEnabled(), "默认: 辅助头**没有**建出来");
+        CHECK(twin.ppo.auxOppParamCount() == 0, "默认: 辅助头参数量读数 == 0");
+        CHECK(twin.auxOppCoef == 0.0f, "默认: agent 侧辅助系数 == 0");
+    }
+
+    /* 环境变量必须在**构造前**设 (头是建网时决定的层) */
+#if defined(_MSC_VER)
+    _putenv_s("CHESS_PPO_AUX_OPP", "0.5");
+#else
+    setenv("CHESS_PPO_AUX_OPP", "0.5", 1);
+#endif
+    int illegal = 0;
+    std::vector<RL::BCSample> set;
+    {
+        PPOMCTSAgent lab(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                         RL::PPO::Backbone::MlpExperts);
+        set = label(lab, 3, 2, 4, 91u, illegal);
+    }
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        CHECK(g.ppo.auxOppHeadEnabled(), "CHESS_PPO_AUX_OPP>0 ⇒ 辅助头建出来了");
+        CHECK(g.auxOppCoef == 0.5f && g.ppo.auxOppCoef == 0.5f,
+              "环境变量同时把 agent 侧与 PPO 侧的系数设成 0.5");
+        const long long wantAux = (long long)PPOMCTSAgent::ACTION_DIM * 16 +
+                                  (long long)PPOMCTSAgent::ACTION_DIM;
+        std::printf("    辅助头参数量 %lld (解析值 %lld), paramCount %lld (对照 %lld)\n",
+                    g.ppo.auxOppParamCount(), wantAux,
+                    g.ppo.paramCount(), baseParams);
+        CHECK(g.ppo.auxOppParamCount() == wantAux,
+              "辅助头 = 一层 Linear(hidden→actionDim)（多一个 bias）");
+        CHECK(g.ppo.paramCount() == baseParams,
+              "辅助头**不进** paramCount ⇒ 权重文件格式不变（不会被存盘）");
+
+        /* ---- (3) 目标没落在合法集里 ⇒ 跳过并计数 ---- */
+        g.ppo.addReplay(set[0].state, set[0].targetIdx, set[0].targetProb, 1.0f,
+                        set[0].legalIdx, std::vector<float>(),
+                        set[0].legalIdx,                       /* 对手合法集: 复用本步的 */
+                        std::vector<int>(1, 999999),           /* 不可能在合法集里 */
+                        std::vector<float>(1, 1.0f));
+        const long long skip0 = g.ppo.auxOppSkipped;
+        const long long aux0 = g.ppo.auxOppSamples;
+        g.ppo.awrLearnFromReplay(1, 4, 0.001f, 1.0e6f, 5.0f);
+        std::printf("    目标落空: auxOppSkipped %lld -> %lld, auxOppSamples %lld -> %lld\n",
+                    skip0, g.ppo.auxOppSkipped, aux0, g.ppo.auxOppSamples);
+        CHECK(g.ppo.auxOppSkipped > skip0, "目标落空的辅助样本被跳过并计数");
+        CHECK(g.ppo.auxOppSamples == aux0, "落空的样本**没有**算成一次辅助更新");
+    }
+
+    /* ---- (4) 端到端: 辅助 CE 真的降 ---- */
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        /* 每条样本的"对手目标"就取另一条样本的着法 (合法集用对应那条的合法集) */
+        for (std::size_t i = 0; i < set.size(); i++) {
+            const std::size_t j = (i + 1) % set.size();
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
+                            set[i].legalIdx, std::vector<float>(),
+                            set[j].legalIdx, set[j].targetIdx, set[j].targetProb);
+        }
+        const int batch = (int)g.ppo.replaySize();
+        double firstCe = -1.0, lastCe = -1.0;
+        long long firstN = 0, lastN = 0;
+        for (int it = 0; it < 30; it++) {
+            const long long n0 = g.ppo.auxOppSamples;
+            const double l0 = g.ppo.auxOppLossSum;
+            g.ppo.awrLearnFromReplay((std::size_t)batch, 1, 0.02f, 1.0e6f, 5.0f);
+            const long long dn = g.ppo.auxOppSamples - n0;
+            const double dl = g.ppo.auxOppLossSum - l0;
+            const double ce = (dn > 0) ? (dl / (double)dn) : -1.0;
+            if (it == 0) { firstCe = ce; firstN = dn; }
+            lastCe = ce; lastN = dn;
+        }
+        std::printf("    辅助 CE: 首批 %.4f (样本 %lld) -> 末批 %.4f (样本 %lld)（30 步之后）\n",
+                    firstCe, firstN, lastCe, lastN);
+        CHECK(firstCe > 0.0 && lastCe > 0.0, "辅助 CE 有读数 (不是空账)");
+        CHECK(lastCe < firstCe * 0.9,
+              "辅助 CE 真的在降 (>10%): 辅助头的优化器确实走到了它");
+    }
+
+    /* ---- (5) 系数 0: 一条辅助目标都不走 ---- */
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        g.ppo.auxOppCoef = 0.0f;    /* 头建了, 但系数是 0 */
+        for (std::size_t i = 0; i < set.size(); i++) {
+            const std::size_t j = (i + 1) % set.size();
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
+                            set[i].legalIdx, std::vector<float>(),
+                            set[j].legalIdx, set[j].targetIdx, set[j].targetProb);
+        }
+        g.ppo.awrLearnFromReplay((std::size_t)g.ppo.replaySize(), 2, 0.001f, 1.0e6f, 5.0f);
+        std::printf("    系数 0: auxOppSamples=%lld, auxOppLossSum=%.4f\n",
+                    g.ppo.auxOppSamples, g.ppo.auxOppLossSum);
+        CHECK(g.ppo.auxOppSamples == 0 && g.ppo.auxOppLossSum == 0.0,
+              "系数 0 ⇒ 辅助损失一分钱都不算 (与改动前同一条路径)");
+    }
+
+#if defined(_MSC_VER)
+    _putenv_s("CHESS_PPO_AUX_OPP", "");
+#else
+    unsetenv("CHESS_PPO_AUX_OPP");
+#endif
+}
+
 int main()
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1063,6 +1192,7 @@ int main()
     testSAC();
     testSoftTargets();
     testAwr();
+    testAuxOpp();
 
     std::printf("\n=== 断言 %d 项, 失败 %d 项 ===\n", g_checks, g_failed);
     if (g_failed == 0) {

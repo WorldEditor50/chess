@@ -97,16 +97,29 @@ BcOutcome bcGradSparse(state, legalIdx, targetIdx, targetProb, float weight = 1.
 | `CHESS_PPO_AWR_CLIP` | 5.0 | exp 指数端点裁剪 |
 | `CHESS_PPO_DRAW_DENSE` | 0 | 和棋稠密化系数 |
 | `CHESS_PPO_FAN_BACK` | 0 | fan backward 系数 |
+| `CHESS_PPO_AUX_OPP` | 0（关） | 辅助任务（对手决策预测）系数；**必须在构造前设** |
 
-### 2.3 S3 · 辅助任务"站在对方位置思考决策"（计划，未实现）
+### 2.3 S3 · 辅助任务"站在对方位置思考决策"（已实现：对手决策预测）
 
-**契约草案**：
-* 目标分布 = 该轨迹**下一步**的对手决策分布 `trajectory[t+1].action`（稀疏目标，
-  合法集 = `legalPerStep[t+1]`）—— 这份监督**已经在轨迹里**，不需要额外搜索；
-* 输入 = `h(s_t)`（策略头之前的那层特征）；头 = `h → 8100`（线性，配合法集掩码算 CE）；
-* 损失系数 `auxOppCoef`（默认 0 = 不建这个头、不改任何路径）；
-* **推理零成本**（头只在训练时用），所以它对棋力的作用只能来自"特征被这个任务塑形"；
-* 形状/参数计数进权重文件的指纹 ⇒ 开了它就不能与旧权重互载（与其它结构开关同规矩）。
+**口径**（`RL::PPO` 的 §T5 段，`ppomcts_agent.h/.cpp` 填目标）：
+* **输入** = 策略头之前的那层特征 `h(s_t)`（与策略头**同一份**特征 —— 才是"辅助任务塑造
+  表示"；自带独立 trunk 的辅助头对主策略毫无作用）；
+* **目标** = **对手**在该轨迹**下一步**（s_{t+1}）的决策分布 `trajectory[t+1].action`，
+  合法集 = `legalPerStep[t+1]`（掩码 softmax 的分母必须是**完整**合法集）；
+* **头** = 一层 `Linear(h → actionDim)`，**只在训练时用**（推理零成本）；
+* **损失** = 掩码交叉熵 ×`auxOppCoef`；dL/dh 与策略头的 dL/dh **相加后反传一次**
+  （分两次反传 = 骨干反向成本翻倍）；
+* **优化器** = 辅助头走**自己的** RMSProp（同一个 lr/rho/clip），批内无辅助样本时**不动它**
+  （与"整批跳过不动优化器"同一条纪律）；不这样做的话头会停在初始化、损失不降，
+  而"辅助任务无效"的结论就会被这个 bug 冒充；
+* **不变量**：头**不在** actorP/critic 里 ⇒ `paramCount()` 不变 ⇒
+  **权重文件格式不变**，头**不存盘**（训练用的头，训完就丢 —— 这是刻意的）；
+* **开关**：`CHESS_PPO_AUX_OPP=f`（>0 才开）。⚠ 头是**建网时**决定的层 ⇒
+  环境变量必须在**进程启动前**设好（构造之后再设 = 哑的，会响亮报一行）。
+* **已知噪音**（写在契约里，不是缺陷）：目标 π_opp 是**以 a_t 已发生为条件**采到的分布，
+  而输入 h(s_t) 在 a_t 之前 ⇒ 这个任务学的是"对手在这个局面下通常怎么应"，
+  不是"对手在我任何走法之后怎么应"。
+* **镜像增广**那一支**不**带辅助目标（对手着法在镜像后的下标要另算；半份目标比没有更糟）。
 
 ### 2.4 S4 · 统一训练流程（计划）
 
@@ -148,10 +161,25 @@ RL 自我对弈 (vs mcts-800 → vs ab-1..4 → 混合, 各 50 轮, rollout 64 �
 * **待做（下一步）**：棋力 A/B —— 训练一个 AWR 臂（β 先取 0.3 / 1.0 两档），
   对手仍是 mcts-800 与 ab-2，量"vs mcts-800 胜率 / 和棋率 / 终局材料差"。
 
-### S3（计划）· S4（计划）
-* S3 验收：新头建/不建两种构型的参数计数与梯度（"不开=不改任何路径"必须可断言）；
-  开了之后**等时**对局读数（对手 mcts-800 / ab-2）。
-* S4 验收：脚本跑通 + 每段 checkpoint；三条臂（老口径 / AWR / AWR+辅助）各一张读数表。
+### S3（已做）
+
+* 改动：`rl/ppo.h/.cpp`（`auxOppHead` 构造开关 + `headBackwardSparse` 内核 +
+  `auxOppGradSparse` + `ReplaySample` 三个对手目标字段 + `addReplay` 三个默认参数 +
+  `bcGradSparse` 三个默认参数与融合反向 + `bcApplyGradients` 里的辅助头优化器）、
+  `ppomcts_agent.h/.cpp`（`auxOppCoef` + `commitEpisode` 填目标 + `CHESS_PPO_AUX_OPP`）。
+* 验收（`test_bc` 新增的 [11] 段，**12 条断言**；全套 **201/201**）：
+  1. 默认 ⇒ 头**不建**、`auxOppParamCount()==0`、agent 侧系数 0；
+  2. `CHESS_PPO_AUX_OPP=0.5` ⇒ 头建出来（`h=16 → 8100`，**137,700** 参数 = 16×8100+8100），
+     agent 侧与 PPO 侧系数都 = 0.5；
+  3. **`paramCount()` 与不开头时完全相同（1,127,333 vs 1,127,333）** ⇒ 权重文件格式不变；
+  4. 目标没落在对手合法集里 ⇒ `auxOppSkipped` 0→**4**、`auxOppSamples` 仍为 **0**；
+  5. 端到端 30 步：辅助 CE 首批 **1.8250** → 末批 **0.0002**（头在自己学，不是空账）；
+  6. 系数 0 ⇒ `auxOppSamples==0 && auxOppLossSum==0`（与改动前同一条路径）。
+* **待做**：棋力读数（`CHESS_PPO_AUX_OPP` 开/关的等时对局）。
+
+### S4（计划）
+* 一套脚本串起" SFT 预热 → RL 自我对弈 → 辅助任务混入"，每段落 checkpoint + 读数。
+* 验收：脚本跑通 + 每段 checkpoint；三条臂（老口径 / AWR / AWR+辅助）各一张读数表。
 
 ---
 
@@ -170,7 +198,9 @@ RL 自我对弈 (vs mcts-800 → vs ab-1..4 → 混合, 各 50 轮, rollout 64 �
 4. **AWR 的固定成本**：每样本多一次 critic 前向（批 × epochs 次）。等时比较时要把它算进去。
 5. **不混用**：AWR 与 PPO ratio 是**二选一**（`awrBeta > 0` 就整条路换掉），
    混用会产生"两条目标函数相加、系数没人知道"的黑箱。
-6. **辅助头改形状**：开了 `auxOppCoef` 就不能与旧权重互载（指纹保护会响亮失败，不会串权重）。
+6. **辅助头改形状**：⚠ 更正 —— 实现下来头**不进** `paramCount()`（见 §2.3），所以
+   **权重文件格式没有变**、头也不存盘；代价是"训完把辅助头丢了"，它只能通过
+   **特征塑形**影响主策略。若将来想让辅助头随权重存盘，那才是"改形状、不能与旧权重互载"。
 
 **待决策（需要拍板，本轮不擅自决定）**
 * **D1**：`drawDenseScale` / `fanBackwardScale` 是否要进**界面默认**？
@@ -190,7 +220,7 @@ RL 自我对弈 (vs mcts-800 → vs ab-1..4 → 混合, 各 50 轮, rollout 64 �
 ```
 python chinesechess/tools/safe_replace.py ...（本轮未用脚本改文件，走 edit 工具）
 chinesechess\tools\build_targets.bat test_bc test_reward_diag test_gui_seq_wiring
-chinesechess\build\...\test_bc.exe                         → 断言 189 项, 失败 0 项
+chinesechess\build\...\test_bc.exe                         → 断言 201 项, 失败 0 项
 chinesechess\build\...\test_reward_diag.exe --games=1 ...  → 27 项检查, 0 项失败
 chinesechess\build\...\test_gui_seq_wiring.exe             → 断言 107 条, 失败 0 条
 powershell -NoProfile -File chinesechess/tools/check_text_encoding.ps1 -Root .   （硬门禁）

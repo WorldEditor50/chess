@@ -289,6 +289,12 @@ int main(int argc, char **argv)
     } else {
         std::printf("口径: 默认 (未套用贪婪/稠密)\n");
     }
+    /*
+       [2026-12-18 §T2/§T3] 训练口径的环境变量旋钮（AWR β / 和棋稠密化 / fan backward）。
+       本工具也是**直接** `PPOMCTSAgent ag(...)` 构造（不走界面工厂），所以必须自己调；
+       环境变量全空 ⇒ 一个字节都不改（与改动前逐位相同）。
+    */
+    applyTjongTrainingEnv(&ag);
 
     if (!g_cfg.load.empty()) {
         if (!ag.loadModel(g_cfg.load)) {

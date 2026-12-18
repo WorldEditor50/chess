@@ -64,6 +64,22 @@ void ppoTrainTrace(const char *fmt, ...)
 /* ------------------------------------------------------------------
  *  Constructor
  * ------------------------------------------------------------------ */
+/*
+   [2026-12-18 §T5] 辅助任务（对手决策预测）的系数, 从环境变量读。
+   为什么要在**构造前**读: 辅助头是**建网时**决定的层（`RL::PPO` 的构造参数
+   `auxOppHead`）—— "构造完再设成员"不会把层建出来（那是静默 no-op, 本工程记过这类账）。
+   于是写成一个文件级小函数: 构造初始化列表与 ctor 体读的是**同一个**数。
+*/
+static float auxOppEnvCoef()
+{
+    const char *v = std::getenv("CHESS_PPO_AUX_OPP");
+    if (v == nullptr || *v == '\0') {
+        return 0.0f;
+    }
+    const float c = (float)std::atof(v);
+    return (c > 0.0f) ? c : 0.0f;
+}
+
 PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
                            int hiddenDim,
                            float gamma_,
@@ -103,7 +119,9 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
           hierPolicy_,
           thinkingHead_,
           boundedCriticHead_,
-          loopK_),
+          loopK_,
+          /* [2026-12-18 §T5] 辅助头必须在**构造时**决定 (层是在建网时建出来的) */
+          auxOppEnvCoef() > 0.0f),
       gamma(gamma_),
       learningRate(lr),
       c_puct(cpuct),
@@ -128,6 +146,13 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
     ppo.moeLossFreeBias = lossFreeBias;
     ppo.moeLossFreeBiasRate = lossFreeBiasRate;
     ppo.exploringRate = 1.0f;
+    /*
+       [2026-12-18 §T5] 辅助任务 ("站在对方位置思考决策") 的系数: 头已经在初始化列表里
+       按**同一个**环境变量建好了 (见 auxOppEnvCoef), 这里只是把系数写到两处
+       (agent 侧写轨迹里的目标, PPO 侧做反传)。默认 0 ⇒ 与改动前逐位相同。
+    */
+    auxOppCoef = auxOppEnvCoef();
+    ppo.auxOppCoef = auxOppCoef;
     /*
        [2026-11 Q6] **GPU 学习路径**（`rl/gpu/`）: 先探测设备, 有设备才启用。
 
@@ -2693,6 +2718,67 @@ float PPOMCTSAgent::bootstrapOutcome()
 }
 
 /* ------------------------------------------------------------------
+ *  applyTjongTrainingEnv: 训练口径的环境变量旋钮 (§T2/§T3)
+ *
+ *  四个变量默认全空 ⇒ 一个字节都不改（逐位不变）。两个调用点:
+ *  界面工厂 `makePpomctsVariant()` 与台架自己 (`bench_agent_arena` 直接
+ *  `new PPOMCTSAgent(...)`, 不走工厂 ⇒ 漏了它环境变量在调参那条路是哑的)。
+ *  声明在 ppomcts_agent.h 而不是 chessboard.h: 后者 include `<QWidget>`,
+ *  台架 (Qt 无关) 编不进去。
+ * ------------------------------------------------------------------ */
+void applyTjongTrainingEnv(PPOMCTSAgent *ag)
+{
+    if (ag == nullptr) {
+        return;
+    }
+    float awrBeta = 0.0f, awrClip = 5.0f, drawDense = 0.0f, fanBack = 0.0f, auxOpp = 0.0f;
+    struct EnvKnob { const char *name; float *dst; };
+    EnvKnob knobs[5] = { { "CHESS_PPO_AWR_BETA", &awrBeta },
+                         { "CHESS_PPO_AWR_CLIP", &awrClip },
+                         { "CHESS_PPO_DRAW_DENSE", &drawDense },
+                         { "CHESS_PPO_FAN_BACK", &fanBack },
+                         { "CHESS_PPO_AUX_OPP", &auxOpp } };
+    bool anySet = false;
+    for (int i = 0; i < 5; i++) {
+        const char *v = std::getenv(knobs[i].name);
+        if (v != nullptr && *v != '\0') {
+            *knobs[i].dst = (float)std::atof(v);
+            anySet = true;
+        }
+    }
+    if (!(awrClip > 0.0f)) { awrClip = 5.0f; }   /* 端点裁剪必须给: 没有它 w 能到 e^8 */
+    ag->awrBeta = awrBeta;
+    ag->awrMaxWeight = awrClip;
+    ag->drawDenseScale = drawDense;
+    ag->fanBackwardScale = fanBack;
+    ag->auxOppCoef = (auxOpp > 0.0f) ? auxOpp : 0.0f;
+    ag->ppo.auxOppCoef = ag->auxOppCoef;
+    if (ag->auxOppCoef > 0.0f && !ag->ppo.auxOppHeadEnabled()) {
+        /*
+           ⚠ 辅助头是**建网时**决定的层。构造函数已经在初始化列表里按
+           `CHESS_PPO_AUX_OPP` 读过一次环境变量, 所以正常路径下这里不会触发;
+           触发说明"环境变量是构造之后才设的" ⇒ 头没建出来, 系数是哑的。
+           响亮说出来, 不静默 (否则读数会变成"辅助任务无效"而其实是没开)。
+        */
+        std::fprintf(stderr,
+                     "[PPOMCTS] ⚠ 辅助任务系数=%.3f 但**辅助头没建**"
+                     "（头必须在构造时决定 ⇒ CHESS_PPO_AUX_OPP 要在进程启动前设好）\n",
+                     (double)ag->auxOppCoef);
+        std::fflush(stderr);
+    }
+    if (anySet) {
+        std::fprintf(stderr,
+                     "[PPOMCTS] Tjong 风格训练口径: AWR β=%.3f (clip %.2f) / "
+                     "和棋稠密化=%.3f / fan backward=%.3f / 辅助任务(对手决策)=%.3f"
+                     "（环境变量覆盖；默认全 0 = 老口径，见 "
+                     "docs/tjong_style_training_2026_12.md）\n",
+                     (double)awrBeta, (double)awrClip,
+                     (double)drawDense, (double)fanBack, (double)auxOpp);
+        std::fflush(stderr);
+    }
+}
+
+/* ------------------------------------------------------------------
  *  learnFromReplayDispatch: 每步学习的**唯一**分派口 (§T2)
  *
  *  `awrBeta > 0` ⇒ AWR (加权回归, 见 ppo.h 的推导与 `awrLearnFromReplay`);
@@ -2857,9 +2943,37 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
         returns = ppo.discountedReturns(trajectory, valueTarget);
     }
 
+    /*
+       [2026-12-18 §T5] 辅助任务 ("站在对方位置思考决策") 的**目标**先摊开一份:
+       第 t 步的辅助目标是**对手在第 t+1 步的决策分布** (`trajectory[t+1].action`),
+       它的合法集是 `legalPerStep[t+1]`。做法与主任务**同一个提取口径** (同一个循环:
+       只为 `a[i] > 0` 的槽位推进去) ⇒ 两边的稀疏目标不会出现两种语义。
+       ⚠ 最后一步 (t+1 == N) 没有"下一步" ⇒ 没有辅助目标 (那份样本只做主任务)。
+       ⚠ `auxOppCoef == 0` (默认) 时**完全不填** ⇒ 与改动前逐位相同。
+    */
+    std::vector<std::vector<int>>   oppIdxAll;
+    std::vector<std::vector<float>> oppProbAll;
+    if (auxOppCoef != 0.0f) {
+        const std::size_t N = trajectory.size();
+        oppIdxAll.assign(N, std::vector<int>());
+        oppProbAll.assign(N, std::vector<float>());
+        for (std::size_t t = 0; t + 1 < N; t++) {
+            const RL::Tensor &aNext = trajectory[t + 1].action;
+            const std::size_t nn = (aNext.numel() < (std::size_t)ACTION_DIM)
+                                       ? aNext.numel() : (std::size_t)ACTION_DIM;
+            for (std::size_t i = 0; i < nn; i++) {
+                if (aNext[i] > 0.0f) {
+                    oppIdxAll[t].push_back((int)i);
+                    oppProbAll[t].push_back(aNext[i]);
+                }
+            }
+        }
+    }
+
     std::vector<int> idx;
     std::vector<float> prob;
     std::vector<int> legal;
+    std::vector<int> oppLegal;
     std::vector<int> mirrorIdx;
     std::vector<int> mirrorLegal;
     RL::Tensor mirrorState;
@@ -2947,7 +3061,22 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             keptTop1ShareSum += top1Share;
             keptShareCount++;
         }
-        ppo.addReplay(trajectory[t].state, idx, prob, returns[t], legal, oldProb);
+        /*
+           [2026-12-18 §T5] 辅助目标: 对手在第 t+1 步的决策分布 + 那个局面的**完整合法集**
+           (掩码 softmax 的分母必须是完整合法集, 与主任务同一纪律)。
+           取不到 (最后一步 / 调用方没给 legalPerStep) 就留空 ⇒ 这条样本不参与辅助损失。
+           ⚠ 镜像增广那一支**不**带辅助目标: 对手着法在镜像后的下标要另算一遍, 而
+             "辅助头"这一支本轮只走非镜像路径 (写一半的镜像目标比没有更糟)。
+        */
+        oppLegal.clear();
+        if (auxOppCoef != 0.0f && t + 1 < trajectory.size() &&
+            !oppIdxAll[t].empty() && legalPerStep != nullptr &&
+            t + 1 < legalPerStep->size() && !(*legalPerStep)[t + 1].empty()) {
+            oppLegal = (*legalPerStep)[t + 1];
+        }
+        ppo.addReplay(trajectory[t].state, idx, prob, returns[t], legal, oldProb,
+                      oppLegal, oppLegal.empty() ? std::vector<int>() : oppIdxAll[t],
+                      oppLegal.empty() ? std::vector<float>() : oppProbAll[t]);
 
         if (mirrorAugment) {
             mirrorIdx.resize(idx.size());
