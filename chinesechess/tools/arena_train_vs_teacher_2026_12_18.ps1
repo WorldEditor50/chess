@@ -25,13 +25,25 @@ param(
     [int]$Opening = 8,
     [double]$SnapshotShare = 0.3,
     [int]$EvalGames = 8,
-    [int]$EvalSims = 1600
+    [int]$EvalSims = 1600,
+    # -Pfsp: let the opponent pool weights adapt to the WIN RATE per bucket
+    #   w_i ~ (1 - scoreRate_i)^eta (eta=2) + per-bucket floor 0.05 + Laplacian prior
+    #   (see src/rl/mixed_opponents.hpp pfspWeights). This is the "YOLO-style rare-data
+    #   resampling" the user asked for: buckets that are rarely beaten get upsampled,
+    #   buckets we already crush get downweighted, and a floor keeps any bucket from
+    #   starving. NOTE: it is OFF by default, so the earlier screen (7.4) used UNIFORM sampling.
+    [switch]$Pfsp,
+    [double]$PfspEta = 2.0,
+    [double]$PfspMinShare = 0.05,
+    [int]$PfspRefresh = 1,
+    [string]$Tag = 'train_vs_teacher'
 )
 $ErrorActionPreference = 'Continue'
 $bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release'
-$log = Join-Path $env:TEMP 'train_vs_teacher_2026_12_18.log'
+$log = Join-Path $env:TEMP ($Tag + '_2026_12_18.log')
 Set-Location $bin
-"=== train-vs-teacher start $(Get-Date -Format o) ===" | Out-File -FilePath $log -Encoding utf8
+"=== train-vs-teacher start $(Get-Date -Format o) pfsp=$Pfsp tag=$Tag ===" |
+    Out-File -FilePath $log -Append -Encoding utf8
 
 $envNames = 'CHESS_PPO_AWR_BETA','CHESS_PPO_AWR_CLIP','CHESS_PPO_AWR_BETA_START', `
     'CHESS_PPO_AWR_ANNEAL_EPISODES','CHESS_PPO_DRAW_DENSE','CHESS_PPO_FAN_BACK', `
@@ -83,6 +95,10 @@ foreach ($arm in $arms) {
                 '--mcts-share=0', '--ab-max-depth=4', '--backbone=mlp', '--quiet')
     if ($SnapshotShare -gt 0) {
         $common += @("--snapshot=$work", "--snapshot-share=$SnapshotShare")
+    }
+    if ($Pfsp) {
+        $common += @('--pfsp=1', "--pfsp-eta=$PfspEta", "--pfsp-min-share=$PfspMinShare",
+                     "--pfsp-refresh=$PfspRefresh")
     }
     Note ("--- arm {0}: {1} games vs AB(1..4) @ {2} sims, snapshot share {3} ---" -f `
           $arm.name, $Games, $Sims, $SnapshotShare)
