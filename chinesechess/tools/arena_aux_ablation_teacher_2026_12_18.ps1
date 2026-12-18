@@ -17,14 +17,22 @@ param(
     [int]$SpSims = 400,
     [int]$SpPlies = 80,
     [int]$EvalGames = 8,
-    [int]$EvalSims = 1600
+    [int]$EvalSims = 1600,
+    # comma-separated arm names to run; empty = all four.
+    # Use '-Only aux_danger,aux_all' to re-run after a LABEL-SEMANTICS change
+    # (2026-12-18: the danger head was changed to "my pieces that will be captured").
+    [string]$Only = ''
 )
 $ErrorActionPreference = 'Continue'
 $bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release'
+# The log MUST be written with -Append: the first version used Out-File (default = overwrite),
+# so re-running with -Only aux_danger TRUNCATED the raw log of the earlier four arms (their
+# readings survive only in the conversation and in docs/tjong_style_training_2026_12.md).
+# Every run now appends a run header instead.
 $log = Join-Path $env:TEMP 'aux_ablation_teacher_2026_12_18.log'
 Set-Location $bin
-"=== aux ablation (teacher side) start $(Get-Date -Format o) ===" |
-    Out-File -FilePath $log -Encoding utf8
+"=== aux ablation (teacher side) run start $(Get-Date -Format o) only='$Only' ===" |
+    Out-File -FilePath $log -Append -Encoding utf8
 
 $envNames = 'CHESS_PPO_AWR_BETA','CHESS_PPO_AWR_CLIP','CHESS_PPO_AWR_BETA_START', `
     'CHESS_PPO_AWR_ANNEAL_EPISODES','CHESS_PPO_DRAW_DENSE','CHESS_PPO_FAN_BACK', `
@@ -56,6 +64,10 @@ $arms = @(
 )
 
 foreach ($arm in $arms) {
+    if ($Only -ne '') {
+        $want = $Only -split ','
+        if (-not ($want -contains $arm.n)) { continue }
+    }
     foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
     foreach ($k in $arm.e.Keys) { Set-Item -Path ("Env:" + $k) -Value $arm.e[$k] }
     $work = 'weights/_ax_' + $arm.n

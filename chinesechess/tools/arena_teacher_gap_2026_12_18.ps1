@@ -28,7 +28,8 @@ $ErrorActionPreference = 'Continue'
 $bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release'
 $log = Join-Path $env:TEMP 'teacher_gap_2026_12_18.log'
 Set-Location $bin
-"=== teacher-gap screen start $(Get-Date -Format o) ===" | Out-File -FilePath $log -Encoding utf8
+# -Append: a re-run must never truncate the raw log of an earlier run
+"=== teacher-gap screen run start $(Get-Date -Format o) ===" | Out-File -FilePath $log -Append -Encoding utf8
 
 $envNames = 'CHESS_PPO_AWR_BETA','CHESS_PPO_AWR_CLIP','CHESS_PPO_AWR_BETA_START', `
     'CHESS_PPO_AWR_ANNEAL_EPISODES','CHESS_PPO_DRAW_DENSE','CHESS_PPO_FAN_BACK', `

@@ -24,7 +24,7 @@ $bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Re
 $log = Join-Path $env:TEMP 'aux_ablation_mcts_2026_12_18.log'
 Set-Location $bin
 "=== aux ablation (MCTS-800 protocol) start $(Get-Date -Format o) ===" |
-    Out-File -FilePath $log -Encoding utf8
+    Out-File -FilePath $log -Append -Encoding utf8
 
 $envNames = 'CHESS_PPO_AWR_BETA','CHESS_PPO_AWR_CLIP','CHESS_PPO_AWR_BETA_START', `
     'CHESS_PPO_AWR_ANNEAL_EPISODES','CHESS_PPO_DRAW_DENSE','CHESS_PPO_FAN_BACK', `
