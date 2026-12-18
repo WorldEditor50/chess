@@ -1085,15 +1085,16 @@ public:
         /*
            [2026-12-18 §T5] 另两个辅助任务的目标（缺省 = 这条样本不带它们）:
              * `posEvalTarget`: 走子方视角的势能 Φ(s_t) ∈ (−1,1)（局面评估预测）；
-             * `dangerCell`   : 对手下一步落点上站着的**我的子**的格子 (0..89),
-                               `-1` = 明确"下一步不丢子"。
-           ⚠ `hasDanger` 与 `dangerCell == -1` 是两件事: 前者说"这条样本带这个目标",
+             * `dangerCells`  : **我方将要被吃的棋子**在 s_t 时的格子 (0..89, 可多个) ——
+                               用户口径: "危险棋子预测是指预测我方将要被吃的棋子"。
+                               空 + `hasDanger=true` = 明确"这个窗口内我不会丢子"。
+           ⚠ `hasDanger` 与 `dangerCells.empty()` 是两件事: 前者说"这条样本带这个目标",
              后者是它的取值 ("不丢子" 也是一条要学的信息, 不能当"没给")。
         */
         bool  hasPosEval = false;
         float posEvalTarget = 0.0f;
         bool  hasDanger = false;
-        int   dangerCell = -1;
+        std::vector<int> dangerCells;
 
         /*
            ================================================================
@@ -1621,9 +1622,9 @@ public:
         bool  hasPosEval = false;
         float posEvalTarget = 0.0f;
         float auxEvalCoef = 0.0f;
-        /* 3) 危险棋子预测: 落点格 0..89; -1 = "不丢子" */
+        /* 3) 危险棋子预测（我方将要被吃的棋子）: 格子列表, 空 = 这个窗口内不丢子 */
         bool  hasDanger = false;
-        int   dangerCell = -1;
+        const std::vector<int> *dangerCells = nullptr;
         float auxDangerCoef = 0.0f;
         bool any() const
         {
@@ -1821,11 +1822,12 @@ public:
        [2026-12-18 §T5] 另外两个辅助头的一步梯度（同样的契约: 只动自己的权重 + 把
        dL/dh 累加进 `eiAccum`; 形状不符/未建头 ⇒ 计数并返回 false, 不静默学错东西）:
          `auxEvalGrad`   : h → 1 (Tanh), 目标 = Φ(s_t) ∈ (−1,1), 损失 = coef·(y−t)²
-         `auxDangerGrad` : h → 91 (Softmax: 90 格 + "不丢子"那一类), 损失 = coef·CE
+         `auxDangerGrad` : h → 90 (**逐格 sigmoid, 多标签 BCE**), 目标 = "我方将要被吃的
+                           棋子"在 s_t 时的格子集合 (可多个; 空集 = 这个窗口内不丢子)
     */
     bool auxEvalGrad(const Tensor &h, float target, float coef,
                      std::vector<float> &eiAccum);
-    bool auxDangerGrad(const Tensor &h, int cell, float coef,
+    bool auxDangerGrad(const Tensor &h, const std::vector<int> &cells, float coef,
                        std::vector<float> &eiAccum);
     /*
        [2026-11 O17] dL/dlogit 的**唯一**算法 (ratio 裁剪 + 熵项 + 纯 CE 三种口径)。
@@ -1867,7 +1869,7 @@ public:
                    bool hasPosEval = false,
                    float posEvalTarget = 0.0f,
                    bool hasDanger = false,
-                   int dangerCell = -1);
+                   const std::vector<int> &dangerCells = std::vector<int>());
     /*
        从回放池随机采样 batchSize 条、过 epochs 遍, 累积梯度后做**一次**优化器更新。
        返回 false 表示池子不够大或 epochs<=0 (什么都没做)。

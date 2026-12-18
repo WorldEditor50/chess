@@ -876,11 +876,21 @@ public:
     /*
      *  [2026-12-18 §T5] 另外两个辅助任务的系数（用户口径: "局面评估预测、危险棋子预测"）:
      *    `auxEvalCoef`   : 预测走子方视角的势能 Φ(s_t)（= 经典评估器的蒸馏）;
-     *    `auxDangerCoef` : 预测"对手下一步会吃我哪一格的子"（90 格 + 不丢子）。
+     *    `auxDangerCoef` : **危险棋子 = 我方将要被吃的棋子**（用户 2026-12-18 澄清）:
+     *                      逐格 sigmoid 多标签, 标签 = 在 `dangerHorizon` 手内会被吃掉的
+     *                      我方子在 s_t 时站的格子（可多个, 可空）。
      *  同样**头是建网时决定的** (CHESS_PPO_AUX_EVAL / CHESS_PPO_AUX_DANGER 要在构造前设)。
      */
     float auxEvalCoef   = 0.0f;
     float auxDangerCoef = 0.0f;
+    /*
+     *  [2026-12-18 §T5-rev] 危险棋子的**视野**（单位: 半手 / ply, 默认 4 = 看对手与我的
+     *  各一手之后再各一手）。用户口径: "危险棋子预测是指预测我方将要被吃的棋子" ——
+     *  "将要被吃"必须给一个窗口, 否则这个问题没有定义。
+     *  标签 = 我方**在这个窗口内被吃掉**的子, 它们在 s_t 时站的格子 (可多个, 可空)。
+     *  ⚠ 它只改**标签**, 不改网络形状 ⇒ 换它不用重训到不同构型 (但读数不可混)。
+     */
+    int dangerHorizon = 4;
 
     /* 最后一步走子方对"落子后局面"的位置分 (见上面 §T3 的说明), ∈ (−1,1) */
     float finalScoreLastMover(const std::vector<RL::Step> &trajectory) const

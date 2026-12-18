@@ -1186,9 +1186,9 @@ static void testAuxOpp()
  * ============================================================
  *  承诺:
  *    1. 两个头都是"构造时决定"的层; 默认不建; 建了也**不进** `paramCount()`
- *       (局面评估头 = h+1 = 17 参数; 危险棋子头 = 91h+91 = 1547 参数 @h=16);
+ *       (局面评估头 = h+1 = 17 参数; 危险棋子头 = 90h+90 = 1530 参数 @h=16 —— 逐格 sigmoid);
  *    2. 局面评估预测的损失 (Φ(s_t) 的 MSE) 真的降;
- *    3. 危险棋子预测的损失 (91 类 CE, 含"不丢子"那一类) 真的降;
+ *    3. 危险棋子预测（= 我方将要被吃的棋子, 逐格多标签 BCE）的损失真的降;
  *    4. 非法目标 (NaN / 越界格子) 跳过并计数, 不学;
  *    5. 退火: `awrBetaEffective()` 从 `awrBetaStart` 线性降到 `awrBeta`
  *       (按 totalEpisodes), 默认 **不退火** ⇒ 与改动前逐位相同。
@@ -1242,23 +1242,28 @@ static void testAuxEvalDangerAndAnneal()
         std::printf("    局面评估头 %lld 参数 (解析 %d), 危险棋子头 %lld 参数 (解析 %d),"
                     " paramCount %lld (对照 %lld)\n",
                     g.ppo.auxEvalParamCount(), H + 1,
-                    g.ppo.auxDangerParamCount(), 91 * (H + 1),
+                    g.ppo.auxDangerParamCount(), 90 * (H + 1),
                     g.ppo.paramCount(), baseParams);
         CHECK(g.ppo.auxEvalParamCount() == (long long)(H + 1),
               "局面评估头 = 一层 Tanh(h→1)（多一个 bias）");
-        CHECK(g.ppo.auxDangerParamCount() == (long long)(91 * (H + 1)),
-              "危险棋子头 = 一层 Softmax(h→91)（90 格 + 不丢子）");
+        CHECK(g.ppo.auxDangerParamCount() == (long long)(90 * (H + 1)),
+              "危险棋子头 = 一层 Linear(h→90) + 逐格 sigmoid（我方将要被吃的棋子, 多标签）");
         CHECK(g.ppo.paramCount() == baseParams,
               "两个新头都**不进** paramCount ⇒ 权重文件格式仍然不变");
 
-        /* 池: 每条样本带 Φ 目标 (交替 +0.5/−0.5) 与危险格子 (含"不丢子"那一类) */
+        /* 池: 每条样本带 Φ 目标 (交替 +0.5/−0.5) 与"我方将要被吃的棋子"格子集合
+           (含空集那一类 = 这个窗口内不丢子; 也含"两枚一起丢"那种多标签) */
         for (std::size_t i = 0; i < set.size(); i++) {
             const float pe = ((i % 2) == 0) ? 0.5f : -0.5f;
-            const int cell = ((i % 3) == 0) ? -1 : (int)(10 * (i % 7) + 4);
+            std::vector<int> danger;
+            if ((i % 3) != 0) {
+                danger.push_back((int)(10 * (i % 7) + 4));
+                if ((i % 5) == 0) { danger.push_back((int)(10 * (i % 7) + 5)); }
+            }
             g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
                             set[i].legalIdx, std::vector<float>(),
                             std::vector<int>(), std::vector<int>(), std::vector<float>(),
-                            /*hasPosEval*/ true, pe, /*hasDanger*/ true, cell);
+                            /*hasPosEval*/ true, pe, /*hasDanger*/ true, danger);
         }
         const int batch = (int)g.ppo.replaySize();
         /*
@@ -1310,7 +1315,7 @@ static void testAuxEvalDangerAndAnneal()
             bad.posEvalTarget = std::nanf("");
             bad.auxEvalCoef = 0.25f;
             bad.hasDanger = true;
-            bad.dangerCell = 200;          /* 越界 (合法只有 -1 与 0..89) */
+            bad.dangerCells = new std::vector<int>(1, 200);   /* 越界 (合法只有 0..89) */
             bad.auxDangerCoef = 0.25f;
             g.ppo.bcGradSparse(set[0].state, set[0].legalIdx, set[0].targetIdx,
                                set[0].targetProb, 1.0f, bad);
@@ -1318,6 +1323,8 @@ static void testAuxEvalDangerAndAnneal()
                         s0, g.ppo.auxEvalSkipped, d0, g.ppo.auxDangerSkipped);
             CHECK(g.ppo.auxEvalSkipped == s0 + 1, "NaN 的 Φ 目标被跳过并计数");
             CHECK(g.ppo.auxDangerSkipped == d0 + 1, "越界的危险格子被跳过并计数");
+            delete bad.dangerCells;
+            bad.dangerCells = nullptr;
         }
     }
     setEnv("CHESS_PPO_AUX_EVAL", "");
@@ -1394,18 +1401,27 @@ static void testEndToEndSelfPlay()
         CHECK(g.getTotalEpisodes() >= 2, "真的提交了 ≥2 局 (commitEpisode 走到了)");
         CHECK(g.ppo.replaySize() >= 8, "回放池够大 (≥ 8 = replayBatchSize)");
 
-        long long nOpp = 0, nEval = 0, nDanger = 0, nDangerHit = 0;
+        long long nOpp = 0, nEval = 0, nDanger = 0, nDangerHit = 0, nDangerCells = 0;
+        long long nDangerMulti = 0;
         for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
             const RL::PPO::ReplaySample &s = g.ppo.replay[i];
             if (s.hasOppAux()) { nOpp++; }
             if (s.hasPosEval) { nEval++; }
-            if (s.hasDanger) { nDanger++; if (s.dangerCell >= 0) { nDangerHit++; } }
+            if (s.hasDanger) {
+                nDanger++;
+                if (!s.dangerCells.empty()) { nDangerHit++; }
+                nDangerCells += (long long)s.dangerCells.size();
+                if (s.dangerCells.size() > 1) { nDangerMulti++; }
+            }
         }
-        std::printf("    池内目标: 对手决策 %lld / 局面评估 %lld / 危险棋子 %lld (其中'真会丢子' %lld)\n",
-                    nOpp, nEval, nDanger, nDangerHit);
+        std::printf("    池内目标: 对手决策 %lld / 局面评估 %lld / 危险棋子 %lld "
+                    "(其中'将会丢子' %lld 条, 共 %lld 枚, 一次丢多枚的 %lld 条)\n",
+                    nOpp, nEval, nDanger, nDangerHit, nDangerCells, nDangerMulti);
         CHECK(nOpp > 0, "commitEpisode 把**对手决策**目标填进了池子");
         CHECK(nEval > 0, "commitEpisode 把**局面评估**目标 (Φ) 填进了池子");
         CHECK(nDanger > 0, "commitEpisode 把**危险棋子**目标填进了池子");
+        CHECK(nDangerHit > 0,
+              "「我方将要被吃的棋子」真的会非空 (窗口内会丢子 —— 否则这个标签是退化的)");
         std::printf("    学习读数: AWR 样本 %lld | 辅助样本 对手 %lld / 评估 %lld / 危险 %lld\n",
                     g.ppo.awrSamples, g.ppo.auxOppSamples,
                     g.ppo.auxEvalSamples, g.ppo.auxDangerSamples);
@@ -1430,12 +1446,15 @@ static void testEndToEndSelfPlay()
         g.replayEpochs = 1;
         g.openingPlies = 4;
         g.trainSelfPlay(2, 8, 20, /*verbose*/ false);
-        long long nDanger = 0;
+        long long nDanger = 0, nDangerHit = 0;
         for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
-            if (g.ppo.replay[i].hasDanger) { nDanger++; }
+            if (g.ppo.replay[i].hasDanger) {
+                nDanger++;
+                if (!g.ppo.replay[i].dangerCells.empty()) { nDangerHit++; }
+            }
         }
-        std::printf("    只开 DANGER: 池内危险目标 %lld 条, 危险头样本 %lld\n",
-                    nDanger, g.ppo.auxDangerSamples);
+        std::printf("    只开 DANGER: 池内危险目标 %lld 条 (其中非空 %lld), 危险头样本 %lld\n",
+                    nDanger, nDangerHit, g.ppo.auxDangerSamples);
         CHECK(nDanger > 0,
               "只开 DANGER 也能填出目标 (本轮修掉的坑: 对手着法列表原来只在 AUX_OPP 时摊开)");
         CHECK(g.ppo.auxDangerSamples > 0, "只开 DANGER 时危险头也真的吃到了样本");

@@ -2764,6 +2764,12 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
     ag->awrMaxWeight = awrClip;
     /* [2026-12-18 §T6] SFT→RL 退火: β 起点与退火局数 (默认 0 = 不退火, 逐位不变) */
     {
+        /* [2026-12-18 §T5-rev] 危险棋子的预测视野 (半手数; 默认 4 = 不动) */
+        const char *hz = std::getenv("CHESS_PPO_AUX_DANGER_HORIZON");
+        if (hz != nullptr && *hz != '\0') {
+            const int v = std::atoi(hz);
+            if (v > 0) { ag->dangerHorizon = v; anySet = true; }
+        }
         const char *bs = std::getenv("CHESS_PPO_AWR_BETA_START");
         const char *ae = std::getenv("CHESS_PPO_AWR_ANNEAL_EPISODES");
         if (bs != nullptr && *bs != '\0') {
@@ -3064,7 +3070,7 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     */
     const std::size_t Ntraj = trajectory.size();
     std::vector<float> posEvalAll;
-    std::vector<int>   dangerAll;
+    std::vector<std::vector<int>> dangerAll;
     std::vector<char>  hasDangerAll;
     if (auxEvalCoef != 0.0f) {
         posEvalAll.assign(Ntraj, 0.0f);
@@ -3072,54 +3078,96 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             posEvalAll[t] = (t == 0) ? m_phiInit : trajectory[t - 1].potential;
         }
     }
+    /*
+       [2026-12-18 §T5-rev] **危险棋子 = 我方将要被吃的棋子**（用户 2026-12-18 的澄清:
+       "危险棋子预测是指预测我方将要被吃的棋子"）。
+
+       第一版标的其实是对手的**落点**（"对手下一手会吃我哪一格"）；现在改成
+       **"我方哪些子会在接下来的 H 手里被吃掉，它们此刻（s_t）站在哪几格"**。
+       做法（全部自监督，不需要棋盘，只读轨迹里的张量 + 着法）:
+         1) 从 s_t 的 14 个棋子平面解出"我方每个子站在哪一格"（isMine=0 平面 = 我方）；
+         2) 沿着轨迹**逐手推进 H 手**，每步取 `trajectory[u].action` 的 argmax 作为
+            该步实际走的那一手。帧变换: 第 u 步的着法在**当时走子方**的规范视角里,
+            `u−t` 为奇数 ⇒ 走子方是对手 ⇒ 它的视角是我的镜像 ⇒ `from/to` 各 mirrorCell 一次;
+            偶数 ⇒ 同一视角, 不动;
+         3) 谁的格子在对手落点上 ⇒ 这个子被吃, 记下它在 **s_t 时的格子** 进标签集合。
+       ⚠ 为什么要"推进"而不是"只看 s_t 有没有子": 我这一手（以及中间的几手）会移动子,
+         只有推进才知道被吃的到底是我原先哪一个子（第一版就是这么错的, 见 §6.2）。
+       ⚠ 标签集合**可以为空**（这个窗口内不丢子）—— 那也是一条要学的信息, 所以
+         `hasDangerAll=1` 且 `dangerAll[t]` 为空。
+       ⚠ 窗口内任何一步的着法分布是空的（采不到 argmax）⇒ **整条样本不给这个目标**
+         （宁可不带, 也不能把"看不全"当成"不丢子"）。
+    */
     if (auxDangerCoef != 0.0f) {
-        dangerAll.assign(Ntraj, -1);
+        dangerAll.assign(Ntraj, std::vector<int>());
         hasDangerAll.assign(Ntraj, 0);
         const int kPiecePlanes = ChessState::PIECE_PLANES / 2;   /* 棋子类型数 (己/敌各一半) */
+        const std::size_t cells = (std::size_t)ChessState::CELLS;
+        const int horizon = (dangerHorizon > 0) ? dangerHorizon : 4;   /* 单位: 手 (ply) */
         for (std::size_t t = 0; t + 1 < Ntraj; t++) {
-            if (t >= oppIdxAll.size() || oppIdxAll[t].empty()) {
-                continue;   /* 那一步没有对手目标 (调用方没给 legal/replay 口径) */
+            const RL::Tensor &st = trajectory[t].state;
+            if (cells == 0 || st.numel() < cells * (std::size_t)(kPiecePlanes * 2)) {
+                continue;   /* 张量形状不符: 不给目标 */
             }
-            /* 按概率从大到小找: 第一个"落点站着我方子"的着法就是目标 */
-            std::vector<std::size_t> order(oppIdxAll[t].size());
-            for (std::size_t i = 0; i < order.size(); i++) { order[i] = i; }
-            std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-                return oppProbAll[t][a] > oppProbAll[t][b];
-            });
-            /*
-               ⚠ [2026-12-18 逐项验证改对的一处] 判"这一格上站着我方子"必须用 **s_{t+1}**
-               的张量, 不是 s_t 的 —— 因为我这一手 a_t 已经走过了: 被吃的子可能正是
-               **刚被我走到那一格**的那个子 (最常见的情形: 我把子送到对方嘴里)。
-               用 s_t 判会把这一类局面标成"不丢子" (假负例), 而它恰恰是最该学的一类。
-               口径:
-                 * s_{t+1} 的走子方是**对手** ⇒ 其中的 `isMine=1` 平面 = **我的子**
-                   (`plane = type*2 + 1`), 落点 `toOpp` 就是对手视角的格子, **不用镜像**;
-                 * 目标值仍报**我的视角**的格子 (头吃的是 h(s_t), 那是我的视角),
-                   所以对外仍过一次 `mirrorCell`。
-            */
-            const RL::Tensor &stNext = trajectory[t + 1].state;
-            const std::size_t cells = (std::size_t)ChessState::CELLS;
-            const bool shapeOk = (cells > 0) &&
-                                 (stNext.numel() >= cells * (std::size_t)(kPiecePlanes * 2));
-            int found = -1;
-            if (shapeOk) {
-                for (std::size_t oi = 0; oi < order.size() && found < 0; oi++) {
-                    const int idx = oppIdxAll[t][order[oi]];
-                    const int toOpp = idx % (int)cells;
-                    for (int tp = 0; tp < kPiecePlanes; tp++) {
-                        const std::size_t plane = (std::size_t)(tp * 2 + 1);  /* 对手视角的"对方" = 我 */
-                        if (stNext[plane * cells + (std::size_t)toOpp] > 0.5f) {
-                            found = ChessState::mirrorCell(toOpp / 9, toOpp % 9);
-                            break;
-                        }
+            /* 1) 解出我方的子: cell -> 子编号; 子编号 -> s_t 时的格子 */
+            std::vector<int> idAtCell(cells, -1);
+            std::vector<int> cellAtT;
+            for (std::size_t c = 0; c < cells; c++) {
+                for (int tp = 0; tp < kPiecePlanes; tp++) {
+                    const std::size_t plane = (std::size_t)(tp * 2 + 0);   /* isMine=0 = 我方 */
+                    if (st[plane * cells + c] > 0.5f) {
+                        idAtCell[c] = (int)cellAtT.size();
+                        cellAtT.push_back((int)c);
+                        break;
                     }
                 }
             }
-            if (!shapeOk) {
-                continue;   /* 张量形状不符: 不给目标 (宁可不带, 也不给错标签) */
+            if (cellAtT.empty()) {
+                continue;   /* 没有我方子 (不该发生): 不给目标 */
+            }
+            std::vector<char> captured(cellAtT.size(), 0);
+            /* 2) 沿轨迹推进 H 手 */
+            const std::size_t lastStep = (std::min)(Ntraj - 1, t + (std::size_t)horizon);
+            bool complete = true;
+            for (std::size_t u = t + 1; u <= lastStep; u++) {
+                const RL::Tensor &au = trajectory[u].action;
+                const std::size_t nn = (au.numel() < (std::size_t)ACTION_DIM)
+                                           ? au.numel() : (std::size_t)ACTION_DIM;
+                int bestIdx = -1;
+                float bestP = 0.0f;
+                for (std::size_t i = 0; i < nn; i++) {
+                    if (au[i] > bestP) { bestP = au[i]; bestIdx = (int)i; }
+                }
+                if (bestIdx < 0) {
+                    complete = false;    /* 这一步采不到 margmax 的着法: 看不全 ⇒ 整条不给 */
+                    break;
+                }
+                int from = bestIdx / (int)cells;
+                int to = bestIdx % (int)cells;
+                if (((u - t) & 1u) != 0u) {
+                    /* 走子方是对手 ⇒ 它的规范视角是我的镜像 */
+                    from = ChessState::mirrorCell(from / 9, from % 9);
+                    to = ChessState::mirrorCell(to / 9, to % 9);
+                }
+                const int mover = idAtCell[(std::size_t)from];
+                const int victim = idAtCell[(std::size_t)to];
+                if (victim >= 0 && victim != mover) {
+                    captured[(std::size_t)victim] = 1;   /* 我的子被吃 (对手走到它所在的格) */
+                    idAtCell[(std::size_t)to] = -1;
+                }
+                if (mover >= 0) {
+                    idAtCell[(std::size_t)from] = -1;
+                    idAtCell[(std::size_t)to] = mover;
+                }
+            }
+            if (!complete) {
+                continue;
+            }
+            /* 3) 标签 = 被吃的那些子在 s_t 时的格子 (我的视角) */
+            for (std::size_t k = 0; k < cellAtT.size(); k++) {
+                if (captured[k] != 0) { dangerAll[t].push_back(cellAtT[k]); }
             }
             hasDangerAll[t] = 1;
-            dangerAll[t] = found;   /* -1 = 不丢子 */
         }
     }
 
@@ -3234,7 +3282,7 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                       auxEvalCoef != 0.0f && t < posEvalAll.size(),
                       (t < posEvalAll.size()) ? posEvalAll[t] : 0.0f,
                       auxDangerCoef != 0.0f && t < hasDangerAll.size() && hasDangerAll[t] != 0,
-                      (t < dangerAll.size()) ? dangerAll[t] : -1);
+                      (t < dangerAll.size()) ? dangerAll[t] : std::vector<int>());
 
         if (mirrorAugment) {
             mirrorIdx.resize(idx.size());
