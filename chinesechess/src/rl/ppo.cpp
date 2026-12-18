@@ -287,7 +287,8 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
              float tokenMoeAuxCoef_,
              bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__,
-             int loopK__, bool auxOppHead__, bool auxEvalHead__, bool auxDangerHead__)
+             int loopK__, bool auxOppHead__, bool auxEvalHead__, bool auxDangerHead__,
+             bool auxTermEvalHead__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -298,7 +299,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
      boundedCriticHead(boundedCriticHead__),
      loopK(loopK__), auxOppHead_(auxOppHead__), auxEvalHead_(auxEvalHead__),
-     auxDangerHead_(auxDangerHead__),
+     auxTermEvalHead_(auxTermEvalHead__), auxDangerHead_(auxDangerHead__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -593,7 +594,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
          * 危险棋子预测: h → 91, **Softmax** 输出 (90 个格子 + 1 个"不丢子"类)。
        与上面那个头同一套契约: 吃同一个 h、不进 paramCount、不存盘、默认不建。
     */
-    if (auxEvalHead_ || auxDangerHead_) {
+    if (auxEvalHead_ || auxDangerHead_ || auxTermEvalHead_) {
         RL::iFcLayer *phead = (actorP.size() >= 1)
                                   ? dynamic_cast<RL::iFcLayer *>(actorP[actorP.size() - 1])
                                   : nullptr;
@@ -607,6 +608,16 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
                          "[PPO] 辅助头（局面评估预测）已建: h=%d -> 1 (Tanh), %lld 参数\n",
                          hDim, auxEval_.paramCount());
         }
+        if (auxTermEvalHead_) {
+            /* [2026-12-19 §T2] 终局势能预测: 与上面那张同构, 但目标是 Φ(s_N)（未来信息） */
+            Net::Layers l;
+            l.push_back(Layer<Tanh>::_(hDim, 1, true, withGrad));
+            auxTermEval_ = Net(l);
+            scaleLayerInit(auxTermEval_);
+            std::fprintf(stderr,
+                         "[PPO] 辅助头（终局势能预测）已建: h=%d -> 1 (Tanh), %lld 参数\n",
+                         hDim, auxTermEval_.paramCount());
+        }
         if (auxDangerHead_) {
             /*
                [2026-12-18 §T5-rev] 用户口径: "危险棋子预测是指预测我方将要被吃的棋子"。
@@ -617,12 +628,12 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
                  `headBackwardSparse` 里手工做, 自己算 sigmoid 是最小改动。
             */
             Net::Layers l;
-            l.push_back(Layer<Linear>::_(hDim, 90, true, withGrad));
+            l.push_back(Layer<Linear>::_(hDim, 91, true, withGrad));
             auxDanger_ = Net(l);
             scaleLayerInit(auxDanger_);
             std::fprintf(stderr,
-                         "[PPO] 辅助头（危险棋子预测: 我方将要被吃的棋子）已建: h=%d -> 90 "
-                         "(逐格 sigmoid, 多标签 BCE), %lld 参数\n",
+                         "[PPO] 辅助头（危险棋子预测: 我方将要被吃的棋子）已建: h=%d -> 91 "
+                         "(我方棋子格 ∪{不丢子} 上的 softmax, 单类 CE), %lld 参数\n",
                          hDim, auxDanger_.paramCount());
         }
         std::fflush(stderr);
@@ -1324,7 +1335,11 @@ void RL::PPO::addReplay(const Tensor &state,
                         bool hasPosEval,
                         float posEvalTarget,
                         bool hasDanger,
-                        const std::vector<int> &dangerCells)
+                        const std::vector<int> &dangerCells,
+                        const std::vector<int> &myCellMask,
+                        int dangerTarget,
+                        bool hasTermEval,
+                        float termEvalTarget)
 {
     if (actionIdx.empty()) {
         return;
@@ -1350,6 +1365,11 @@ void RL::PPO::addReplay(const Tensor &state,
     s.posEvalTarget = posEvalTarget;
     s.hasDanger = hasDanger;
     s.dangerCells = dangerCells;
+    s.myCellMask = myCellMask;
+    s.dangerTarget = dangerTarget;
+    /* [2026-12-19 §T2] 终局势能预测的目标 Φ(s_N) */
+    s.hasTermEval = hasTermEval;
+    s.termEvalTarget = termEvalTarget;
     /*
        信任域样本: 只在"长度与 legalIdx 一致"时才收 —— 长度不符说明调用方给错了东西,
        宁可不裁剪 (退化成纯交叉熵) 也不能拿错位的分母算 ratio (那会把梯度方向弄反,
@@ -1672,27 +1692,78 @@ bool RL::PPO::auxEvalGrad(const Tensor &h, float target, float coef,
 
 /*
  * ------------------------------------------------------------------
- *  [2026-12-18 §T5-rev] 辅助任务 3: **危险棋子预测 = 我方将要被吃的棋子**
+ *  [2026-12-19 §T1] 辅助任务 3: **危险棋子预测 = 我方将要被吃的棋子**（换标签空间）
  * ------------------------------------------------------------------
- *  ⚠ 口径按用户 2026-12-18 的澄清改过: "危险棋子预测是指预测我方将要被吃的棋子"。
- *  第一版是"91 类 softmax: 对手下一步会吃我哪一格", 那其实预测的是**对手的落点**;
- *  现在改成 **逐格 sigmoid (多标签 BCE)**: 对 s_t 的 90 个格子逐个判"站在这格的我方子
- *  会不会被吃" —— 标签集合可以为空 (这个窗口内不丢子), 也可以有多枚 (连丢两子)。
+ *  用户口径 (2026-12-18): "危险棋子预测是指预测我方将要被吃的棋子"。
+ *  本轮把**标签空间**换掉 —— 理由是一个实测数字:
  *
- *  损失 = coef · Σ_c BCE(p_c, y_c),  dlogit_c = coef·(p_c − y_c)（sigmoid+BCE 的导数
- *  与 softmax+CE 形式相同, 所以仍然喂给**同一个** `headBackwardSparse` 内核）。
- *  ⚠ 输出层是 `Linear`, sigmoid 在这里现算（本仓库没有 Sigmoid 层类型）。
- *  ⚠ 落点/格子越界的标签**丢弃并计数**（`auxDangerSkipped`）, 不静默学错东西。
+ *      90 格逐格独立 sigmoid 的逐格正例率 `p = 0.4971%`
+ *      ⇒ 「输出常数 p」的 BCE 地板 H(p) = 0.0313, 而随机头是 0.693
+ *      ⇒ 把 loss 从 0.69 压到 0.031 只需要**学会基率**, 占可降幅度的 95%;
+ *        真正有用的"认出是哪一枚"只剩 0.031。所以"loss 掉了"说明不了任何事。
+ *
+ *  换成 **我方棋子格 ∪ {不丢子} 上的 softmax**（掩码池: ≤16 格 + 1 = ≤17 类）:
+ *    * 先是"会不会丢"（约 30%/70%），再是"哪一枚"（类间竞争 —— softmax 天然做）；
+ *    * 合法集就是 s_t 里我方的子, 长度只有个位数 ⇒ 梯度只落在那几行（与策略头的
+ *      稀疏口径同一套路, 复用 `headBackwardSparse`）;
+ *    * 一次丢多枚的样本极少（实测 0/38）⇒ 单类 CE 够用; 多枚时取**最贵的那一枚**
+ *      （由调用方按子力给目标, 见 ppomcts_agent.cpp 的 dangerTarget）。
+ *  ⚠ 目标格不在掩码里 ⇒ **丢弃并计数**（`auxDangerSkipped`），不静默学错东西。
  * ------------------------------------------------------------------
  */
-bool RL::PPO::auxDangerGrad(const Tensor &h, const std::vector<int> &cells, float coef,
-                            std::vector<float> &eiAccum)
+/*
+ * ------------------------------------------------------------------
+ *  [2026-12-19 §T2] 辅助任务 2-bis: **终局势能预测**
+ * ------------------------------------------------------------------
+ *  目标 = `Φ(s_N)`（**终局**局面的势能）按步数奇偶翻到该步走子方视角（标签在
+ *  `commitEpisode` 里算）。与 `auxEvalGrad` 的静态 Φ(s_t) 的区别是**信息增量**:
+ *    * 静态 Φ(s_t) 只依赖当前局面 ⇒ 输入里就能算, 而且已被 PBRS 塑进价值目标;
+ *    * Φ(s_N) 是**未来**的评估 ⇒ 预测它等于预测"这一局最后会打成什么局面"，
+ *      而且比价值头的三值目标（±1/0，87% 是和棋 ⇒ 大批同一个数）稠密。
+ *  损失与 `auxEvalGrad` 完全同构（Tanh + coef·(y−t)²），只是另一张网/另一条读数。
+ * ------------------------------------------------------------------
+ */
+bool RL::PPO::auxTermEvalGrad(const Tensor &h, float target, float coef,
+                              std::vector<float> &eiAccum)
+{
+    if (!auxTermEvalHead_ || auxTermEval_.size() == 0 || eiAccum.empty()) {
+        return false;
+    }
+    if (!(coef != 0.0f) || !std::isfinite((double)target)) {
+        auxTermEvalSkipped++;
+        return false;
+    }
+    RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(auxTermEval_[auxTermEval_.size() - 1]);
+    if (head == nullptr || head->inputDim != h.numel()) {
+        auxTermEvalSkipped++;
+        return false;
+    }
+    Tensor &out = auxTermEval_.forward(h);
+    if (out.numel() < 1) {
+        auxTermEvalSkipped++;
+        return false;
+    }
+    const double y = (double)out[0];
+    const double err = y - (double)target;
+    const double dydz = 1.0 - y * y;
+    std::vector<int> row(1, 0);
+    std::vector<float> dlogit(1, (float)(2.0 * (double)coef * err * dydz));
+    headBackwardSparse(head, h, row, dlogit, eiAccum);
+    auxTermEvalLossSum += (double)coef * err * err;
+    auxTermEvalSamples++;
+    auxTermEvalBatchCount++;
+    return true;
+}
+
+bool RL::PPO::auxDangerGrad(const Tensor &h, const std::vector<int> &maskCells, int targetCell,
+                            float coef, std::vector<float> &eiAccum)
 {
     if (!auxDangerHead_ || auxDanger_.size() == 0 || eiAccum.empty()) {
         return false;
     }
     const int kCells = 90;
-    if (!(coef != 0.0f)) {
+    const int kNone = kCells;      /* "不丢子"那一类 */
+    if (!(coef != 0.0f) || maskCells.empty()) {
         auxDangerSkipped++;
         return false;
     }
@@ -1701,43 +1772,56 @@ bool RL::PPO::auxDangerGrad(const Tensor &h, const std::vector<int> &cells, floa
         auxDangerSkipped++;
         return false;
     }
-    for (std::size_t k = 0; k < cells.size(); k++) {
-        if (cells[k] < 0 || cells[k] >= kCells) {
+    /* 合法集 = 我方棋子格 ∪ {不丢子} */
+    std::vector<int> legal;
+    legal.reserve(maskCells.size() + 1);
+    for (std::size_t k = 0; k < maskCells.size(); k++) {
+        const int c = maskCells[k];
+        if (c < 0 || c >= kCells) {
             auxDangerSkipped++;
-            return false;    /* 越界标签: 整条丢弃 (半份标签比没有更糟) */
+            return false;        /* 掩码越界: 整条丢弃 */
         }
+        legal.push_back(c);
     }
-    Tensor &z = auxDanger_.forward(h);
-    if (z.numel() < (std::size_t)kCells) {
+    legal.push_back(kNone);
+    int tgt = (targetCell < 0) ? kNone : targetCell;
+    bool covered = false;
+    for (std::size_t i = 0; i < legal.size(); i++) {
+        if (legal[i] == tgt) { covered = true; break; }
+    }
+    if (!covered) {
+        auxDangerSkipped++;
+        return false;            /* 目标格不在掩码里: 丢弃 (半份标签比没有更糟) */
+    }
+    std::vector<float> logits;
+    if (!auxDanger_.sparseLogits(h, legal, logits) || logits.size() != legal.size()) {
         auxDangerSkipped++;
         return false;
     }
-    std::vector<char> y((std::size_t)kCells, 0);
-    for (std::size_t k = 0; k < cells.size(); k++) { y[(std::size_t)cells[k]] = 1; }
-    std::vector<int> row((std::size_t)kCells);
-    std::vector<float> dlogit((std::size_t)kCells, 0.0f);
-    double bce = 0.0;
-    /*
-       ⚠ 用 **90 格平均** BCE 而不是求和: 求和会让这一条损失的梯度是"单格 CE"的 90 倍,
-       在与 `auxOpp`/`auxEval` 同批反传时把共享 trunk 的梯度直接压过去（实测: 窗口均值
-       判据从"降到 0.079"变成"升到 0.062"，另一个头的读数被这个量纲挤坏）。
-       平均之后 loss 量级与旧版 91 类 CE 同阶（≈0.69 起步）。
-    */
-    const double invCells = 1.0 / (double)kCells;
-    for (int c = 0; c < kCells; c++) {
-        row[(std::size_t)c] = c;
-        const double zc = (double)z[(std::size_t)c];
-        const double p = 1.0 / (1.0 + std::exp(-zc));
-        const double t = (double)y[(std::size_t)c];
-        dlogit[(std::size_t)c] = (float)((double)coef * invCells * (p - t));
-        /* BCE (数值稳定形式): −[t·log p + (1−t)·log(1−p)]
-           = log(1+e^z) − t·z  ⇒  z>0 时用 z + log(1+e^-z), 否则 log(1+e^z) */
-        const double softplus = (zc > 0.0) ? (zc + std::log(1.0 + std::exp(-zc)))
-                                          : std::log(1.0 + std::exp(zc));
-        bce += softplus - t * zc;
+    const std::size_t n = logits.size();
+    float m = logits[0];
+    for (std::size_t i = 1; i < n; i++) { if (logits[i] > m) { m = logits[i]; } }
+    std::vector<float> probs(n, 0.0f);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        probs[i] = std::exp(logits[i] - m);
+        sum += (double)probs[i];
     }
-    headBackwardSparse(head, h, row, dlogit, eiAccum);
-    auxDangerLossSum += bce * invCells * (double)coef;
+    if (!(sum > 1e-12) || !std::isfinite(sum)) {
+        auxDangerSkipped++;
+        return false;
+    }
+    const float inv = (float)(1.0 / sum);
+    for (std::size_t i = 0; i < n; i++) { probs[i] *= inv; }
+    double ce = 0.0;
+    std::vector<float> dlogit(n, 0.0f);
+    for (std::size_t i = 0; i < n; i++) {
+        const double t = (legal[i] == tgt) ? 1.0 : 0.0;
+        dlogit[i] = (float)((double)coef * ((double)probs[i] - t));
+        if (t > 0.0) { ce = -std::log((double)probs[i] + 1e-8); }
+    }
+    headBackwardSparse(head, h, legal, dlogit, eiAccum);
+    auxDangerLossSum += ce * (double)coef;
     auxDangerSamples++;
     auxDangerBatchCount++;
     return true;
@@ -2282,8 +2366,11 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
         if (aux.hasPosEval && aux.auxEvalCoef != 0.0f) {
             auxEvalGrad(h, aux.posEvalTarget, aux.auxEvalCoef, ei);
         }
-        if (aux.hasDanger && aux.auxDangerCoef != 0.0f && aux.dangerCells != nullptr) {
-            auxDangerGrad(h, *aux.dangerCells, aux.auxDangerCoef, ei);
+        if (aux.hasTermEval && aux.auxTermEvalCoef != 0.0f) {
+            auxTermEvalGrad(h, aux.termEvalTarget, aux.auxTermEvalCoef, ei);
+        }
+        if (aux.hasDanger && aux.auxDangerCoef != 0.0f && aux.dangerMask != nullptr) {
+            auxDangerGrad(h, *aux.dangerMask, aux.dangerTarget, aux.auxDangerCoef, ei);
         }
         if (headIndex >= 1) {
             Tensor &eiTensor = actorP[headIndex - 1]->e;
@@ -2343,11 +2430,15 @@ void RL::PPO::bcApplyGradients(float lr)
     if (auxEvalHead_ && auxEvalBatchCount > 0 && auxEval_.size() > 0) {
         auxEval_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     }
+    if (auxTermEvalHead_ && auxTermEvalBatchCount > 0 && auxTermEval_.size() > 0) {
+        auxTermEval_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
     if (auxDangerHead_ && auxDangerBatchCount > 0 && auxDanger_.size() > 0) {
         auxDanger_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     }
     auxOppBatchCount = 0;
     auxEvalBatchCount = 0;
+    auxTermEvalBatchCount = 0;
     auxDangerBatchCount = 0;
     bcSteps++;
 
@@ -2458,21 +2549,32 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
                `aux.any() == false` ⇒ 与改动前**逐位相同**。
             */
             BcAuxTargets aux;
+            /*
+               [2026-12-19 §T6] 每个系数都乘上**退火因子** `auxCoefScale`（默认 1.0f ⇒
+               逐位不变）。退到 0 时 `aux.any()` 变假 ⇒ 本次更新等价于"没开辅助"。
+            */
+            const float sc = auxCoefScale;
             if (auxOppHead_ && auxOppCoef != 0.0f && s.hasOppAux()) {
                 aux.oppLegalIdx = &s.oppLegalIdx;
                 aux.oppTargetIdx = &s.oppTargetIdx;
                 aux.oppTargetProb = &s.oppTargetProb;
-                aux.auxOppCoef = auxOppCoef;
+                aux.auxOppCoef = auxOppCoef * sc;
             }
             if (auxEvalHead_ && auxEvalCoef != 0.0f && s.hasPosEval) {
                 aux.hasPosEval = true;
                 aux.posEvalTarget = s.posEvalTarget;
-                aux.auxEvalCoef = auxEvalCoef;
+                aux.auxEvalCoef = auxEvalCoef * sc;
             }
-            if (auxDangerHead_ && auxDangerCoef != 0.0f && s.hasDanger) {
+            if (auxTermEvalHead_ && auxTermEvalCoef != 0.0f && s.hasTermEval) {
+                aux.hasTermEval = true;
+                aux.termEvalTarget = s.termEvalTarget;
+                aux.auxTermEvalCoef = auxTermEvalCoef * sc;
+            }
+            if (auxDangerHead_ && auxDangerCoef != 0.0f && s.hasDangerSoft()) {
                 aux.hasDanger = true;
-                aux.dangerCells = &s.dangerCells;
-                aux.auxDangerCoef = auxDangerCoef;
+                aux.dangerMask = &s.myCellMask;
+                aux.dangerTarget = s.dangerTarget;
+                aux.auxDangerCoef = auxDangerCoef * sc;
             }
             const BcOutcome oc =
                 aux.any() ? bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb,

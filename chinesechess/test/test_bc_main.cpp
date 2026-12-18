@@ -1242,28 +1242,33 @@ static void testAuxEvalDangerAndAnneal()
         std::printf("    局面评估头 %lld 参数 (解析 %d), 危险棋子头 %lld 参数 (解析 %d),"
                     " paramCount %lld (对照 %lld)\n",
                     g.ppo.auxEvalParamCount(), H + 1,
-                    g.ppo.auxDangerParamCount(), 90 * (H + 1),
+                    g.ppo.auxDangerParamCount(), 91 * (H + 1),
                     g.ppo.paramCount(), baseParams);
         CHECK(g.ppo.auxEvalParamCount() == (long long)(H + 1),
               "局面评估头 = 一层 Tanh(h→1)（多一个 bias）");
-        CHECK(g.ppo.auxDangerParamCount() == (long long)(90 * (H + 1)),
-              "危险棋子头 = 一层 Linear(h→90) + 逐格 sigmoid（我方将要被吃的棋子, 多标签）");
+        CHECK(g.ppo.auxDangerParamCount() == (long long)(91 * (H + 1)),
+              "危险棋子头 = 一层 Linear(h→91)（我方棋子格 ∪{不丢子} 的 softmax, 单类 CE）");
         CHECK(g.ppo.paramCount() == baseParams,
               "两个新头都**不进** paramCount ⇒ 权重文件格式仍然不变");
 
         /* 池: 每条样本带 Φ 目标 (交替 +0.5/−0.5) 与"我方将要被吃的棋子"格子集合
-           (含空集那一类 = 这个窗口内不丢子; 也含"两枚一起丢"那种多标签) */
+           [2026-12-19 §T1] 危险头现在走 **softmax (我方棋子格 ∪ {不丢子})**:
+           掩码 = 3 格 (固定), 目标 = 其中一格 或 "不丢子"(-1)。 */
+        std::vector<int> mask3;
+        mask3.push_back(4); mask3.push_back(14); mask3.push_back(24);
         for (std::size_t i = 0; i < set.size(); i++) {
             const float pe = ((i % 2) == 0) ? 0.5f : -0.5f;
             std::vector<int> danger;
+            int dtgt = -1;
             if ((i % 3) != 0) {
-                danger.push_back((int)(10 * (i % 7) + 4));
-                if ((i % 5) == 0) { danger.push_back((int)(10 * (i % 7) + 5)); }
+                dtgt = mask3[i % mask3.size()];
+                danger.push_back(dtgt);
             }
             g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
                             set[i].legalIdx, std::vector<float>(),
                             std::vector<int>(), std::vector<int>(), std::vector<float>(),
-                            /*hasPosEval*/ true, pe, /*hasDanger*/ true, danger);
+                            /*hasPosEval*/ true, pe, /*hasDanger*/ true, danger,
+                            mask3, dtgt);
         }
         const int batch = (int)g.ppo.replaySize();
         /*
@@ -1315,20 +1320,91 @@ static void testAuxEvalDangerAndAnneal()
             bad.posEvalTarget = std::nanf("");
             bad.auxEvalCoef = 0.25f;
             bad.hasDanger = true;
-            bad.dangerCells = new std::vector<int>(1, 200);   /* 越界 (合法只有 0..89) */
+            bad.dangerMask = new std::vector<int>(1, 200);   /* 越界 (= 0..89 之外) */
+            bad.dangerTarget = -1;
             bad.auxDangerCoef = 0.25f;
             g.ppo.bcGradSparse(set[0].state, set[0].legalIdx, set[0].targetIdx,
                                set[0].targetProb, 1.0f, bad);
             std::printf("    非法目标: evalSkipped %lld->%lld, dangerSkipped %lld->%lld\n",
                         s0, g.ppo.auxEvalSkipped, d0, g.ppo.auxDangerSkipped);
             CHECK(g.ppo.auxEvalSkipped == s0 + 1, "NaN 的 Φ 目标被跳过并计数");
-            CHECK(g.ppo.auxDangerSkipped == d0 + 1, "越界的危险格子被跳过并计数");
-            delete bad.dangerCells;
-            bad.dangerCells = nullptr;
+            CHECK(g.ppo.auxDangerSkipped == d0 + 1, "越界的危险掩码被跳过并计数");
+            delete bad.dangerMask;
+            bad.dangerMask = nullptr;
+            /*
+               [§T1] 目标格**不在掩码里** ⇒ 也要丢弃并计数 (半份标签比没有更糟):
+               掩码 = {4,14,24}, 目标 = 55。
+            */
+            const long long d1 = g.ppo.auxDangerSkipped;
+            static std::vector<int> mask3b;
+            mask3b.clear();
+            mask3b.push_back(4); mask3b.push_back(14); mask3b.push_back(24);
+            bad.dangerMask = &mask3b;
+            bad.dangerTarget = 55;
+            g.ppo.bcGradSparse(set[0].state, set[0].legalIdx, set[0].targetIdx,
+                               set[0].targetProb, 1.0f, bad);
+            CHECK(g.ppo.auxDangerSkipped == d1 + 1, "目标格不在掩码里 ⇒ 丢弃并计数");
         }
     }
     setEnv("CHESS_PPO_AUX_EVAL", "");
     setEnv("CHESS_PPO_AUX_DANGER", "");
+
+    /* ---- (4-bis) [2026-12-19 §T2] 终局势能预测头: 建头 / 参数 / 真的在学 ---- */
+    setEnv("CHESS_PPO_AUX_TERMEVAL", "0.25");
+    {
+        PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        CHECK(g.ppo.auxTermEvalHeadEnabled() && !g.ppo.auxEvalHeadEnabled() &&
+                  !g.ppo.auxOppHeadEnabled() && !g.ppo.auxDangerHeadEnabled(),
+              "只开终局势能头 (其余三个不建)");
+        CHECK(g.ppo.auxTermEvalParamCount() == (long long)(H + 1),
+              "终局势能头 = 一层 Tanh(h→1)（与局面评估头同构, 17 参数 @h=16）");
+        CHECK(g.ppo.paramCount() == baseParams,
+              "终局势能头也**不进** paramCount ⇒ 权重文件格式不变");
+        CHECK(g.auxTermEvalCoef == 0.25f && g.ppo.auxTermEvalCoef == 0.25f,
+              "环境变量把 agent 侧与 PPO 侧的系数都设成 0.25");
+        for (std::size_t i = 0; i < set.size(); i++) {
+            const float te = ((i % 2) == 0) ? 0.8f : -0.8f;
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
+                            set[i].legalIdx, std::vector<float>(),
+                            std::vector<int>(), std::vector<int>(), std::vector<float>(),
+                            false, 0.0f, false, std::vector<int>(), std::vector<int>(), -1,
+                            /*hasTermEval*/ true, te);
+        }
+        const int batch = (int)g.ppo.replaySize();
+        double firstTe = 0.0, lastTe = 0.0;
+        int nF = 0, nL = 0;
+        const int kW2 = 5, kS2 = 40;
+        for (int it = 0; it < kS2; it++) {
+            const long long t0 = g.ppo.auxTermEvalSamples;
+            const double l0 = g.ppo.auxTermEvalLossSum;
+            g.ppo.awrLearnFromReplay((std::size_t)batch, 1, 0.02f, 1.0e6f, 5.0f);
+            const long long dt = g.ppo.auxTermEvalSamples - t0;
+            if (dt > 0) {
+                const double v = (g.ppo.auxTermEvalLossSum - l0) / (double)dt;
+                if (it < kW2) { firstTe += v; nF++; }
+                if (it >= kS2 - kW2) { lastTe += v; nL++; }
+            }
+        }
+        if (nF > 0) { firstTe /= (double)nF; }
+        if (nL > 0) { lastTe /= (double)nL; }
+        std::printf("    终局势能 MSE: 前 %d 批均值 %.5f -> 后 %d 批均值 %.5f\n",
+                    nF, firstTe, nL, lastTe);
+        CHECK(firstTe > 0.0 && lastTe < firstTe * 0.9,
+              "终局势能预测的 MSE 真的在降 (窗口均值 -10% 以上)");
+        /* 非有限目标要跳过并计数 */
+        {
+            const long long s0 = g.ppo.auxTermEvalSkipped;
+            RL::PPO::BcAuxTargets bad;
+            bad.hasTermEval = true;
+            bad.termEvalTarget = std::nanf("");
+            bad.auxTermEvalCoef = 0.25f;
+            g.ppo.bcGradSparse(set[0].state, set[0].legalIdx, set[0].targetIdx,
+                               set[0].targetProb, 1.0f, bad);
+            CHECK(g.ppo.auxTermEvalSkipped == s0 + 1, "NaN 的终局势能目标被跳过并计数");
+        }
+    }
+    setEnv("CHESS_PPO_AUX_TERMEVAL", "");
 
     /* ---- (5) SFT→RL 退火: awrBetaEffective() 的线性退火 ---- */
     {
@@ -1358,6 +1434,39 @@ static void testAuxEvalDangerAndAnneal()
         CHECK(!(g.awrBetaEffective() > 0.0f),
               "awrBeta<=0 (AWR 关) ⇒ 原样返回 <=0 ⇒ 仍然走老的 PPO 路径");
     }
+
+    /* ---- (6) [2026-12-19 §T6] 辅助系数退火: 1 → 0 线性 ---- */
+    {
+        PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        g.auxAnnealEpisodes = 0;
+        CHECK(g.auxCoefScaleEffective() == 1.0f,
+              "默认 (不给退火局数) ⇒ 辅助系数因子恒 1.0f (逐位不变)");
+        g.auxAnnealEpisodes = 100;
+        g.totalEpisodes = 0;
+        const float a0 = g.auxCoefScaleEffective();
+        g.totalEpisodes = 25;
+        const float a25 = g.auxCoefScaleEffective();
+        g.totalEpisodes = 100;
+        const float a100 = g.auxCoefScaleEffective();
+        g.totalEpisodes = 500;
+        const float a500 = g.auxCoefScaleEffective();
+        std::printf("    辅助系数退火 (100 局): ep0=%.3f ep25=%.3f ep100=%.3f ep500=%.3f\n",
+                    (double)a0, (double)a25, (double)a100, (double)a500);
+        CHECK(a0 == 1.0f, "ep0 ⇒ 因子 1.0 (辅助全开)");
+        CHECK(std::fabs((double)a25 - 0.75) < 1e-6, "ep25 ⇒ 0.75 (线性)");
+        CHECK(a100 == 0.0f, "ep100 ⇒ 0 (交还给主损失)");
+        CHECK(a500 == 0.0f, "超过窗口 ⇒ 夹在 0 (不越界成负)");
+        /* 退火因子写进 ppo.auxCoefScale (唯一读取口) */
+        g.auxOppCoef = 0.5f;
+        g.ppo.auxOppCoef = 0.5f;
+        g.totalEpisodes = 90;
+        g.awrBeta = 0.5f;
+        g.ppo.auxCoefScale = 1.0f;
+        g.learnFromReplayDispatch();
+        CHECK(std::fabs((double)g.ppo.auxCoefScale - 0.1) < 1e-6,
+              "learnFromReplayDispatch() 把退火因子写进 ppo.auxCoefScale (ep90/100 ⇒ 0.1)");
+    }
 }
 
 /* ============================================================
@@ -1385,6 +1494,7 @@ static void testEndToEndSelfPlay()
     setEnv("CHESS_PPO_AUX_OPP", "0.5");
     setEnv("CHESS_PPO_AUX_EVAL", "0.25");
     setEnv("CHESS_PPO_AUX_DANGER", "0.25");
+    setEnv("CHESS_PPO_AUX_TERMEVAL", "0.25");
     {
         PPOMCTSAgent g(env, 16, 0.99f, 0.01f, 1.414f, 16, 0.1f, true,
                        RL::PPO::Backbone::MlpExperts);
@@ -1402,7 +1512,7 @@ static void testEndToEndSelfPlay()
         CHECK(g.ppo.replaySize() >= 8, "回放池够大 (≥ 8 = replayBatchSize)");
 
         long long nOpp = 0, nEval = 0, nDanger = 0, nDangerHit = 0, nDangerCells = 0;
-        long long nDangerMulti = 0;
+        long long nDangerMulti = 0, nMaskSum = 0, nTargetOk = 0, nNoDanger = 0;
         for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
             const RL::PPO::ReplaySample &s = g.ppo.replay[i];
             if (s.hasOppAux()) { nOpp++; }
@@ -1412,16 +1522,63 @@ static void testEndToEndSelfPlay()
                 if (!s.dangerCells.empty()) { nDangerHit++; }
                 nDangerCells += (long long)s.dangerCells.size();
                 if (s.dangerCells.size() > 1) { nDangerMulti++; }
+                /* [§T1] softmax 口径: 合法集 = 我方棋子格; 目标要么在集里, 要么是 -1(不丢子) */
+                nMaskSum += (long long)s.myCellMask.size();
+                if (s.dangerTarget < 0) {
+                    nNoDanger++;
+                } else {
+                    for (std::size_t k = 0; k < s.myCellMask.size(); k++) {
+                        if (s.myCellMask[k] == s.dangerTarget) { nTargetOk++; break; }
+                    }
+                }
             }
         }
         std::printf("    池内目标: 对手决策 %lld / 局面评估 %lld / 危险棋子 %lld "
                     "(其中'将会丢子' %lld 条, 共 %lld 枚, 一次丢多枚的 %lld 条)\n",
                     nOpp, nEval, nDanger, nDangerHit, nDangerCells, nDangerMulti);
+        if (nDanger > 0) {
+            std::printf("    危险头 softmax 形状: 平均合法集 %.1f 类 (我方子数+1) | 目标'不丢子' %lld 条"
+                        " | 目标在合法集内 %lld 条\n",
+                        (double)nMaskSum / (double)nDanger, nNoDanger, nTargetOk);
+        }
         CHECK(nOpp > 0, "commitEpisode 把**对手决策**目标填进了池子");
         CHECK(nEval > 0, "commitEpisode 把**局面评估**目标 (Φ) 填进了池子");
         CHECK(nDanger > 0, "commitEpisode 把**危险棋子**目标填进了池子");
         CHECK(nDangerHit > 0,
               "「我方将要被吃的棋子」真的会非空 (窗口内会丢子 —— 否则这个标签是退化的)");
+        CHECK(nTargetOk == nDangerHit,
+              "[§T1] 每个'会丢子'的目标格都落在合法集里 (掩码与目标同源, 不会 SelfInconsistent)");
+        /*
+           [§T2] 终局势能目标的**奇偶不变量**: 同一局里相邻两步的走子方互为对手 ⇒
+           |target| 必须相等、符号必须相反（label_t = (L−t 偶 ? −Φ_N : +Φ_N)）。
+        */
+        {
+            long long nTe = 0, nAlt = 0, nSame = 0;
+            float prev = 0.0f;
+            bool havePrev = false;
+            for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
+                const RL::PPO::ReplaySample &s = g.ppo.replay[i];
+                /*
+                   ⚠ 镜像增广那一支**不带**辅助目标 (契约如此) ⇒ 池子里每隔一条 hasTermEval=0。
+                   这些样本**跳过但不打断**序列 —— 带目标的那些仍按步序排列。
+                */
+                if (!s.hasTermEval) { continue; }
+                nTe++;
+                if (havePrev && std::fabs((double)s.termEvalTarget) ==
+                                std::fabs((double)prev)) {
+                    if ((s.termEvalTarget > 0.0f) != (prev > 0.0f)) { nAlt++; }
+                    else { nSame++; }
+                }
+                prev = s.termEvalTarget;
+                havePrev = true;
+            }
+            std::printf("    终局势能目标 %lld 条 | 相邻同幅翻转 %lld 次 | 同幅同号 %lld 次\n",
+                        nTe, nAlt, nSame);
+            CHECK(nTe > 0, "commitEpisode 把**终局势能**目标填进了池子");
+            /* 同一局里走子方交替 ⇒ 同幅必翻转; 跨局边界允许至多 1 处同号 */
+            CHECK(nAlt > nSame, "[§T2] 相邻两步的终局势能目标同幅翻转多了同幅同号 (走子方交替 ⇒ 取负)");
+            CHECK(nAlt >= nTe / 2, "[§T2] 至少一半的相邻对发生同幅翻转");
+        }
         std::printf("    学习读数: AWR 样本 %lld | 辅助样本 对手 %lld / 评估 %lld / 危险 %lld\n",
                     g.ppo.awrSamples, g.ppo.auxOppSamples,
                     g.ppo.auxEvalSamples, g.ppo.auxDangerSamples);
@@ -1430,24 +1587,29 @@ static void testEndToEndSelfPlay()
                   g.ppo.auxDangerSamples > 0,
               "三个辅助头都在真训练里吃到了样本");
         /*
-           [2026-12-19 §8 理论分析的可测判据] **危险头是不是退化成了"预测先验"?**
-           标签极度不平衡: 90 格里正的只有 nDangerCells 个 ⇒ 逐格正例率
-           p = nDangerCells / (nDanger × 90)。如果头学到的最好水平只等于"输出常数 p",
-           那么平均 BCE 就是 H(p) —— 这与"什么都不学"没有区别。
-           打印出来, 并只断言"有人真的会丢子"(上面那条), 不对 BCE 小于 H(p) 做断言
-           (因为样本太少, 那不是可靠判据; 这里只把数字摆出来, 免得"loss 掉了"被误读成"学会了")。
+           [2026-12-19 §8 理论分析的可测判据 / §T1 换标签空间后的对照]
+           **危险头还会不会退化到"只会预测基率"?**
+           旧的 90 格逐格 sigmoid: 逐格正例率 p≈0.5% ⇒ H(p)=0.031 vs 随机 0.693
+           ⇒ 95% 的 loss 降幅只是学基率。
+           现在的 softmax (我方棋子格 ∪{不丢子}): 类别数平均 ≈ (我方子数+1)，
+           所以**随机水平 = ln(合法集大小)**；"只会预测基率"的地板 = H(不丢子占比)。
+           把这两个数字打出来，读数才不会被误读。
         */
         if (nDanger > 0) {
-            const double p = (double)nDangerCells / ((double)nDanger * 90.0);
-            const double hConst = -((p > 0.0) ? p * std::log(p) : 0.0)
-                                  - ((p < 1.0) ? (1.0 - p) * std::log(1.0 - p) : 0.0);
+            const double avgClasses =
+                ((double)nMaskSum / (double)nDanger) + 1.0;      /* +1 = 不丢子类 */
+            const double pLose = (double)nDangerHit / (double)nDanger;
+            const double hBase = -((pLose > 0.0) ? pLose * std::log(pLose) : 0.0)
+                                 - ((pLose < 1.0) ? (1.0 - pLose) * std::log(1.0 - pLose) : 0.0);
             const double learned = (g.ppo.auxDangerSamples > 0)
                                        ? (g.ppo.auxDangerLossSum /
                                           (double)g.ppo.auxDangerSamples)
                                        : -1.0;
-            std::printf("    危险头逐格正例率 p = %.4f%% | 「输出常数 p」的 BCE 地板 H(p) = %.5f"
-                        " | 实测平均 BCE(含 coef=0.25) = %.5f\n",
-                        100.0 * p, hConst, learned);
+            std::printf("    危险头: 平均合法集 %.1f 类 ⇒ 随机 CE = ln(%.1f) = %.4f"
+                        " | 会丢子占比 %.1f%% ⇒ 「只猜基率」地板 H = %.4f"
+                        " | 实测平均 CE(含 coef) = %.5f\n",
+                        avgClasses, avgClasses, std::log(avgClasses),
+                        100.0 * pLose, hBase, learned);
         }
     }
 
@@ -1473,6 +1635,13 @@ static void testEndToEndSelfPlay()
                 if (!g.ppo.replay[i].dangerCells.empty()) { nDangerHit++; }
             }
         }
+        /* [§T1] 掩码也必须在 (softmax 的合法集), 否则头会收不到样本 */
+        long long nMask = 0;
+        for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
+            if (g.ppo.replay[i].hasDanger && !g.ppo.replay[i].myCellMask.empty()) { nMask++; }
+        }
+        std::printf("    只开 DANGER: 带掩码的样本 %lld 条\n", nMask);
+        CHECK(nMask == nDanger, "[§T1] 每条带危险目标的样本都带 softmax 掩码");
         std::printf("    只开 DANGER: 池内危险目标 %lld 条 (其中非空 %lld), 危险头样本 %lld\n",
                     nDanger, nDangerHit, g.ppo.auxDangerSamples);
         CHECK(nDanger > 0,

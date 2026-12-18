@@ -124,7 +124,8 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
           /* [2026-12-18 §T5] 三个辅助头都必须在**构造时**决定 (层是建网时建出来的) */
           auxEnvCoef("CHESS_PPO_AUX_OPP") > 0.0f,
           auxEnvCoef("CHESS_PPO_AUX_EVAL") > 0.0f,
-          auxEnvCoef("CHESS_PPO_AUX_DANGER") > 0.0f),
+          auxEnvCoef("CHESS_PPO_AUX_DANGER") > 0.0f,
+          auxEnvCoef("CHESS_PPO_AUX_TERMEVAL") > 0.0f),
       gamma(gamma_),
       learningRate(lr),
       c_puct(cpuct),
@@ -159,9 +160,11 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
     */
     auxOppCoef    = auxEnvCoef("CHESS_PPO_AUX_OPP");
     auxEvalCoef   = auxEnvCoef("CHESS_PPO_AUX_EVAL");
+    auxTermEvalCoef = auxEnvCoef("CHESS_PPO_AUX_TERMEVAL");
     auxDangerCoef = auxEnvCoef("CHESS_PPO_AUX_DANGER");
     ppo.auxOppCoef = auxOppCoef;
     ppo.auxEvalCoef = auxEvalCoef;
+    ppo.auxTermEvalCoef = auxTermEvalCoef;
     ppo.auxDangerCoef = auxDangerCoef;
     /*
        [2026-11 Q6] **GPU 学习路径**（`rl/gpu/`）: 先探测设备, 有设备才启用。
@@ -2742,17 +2745,18 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
         return;
     }
     float awrBeta = 0.0f, awrClip = 5.0f, drawDense = 0.0f, fanBack = 0.0f, auxOpp = 0.0f;
-    float auxEval = 0.0f, auxDanger = 0.0f;
+    float auxEval = 0.0f, auxDanger = 0.0f, auxTermEval = 0.0f;
     struct EnvKnob { const char *name; float *dst; };
-    EnvKnob knobs[7] = { { "CHESS_PPO_AWR_BETA", &awrBeta },
+    EnvKnob knobs[8] = { { "CHESS_PPO_AWR_BETA", &awrBeta },
                          { "CHESS_PPO_AWR_CLIP", &awrClip },
                          { "CHESS_PPO_DRAW_DENSE", &drawDense },
                          { "CHESS_PPO_FAN_BACK", &fanBack },
                          { "CHESS_PPO_AUX_OPP", &auxOpp },
                          { "CHESS_PPO_AUX_EVAL", &auxEval },
-                         { "CHESS_PPO_AUX_DANGER", &auxDanger } };
+                         { "CHESS_PPO_AUX_DANGER", &auxDanger },
+                         { "CHESS_PPO_AUX_TERMEVAL", &auxTermEval } };
     bool anySet = false;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         const char *v = std::getenv(knobs[i].name);
         if (v != nullptr && *v != '\0') {
             *knobs[i].dst = (float)std::atof(v);
@@ -2777,11 +2781,18 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
     }
     /* [2026-12-18 §T6] SFT→RL 退火: β 起点与退火局数 (默认 0 = 不退火, 逐位不变) */
     {
-        /* [2026-12-18 §T5-rev] 危险棋子的预测视野 (半手数; 默认 4 = 不动) */
+        /* [2026-12-18 §T5-rev] 危险棋子的预测视野 (半手数; 默认 2) */
         const char *hz = std::getenv("CHESS_PPO_AUX_DANGER_HORIZON");
         if (hz != nullptr && *hz != '\0') {
             const int v = std::atoi(hz);
             if (v > 0) { ag->dangerHorizon = v; anySet = true; }
+        }
+        /* [2026-12-19 §T6] 辅助系数退火: 在这么多局内从 1 线性退到 0 */
+        const char *an = std::getenv("CHESS_PPO_AUX_ANNEAL_EPISODES");
+        if (an != nullptr && *an != '\0') {
+            const int v = std::atoi(an);
+            ag->auxAnnealEpisodes = (v > 0) ? v : 0;
+            anySet = true;
         }
         const char *bs = std::getenv("CHESS_PPO_AWR_BETA_START");
         const char *ae = std::getenv("CHESS_PPO_AWR_ANNEAL_EPISODES");
@@ -2800,21 +2811,24 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
     ag->fanBackwardScale = fanBack;
     ag->auxOppCoef = (auxOpp > 0.0f) ? auxOpp : 0.0f;
     ag->auxEvalCoef = (auxEval > 0.0f) ? auxEval : 0.0f;
+    ag->auxTermEvalCoef = (auxTermEval > 0.0f) ? auxTermEval : 0.0f;
     ag->auxDangerCoef = (auxDanger > 0.0f) ? auxDanger : 0.0f;
     ag->ppo.auxOppCoef = ag->auxOppCoef;
     ag->ppo.auxEvalCoef = ag->auxEvalCoef;
+    ag->ppo.auxTermEvalCoef = ag->auxTermEvalCoef;
     ag->ppo.auxDangerCoef = ag->auxDangerCoef;
     /*
        ⚠ 三个辅助头都是**建网时**决定的层。构造函数已经在初始化列表里按同一组环境变量
        读过一次, 所以正常路径下这里不会触发; 触发说明"环境变量是构造之后才设的" ⇒ 头没
        建出来, 系数是哑的。响亮说出来, 不静默 (否则读数会变成"辅助任务无效"而其实是没开)。
     */
-    const struct { const char *nm; float coef; bool built; } auxChk[3] = {
-        { "CHESS_PPO_AUX_OPP",    ag->auxOppCoef,    ag->ppo.auxOppHeadEnabled() },
-        { "CHESS_PPO_AUX_EVAL",   ag->auxEvalCoef,   ag->ppo.auxEvalHeadEnabled() },
-        { "CHESS_PPO_AUX_DANGER", ag->auxDangerCoef, ag->ppo.auxDangerHeadEnabled() },
+    const struct { const char *nm; float coef; bool built; } auxChk[4] = {
+        { "CHESS_PPO_AUX_OPP",      ag->auxOppCoef,      ag->ppo.auxOppHeadEnabled() },
+        { "CHESS_PPO_AUX_EVAL",     ag->auxEvalCoef,     ag->ppo.auxEvalHeadEnabled() },
+        { "CHESS_PPO_AUX_DANGER",   ag->auxDangerCoef,   ag->ppo.auxDangerHeadEnabled() },
+        { "CHESS_PPO_AUX_TERMEVAL", ag->auxTermEvalCoef, ag->ppo.auxTermEvalHeadEnabled() },
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (auxChk[i].coef > 0.0f && !auxChk[i].built) {
             std::fprintf(stderr,
                          "[PPOMCTS] ⚠ %s=%.3f 但**辅助头没建**"
@@ -2827,12 +2841,13 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
         std::fprintf(stderr,
                      "[PPOMCTS] Tjong 风格训练口径: AWR β=%.3f (clip %.2f) / "
                      "和棋稠密化=%.3f / fan backward=%.3f / 辅助任务: 对手决策=%.3f "
-                     "局面评估=%.3f 危险棋子=%.3f"
+                     "局面评估=%.3f 终局势能=%.3f 危险棋子=%.3f"
                      "（环境变量覆盖；默认全 0 = 老口径，见 "
                      "docs/tjong_style_training_2026_12.md）\n",
                      (double)awrBeta, (double)awrClip,
                      (double)drawDense, (double)fanBack,
-                     (double)auxOpp, (double)auxEval, (double)auxDanger);
+                     (double)auxOpp, (double)auxEval, (double)auxTermEval,
+                     (double)auxDanger);
         if (ag->awrBetaStart > 0.0f && ag->awrAnnealEpisodes > 0) {
             std::fprintf(stderr,
                          "[PPOMCTS] SFT→RL 退火: β 从 %.3f 在 %d 局内线性降到 %.3f "
@@ -2878,8 +2893,24 @@ float PPOMCTSAgent::awrBetaEffective() const
     return awrBetaStart + (awrBeta - awrBetaStart) * t;
 }
 
+float PPOMCTSAgent::auxCoefScaleEffective() const
+{
+    if (auxAnnealEpisodes <= 0) {
+        return 1.0f;                      /* 默认: 不退火, 逐位不变 */
+    }
+    float t = (float)totalEpisodes / (float)auxAnnealEpisodes;
+    if (!(t > 0.0f)) { t = 0.0f; }        /* 同时挡住 NaN */
+    if (t > 1.0f) { t = 1.0f; }
+    return 1.0f - t;                      /* 1 → 0 线性 */
+}
+
 bool PPOMCTSAgent::learnFromReplayDispatch()
 {
+    /*
+       [§T6] 辅助系数的退火因子在这里写一次 —— 这是它唯一的读取口
+       （awrLearnFromReplay 构造辅助目标时乘上它）。
+    */
+    ppo.auxCoefScale = auxCoefScaleEffective();
     const float beta = awrBetaEffective();
     if (beta > 0.0f) {
         return ppo.awrLearnFromReplay((std::size_t)replayBatchSize,
@@ -3083,7 +3114,25 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     */
     const std::size_t Ntraj = trajectory.size();
     std::vector<float> posEvalAll;
+    /*
+       [2026-12-19 §T2] **终局势能预测**的目标: `Φ(s_N)`（终局局面的势能）按步数奇偶翻到
+       该步走子方视角。
+       推导（与 §2.3-bis 的 Φ 口径同源）: `trajectory[L].potential`（L = N−1）记的是
+       **落子后、轮到对手**那一刻的势能 ⇒ 它是"L 的对手"视角; 换算到 L 的走子方视角要取负;
+       再按 (L − t) 的奇偶翻（走子方交替）。⇒ label_t = (L−t 偶 ? −Φ_N : +Φ_N)。
+    */
+    std::vector<float> termEvalAll;
+    if (auxTermEvalCoef != 0.0f && Ntraj > 0) {
+        const std::size_t L = Ntraj - 1;
+        const float phiN = trajectory[L].potential;
+        termEvalAll.assign(Ntraj, 0.0f);
+        for (std::size_t t = 0; t < Ntraj; t++) {
+            termEvalAll[t] = (((L - t) % 2) == 0) ? -phiN : phiN;
+        }
+    }
     std::vector<std::vector<int>> dangerAll;
+    std::vector<std::vector<int>> myMaskAll;   /* [§T1] 危险头的合法集 = 我方棋子格 */
+    std::vector<int> dangerTgtAll;             /* [§T1] 被吃那一枚的格子 (-1 = 不丢子) */
     std::vector<char>  hasDangerAll;
     if (auxEvalCoef != 0.0f) {
         posEvalAll.assign(Ntraj, 0.0f);
@@ -3113,10 +3162,12 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     */
     if (auxDangerCoef != 0.0f) {
         dangerAll.assign(Ntraj, std::vector<int>());
+        myMaskAll.assign(Ntraj, std::vector<int>());
+        dangerTgtAll.assign(Ntraj, -1);
         hasDangerAll.assign(Ntraj, 0);
         const int kPiecePlanes = ChessState::PIECE_PLANES / 2;   /* 棋子类型数 (己/敌各一半) */
         const std::size_t cells = (std::size_t)ChessState::CELLS;
-        const int horizon = (dangerHorizon > 0) ? dangerHorizon : 4;   /* 单位: 手 (ply) */
+        const int horizon = (dangerHorizon > 0) ? dangerHorizon : 2;   /* 单位: 手 (ply); 默认 2 */
         for (std::size_t t = 0; t + 1 < Ntraj; t++) {
             const RL::Tensor &st = trajectory[t].state;
             if (cells == 0 || st.numel() < cells * (std::size_t)(kPiecePlanes * 2)) {
@@ -3125,12 +3176,14 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             /* 1) 解出我方的子: cell -> 子编号; 子编号 -> s_t 时的格子 */
             std::vector<int> idAtCell(cells, -1);
             std::vector<int> cellAtT;
+            std::vector<int> pieceType;   /* 子编号 -> 棋子类型 (多枚被吃时挑最贵的那枚) */
             for (std::size_t c = 0; c < cells; c++) {
                 for (int tp = 0; tp < kPiecePlanes; tp++) {
                     const std::size_t plane = (std::size_t)(tp * 2 + 0);   /* isMine=0 = 我方 */
                     if (st[plane * cells + c] > 0.5f) {
                         idAtCell[c] = (int)cellAtT.size();
                         cellAtT.push_back((int)c);
+                        pieceType.push_back(tp);
                         break;
                     }
                 }
@@ -3138,6 +3191,8 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             if (cellAtT.empty()) {
                 continue;   /* 没有我方子 (不该发生): 不给目标 */
             }
+            /* [2026-12-19 §T1] 危险头的**合法集** = 我方所有子的格子（升序, 与 cellAtT 同序） */
+            myMaskAll[t] = cellAtT;
             std::vector<char> captured(cellAtT.size(), 0);
             /* 2) 沿轨迹推进 H 手 */
             const std::size_t lastStep = (std::min)(Ntraj - 1, t + (std::size_t)horizon);
@@ -3152,7 +3207,7 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                     if (au[i] > bestP) { bestP = au[i]; bestIdx = (int)i; }
                 }
                 if (bestIdx < 0) {
-                    complete = false;    /* 这一步采不到 margmax 的着法: 看不全 ⇒ 整条不给 */
+                    complete = false;    /* 这一步采不到 argmax 的着法: 看不全 ⇒ 整条不给 */
                     break;
                 }
                 int from = bestIdx / (int)cells;
@@ -3174,12 +3229,20 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                 }
             }
             if (!complete) {
+                myMaskAll[t].clear();
                 continue;
             }
-            /* 3) 标签 = 被吃的那些子在 s_t 时的格子 (我的视角) */
+            /* 3) 标签 = 被吃的那些子在 s_t 时的格子 (我的视角); 单类 CE ⇒ 取最贵的
+               (子力值越大越优先; 同时丢多枚实测 0/38, 只作兜底) */
+            int best = -1;
+            int bestVal = -1;
             for (std::size_t k = 0; k < cellAtT.size(); k++) {
-                if (captured[k] != 0) { dangerAll[t].push_back(cellAtT[k]); }
+                if (captured[k] == 0) { continue; }
+                dangerAll[t].push_back(cellAtT[k]);
+                const int val = (int)pieceType[k];
+                if (val > bestVal) { bestVal = val; best = cellAtT[k]; }
             }
+            dangerTgtAll[t] = best;   /* -1 = 不丢子 (类 90) */
             hasDangerAll[t] = 1;
         }
     }
@@ -3295,7 +3358,13 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                       auxEvalCoef != 0.0f && t < posEvalAll.size(),
                       (t < posEvalAll.size()) ? posEvalAll[t] : 0.0f,
                       auxDangerCoef != 0.0f && t < hasDangerAll.size() && hasDangerAll[t] != 0,
-                      (t < dangerAll.size()) ? dangerAll[t] : std::vector<int>());
+                      (t < dangerAll.size()) ? dangerAll[t] : std::vector<int>(),
+                      /* [§T1] 危险头的 softmax 合法集 (我方棋子格) + 目标格 */
+                      (t < myMaskAll.size()) ? myMaskAll[t] : std::vector<int>(),
+                      (t < dangerTgtAll.size()) ? dangerTgtAll[t] : -1,
+                      /* [§T2] 终局势能预测的目标 Φ(s_N) (该步走子方视角) */
+                      auxTermEvalCoef != 0.0f && t < termEvalAll.size(),
+                      (t < termEvalAll.size()) ? termEvalAll[t] : 0.0f);
 
         if (mirrorAugment) {
             mirrorIdx.resize(idx.size());

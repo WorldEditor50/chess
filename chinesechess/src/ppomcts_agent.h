@@ -877,11 +877,15 @@ public:
      *  [2026-12-18 §T5] 另外两个辅助任务的系数（用户口径: "局面评估预测、危险棋子预测"）:
      *    `auxEvalCoef`   : 预测走子方视角的势能 Φ(s_t)（= 经典评估器的蒸馏）;
      *    `auxDangerCoef` : **危险棋子 = 我方将要被吃的棋子**（用户 2026-12-18 澄清）:
-     *                      逐格 sigmoid 多标签, 标签 = 在 `dangerHorizon` 手内会被吃掉的
-     *                      我方子在 s_t 时站的格子（可多个, 可空）。
+     *                      **我方棋子格 ∪ {不丢子} 上的 softmax（单类 CE）**, 标签 = 在
+     *                      `dangerHorizon` 手内会被吃掉的那一枚（取最贵的; -1 = 不丢子）。
+     *                      [2026-12-19 §T1] 从"90 格逐格 sigmoid"换成 softmax + 掩码池:
+     *                      逐格正例率只有 0.5% ⇒ 95% 的 loss 降幅只是在学基率。
+     *                      `dangerHorizon` 默认也 4 → **2**（只看对手下一手, 正例率翻倍）。
      *  同样**头是建网时决定的** (CHESS_PPO_AUX_EVAL / CHESS_PPO_AUX_DANGER 要在构造前设)。
      */
     float auxEvalCoef   = 0.0f;
+    float auxTermEvalCoef = 0.0f;   /* [§T2] 终局势能预测 Φ(s_N) */
     float auxDangerCoef = 0.0f;
     /*
      *  [2026-12-18 §T5-rev] 危险棋子的**视野**（单位: 半手 / ply, 默认 4 = 看对手与我的
@@ -890,7 +894,7 @@ public:
      *  标签 = 我方**在这个窗口内被吃掉**的子, 它们在 s_t 时站的格子 (可多个, 可空)。
      *  ⚠ 它只改**标签**, 不改网络形状 ⇒ 换它不用重训到不同构型 (但读数不可混)。
      */
-    int dangerHorizon = 4;
+    int dangerHorizon = 2;
 
     /* 最后一步走子方对"落子后局面"的位置分 (见上面 §T3 的说明), ∈ (−1,1) */
     float finalScoreLastMover(const std::vector<RL::Step> &trajectory) const
@@ -937,6 +941,16 @@ public:
     float awrBetaStart      = 0.0f;   /* >0 才生效: 退火起点 (建议 1e6 = 纯监督) */
     int   awrAnnealEpisodes = 0;      /* >0 才生效: 在这么多局内线性退到 awrBeta */
     float awrBetaEffective() const;
+    /*
+     *  [2026-12-19 §T6] **辅助系数的退火**（与上面的 β 退火同源）:
+     *  辅助任务是**前期塑形** —— 借一个稠密/低噪的任务给共享的 64 维 `h`;
+     *  后期应该交还给主损失，否则它一直占着 h 的方向（判据 4）。
+     *  `auxAnnealEpisodes > 0` 时，因子从 1 线性退到 0（按 `totalEpisodes`）;
+     *  默认 0 ⇒ 因子恒 1.0f ⇒ 与改动前逐位相同。
+     *  因子由 `learnFromReplayDispatch()` 写进 `ppo.auxCoefScale`（唯一读取口）。
+     */
+    int   auxAnnealEpisodes = 0;
+    float auxCoefScaleEffective() const;
     bool learnFromReplayDispatch();
 
     /*

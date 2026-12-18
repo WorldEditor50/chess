@@ -643,7 +643,9 @@ public:
                  bool auxOppHead = false,
                  /* [2026-12-18 §T5] 另两个辅助头（同样必须构造时给; 默认 false ⇒ 逐位不变） */
                  bool auxEvalHead = false,
-                 bool auxDangerHead = false);
+                 bool auxDangerHead = false,
+                 /* [2026-12-19 §T2] 终局势能预测头 */
+                 bool auxTermEvalHead = false);
     virtual ~PPO(){}
 
     /*
@@ -672,28 +674,45 @@ public:
     */
     bool auxOppHeadEnabled() const { return auxOppHead_; }
     bool auxEvalHeadEnabled() const { return auxEvalHead_; }
+    bool auxTermEvalHeadEnabled() const { return auxTermEvalHead_; }
     bool auxDangerHeadEnabled() const { return auxDangerHead_; }
     /* 辅助损失的系数 (0 = 完全不用它; 默认 0 ⇒ 与改动前逐位相同) */
     float auxOppCoef = 0.0f;
     float auxEvalCoef = 0.0f;
+    float auxTermEvalCoef = 0.0f;   /* [§T2] 终局势能预测 */
     float auxDangerCoef = 0.0f;
+    /*
+       [2026-12-19 §T6] **辅助系数的退火因子**（默认 1.0f ⇒ 逐位不变）。
+       由 `PPOMCTSAgent::auxCoefScaleEffective()` 按 `totalEpisodes` 线性从 1 退到 0
+       并写进这里；`awrLearnFromReplay` 构造辅助目标时把每个 `aux*Coef` 乘上它。
+       理由与 §2.3-ter 的 β 退火同源：辅助任务是**前期塑形**（把一个稠密/低噪的任务
+       借给共享 h），后期应该交还给主损失 —— 否则它会一直占着 64 维 h 的方向。
+       ⚠ 退到 0 时 `BcAuxTargets::any()` 变假 ⇒ 走原来的 `sparsePolicyBackward`
+        ⇒ 只剩主任务, 与"没开辅助"逐位相同。
+    */
+    float auxCoefScale = 1.0f;
     long long auxOppSkipped = 0;   /* 目标没落在合法集里 / 没有 h: 丢弃并计数 */
     long long auxEvalSkipped = 0;
+    long long auxTermEvalSkipped = 0;
     long long auxDangerSkipped = 0;
     /* 辅助头的规模（测试/自检用）: 0 = 没建 */
     long long auxOppParamCount() const { return auxOppHead_ ? auxOpp_.paramCount() : 0; }
     long long auxEvalParamCount() const { return auxEvalHead_ ? auxEval_.paramCount() : 0; }
+    long long auxTermEvalParamCount() const { return auxTermEvalHead_ ? auxTermEval_.paramCount() : 0; }
     long long auxDangerParamCount() const { return auxDangerHead_ ? auxDanger_.paramCount() : 0; }
     /* 只读累计读数: 参与了辅助损失的样本数 / Σ辅助损失 (已乘系数) */
     long long auxOppSamples = 0;
     double auxOppLossSum = 0.0;
     long long auxEvalSamples = 0;
     double auxEvalLossSum = 0.0;
+    long long auxTermEvalSamples = 0;
+    double auxTermEvalLossSum = 0.0;
     long long auxDangerSamples = 0;
     double auxDangerLossSum = 0.0;
     /* 本批的辅助样本数 (批边界由 `bcApplyGradients` 复位; 用来决定"要不要动辅助头的优化器") */
     long long auxOppBatchCount = 0;
     long long auxEvalBatchCount = 0;
+    long long auxTermEvalBatchCount = 0;
     long long auxDangerBatchCount = 0;
 
     /* Forward - returns policy (Softmax) probabilities */
@@ -1090,11 +1109,31 @@ public:
                                空 + `hasDanger=true` = 明确"这个窗口内我不会丢子"。
            ⚠ `hasDanger` 与 `dangerCells.empty()` 是两件事: 前者说"这条样本带这个目标",
              后者是它的取值 ("不丢子" 也是一条要学的信息, 不能当"没给")。
+
+           [2026-12-19 §10-T1] **危险头换标签空间**：`dangerCells`（被吃的）之外再加
+           `myCellMask`（**我方所有子**在 s_t 的格子 = softmax 的合法集）+ `dangerTarget`
+           （被吃那一枚的格子；`-1` = 不丢子 = 类 `90`）。
+           为什么：逐格独立 sigmoid 的正例率只有 **0.5%**（实测 `p=0.4971%`），
+           `H(p)=0.031` 而随机头是 0.693 ⇒ **95% 的 loss 降幅只是在学基率**。
+           换成"我方棋子格 ∪{不丢子} 上的 softmax"（≤16+1 类）后：
+           先是"会不会丢"（约 30%/70%），再是"哪一枚"（类间竞争，softmax 天然做），
+           基率与识别被拆成两级。
         */
         bool  hasPosEval = false;
         float posEvalTarget = 0.0f;
+        /*
+           [2026-12-19 §T2] **终局势能预测**: 目标 = Φ(s_N)（**终局**局面的势能）按步数奇偶
+           翻到该步走子方视角。与 `posEvalTarget`（静态 Φ(s_t)，只依赖当前局面）的区别:
+           这是**未来信息**，且把"三值结果"变成稠密的 (−1,1) 连续目标 —— 价值头是 ±1/0
+           的三值（87% 是和棋 ⇒ 大批样本同一个数）。
+        */
+        bool  hasTermEval = false;
+        float termEvalTarget = 0.0f;
         bool  hasDanger = false;
-        std::vector<int> dangerCells;
+        std::vector<int> dangerCells;      /* 将被吃掉的格子 (可多个; 头只学第一个) */
+        std::vector<int> myCellMask;       /* 我方所有子的格子 = 危险头的合法集 (升序) */
+        int   dangerTarget = -1;           /* 被吃那一枚的格子; -1 = "不丢子"(类 90) */
+        bool  hasDangerSoft() const { return hasDanger && !myCellMask.empty(); }
 
         /*
            ================================================================
@@ -1622,9 +1661,14 @@ public:
         bool  hasPosEval = false;
         float posEvalTarget = 0.0f;
         float auxEvalCoef = 0.0f;
-        /* 3) 危险棋子预测（我方将要被吃的棋子）: 格子列表, 空 = 这个窗口内不丢子 */
+        /* 2-bis) [§T2] 终局势能预测: Φ(s_N), 该步走子方视角 */
+        bool  hasTermEval = false;
+        float termEvalTarget = 0.0f;
+        float auxTermEvalCoef = 0.0f;
+        /* 3) 危险棋子预测（我方将要被吃的棋子）: 合法集 = 我方棋子格 ∪ {不丢子}, 目标 = 一枚 */
         bool  hasDanger = false;
-        const std::vector<int> *dangerCells = nullptr;
+        const std::vector<int> *dangerMask = nullptr;   /* 我方棋子格 (softmax 的合法集) */
+        int   dangerTarget = -1;                        /* 被吃的格子; -1 = 不丢子 (类 90) */
         float auxDangerCoef = 0.0f;
         bool any() const
         {
@@ -1633,6 +1677,7 @@ public:
                     !oppTargetIdx->empty() &&
                     oppTargetIdx->size() == oppTargetProb->size()) ||
                    (hasPosEval && auxEvalCoef != 0.0f) ||
+                   (hasTermEval && auxTermEvalCoef != 0.0f) ||
                    (hasDanger && auxDangerCoef != 0.0f);
         }
     };
@@ -1838,13 +1883,16 @@ public:
        [2026-12-18 §T5] 另外两个辅助头的一步梯度（同样的契约: 只动自己的权重 + 把
        dL/dh 累加进 `eiAccum`; 形状不符/未建头 ⇒ 计数并返回 false, 不静默学错东西）:
          `auxEvalGrad`   : h → 1 (Tanh), 目标 = Φ(s_t) ∈ (−1,1), 损失 = coef·(y−t)²
-         `auxDangerGrad` : h → 90 (**逐格 sigmoid, 多标签 BCE**), 目标 = "我方将要被吃的
-                           棋子"在 s_t 时的格子集合 (可多个; 空集 = 这个窗口内不丢子)
+         `auxDangerGrad` : h → 91 (**我方棋子格 ∪ {不丢子} 上的 softmax, 单类 CE**),
+                           目标 = "我方将要被吃的棋子"在 s_t 时的格子 (或 90 = 不丢子)
     */
     bool auxEvalGrad(const Tensor &h, float target, float coef,
                      std::vector<float> &eiAccum);
-    bool auxDangerGrad(const Tensor &h, const std::vector<int> &cells, float coef,
-                       std::vector<float> &eiAccum);
+    /* [§T2] 终局势能预测: 与 auxEvalGrad 同一套 (Tanh(h→1) + coef·(y−t)²), 只是另一张网/另一条读数 */
+    bool auxTermEvalGrad(const Tensor &h, float target, float coef,
+                         std::vector<float> &eiAccum);
+    bool auxDangerGrad(const Tensor &h, const std::vector<int> &maskCells, int targetCell,
+                       float coef, std::vector<float> &eiAccum);
     /*
        [2026-11 O17] dL/dlogit 的**唯一**算法 (ratio 裁剪 + 熵项 + 纯 CE 三种口径)。
 
@@ -1885,7 +1933,13 @@ public:
                    bool hasPosEval = false,
                    float posEvalTarget = 0.0f,
                    bool hasDanger = false,
-                   const std::vector<int> &dangerCells = std::vector<int>());
+                   const std::vector<int> &dangerCells = std::vector<int>(),
+                   /* [2026-12-19 §T1] 危险头的 softmax 合法集(我方棋子格) + 目标格(-1=不丢子) */
+                   const std::vector<int> &myCellMask = std::vector<int>(),
+                   int dangerTarget = -1,
+                   /* [2026-12-19 §T2] 终局势能预测的目标 Φ(s_N) (该步走子方视角) */
+                   bool hasTermEval = false,
+                   float termEvalTarget = 0.0f);
     /*
        从回放池随机采样 batchSize 条、过 epochs 遍, 累积梯度后做**一次**优化器更新。
        返回 false 表示池子不够大或 epochs<=0 (什么都没做)。
@@ -2326,6 +2380,9 @@ public:
     /* [2026-12-18 §T5] 另两个辅助头: 局面评估预测 (h→1 Tanh) 与 危险棋子预测 (h→91 Softmax) */
     bool auxEvalHead_ = false;
     Net auxEval_;
+    /* [2026-12-19 §T2] 终局势能预测头: 与 eval 头同构 (Tanh(h→1)), 但目标是 Φ(s_N) */
+    bool auxTermEvalHead_ = false;
+    Net auxTermEval_;
     bool auxDangerHead_ = false;
     Net auxDanger_;
 
