@@ -1333,5 +1333,6 @@ bench_agent_arena.exe --mode=match --a=ppo --b=mcts --games=8 \
 | `test_gui_seq_wiring`（含 4 条新断言） | **107 条断言 / 0 失败 / exit 0**：显示名+前缀+文件清单（2 个文件）· 预算 1280 = `MLP+思维链` 的 1280 · **档位只给新支、不给 `AGENT_PPOMCTS_CONV` 对照臂** · `makePpomctsVariant` 口径 `b=1.00 K=2.00 局面项=1 c_puct=0.70` |
 | GUI 启动（offscreen，cwd=`chinesechess`） | `[weights] PPO+MCTS (MoE卷积残差+思维链): 212 ms` ⇒ **真权重载入成功**（不是空网） |
 | 组成口径的棋力冒烟（arena：`--backbone-ppo-a=conv --load-a=…/ppomcts_conv_agent.dat --cot-ppo-a=2 --hand-blend-ppo-a=1.0`） | 等时 150 ms、4 局：**4 胜 0 负 0 和**、材料 +2.0 |
+| **对 mcts-800**（等时 1056 ms/步、8 局配对开局、`--plies=120`、seed 20261218） | **100.0%**（**8 胜 0 负 0 和**）· 材料 **+2.1** [+1.08,+3.14] · Elo **+800** · 等时比 0.98× · 每步 1077 / 1057 ms |
 | 快速 `ctest -j 4`（排除 6 个 slow） | **39/40**，唯一失败是既存的 `test_value_head [1]`（P18，已归因，与本改动无关） |
 
