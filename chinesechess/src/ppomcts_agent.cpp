@@ -125,7 +125,9 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
           auxEnvCoef("CHESS_PPO_AUX_OPP") > 0.0f,
           auxEnvCoef("CHESS_PPO_AUX_EVAL") > 0.0f,
           auxEnvCoef("CHESS_PPO_AUX_DANGER") > 0.0f,
-          auxEnvCoef("CHESS_PPO_AUX_TERMEVAL") > 0.0f),
+          auxEnvCoef("CHESS_PPO_AUX_TERMEVAL") > 0.0f,
+          auxEnvCoef("CHESS_PPO_AUX_TACTICS") > 0.0f,
+          auxEnvCoef("CHESS_PPO_AUX_END") > 0.0f),
       gamma(gamma_),
       learningRate(lr),
       c_puct(cpuct),
@@ -162,10 +164,14 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
     auxEvalCoef   = auxEnvCoef("CHESS_PPO_AUX_EVAL");
     auxTermEvalCoef = auxEnvCoef("CHESS_PPO_AUX_TERMEVAL");
     auxDangerCoef = auxEnvCoef("CHESS_PPO_AUX_DANGER");
+    auxTacticsCoef = auxEnvCoef("CHESS_PPO_AUX_TACTICS");
+    auxEndCoef = auxEnvCoef("CHESS_PPO_AUX_END");
     ppo.auxOppCoef = auxOppCoef;
     ppo.auxEvalCoef = auxEvalCoef;
     ppo.auxTermEvalCoef = auxTermEvalCoef;
     ppo.auxDangerCoef = auxDangerCoef;
+    ppo.auxTacticsCoef = auxTacticsCoef;
+    ppo.auxEndCoef = auxEndCoef;
     /*
        [2026-11 Q6] **GPU 学习路径**（`rl/gpu/`）: 先探测设备, 有设备才启用。
 
@@ -1118,8 +1124,14 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
  */
 double PPOMCTSAgent::blendHandEval(double vNet) const
 {
-    if (!(leafHandBlend > 0.0f)) { return vNet; }
-    double w = (double)leafHandBlend;
+    /*
+       [2026-12-19 §T4] **加性**模式优先: `leafHandAdd > 0` ⇒ 叶子值 = `V_nn + add·hand`
+       （残余分解的推理合成；与下面的凸组合 `(1−w)V + w·hand` 不是一回事）。
+       默认 0 ⇒ 走原来的路径, 逐位不变。
+    */
+    const bool additive = (leafHandAdd > 0.0f);
+    if (!additive && !(leafHandBlend > 0.0f)) { return vNet; }
+    double w = additive ? 0.0 : (double)leafHandBlend;
     if (w > 1.0) { w = 1.0; }
     /*
        [2026-12] `leafHandPositional`（**默认 true**）: 叶子手工评估用
@@ -1152,6 +1164,8 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
         if (k > 8.0 * base) { k = 8.0 * base; }
     }
     const double hand = std::tanh(vSide / k);
+    /* [§T4] 加性合成: V_critic(未塑形) + add·Φ_hand */
+    if (additive) { return vNet + (double)leafHandAdd * hand; }
     return (1.0 - w) * vNet + w * hand;
 }
 
@@ -2745,18 +2759,20 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
         return;
     }
     float awrBeta = 0.0f, awrClip = 5.0f, drawDense = 0.0f, fanBack = 0.0f, auxOpp = 0.0f;
-    float auxEval = 0.0f, auxDanger = 0.0f, auxTermEval = 0.0f;
+    float auxEval = 0.0f, auxDanger = 0.0f, auxTermEval = 0.0f, auxTactics = 0.0f, auxEnd = 0.0f;
     struct EnvKnob { const char *name; float *dst; };
-    EnvKnob knobs[8] = { { "CHESS_PPO_AWR_BETA", &awrBeta },
-                         { "CHESS_PPO_AWR_CLIP", &awrClip },
-                         { "CHESS_PPO_DRAW_DENSE", &drawDense },
-                         { "CHESS_PPO_FAN_BACK", &fanBack },
-                         { "CHESS_PPO_AUX_OPP", &auxOpp },
-                         { "CHESS_PPO_AUX_EVAL", &auxEval },
-                         { "CHESS_PPO_AUX_DANGER", &auxDanger },
-                         { "CHESS_PPO_AUX_TERMEVAL", &auxTermEval } };
+    EnvKnob knobs[10] = { { "CHESS_PPO_AWR_BETA", &awrBeta },
+                          { "CHESS_PPO_AWR_CLIP", &awrClip },
+                          { "CHESS_PPO_DRAW_DENSE", &drawDense },
+                          { "CHESS_PPO_FAN_BACK", &fanBack },
+                          { "CHESS_PPO_AUX_OPP", &auxOpp },
+                          { "CHESS_PPO_AUX_EVAL", &auxEval },
+                          { "CHESS_PPO_AUX_DANGER", &auxDanger },
+                          { "CHESS_PPO_AUX_TERMEVAL", &auxTermEval },
+                          { "CHESS_PPO_AUX_TACTICS", &auxTactics },
+                          { "CHESS_PPO_AUX_END", &auxEnd } };
     bool anySet = false;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 10; i++) {
         const char *v = std::getenv(knobs[i].name);
         if (v != nullptr && *v != '\0') {
             *knobs[i].dst = (float)std::atof(v);
@@ -2794,6 +2810,25 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
             ag->auxAnnealEpisodes = (v > 0) ? v : 0;
             anySet = true;
         }
+        /*
+           [2026-12-19 §T4] **Φ 残余分解**: `CHESS_PPO_RESIDUAL_EVAL=f` (f>0)
+           一次设两个配套开关 —— critic 学未塑形回报 + 推理期加性合成 V+leafHandAdd·Φ。
+        */
+        const char *rv = std::getenv("CHESS_PPO_RESIDUAL_EVAL");
+        if (rv != nullptr && *rv != '\0') {
+            const float v = (float)std::atof(rv);
+            ag->residualValueTarget = (v > 0.0f);
+            ag->leafHandAdd = (v > 0.0f) ? v : 0.0f;
+            anySet = true;
+            if (v > 0.0f) {
+                std::fprintf(stderr,
+                             "[PPOMCTS] Φ 残余分解**已开** (CHESS_PPO_RESIDUAL_EVAL=%.2f): "
+                             "critic 学未塑形回报, 推理期 leaf = V_nn + %.2f·Φ_hand"
+                             "（≈ V′=V+αΦ 的等价拆分）\n",
+                             (double)v, (double)v);
+                std::fflush(stderr);
+            }
+        }
         const char *bs = std::getenv("CHESS_PPO_AWR_BETA_START");
         const char *ae = std::getenv("CHESS_PPO_AWR_ANNEAL_EPISODES");
         if (bs != nullptr && *bs != '\0') {
@@ -2813,22 +2848,28 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
     ag->auxEvalCoef = (auxEval > 0.0f) ? auxEval : 0.0f;
     ag->auxTermEvalCoef = (auxTermEval > 0.0f) ? auxTermEval : 0.0f;
     ag->auxDangerCoef = (auxDanger > 0.0f) ? auxDanger : 0.0f;
+    ag->auxTacticsCoef = (auxTactics > 0.0f) ? auxTactics : 0.0f;
+    ag->auxEndCoef = (auxEnd > 0.0f) ? auxEnd : 0.0f;
     ag->ppo.auxOppCoef = ag->auxOppCoef;
     ag->ppo.auxEvalCoef = ag->auxEvalCoef;
     ag->ppo.auxTermEvalCoef = ag->auxTermEvalCoef;
     ag->ppo.auxDangerCoef = ag->auxDangerCoef;
+    ag->ppo.auxTacticsCoef = ag->auxTacticsCoef;
+    ag->ppo.auxEndCoef = ag->auxEndCoef;
     /*
        ⚠ 三个辅助头都是**建网时**决定的层。构造函数已经在初始化列表里按同一组环境变量
        读过一次, 所以正常路径下这里不会触发; 触发说明"环境变量是构造之后才设的" ⇒ 头没
        建出来, 系数是哑的。响亮说出来, 不静默 (否则读数会变成"辅助任务无效"而其实是没开)。
     */
-    const struct { const char *nm; float coef; bool built; } auxChk[4] = {
+    const struct { const char *nm; float coef; bool built; } auxChk[6] = {
         { "CHESS_PPO_AUX_OPP",      ag->auxOppCoef,      ag->ppo.auxOppHeadEnabled() },
         { "CHESS_PPO_AUX_EVAL",     ag->auxEvalCoef,     ag->ppo.auxEvalHeadEnabled() },
         { "CHESS_PPO_AUX_DANGER",   ag->auxDangerCoef,   ag->ppo.auxDangerHeadEnabled() },
         { "CHESS_PPO_AUX_TERMEVAL", ag->auxTermEvalCoef, ag->ppo.auxTermEvalHeadEnabled() },
+        { "CHESS_PPO_AUX_TACTICS",  ag->auxTacticsCoef,  ag->ppo.auxTacticsHeadEnabled() },
+        { "CHESS_PPO_AUX_END",      ag->auxEndCoef,      ag->ppo.auxEndHeadEnabled() },
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 6; i++) {
         if (auxChk[i].coef > 0.0f && !auxChk[i].built) {
             std::fprintf(stderr,
                          "[PPOMCTS] ⚠ %s=%.3f 但**辅助头没建**"
@@ -2841,13 +2882,13 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
         std::fprintf(stderr,
                      "[PPOMCTS] Tjong 风格训练口径: AWR β=%.3f (clip %.2f) / "
                      "和棋稠密化=%.3f / fan backward=%.3f / 辅助任务: 对手决策=%.3f "
-                     "局面评估=%.3f 终局势能=%.3f 危险棋子=%.3f"
+                     "局面评估=%.3f 终局势能=%.3f 危险棋子=%.3f 战术事件=%.3f 终局方式=%.3f"
                      "（环境变量覆盖；默认全 0 = 老口径，见 "
                      "docs/tjong_style_training_2026_12.md）\n",
                      (double)awrBeta, (double)awrClip,
                      (double)drawDense, (double)fanBack,
                      (double)auxOpp, (double)auxEval, (double)auxTermEval,
-                     (double)auxDanger);
+                     (double)auxDanger, (double)auxTactics, (double)auxEnd);
         if (ag->awrBetaStart > 0.0f && ag->awrAnnealEpisodes > 0) {
             std::fprintf(stderr,
                          "[PPOMCTS] SFT→RL 退火: β 从 %.3f 在 %d 局内线性降到 %.3f "
@@ -2928,11 +2969,22 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                                  float searchValueRoot,
                                  bool searchValueValid,
                                  bool outcomeAlreadyShaped,
-                                 bool terminalIsDraw)
+                                 bool terminalIsDraw,
+                                 /*
+                                    [2026-12-19 §T5] 和棋的原因（`Chess::DrawReason`）:
+                                    0 = 不是和棋, 1 = 三次重复, 2 = 60 回合无吃子。
+                                    -1 = 调用方没给 ⇒ 终局方式头记"和·其它"(类 4)。
+                                  */
+                                 int drawReason)
 {
     if (trajectory.empty()) {
         return;
     }
+    /*
+       终局方式的标签要用**未被覆盖**的胜负符号（下面 `terminalIsDraw` 会把 `finalOutcome`
+       换成 `drawTerminalValue()`）⇒ 先存一份。
+    */
+    const float rawOutcome = finalOutcome;
     m_commitCalls++;      /* [2026-11 O5] 读数: 与 totalEpisodes 的比值应当 ≈ 1.00 */
     /* [2026-11 D2] 本局入池条数的起点 —— 收尾算 "steps = ceil(reuseTarget × adds / 批)" 用 */
     const long long addsBefore = ppo.replayAdds();
@@ -2994,7 +3046,14 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        同一个 Φ(s), 排序不变 (推导见 stone.h)。
        (参数因此不再是 const —— 轨迹是调用方的局部变量, 用完即弃。)
     */
-    applyPotentialShaping(trajectory);
+    /*
+       [2026-12-19 §T4] 残余分解: `residualValueTarget` 开时**跳过势能塑形**
+       （也跳过下面的边界项）⇒ critic 学的是**未塑形**的回报 G，Φ 那一份交给
+       手工评估/`auxEval` 在推理期加回去（`leafHandAdd`）。默认关 ⇒ 逐位不变。
+    */
+    if (!residualValueTarget) {
+        applyPotentialShaping(trajectory);
+    }
     /*
        终局常量也必须跟着势能一起平移 —— 这是 PBRS 的**边界项**, 漏了它就不是严格的
        势能塑形 (数值上表现为"塑形与不塑形之差 ≠ Φ(s_0)")。
@@ -3019,10 +3078,12 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        那边明确写着"**不需要再做势能平移**"并直接调 `learnSelfPlay`。
        于是三条路径、两套口径, 肉眼看不出 —— 现在由调用方说清楚自己是哪一种。
     */
-    const float shiftedOutcome = outcomeAlreadyShaped
-                                     ? finalOutcome * terminalRewardScale()
-                                     : (finalOutcome * terminalRewardScale()
-                                        - finalPhiScaled(trajectory));
+    const float shiftedOutcome =
+        outcomeAlreadyShaped
+            ? finalOutcome * terminalRewardScale()
+            : (residualValueTarget
+                   ? (finalOutcome * terminalRewardScale())   /* [§T4] 未塑形: 不减去边界项 */
+                   : (finalOutcome * terminalRewardScale() - finalPhiScaled(trajectory)));
     /*
        [2026-11] **终局缩放** (`terminalRewardScale()`): 默认口径下恒为 1.0 ⇒ 逐位不变;
        只有贪婪杀敌那一支 (`AGENT_PPOMCTS_MLP_KILL`) 把它乘成 `greedyTerminalScale`
@@ -3138,6 +3199,84 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
         posEvalAll.assign(Ntraj, 0.0f);
         for (std::size_t t = 0; t < Ntraj; t++) {
             posEvalAll[t] = (t == 0) ? m_phiInit : trajectory[t - 1].potential;
+        }
+    }
+    /*
+       [2026-12-19 §T3] **对手下一步的战术事件**（4 类, 该步走子方视角）:
+         0 = 无 / 1 = 吃我的子 / 2 = 将我 / 3 = 两者都有。
+       标签来源（都在轨迹里，不需要棋盘）:
+         * 吃我的子: 对手 a_{t+1} 的落点在 `s_{t+1}` 的 `isMine=1` 平面上有我的子
+           （`s_{t+1}` 的走子方是对手 ⇒ isMine=1 = 我的子, 与危险头同一套推导）;
+         * 将我: `s_{t+2}` 的 **check 平面** > 0.5 —— `s_{t+2}` 的走子方回到我,
+           那里的 check 就是"我是否被将军"（对手 a_{t+1} 造成的）。
+       ⚠ 需要 t+2 < Ntraj 且 a_{t+1} 可读 ⇒ 否则**整条不给**（看不全 ≠ 没事件）。
+    */
+    std::vector<int>  tacticsAll;
+    std::vector<char> hasTacticsAll;
+    if (auxTacticsCoef != 0.0f) {
+        tacticsAll.assign(Ntraj, 0);
+        hasTacticsAll.assign(Ntraj, 0);
+        const int kPiecePlanes = ChessState::PIECE_PLANES / 2;
+        const std::size_t cells = (std::size_t)ChessState::CELLS;
+        for (std::size_t t = 0; t + 2 < Ntraj; t++) {
+            const RL::Tensor &aNext = trajectory[t + 1].action;
+            const std::size_t nn = (aNext.numel() < (std::size_t)ACTION_DIM)
+                                       ? aNext.numel() : (std::size_t)ACTION_DIM;
+            int bestIdx = -1;
+            float bestP = 0.0f;
+            for (std::size_t i = 0; i < nn; i++) {
+                if (aNext[i] > bestP) { bestP = aNext[i]; bestIdx = (int)i; }
+            }
+            if (bestIdx < 0) { continue; }
+            const RL::Tensor &sNext = trajectory[t + 1].state;
+            const RL::Tensor &sNext2 = trajectory[t + 2].state;
+            if (cells == 0 ||
+                sNext.numel() < cells * (std::size_t)(kPiecePlanes * 2) ||
+                sNext2.numel() < cells * (std::size_t)(kPiecePlanes * 2)) {
+                continue;
+            }
+            /* 吃我的子: 落点上有我的子 (s_{t+1} 的 isMine=1 平面) */
+            const int toOpp = bestIdx % (int)cells;
+            bool captures = false;
+            for (int tp = 0; tp < kPiecePlanes; tp++) {
+                const std::size_t plane = (std::size_t)(tp * 2 + 1);
+                if (sNext[plane * cells + (std::size_t)toOpp] > 0.5f) {
+                    captures = true;
+                    break;
+                }
+            }
+            /* 将我: s_{t+2} 的 check 平面 */
+            const bool inCheck = (sNext2[(std::size_t)PLANE_CHECK * cells] > 0.5f);
+            tacticsAll[t] = (captures ? 1 : 0) + (inCheck ? 2 : 0);
+            hasTacticsAll[t] = 1;
+        }
+    }
+    /*
+       [2026-12-19 §T5] **终局方式**（5 类, 该步走子方视角）:
+         0 我胜 / 1 我负 / 2 和·三次重复 / 3 和·60 回合无吃子 / 4 和·其它。
+       决定规则:
+         * 分胜负: 赢家 = 最后一步走子方（当且仅当 rawOutcome > 0）; 该步走子方与他同边
+           (L−t 偶) ⇒ 我胜, 否则我负;
+         * 和棋: 按 `drawReason` 分 2/3/4（-1 = 调用方没给 ⇒ 记 4 "和·其它"）;
+         * 截断局自举（`outcomeAlreadyShaped`）**不给这个目标** —— 那一局没有终局。
+       ⚠ 用 `rawOutcome`（进函数时还没被 drawTerminalValue 覆盖的那个值）判胜负。
+    */
+    std::vector<int>  endAll;
+    std::vector<char> hasEndAll;
+    if (auxEndCoef != 0.0f && Ntraj > 0 && !outcomeAlreadyShaped) {
+        endAll.assign(Ntraj, 4);
+        hasEndAll.assign(Ntraj, 1);
+        const std::size_t L = Ntraj - 1;
+        if (terminalIsDraw) {
+            const int cls = (drawReason == (int)Chess::DRAW_REPEAT) ? 2
+                            : ((drawReason == (int)Chess::DRAW_NO_CAPTURE60) ? 3 : 4);
+            for (std::size_t t = 0; t < Ntraj; t++) { endAll[t] = cls; }
+        } else {
+            const bool lastMoverWon = (rawOutcome > 0.0f);
+            for (std::size_t t = 0; t < Ntraj; t++) {
+                const bool sameSideAsLast = (((L - t) % 2) == 0);
+                endAll[t] = (sameSideAsLast == lastMoverWon) ? 0 : 1;
+            }
         }
     }
     /*
@@ -3364,7 +3503,12 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                       (t < dangerTgtAll.size()) ? dangerTgtAll[t] : -1,
                       /* [§T2] 终局势能预测的目标 Φ(s_N) (该步走子方视角) */
                       auxTermEvalCoef != 0.0f && t < termEvalAll.size(),
-                      (t < termEvalAll.size()) ? termEvalAll[t] : 0.0f);
+                      (t < termEvalAll.size()) ? termEvalAll[t] : 0.0f,
+                      /* [§T3/§T5] 对手下一步战术事件类别 / 终局方式类别 */
+                      auxTacticsCoef != 0.0f && t < hasTacticsAll.size() && hasTacticsAll[t] != 0,
+                      (t < tacticsAll.size()) ? tacticsAll[t] : 0,
+                      auxEndCoef != 0.0f && t < hasEndAll.size() && hasEndAll[t] != 0,
+                      (t < endAll.size()) ? endAll[t] : 0);
 
         if (mirrorAugment) {
             mirrorIdx.resize(idx.size());
@@ -4919,7 +5063,8 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                                           lastRootQ,
                                           lastRootQValid && lastRootMover == currentColor,
                                           /*outcomeAlreadyShaped=*/false,
-                                          /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW);
+                                          /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW,
+                                          /*[§T5] drawReason=*/(int)drawReason);
                         }
                         const int winnerColor = winnerOfResult(gameResult);
                         finishEpisodePfsp(learnerScore2Of(winnerColor,
@@ -5512,7 +5657,8 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                         commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
                                       /*searchValueRoot=*/0.0f, /*searchValueValid=*/false,
                                       /*outcomeAlreadyShaped=*/false,
-                                      /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW);
+                                      /*terminalIsDraw=*/gameResult == Chess::RESULT_DRAW,
+                                      /*[§T5] drawReason=*/-1 /* 这处调用没取 DrawReason ⇒ 记"和·其它" */);
                     }
                     totalEpisodes++;
                     /* 同 trainSelfPlay: 必须用 winnerOfResult 换算 (Chess::Result 与

@@ -645,7 +645,10 @@ public:
                  bool auxEvalHead = false,
                  bool auxDangerHead = false,
                  /* [2026-12-19 §T2] 终局势能预测头 */
-                 bool auxTermEvalHead = false);
+                 bool auxTermEvalHead = false,
+                 /* [2026-12-19 §T3/§T5] 战术事件头 (h→4) / 终局方式头 (h→5) */
+                 bool auxTacticsHead = false,
+                 bool auxEndHead = false);
     virtual ~PPO(){}
 
     /*
@@ -676,11 +679,15 @@ public:
     bool auxEvalHeadEnabled() const { return auxEvalHead_; }
     bool auxTermEvalHeadEnabled() const { return auxTermEvalHead_; }
     bool auxDangerHeadEnabled() const { return auxDangerHead_; }
+    bool auxTacticsHeadEnabled() const { return auxTacticsHead_; }
+    bool auxEndHeadEnabled() const { return auxEndHead_; }
     /* 辅助损失的系数 (0 = 完全不用它; 默认 0 ⇒ 与改动前逐位相同) */
     float auxOppCoef = 0.0f;
     float auxEvalCoef = 0.0f;
     float auxTermEvalCoef = 0.0f;   /* [§T2] 终局势能预测 */
     float auxDangerCoef = 0.0f;
+    float auxTacticsCoef = 0.0f;    /* [§T3] 对手下一步的战术事件 (4 类) */
+    float auxEndCoef = 0.0f;        /* [§T5] 终局方式 (5 类) */
     /*
        [2026-12-19 §T6] **辅助系数的退火因子**（默认 1.0f ⇒ 逐位不变）。
        由 `PPOMCTSAgent::auxCoefScaleEffective()` 按 `totalEpisodes` 线性从 1 退到 0
@@ -695,11 +702,15 @@ public:
     long long auxEvalSkipped = 0;
     long long auxTermEvalSkipped = 0;
     long long auxDangerSkipped = 0;
+    long long auxTacticsSkipped = 0;
+    long long auxEndSkipped = 0;
     /* 辅助头的规模（测试/自检用）: 0 = 没建 */
     long long auxOppParamCount() const { return auxOppHead_ ? auxOpp_.paramCount() : 0; }
     long long auxEvalParamCount() const { return auxEvalHead_ ? auxEval_.paramCount() : 0; }
     long long auxTermEvalParamCount() const { return auxTermEvalHead_ ? auxTermEval_.paramCount() : 0; }
     long long auxDangerParamCount() const { return auxDangerHead_ ? auxDanger_.paramCount() : 0; }
+    long long auxTacticsParamCount() const { return auxTacticsHead_ ? auxTactics_.paramCount() : 0; }
+    long long auxEndParamCount() const { return auxEndHead_ ? auxEnd_.paramCount() : 0; }
     /* 只读累计读数: 参与了辅助损失的样本数 / Σ辅助损失 (已乘系数) */
     long long auxOppSamples = 0;
     double auxOppLossSum = 0.0;
@@ -709,11 +720,17 @@ public:
     double auxTermEvalLossSum = 0.0;
     long long auxDangerSamples = 0;
     double auxDangerLossSum = 0.0;
+    long long auxTacticsSamples = 0;
+    double auxTacticsLossSum = 0.0;
+    long long auxEndSamples = 0;
+    double auxEndLossSum = 0.0;
     /* 本批的辅助样本数 (批边界由 `bcApplyGradients` 复位; 用来决定"要不要动辅助头的优化器") */
     long long auxOppBatchCount = 0;
     long long auxEvalBatchCount = 0;
     long long auxTermEvalBatchCount = 0;
     long long auxDangerBatchCount = 0;
+    long long auxTacticsBatchCount = 0;
+    long long auxEndBatchCount = 0;
 
     /* Forward - returns policy (Softmax) probabilities */
     Tensor &action(const Tensor &state);
@@ -1130,6 +1147,12 @@ public:
         bool  hasTermEval = false;
         float termEvalTarget = 0.0f;
         bool  hasDanger = false;
+        /* [§T3] 对手下一步的战术事件 (0 无 / 1 吃子 / 2 将军 / 3 两者) */
+        bool  hasTactics = false;
+        int   tacticsClass = 0;
+        /* [§T5] 终局方式 (0 我胜 / 1 我负 / 2 和·重复 / 3 和·限着 / 4 和·其它) */
+        bool  hasEnd = false;
+        int   endClass = 0;
         std::vector<int> dangerCells;      /* 将被吃掉的格子 (可多个; 头只学第一个) */
         std::vector<int> myCellMask;       /* 我方所有子的格子 = 危险头的合法集 (升序) */
         int   dangerTarget = -1;           /* 被吃那一枚的格子; -1 = "不丢子"(类 90) */
@@ -1670,6 +1693,14 @@ public:
         const std::vector<int> *dangerMask = nullptr;   /* 我方棋子格 (softmax 的合法集) */
         int   dangerTarget = -1;                        /* 被吃的格子; -1 = 不丢子 (类 90) */
         float auxDangerCoef = 0.0f;
+        /* [§T3] 对手下一步的战术事件 (4 类) */
+        bool  hasTactics = false;
+        int   tacticsClass = 0;
+        float auxTacticsCoef = 0.0f;
+        /* [§T5] 终局方式 (5 类) */
+        bool  hasEnd = false;
+        int   endClass = 0;
+        float auxEndCoef = 0.0f;
         bool any() const
         {
             return (auxOppCoef != 0.0f && oppLegalIdx != nullptr && oppTargetIdx != nullptr &&
@@ -1678,7 +1709,9 @@ public:
                     oppTargetIdx->size() == oppTargetProb->size()) ||
                    (hasPosEval && auxEvalCoef != 0.0f) ||
                    (hasTermEval && auxTermEvalCoef != 0.0f) ||
-                   (hasDanger && auxDangerCoef != 0.0f);
+                   (hasDanger && auxDangerCoef != 0.0f) ||
+                   (hasTactics && auxTacticsCoef != 0.0f) ||
+                   (hasEnd && auxEndCoef != 0.0f);
         }
     };
     BcOutcome bcGradSparse(const Tensor &state,
@@ -1894,6 +1927,15 @@ public:
     bool auxDangerGrad(const Tensor &h, const std::vector<int> &maskCells, int targetCell,
                        float coef, std::vector<float> &eiAccum);
     /*
+       [2026-12-19 §T3/§T5] 两个**低维分类**辅助头的一步梯度（Softmax CE, 类别数固定）:
+         `auxTacticsGrad` : h → 4（对手下一步: 无 / 吃我子 / 将我 / 两者）
+         `auxEndGrad`     : h → 5（终局方式: 我胜 / 我负 / 和·重复 / 和·限着 / 和·其它）
+       ⚠ 两类都是"未来才知道"的标签（判据 1），且类别频率都是 10~40% 级 —— 没有危险头
+         那种 0.5% 的基率病。越界类别 ⇒ 丢弃并计数。
+    */
+    bool auxTacticsGrad(const Tensor &h, int cls, float coef, std::vector<float> &eiAccum);
+    bool auxEndGrad(const Tensor &h, int cls, float coef, std::vector<float> &eiAccum);
+    /*
        [2026-11 O17] dL/dlogit 的**唯一**算法 (ratio 裁剪 + 熵项 + 纯 CE 三种口径)。
 
        抽成独立函数是因为"共享 trunk"这一支也需要同一份 dlogit: 它与分离口径的差别
@@ -1939,7 +1981,12 @@ public:
                    int dangerTarget = -1,
                    /* [2026-12-19 §T2] 终局势能预测的目标 Φ(s_N) (该步走子方视角) */
                    bool hasTermEval = false,
-                   float termEvalTarget = 0.0f);
+                   float termEvalTarget = 0.0f,
+                   /* [2026-12-19 §T3/§T5] 战术事件类别 (0..3) / 终局方式类别 (0..4) */
+                   bool hasTactics = false,
+                   int tacticsClass = 0,
+                   bool hasEnd = false,
+                   int endClass = 0);
     /*
        从回放池随机采样 batchSize 条、过 epochs 遍, 累积梯度后做**一次**优化器更新。
        返回 false 表示池子不够大或 epochs<=0 (什么都没做)。
@@ -2385,6 +2432,20 @@ public:
     Net auxTermEval_;
     bool auxDangerHead_ = false;
     Net auxDanger_;
+    /*
+       [2026-12-19 §T3/§T5] 另两个**低维**辅助头（都是用"未来事件"当标签, 判据 1 成立）:
+         * `auxTactics_` (h→4, softmax): 对手**下一步**的战术事件
+           0 = 无 / 1 = 吃我的子 / 2 = 将我 / 3 = 两者都有 —— 这是 8100 维 π_opp 的
+           低维高信噪比替代（信息增量 + 相关性强 + 头小）。
+         * `auxEnd_` (h→5, softmax): **终局方式**（该步走子方视角）
+           0 = 我胜 / 1 = 我负 / 2 = 和·三次重复 / 3 = 和·60 回合无吃子 / 4 = 和·其它。
+           价值头是标量期望, 不含"怎么结束"; 而和棋占 87%、其中"三次重复"与"60 回合限着"
+           是两种完全不同的可操作对象。
+    */
+    bool auxTacticsHead_ = false;
+    Net auxTactics_;
+    bool auxEndHead_ = false;
+    Net auxEnd_;
 
     /*
        ================================================================

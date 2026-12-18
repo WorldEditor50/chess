@@ -865,6 +865,28 @@ public:
     float fanBackwardScale  = 0.0f;   /* 终局值 += scale × scoreLastMover (仅真终局) */
 
     /*
+     *  ================================================================
+     *   [2026-12-19 §T4] **Φ 残余分解**（把"重复"变成"分工"）
+     *  ================================================================
+     *  现状（`potentialShaping` 开）：价值目标已经被 PBRS 塑形为 `V′ = V + α·Φ`
+     *  （步奖励含 Φ 差、终局减边界项）。于是"预测静态 Φ"与"预测 V′"**学的是同一个成分**
+     *  —— §8.3-1 的判据 1（信息增量）不成立，这也是辅助头没带来收益的原因之一。
+     *
+     *  残余分解: 让 critic 学**未塑形**的回报 `G`，Φ 那一份交给 `auxEval`（或手工评估）
+     *  显式提供，推理时合成 `V_used = V_critic + α·Φ`（PBRS 的"不改变最优策略"保证
+     *  这样拆是干净的：Φ 只是势能平移）。
+     *
+     *  两个开关必须配套（各管一头，缺一条就不自洽）:
+     *    * `residualValueTarget` —— `commitEpisode` **跳过**势能塑形与边界项 ⇒ critic 学 G；
+     *    * `leafHandAdd` —— 推理期叶子值 = `V_nn + leafHandAdd·tanh(v_hand/K)`
+     *      （**加性**，不是 `leafHandBlend` 那个凸组合；默认 0 = 关）。
+     *  由环境变量 `CHESS_PPO_RESIDUAL_EVAL=f` 一次设两个（f>0 ⇒ residual=true,
+     *  leafHandAdd=f; 典型 f = 1.0 与 `shapingAlpha` 同量级）。默认全 0 ⇒ 逐位不变。
+     */
+    bool  residualValueTarget = false;
+    float leafHandAdd         = 0.0f;
+
+    /*
      *  [2026-12-18 §T5] **辅助任务 "站在对方位置思考决策" 的系数**（默认 0 = 关）。
      *  非 0 ⇒ `commitEpisode` 给每条样本附上"对手在下一步的决策分布 + 那一步的完整
      *  合法集", `RL::PPO` 用**同一个 h** 多学一份掩码交叉熵（见 ppo.h 的 §T5 段）。
@@ -887,6 +909,8 @@ public:
     float auxEvalCoef   = 0.0f;
     float auxTermEvalCoef = 0.0f;   /* [§T2] 终局势能预测 Φ(s_N) */
     float auxDangerCoef = 0.0f;
+    float auxTacticsCoef = 0.0f;    /* [§T3] 对手下一步战术事件 (4 类) */
+    float auxEndCoef = 0.0f;        /* [§T5] 终局方式 (5 类) */
     /*
      *  [2026-12-18 §T5-rev] 危险棋子的**视野**（单位: 半手 / ply, 默认 4 = 看对手与我的
      *  各一手之后再各一手）。用户口径: "危险棋子预测是指预测我方将要被吃的棋子" ——
@@ -1093,7 +1117,11 @@ public:
        调用点会跳过 `ppo.value(...)` / `encodeState(...)`，直接返回手工评估归一。
        （策略先验仍要走网络 —— 那是另一路，且 `azPriorCache` 命中时不会再前向。）
     */
-    bool leafHandOnly() const { return leafHandBlend >= 1.0f; }
+    bool leafHandOnly() const
+    {
+        /* [§T4] 加性模式 (leafHandAdd>0) 需要 critic 的 V ⇒ 不能只算手工评估 */
+        return leafHandBlend >= 1.0f && !(leafHandAdd > 0.0f);
+    }
     /*
        [2026-12] 叶子手工评估用哪一份分数（**默认 true** = `evaluatePositional()`）:
          false: `Chess::evaluate()`            = 材质 + PST（0.10 µs/叶子）
@@ -1716,7 +1744,13 @@ public:
                           ⚠ 与 `outcomeAlreadyShaped` 的分工: 那个说的是"塑形边界项",
                             这个说的是"和棋口径", 两件事互不替代。
                        */
-                       bool terminalIsDraw = false);
+                       bool terminalIsDraw = false,
+                       /*
+                          [2026-12-19 §T5] 和棋原因 (`Chess::DrawReason`): 0 非和棋 /
+                          1 三次重复 / 2 60 回合无吃子 / **-1 调用方没给** ⇒ 终局方式头记
+                          "和·其它"(类 4)。它只喂 `auxEndCoef` 那个头, 不影响价值/势能目标。
+                       */
+                       int drawReason = -1);
 
     /*
        ---- 截断局的自举 (2026-09) ----

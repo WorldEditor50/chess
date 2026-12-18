@@ -1406,6 +1406,122 @@ static void testAuxEvalDangerAndAnneal()
     }
     setEnv("CHESS_PPO_AUX_TERMEVAL", "");
 
+    /* ---- (4-ter) [2026-12-19 §T3/§T5] 战术事件头 (4 类) + 终局方式头 (5 类) ---- */
+    setEnv("CHESS_PPO_AUX_TACTICS", "0.25");
+    setEnv("CHESS_PPO_AUX_END", "0.25");
+    {
+        PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        CHECK(g.ppo.auxTacticsHeadEnabled() && g.ppo.auxEndHeadEnabled(),
+              "§T3/§T5: 战术事件头 (h→4) 与终局方式头 (h→5) 都建出来了");
+        std::printf("    战术事件头 %lld 参数 (解析 %d), 终局方式头 %lld 参数 (解析 %d)\n",
+                    g.ppo.auxTacticsParamCount(), 4 * (H + 1),
+                    g.ppo.auxEndParamCount(), 5 * (H + 1));
+        CHECK(g.ppo.auxTacticsParamCount() == (long long)(4 * (H + 1)),
+              "战术事件头 = 一层 Linear(h→4)（4 类）");
+        CHECK(g.ppo.auxEndParamCount() == (long long)(5 * (H + 1)),
+              "终局方式头 = 一层 Linear(h→5)（5 类）");
+        CHECK(g.ppo.paramCount() == baseParams,
+              "两个新头都**不进** paramCount ⇒ 权重文件格式不变");
+        /* 池: 类别轮流取 (0..3 / 0..4) */
+        for (std::size_t i = 0; i < set.size(); i++) {
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
+                            set[i].legalIdx, std::vector<float>(),
+                            std::vector<int>(), std::vector<int>(), std::vector<float>(),
+                            false, 0.0f, false, std::vector<int>(), std::vector<int>(), -1,
+                            false, 0.0f,
+                            /*hasTactics*/ true, (int)(i % 4),
+                            /*hasEnd*/ true, (int)(i % 5));
+        }
+        const int batch = (int)g.ppo.replaySize();
+        /*
+           ⚠ 判据用**更长的窗口 + 更小的 lr**: 4/5 类的 CE 在 40 步里会被共享 trunk 的抖动
+           打断（实测 it=30 时 raw CE 已降到 0.41，it=35~38 又弹回 1.5~1.9 —— 那是主任务
+           在这个 3 条样本的小池上过拟合导致的 h 抖动）。所以 lr 降到 0.01、步数 120、
+           窗口 10，仍然比"前 10 批 vs 后 10 批"的均值。
+        */
+        double fT = 0.0, lT = 0.0, fE = 0.0, lE = 0.0;
+        int nF = 0, nL = 0;
+        const int kW3 = 10, kS3 = 120;
+        for (int it = 0; it < kS3; it++) {
+            const long long t0 = g.ppo.auxTacticsSamples, e0 = g.ppo.auxEndSamples;
+            const double tl0 = g.ppo.auxTacticsLossSum, el0 = g.ppo.auxEndLossSum;
+            g.ppo.awrLearnFromReplay((std::size_t)batch, 1, 0.01f, 1.0e6f, 5.0f);
+            const long long dt = g.ppo.auxTacticsSamples - t0;
+            const long long de = g.ppo.auxEndSamples - e0;
+            if (dt > 0 && de > 0) {
+                const double vt = (g.ppo.auxTacticsLossSum - tl0) / (double)dt;
+                const double ve = (g.ppo.auxEndLossSum - el0) / (double)de;
+                if (it < kW3) { fT += vt; fE += ve; nF++; }
+                if (it >= kS3 - kW3) { lT += vt; lE += ve; nL++; }
+            }
+        }
+        if (nF > 0) { fT /= (double)nF; fE /= (double)nF; }
+        if (nL > 0) { lT /= (double)nL; lE /= (double)nL; }
+        std::printf("    战术事件 CE: 前 %d 批 %.5f -> 后 %d 批 %.5f | "
+                    "终局方式 CE: %.5f -> %.5f\n", nF, fT, nL, lT, fE, lE);
+        CHECK(fT > 0.0 && lT < fT * 0.9, "战术事件预测 CE 真的在降 (窗口均值 -10% 以上)");
+        CHECK(fE > 0.0 && lE < fE * 0.9, "终局方式预测 CE 真的在降 (窗口均值 -10% 以上)");
+        /* 越界类别 ⇒ 跳过并计数 */
+        {
+            const long long s1 = g.ppo.auxTacticsSkipped, s2 = g.ppo.auxEndSkipped;
+            RL::PPO::BcAuxTargets bad;
+            bad.hasTactics = true;
+            bad.tacticsClass = 9;       /* 合法只有 0..3 */
+            bad.auxTacticsCoef = 0.25f;
+            bad.hasEnd = true;
+            bad.endClass = 9;           /* 合法只有 0..4 */
+            bad.auxEndCoef = 0.25f;
+            g.ppo.bcGradSparse(set[0].state, set[0].legalIdx, set[0].targetIdx,
+                               set[0].targetProb, 1.0f, bad);
+            CHECK(g.ppo.auxTacticsSkipped == s1 + 1, "越界的战术事件类别被跳过并计数");
+            CHECK(g.ppo.auxEndSkipped == s2 + 1, "越界的终局方式类别被跳过并计数");
+        }
+    }
+    setEnv("CHESS_PPO_AUX_TACTICS", "");
+    setEnv("CHESS_PPO_AUX_END", "");
+
+    /* ---- (4-quater) [2026-12-19 §T5] 终局方式的类别真值 (确定性: 手工 2 步轨迹) ---- */
+    setEnv("CHESS_PPO_AUX_END", "0.25");
+    {
+        auto endClassOf = [&](bool isDraw, int drawReason, float outcome) {
+            /* 返回 traj[0] 的终局方式类别; -1 = 这条样本没带目标 */
+            PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                           RL::PPO::Backbone::MlpExperts);
+            g.replayBatchSize = 0;
+            g.ppo.clearReplay();
+            g.mirrorAugment = false;
+            RL::Tensor state((std::size_t)PPOMCTSAgent::STATE_DIM, 1);
+            state.fill(0.0f);
+            g.encodeState(state);
+            RL::Tensor target((std::size_t)PPOMCTSAgent::ACTION_DIM, 1);
+            target.fill(0.0f);
+            target[10 * 90 + 30] = 1.0f;
+            std::vector<RL::Step> traj;
+            traj.emplace_back(state, target, 0.0f);
+            traj.back().potential = 0.2f;
+            traj.emplace_back(state, target, 0.0f);
+            traj.back().potential = -0.1f;
+            g.commitEpisode(traj, outcome, nullptr, 0.0f, false,
+                            /*outcomeAlreadyShaped*/ false, isDraw, drawReason);
+            if (g.ppo.replaySize() == 0) { return -99; }
+            const RL::PPO::ReplaySample &s = g.ppo.replay.front();
+            return s.hasEnd ? s.endClass : -1;
+        };
+        const int win0 = endClassOf(false, -1, 1.0f);   /* 最后走子方赢 ⇒ 第 0 步与赢家同边 */
+        const int rep = endClassOf(true, (int)Chess::DRAW_REPEAT, 0.0f);
+        const int lim = endClassOf(true, (int)Chess::DRAW_NO_CAPTURE60, 0.0f);
+        const int oth = endClassOf(true, -1, 0.0f);
+        std::printf("    终局方式类别: 胜局(第0步) %d | 三次重复 %d | 限着 %d | 未给原因 %d\n",
+                    win0, rep, lim, oth);
+        CHECK(win0 == 0 || win0 == 1,
+              "[§T5] 分胜负局给出 0/1 (我胜/我负, 由与赢家同边与否决定)");
+        CHECK(rep == 2, "[§T5] DRAW_REPEAT ⇒ 类 2 (和·三次重复)");
+        CHECK(lim == 3, "[§T5] DRAW_NO_CAPTURE60 ⇒ 类 3 (和·60 回合无吃子)");
+        CHECK(oth == 4, "[§T5] 没给 drawReason 的和棋 ⇒ 类 4 (和·其它)");
+    }
+    setEnv("CHESS_PPO_AUX_END", "");
+
     /* ---- (5) SFT→RL 退火: awrBetaEffective() 的线性退火 ---- */
     {
         PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
@@ -1495,6 +1611,8 @@ static void testEndToEndSelfPlay()
     setEnv("CHESS_PPO_AUX_EVAL", "0.25");
     setEnv("CHESS_PPO_AUX_DANGER", "0.25");
     setEnv("CHESS_PPO_AUX_TERMEVAL", "0.25");
+    setEnv("CHESS_PPO_AUX_TACTICS", "0.25");
+    setEnv("CHESS_PPO_AUX_END", "0.25");
     {
         PPOMCTSAgent g(env, 16, 0.99f, 0.01f, 1.414f, 16, 0.1f, true,
                        RL::PPO::Backbone::MlpExperts);
@@ -1552,6 +1670,44 @@ static void testEndToEndSelfPlay()
            [§T2] 终局势能目标的**奇偶不变量**: 同一局里相邻两步的走子方互为对手 ⇒
            |target| 必须相等、符号必须相反（label_t = (L−t 偶 ? −Φ_N : +Φ_N)）。
         */
+        /*
+           [§T3/§T5] 战术事件 (4 类) 与终局方式 (5 类) 的目标必须真的进了池子:
+           战术事件看"非零类"占比 (对手下一步真的会吃子/将军)、终局方式看类别取值是否合法。
+        */
+        {
+            long long nTac = 0, nTacNonZero = 0, nEndSeen = 0, nEndBad = 0;
+            long long endHist[5] = { 0, 0, 0, 0, 0 };
+            for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
+                const RL::PPO::ReplaySample &s = g.ppo.replay[i];
+                if (s.hasTactics) {
+                    nTac++;
+                    if (s.tacticsClass != 0) { nTacNonZero++; }
+                    if (s.tacticsClass < 0 || s.tacticsClass > 3) { nEndBad++; }
+                }
+                if (s.hasEnd) {
+                    nEndSeen++;
+                    if (s.endClass < 0 || s.endClass > 4) { nEndBad++; }
+                    else { endHist[s.endClass]++; }
+                }
+            }
+            std::printf("    战术事件目标 %lld 条 (非零类 %lld) | 终局方式目标 %lld 条 "
+                        "(类分布 %lld/%lld/%lld/%lld/%lld)\n",
+                        nTac, nTacNonZero, nEndSeen,
+                        endHist[0], endHist[1], endHist[2], endHist[3], endHist[4]);
+            CHECK(nTac > 0, "[§T3] commitEpisode 把**战术事件**目标填进了池子");
+            CHECK(nTacNonZero > 0, "[§T3] 至少一部分样本的对手下一步真的会吃子/将军 (非退化)");
+            CHECK(nEndBad == 0, "[§T3/§T5] 类别取值全部合法 (战术 0..3 / 终局 0..4)");
+            CHECK(g.ppo.auxTacticsSamples > 0, "[§T3] 战术事件头在真训练里吃到了样本");
+            /*
+               [§T5] 终局方式**要求"这一局真的结束了"**: 截断局（手数上限）没有终局
+               ⇒ 按契约不给这个目标（`outcomeAlreadyShaped=true` 那条）。20 手的短局
+               通常就是截断, 所以这里只打印、不断言"一定有", 类别真值由 [12] 的
+               `endClassOf()` 确定性检查覆盖。
+            */
+            std::printf("    [§T5] 这两局没有终局 (被手数上限截断 ⇒ 按契约不给终局方式目标)\n"
+                        "          或是终局方式目标 %lld 条 (终局局数 = %lld)\n",
+                        nEndSeen, nEndSeen);
+        }
         {
             long long nTe = 0, nAlt = 0, nSame = 0;
             float prev = 0.0f;
@@ -1616,6 +1772,9 @@ static void testEndToEndSelfPlay()
     /* ---- (b) 只开 DANGER (不开 OPP): 危险目标仍然要填得出来 ---- */
     setEnv("CHESS_PPO_AUX_OPP", "");
     setEnv("CHESS_PPO_AUX_EVAL", "");
+    setEnv("CHESS_PPO_AUX_TERMEVAL", "");
+    setEnv("CHESS_PPO_AUX_TACTICS", "");
+    setEnv("CHESS_PPO_AUX_END", "");
     setEnv("CHESS_PPO_AUX_DANGER", "0.25");
     {
         PPOMCTSAgent g(env, 16, 0.99f, 0.01f, 1.414f, 16, 0.1f, true,

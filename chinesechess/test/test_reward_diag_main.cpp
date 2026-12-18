@@ -772,6 +772,135 @@ void section9(Chess &env)
         check(std::fabs((double)boot - (double)wantBoot) < 1e-5,
               "截断局自举**不吃** fan backward (自举局上再加终局分 = 把价值算两遍)");
     }
+
+    /* ================================================================
+     *  [2026-12-19 §T4] **Φ 残余分解** 的解析闸门
+     * ================================================================
+     *  `residualValueTarget=true` 时 `commitEpisode` **跳过势能塑形与边界项**
+     *  ⇒ 价值目标 = 未塑形的折现回报。1 步轨迹、raw reward=0、potential=p 的解析值:
+     *     reward_0 = 0           (没有塑形项)
+     *     returns[0] = γ·finalOutcome   (没有 Φ 边界)
+     *  对照（默认开塑形）是 `returns[0] = γ·(finalOutcome − p)`（见上面 baseWin 的推导）。
+     * ================================================================ */
+    {
+        auto oneStepReturnResidual = [&](bool isDraw, float outcome) {
+            A agent(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                    RL::PPO::Backbone::MlpExperts);
+            agent.replayBatchSize = 0;
+            agent.ppo.clearReplay();
+            agent.mirrorAugment = false;
+            agent.residualValueTarget = true;    /* [§T4] */
+            RL::Tensor state(A::STATE_DIM, 1);
+            state.fill(0.0f);
+            agent.encodeState(state);
+            RL::Tensor target(A::ACTION_DIM, 1);
+            target.fill(0.0f);
+            target[a0] = 0.7f;
+            target[a1] = 0.3f;
+            std::vector<RL::Step> traj;
+            traj.emplace_back(state, target, 0.0f);
+            traj.back().potential = p;
+            agent.commitEpisode(traj, outcome, nullptr, 0.0f, false,
+                                /*outcomeAlreadyShaped*/ false,
+                                /*terminalIsDraw*/ isDraw);
+            if (agent.ppo.replaySize() == 0) { return 1.0e30f; }
+            return agent.ppo.replay.back().valueTarget;
+        };
+        const float winRes = oneStepReturnResidual(false, 1.0f);
+        const float drawRes = oneStepReturnResidual(true, 0.0f);
+        std::printf("  残余分解 (§T4): 胜局回报 %+.6f (解析 γ·1 = %+.6f), 和棋 %+.6f (解析 0)\n",
+                    (double)winRes, (double)gamma, (double)drawRes);
+        check(std::fabs((double)winRes - (double)gamma) < 1e-5,
+              "[§T4] 残余分解: 胜局回报 == γ·finalOutcome (没有 Φ 边界项)");
+        check(std::fabs((double)drawRes) < 1e-6,
+              "[§T4] 残余分解: 和棋回报 == 0 (没有塑形项)");
+        /*
+           与默认口径必须**不同** —— 但注意：PBRS 在一条轨迹上是**望远镜求和**
+           （`G′ = G + αΦ(s_0)`），所以差别只在 **Φ(s_0) ≠ 0** 时才看得见。
+           这里就把 `m_phiInit` 设成 0.5（真实对局里它 = `potentialOf(走子方)`，一般非零），
+           于是两条路之差**解析地**等于 Φ(s_0)：这正是残余分解的定义 `V′ = V + αΦ`。
+        */
+        {
+            auto twoStep = [&](bool residual) {
+                A agent(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                        RL::PPO::Backbone::MlpExperts);
+                agent.replayBatchSize = 0;
+                agent.ppo.clearReplay();
+                agent.mirrorAugment = false;
+                agent.residualValueTarget = residual;
+                agent.m_phiInit = 0.50f;      /* Φ(s_0) ≠ 0 ⇒ 两条路才分得开 */
+                RL::Tensor state(A::STATE_DIM, 1);
+                state.fill(0.0f);
+                agent.encodeState(state);
+                RL::Tensor target(A::ACTION_DIM, 1);
+                target.fill(0.0f);
+                target[a0] = 1.0f;
+                std::vector<RL::Step> traj;
+                traj.emplace_back(state, target, 0.0f);
+                traj.back().potential = 0.30f;
+                traj.emplace_back(state, target, 0.0f);
+                traj.back().potential = -0.60f;
+                agent.commitEpisode(traj, 1.0f, nullptr, 0.0f, false,
+                                    /*outcomeAlreadyShaped*/ false,
+                                    /*terminalIsDraw*/ false);
+                if (agent.ppo.replaySize() == 0) { return 1.0e30f; }
+                return agent.ppo.replay.front().valueTarget;   /* returns[0] */
+            };
+            const float d0 = twoStep(false);
+            const float d1 = twoStep(true);
+            const double diff = (double)d0 - (double)d1;
+            std::printf("  2 步轨迹 returns[0]: 默认(塑形开) %+.6f vs 残余分解 %+.6f "
+                        "| 差 %+.6f (解析 Φ(s_0) = +0.5)\n",
+                        (double)d0, (double)d1, diff);
+            check(std::fabs(diff - 0.5) < 1e-4,
+                  "[§T4] 残余分解与默认口径之差 == Φ(s_0) (即 V′ = V + αΦ 这条恒等式)");
+        }
+
+        /* 推理合成: leafHandAdd>0 ⇒ blendHandEval 走**加性** V + add·tanh(v/K) */
+        {
+            /*
+               需要一个**评估非零**的局面 (初始局面 evaluatePositional ≈ 0 ⇒ hand = 0,
+               验不出加性里的那一项): 把对方一个兵标成"不在场" —— 直接改 alive 是
+               `Stone` 的既定用法 (评估按 alive 遍历), 不会动棋盘规则。
+            */
+            Chess pos;
+            pos.reset();
+            for (int i = 0; i < 32; i++) {
+                Stone *s = pos.stones[i];
+                if (s != nullptr && s->alive && s->color == Stone::COLOR_BLACK &&
+                    s->type != Stone::TYPE_JIANG) {
+                    s->alive = false;
+                    break;
+                }
+            }
+            A agent(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                    RL::PPO::Backbone::MlpExperts);
+            agent.chess = pos;
+            agent.leafHandBlend = 1.0f;
+            agent.leafHandK = 2.0f;
+            agent.leafHandPositional = true;
+            const double vNet = 0.25;
+            const double vSide = (pos.sideToMove == Stone::COLOR_BLACK ? 1.0 : -1.0) *
+                                 pos.evaluatePositional();
+            const double hand = std::tanh(vSide / 2.0);
+            std::printf("  位置评估 vSide=%+.4f ⇒ hand=%.6f (必须非零才能验加性项)\n",
+                        vSide, hand);
+            check(std::fabs(hand) > 1e-6, "构造出来的局面评估非零 (否则下面的加性检查是空测)");
+            agent.leafHandAdd = 0.0f;
+            const double blend = agent.blendHandEval(vNet);   /* 凸组合 b=1 ⇒ 只剩 hand */
+            agent.leafHandAdd = 1.0f;
+            const double add1 = agent.blendHandEval(vNet);
+            const double want1 = vNet + 1.0 * hand;
+            std::printf("  blendHandEval: 凸组合(b=1) %+.6f | 加性(add=1) %+.6f "
+                        "(解析 %+.6f)\n", blend, add1, want1);
+            check(std::fabs(blend - hand) < 1e-9,
+                  "leafHandAdd=0 时仍是原来的凸组合 (b=1 ⇒ 只剩手工评估)");
+            check(std::fabs(add1 - want1) < 1e-9,
+                  "[§T4] leafHandAdd=1 ⇒ V_nn + tanh(v_hand/K) (加性合成)");
+            check(!agent.leafHandOnly(),
+                  "[§T4] 加性模式下 leafHandOnly() 为假 (需要 critic 的 V)");
+        }
+    }
 }
 
 } // namespace

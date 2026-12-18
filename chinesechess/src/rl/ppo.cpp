@@ -288,7 +288,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              float tokenMoeAuxCoef_,
              bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__,
              int loopK__, bool auxOppHead__, bool auxEvalHead__, bool auxDangerHead__,
-             bool auxTermEvalHead__)
+             bool auxTermEvalHead__, bool auxTacticsHead__, bool auxEndHead__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -300,6 +300,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      boundedCriticHead(boundedCriticHead__),
      loopK(loopK__), auxOppHead_(auxOppHead__), auxEvalHead_(auxEvalHead__),
      auxTermEvalHead_(auxTermEvalHead__), auxDangerHead_(auxDangerHead__),
+     auxTacticsHead_(auxTacticsHead__), auxEndHead_(auxEndHead__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -594,7 +595,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
          * 危险棋子预测: h → 91, **Softmax** 输出 (90 个格子 + 1 个"不丢子"类)。
        与上面那个头同一套契约: 吃同一个 h、不进 paramCount、不存盘、默认不建。
     */
-    if (auxEvalHead_ || auxDangerHead_ || auxTermEvalHead_) {
+    if (auxEvalHead_ || auxDangerHead_ || auxTermEvalHead_ || auxTacticsHead_ || auxEndHead_) {
         RL::iFcLayer *phead = (actorP.size() >= 1)
                                   ? dynamic_cast<RL::iFcLayer *>(actorP[actorP.size() - 1])
                                   : nullptr;
@@ -617,6 +618,26 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
             std::fprintf(stderr,
                          "[PPO] 辅助头（终局势能预测）已建: h=%d -> 1 (Tanh), %lld 参数\n",
                          hDim, auxTermEval_.paramCount());
+        }
+        if (auxTacticsHead_) {
+            /* [2026-12-19 §T3] 战术事件 (4 类): 8100 维 π_opp 的低维高信噪比替代 */
+            Net::Layers l;
+            l.push_back(Layer<Linear>::_(hDim, 4, true, withGrad));
+            auxTactics_ = Net(l);
+            scaleLayerInit(auxTactics_);
+            std::fprintf(stderr,
+                         "[PPO] 辅助头（对手下一步战术事件: 4 类）已建: h=%d -> 4, %lld 参数\n",
+                         hDim, auxTactics_.paramCount());
+        }
+        if (auxEndHead_) {
+            /* [2026-12-19 §T5] 终局方式 (5 类): 价值头是标量期望, 不含"怎么结束" */
+            Net::Layers l;
+            l.push_back(Layer<Linear>::_(hDim, 5, true, withGrad));
+            auxEnd_ = Net(l);
+            scaleLayerInit(auxEnd_);
+            std::fprintf(stderr,
+                         "[PPO] 辅助头（终局方式: 5 类）已建: h=%d -> 5, %lld 参数\n",
+                         hDim, auxEnd_.paramCount());
         }
         if (auxDangerHead_) {
             /*
@@ -1339,7 +1360,11 @@ void RL::PPO::addReplay(const Tensor &state,
                         const std::vector<int> &myCellMask,
                         int dangerTarget,
                         bool hasTermEval,
-                        float termEvalTarget)
+                        float termEvalTarget,
+                        bool hasTactics,
+                        int tacticsClass,
+                        bool hasEnd,
+                        int endClass)
 {
     if (actionIdx.empty()) {
         return;
@@ -1370,6 +1395,11 @@ void RL::PPO::addReplay(const Tensor &state,
     /* [2026-12-19 §T2] 终局势能预测的目标 Φ(s_N) */
     s.hasTermEval = hasTermEval;
     s.termEvalTarget = termEvalTarget;
+    /* [2026-12-19 §T3/§T5] 战术事件类别 / 终局方式类别 */
+    s.hasTactics = hasTactics;
+    s.tacticsClass = tacticsClass;
+    s.hasEnd = hasEnd;
+    s.endClass = endClass;
     /*
        信任域样本: 只在"长度与 legalIdx 一致"时才收 —— 长度不符说明调用方给错了东西,
        宁可不裁剪 (退化成纯交叉熵) 也不能拿错位的分母算 ratio (那会把梯度方向弄反,
@@ -1752,6 +1782,134 @@ bool RL::PPO::auxTermEvalGrad(const Tensor &h, float target, float coef,
     auxTermEvalLossSum += (double)coef * err * err;
     auxTermEvalSamples++;
     auxTermEvalBatchCount++;
+    return true;
+}
+
+/*
+ * ------------------------------------------------------------------
+ *  [2026-12-19 §T3] 辅助任务 4: **对手下一步的战术事件（4 类）**
+ * ------------------------------------------------------------------
+ *  类别: 0 = 无 / 1 = 吃我的子 / 2 = 将我 / 3 = 两者都有。
+ *  为什么它比 8100 维的"对手完整决策"更值得留（判据）:
+ *    * 信息增量 ✓: 是**未来事件**（对手下一步会干什么）；
+ *    * 相关性 ✓✓: 直接就是"子力/将安全"，与价值的两个主成分一一对应；
+ *    * 信噪比 ✓: 类别频率 10~40% 级 —— 没有危险头那种 0.5% 基率病;
+ *    * 容量 ✓: 4 个输出（对照 π_opp 的 8100 行 × 137,700 参数）。
+ *  实现: `Layer<Linear>` 输出 4 个 logit, 这里现算 softmax（与危险头同一套路）,
+ *  `dlogit = coef·(p − t)` 喂给**同一个** `headBackwardSparse`。
+ * ------------------------------------------------------------------
+ */
+bool RL::PPO::auxTacticsGrad(const Tensor &h, int cls, float coef,
+                             std::vector<float> &eiAccum)
+{
+    const int k = 4;
+    if (!auxTacticsHead_ || auxTactics_.size() == 0 || eiAccum.empty()) {
+        return false;
+    }
+    if (!(coef != 0.0f) || cls < 0 || cls >= k) {
+        auxTacticsSkipped++;
+        return false;
+    }
+    RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(auxTactics_[auxTactics_.size() - 1]);
+    if (head == nullptr || head->inputDim != h.numel()) {
+        auxTacticsSkipped++;
+        return false;
+    }
+    Tensor &z = auxTactics_.forward(h);
+    if (z.numel() < (std::size_t)k) {
+        auxTacticsSkipped++;
+        return false;
+    }
+    float m = z[0];
+    for (int i = 1; i < k; i++) { if (z[(std::size_t)i] > m) { m = z[(std::size_t)i]; } }
+    double sum = 0.0;
+    std::vector<float> p((std::size_t)k, 0.0f);
+    for (int i = 0; i < k; i++) {
+        p[(std::size_t)i] = std::exp(z[(std::size_t)i] - m);
+        sum += (double)p[(std::size_t)i];
+    }
+    if (!(sum > 1e-12) || !std::isfinite(sum)) {
+        auxTacticsSkipped++;
+        return false;
+    }
+    const float inv = (float)(1.0 / sum);
+    std::vector<int> row((std::size_t)k);
+    std::vector<float> dlogit((std::size_t)k, 0.0f);
+    double ce = 0.0;
+    for (int i = 0; i < k; i++) {
+        row[(std::size_t)i] = i;
+        p[(std::size_t)i] *= inv;
+        const double t = (i == cls) ? 1.0 : 0.0;
+        dlogit[(std::size_t)i] = (float)((double)coef * ((double)p[(std::size_t)i] - t));
+        if (t > 0.0) { ce = -std::log((double)p[(std::size_t)i] + 1e-8); }
+    }
+    headBackwardSparse(head, h, row, dlogit, eiAccum);
+    auxTacticsLossSum += ce * (double)coef;
+    auxTacticsSamples++;
+    auxTacticsBatchCount++;
+    return true;
+}
+
+/*
+ * ------------------------------------------------------------------
+ *  [2026-12-19 §T5] 辅助任务 5: **终局方式（5 类）**
+ * ------------------------------------------------------------------
+ *  类别（该步走子方视角）: 0 我胜 / 1 我负 / 2 和·三次重复 / 3 和·60 回合无吃子 /
+ *  4 和·其它（原因未知或台架截断）。
+ *  为什么补它: 价值头是**标量期望**，不含"这一局会怎么结束"；而和棋占 **87%**、
+ *  其中"三次重复"与"60 回合无吃子"是**两种完全不同的可操作对象**（一个要避免轮回，
+ *  一个要推进吃子/换子）—— 这正是 87% 和棋这个症结缺的那一维。
+ *  ⚠ 截断局自举（`outcomeAlreadyShaped=true`）**不给**这个目标: 那一局没有"终局"。
+ * ------------------------------------------------------------------
+ */
+bool RL::PPO::auxEndGrad(const Tensor &h, int cls, float coef,
+                         std::vector<float> &eiAccum)
+{
+    const int k = 5;
+    if (!auxEndHead_ || auxEnd_.size() == 0 || eiAccum.empty()) {
+        return false;
+    }
+    if (!(coef != 0.0f) || cls < 0 || cls >= k) {
+        auxEndSkipped++;
+        return false;
+    }
+    RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(auxEnd_[auxEnd_.size() - 1]);
+    if (head == nullptr || head->inputDim != h.numel()) {
+        auxEndSkipped++;
+        return false;
+    }
+    Tensor &z = auxEnd_.forward(h);
+    if (z.numel() < (std::size_t)k) {
+        auxEndSkipped++;
+        return false;
+    }
+    float m = z[0];
+    for (int i = 1; i < k; i++) { if (z[(std::size_t)i] > m) { m = z[(std::size_t)i]; } }
+    double sum = 0.0;
+    std::vector<float> p((std::size_t)k, 0.0f);
+    for (int i = 0; i < k; i++) {
+        p[(std::size_t)i] = std::exp(z[(std::size_t)i] - m);
+        sum += (double)p[(std::size_t)i];
+    }
+    if (!(sum > 1e-12) || !std::isfinite(sum)) {
+        auxEndSkipped++;
+        return false;
+    }
+    const float inv = (float)(1.0 / sum);
+    std::vector<int> row((std::size_t)k);
+    std::vector<float> dlogit((std::size_t)k, 0.0f);
+    double ce = 0.0;
+    for (int i = 0; i < k; i++) {
+        row[(std::size_t)i] = i;
+        p[(std::size_t)i] *= inv;
+        const double t = (i == cls) ? 1.0 : 0.0;
+        dlogit[(std::size_t)i] = (float)((double)coef * ((double)p[(std::size_t)i] - t));
+        if (t > 0.0) { ce = -std::log((double)p[(std::size_t)i] + 1e-8); }
+    }
+    headBackwardSparse(head, h, row, dlogit, eiAccum);
+    auxEndLossSum += ce * (double)coef;
+    auxEndSamples++;
+    auxEndBatchCount++;
     return true;
 }
 
@@ -2372,6 +2530,12 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
         if (aux.hasDanger && aux.auxDangerCoef != 0.0f && aux.dangerMask != nullptr) {
             auxDangerGrad(h, *aux.dangerMask, aux.dangerTarget, aux.auxDangerCoef, ei);
         }
+        if (aux.hasTactics && aux.auxTacticsCoef != 0.0f) {
+            auxTacticsGrad(h, aux.tacticsClass, aux.auxTacticsCoef, ei);
+        }
+        if (aux.hasEnd && aux.auxEndCoef != 0.0f) {
+            auxEndGrad(h, aux.endClass, aux.auxEndCoef, ei);
+        }
         if (headIndex >= 1) {
             Tensor &eiTensor = actorP[headIndex - 1]->e;
             eiTensor = Tensor(in, 1);
@@ -2436,10 +2600,18 @@ void RL::PPO::bcApplyGradients(float lr)
     if (auxDangerHead_ && auxDangerBatchCount > 0 && auxDanger_.size() > 0) {
         auxDanger_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     }
+    if (auxTacticsHead_ && auxTacticsBatchCount > 0 && auxTactics_.size() > 0) {
+        auxTactics_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
+    if (auxEndHead_ && auxEndBatchCount > 0 && auxEnd_.size() > 0) {
+        auxEnd_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
     auxOppBatchCount = 0;
     auxEvalBatchCount = 0;
     auxTermEvalBatchCount = 0;
     auxDangerBatchCount = 0;
+    auxTacticsBatchCount = 0;
+    auxEndBatchCount = 0;
     bcSteps++;
 
     /*
@@ -2575,6 +2747,16 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
                 aux.dangerMask = &s.myCellMask;
                 aux.dangerTarget = s.dangerTarget;
                 aux.auxDangerCoef = auxDangerCoef * sc;
+            }
+            if (auxTacticsHead_ && auxTacticsCoef != 0.0f && s.hasTactics) {
+                aux.hasTactics = true;
+                aux.tacticsClass = s.tacticsClass;
+                aux.auxTacticsCoef = auxTacticsCoef * sc;
+            }
+            if (auxEndHead_ && auxEndCoef != 0.0f && s.hasEnd) {
+                aux.hasEnd = true;
+                aux.endClass = s.endClass;
+                aux.auxEndCoef = auxEndCoef * sc;
             }
             const BcOutcome oc =
                 aux.any() ? bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb,

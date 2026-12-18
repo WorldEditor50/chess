@@ -51,6 +51,8 @@ function Run-Knob([string]$name, [hashtable]$env, [string[]]$extra) {
                      'CHESS_PPO_AWR_ANNEAL_EPISODES','CHESS_PPO_DRAW_DENSE','CHESS_PPO_FAN_BACK',
                      'CHESS_PPO_AUX_OPP','CHESS_PPO_AUX_EVAL','CHESS_PPO_AUX_DANGER',
                      'CHESS_PPO_AUX_TERMEVAL','CHESS_PPO_AUX_ANNEAL_EPISODES','CHESS_PPO_AWR_CRITIC',
+                     'CHESS_PPO_AUX_TACTICS','CHESS_PPO_AUX_END','CHESS_PPO_RESIDUAL_EVAL',
+                     'CHESS_PPO_AUX_DANGER_HORIZON',
                      'CHESS_CONV_SPATIAL_ATTN')) {
         Remove-Item ("Env:" + $k) -ErrorAction SilentlyContinue
     }
@@ -65,6 +67,7 @@ function Run-Knob([string]$name, [hashtable]$env, [string[]]$extra) {
     if ($txt -match 'Tjong') { $seen += 'Tjong' }
     if ($txt -match 'PPO\] ') { $seen += 'PPO-heads' }
     if ($txt -match 'ConvResNetExpert') { $seen += 'ConvAttn' }
+    if ($txt -match 'RESIDUAL') { $seen += 'Residual' }
     $scoreLine = ($toolOut | Select-String -Pattern 'Elo' | Select-Object -Last 1)
     $score = if ($null -ne $scoreLine) { $scoreLine.Line.Trim() } else { '' }
     $status = if ($code -eq 0) { 'PASS' } else { 'FAIL' }
@@ -103,6 +106,8 @@ Run-Knob 'aux-danger=0.25'                  @{ CHESS_PPO_AUX_DANGER='0.25' } @()
 Run-Knob 'anneal beta 1e6->0.5 over 12'     @{ CHESS_PPO_AWR_BETA='0.5'; CHESS_PPO_AWR_BETA_START='1000000'; CHESS_PPO_AWR_ANNEAL_EPISODES='12' } @()
 Run-Knob 'aux-term-eval=0.25 (T2)'          @{ CHESS_PPO_AUX_TERMEVAL='0.25' } @()
 Run-Knob 'aux anneal to 0 over 12 (T6)'     @{ CHESS_PPO_AUX_OPP='0.5'; CHESS_PPO_AUX_ANNEAL_EPISODES='12' } @()
+Run-Knob 'aux tactics (T3) + end (T5)'      @{ CHESS_PPO_AUX_TACTICS='0.25'; CHESS_PPO_AUX_END='0.25' } @()
+Run-Knob 'residual eval decomposition (T4)' @{ CHESS_PPO_RESIDUAL_EVAL='1.0'; CHESS_PPO_AUX_EVAL='0.25' } @()
 Run-Knob 'conv spatial attention'           @{ CHESS_CONV_SPATIAL_ATTN='1' } @('--backbone-ppo-a=conv')
 
 Note "D. zero-value == unset (deterministic game: same seed, same openings)"
