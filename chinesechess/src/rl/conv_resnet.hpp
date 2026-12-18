@@ -227,10 +227,31 @@ public:
     int blocks = 4;
     bool useCoordPlanes = true;
     bool withGradFlag = false;
+    /*
+       [2026-12-18 §T7] **空间注意力**（用户口径: "ConvResExpert 加入空间注意力"）。
+       CBAM 的 spatial 那一半, 3x3 卷积, 作用在**最后一个残差块之后、head 之前**:
+         avg[c]  = (1/C)·Σ_cc a[cc][c]        (逐格跨通道平均)
+         max[c]  = max_cc a[cc][c]            (逐格跨通道最大, 同时记下 argmax 通道)
+         z       = conv3x3([avg, max]) → 1 通道   (2*9+1 = **19** 个参数)
+         m[c]    = sigmoid(z[c]) ∈ (0,1)
+         out[cc][c] = a[cc][c] · m[c]         (逐格一个标量掩码, 跨通道共享)
+       为什么是"逐格一个掩码"而不是"逐通道": 棋盘上的**位置**才是这里要挑的东西
+       (哪个交叉点重要), 而通道已经由卷积核自己分工; CBAM 原文也是这么分的。
+       ⚠ 初始化: **w = 0, b = +2.0** ⇒ m ≡ sigmoid(2) ≈ 0.881 (接近恒等, 不是 0.5)。
+         用随机小量初始化会让 m 在 0.5 附近随位置乱抖 —— 那是给"接近恒等的起点"添乱
+         (见本文件顶部设计决定第 1 条)。
+       ⚠ 默认 **关** (`useSpatialAttn = false`) ⇒ 层都不建、权重写序不变 ⇒
+         存量 conv 检查点 (44,275 参数/专家) 照旧能载入。开了之后每专家 **+19** 参数
+         ⇒ 参数量指纹变了 ⇒ 与旧权重**不兼容** (必须各自训练), 与坐标通道那条同一条纪律。
+       ⚠ 它是**结构性**改动: `write/read` 的顺序追加在 head 之后 (`attn.w, attn.b`),
+         且**只在开着的时候写** —— 关了就是老格式, 一个字节都不多。
+    */
+    bool useSpatialAttn = false;
 
     ConvParam conv1;
     std::vector<ConvParam> blk;
     ConvParam head;
+    ConvParam attn;              /* 空间注意力: conv3x3(2 → 1) + bias */
 
     /* 一次性分配的缓冲 (前向/反向都不再分配) */
     std::vector<float> img;        /* (inC+4) * CELLS */
@@ -238,18 +259,27 @@ public:
     std::vector<float> dImg;       /* (inC+4) * CELLS -- conv1 的输入梯度 */
     std::vector<float> dCur, dNxt, dPre;   /* chans * CELLS */
     std::vector<float> dOut;               /* dIn -- 上游梯度 (来自 e) 摊成图像前的副本 */
+    /* 空间注意力的缓冲 (只在 `useSpatialAttn` 时有意义) */
+    std::vector<float> attnFeat;   /* 2 * CELLS: [avg, max] 两通道 */
+    std::vector<float> attnMask;   /* CELLS: sigmoid(z) */
+    std::vector<int>   attnArgmax; /* CELLS: max 落在哪个通道 (反向要回传到它) */
+    std::vector<float> attnOut;    /* chans * CELLS: a ⊙ mask (head 的输入) */
+    std::vector<float> dFeat;      /* 2 * CELLS: 注意力 conv 的输入梯度 */
+    std::vector<float> dMask;      /* CELLS: dL/dz (卷积反向的上游) */
     Tensor col1;                   /* (inCh*9, CELLS)  conv1 的 im2col */
     Tensor colB;                   /* (chans*9, CELLS) 残差块的 im2col */
     Tensor colH;                   /* (chans,   CELLS) head 的 im2col (1x1 ⇒ K = chans) */
+    Tensor colA;                   /* (2*9,     CELLS) 注意力 conv 的 im2col */
 
     ConvResNetExpert() {}
     ConvResNetExpert(int dIn_, int chans_, int blocks_, bool withGrad,
-                     bool useCoordPlanes_ = true)
+                     bool useCoordPlanes_ = true, bool useSpatialAttn_ = false)
     {
-        init(dIn_, chans_, blocks_, withGrad, useCoordPlanes_);
+        init(dIn_, chans_, blocks_, withGrad, useCoordPlanes_, useSpatialAttn_);
     }
 
-    void init(int dIn_, int chans_, int blocks_, bool withGrad, bool useCoordPlanes_ = true)
+    void init(int dIn_, int chans_, int blocks_, bool withGrad, bool useCoordPlanes_ = true,
+              bool useSpatialAttn_ = false)
     {
         if (dIn_ <= 0 || dIn_ % CELLS != 0) {
             std::fprintf(stderr,
@@ -266,6 +296,7 @@ public:
         chans = (chans_ > 0) ? chans_ : 32;
         blocks = (blocks_ >= 0) ? blocks_ : 4;
         useCoordPlanes = useCoordPlanes_;
+        useSpatialAttn = useSpatialAttn_;
         withGradFlag = withGrad;
         type = LAYER_CONVRESNET;
 
@@ -279,6 +310,24 @@ public:
             blk.push_back(l);
         }
         head.init(chans, inC, 1, CELLS, withGrad);
+        /*
+           [2026-12-18 §T7] 空间注意力: conv3x3(2 → 1)。
+           初始化是**刻意的**: w = 0, b = +2.0 ⇒ 掩码恒等于 sigmoid(2) ≈ 0.881
+           (接近恒等)。随机小量初始化会让掩码在 0.5 附近随位置乱抖, 与"残差支路
+           接近恒等"的起点设计相冲突 (本文件顶部第 1 条)。
+        */
+        if (useSpatialAttn) {
+            attn.init(2, 1, 3, CELLS, withGrad);
+            attn.w.fill(0.0f);
+            attn.b.fill(2.0f);
+            attnFeat.assign((std::size_t)2 * CELLS, 0.0f);
+            attnMask.assign((std::size_t)CELLS, 0.0f);
+            attnArgmax.assign((std::size_t)CELLS, 0);
+            attnOut.assign((std::size_t)chans * CELLS, 0.0f);
+            dFeat.assign((std::size_t)2 * CELLS, 0.0f);
+            dMask.assign((std::size_t)CELLS, 0.0f);
+            colA = Tensor::zeros(Shape({2 * 9, CELLS}));
+        }
 
         img.assign((std::size_t)inCh * CELLS, 0.0f);
         outImg.assign((std::size_t)inC * CELLS, 0.0f);
@@ -315,6 +364,7 @@ public:
     {
         long long t = conv1.paramCount() + head.paramCount();
         for (std::size_t i = 0; i < blk.size(); i++) { t += blk[i].paramCount(); }
+        if (useSpatialAttn) { t += attn.paramCount(); }   /* [§T7] +19 */
         return t;
     }
     int inputChannels() const { return inC; }
@@ -322,6 +372,7 @@ public:
     int blockCount() const { return (int)blk.size(); }
     int channelCount() const { return chans; }
     bool coordPlanesInUse() const { return useCoordPlanes; }
+    bool spatialAttnInUse() const { return useSpatialAttn; }   /* [§T7] */
     /* 一次前向的 MAC (与序列专家的 9.67 M 是同一口径的读数) */
     long long forwardMac() const
     {
@@ -329,6 +380,15 @@ public:
         long long mac = (long long)chans * inCh * 9 * CELLS;
         mac += (long long)blocks * chans * chans * 9 * CELLS;
         mac += (long long)inC * chans * CELLS;
+        /*
+           [§T7] 空间注意力的 MAC: 逐格跨通道 avg/max (≈2·chans·CELLS 次比较/加法)
+           + conv3x3(2→1) 的 2·9·CELLS + 逐格乘掩码 chans·CELLS。
+        */
+        if (useSpatialAttn) {
+            mac += (long long)2 * chans * CELLS;
+            mac += (long long)2 * 9 * CELLS;
+            mac += (long long)chans * CELLS;
+        }
         return mac;
     }
 
@@ -425,8 +485,15 @@ public:
             for (std::size_t c = 0; c < blk[i].act.size(); c++) { blk[i].act[c] += in[c]; }
         }
 
-        /* 4) head (1x1, 线性) -> 输出图像 -> 状态向量 */
-        im2col(lastAct().data(), chans, 1, colH.data());
+        /* 4) [§T7] 空间注意力 (可选): a ⊙ sigmoid(conv3x3([avg, max])) */
+        const std::vector<float> *headIn = &lastAct();
+        if (useSpatialAttn) {
+            spatialAttnForward(lastAct());
+            headIn = &attnOut;
+        }
+
+        /* 5) head (1x1, 线性) -> 输出图像 -> 状态向量 */
+        im2col(headIn->data(), chans, 1, colH.data());
         convFwd(head, colH, false);
         for (int j = 0; j < inC * CELLS; j++) { outImg[(std::size_t)j] = head.act[(std::size_t)j]; }
         for (int j = 0; j < dIn; j++) { o[(std::size_t)j] = outImg[(std::size_t)j]; }
@@ -445,6 +512,45 @@ public:
         for (int j = 0; j < dIn; j++) { dOut[(std::size_t)j] = e[(std::size_t)j]; }
         dCur.assign((std::size_t)chans * CELLS, 0.0f);
         convBackward(head, colH, dOut.data(), dCur.data());
+
+        /*
+           1-bis) [§T7] 空间注意力的反向 (顺序与正向相反: head 之后先反它)。
+           链式法则三段 (都要, 少一段就会被有限差分抓到):
+             out = a ⊙ m
+               (i)   dL/da  += dY ⊙ m
+               (ii)  dL/dm   = Σ_cc dY[cc]·a[cc]      (逐格)
+               (iii) dL/dz   = dL/dm · m(1−m)         (sigmoid)
+             z = conv3x3([avg, max]) ⇒ 常规卷积反向给出 dL/d(avg), dL/d(max);
+             再摊回通道:  dL/da[cc] += dL/d(avg)/C  +  (argmax==cc ? dL/d(max) : 0)
+         ⚠ max 只回传给**取到 max 的那一个通道** (argmax 在正向就记下了); 摊给全部通道
+           是错的, 而且不会报错 —— 有限差分能看出来 (本文件测试 [3] 就是这么钉的)。
+        */
+        if (useSpatialAttn) {
+            const std::vector<float> &a = lastAct();
+            for (int c = 0; c < CELLS; c++) {
+                float dm = 0.0f;
+                for (int cc = 0; cc < chans; cc++) {
+                    dm += dCur[(std::size_t)(cc * CELLS + c)] * a[(std::size_t)(cc * CELLS + c)];
+                }
+                const float m = attnMask[(std::size_t)c];
+                dMask[(std::size_t)c] = dm * m * (1.0f - m);
+            }
+            for (std::size_t k = 0; k < dFeat.size(); k++) { dFeat[k] = 0.0f; }
+            convBackward(attn, colA, dMask.data(), dFeat.data());
+            const float invC = 1.0f / (float)(chans > 0 ? chans : 1);
+            for (int cc = 0; cc < chans; cc++) {
+                for (int c = 0; c < CELLS; c++) {
+                    const std::size_t at = (std::size_t)(cc * CELLS + c);
+                    float d = dCur[at] * attnMask[(std::size_t)c];
+                    d += dFeat[(std::size_t)c] * invC;
+                    if (attnArgmax[(std::size_t)c] == cc) {
+                        d += dFeat[(std::size_t)(CELLS + c)];
+                    }
+                    dNxt[at] = d;
+                }
+            }
+            dCur.swap(dNxt);
+        }
 
         /* 2) 残差块 (从后往前) */
         for (int i = (int)blk.size() - 1; i >= 0; i--) {
@@ -485,12 +591,14 @@ public:
         conv1.SGD(lr);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].SGD(lr); }
         head.SGD(lr);
+        if (useSpatialAttn) { attn.SGD(lr); }
     }
     void RMSProp(float lr, float rho, float decay, bool clipGrad) override
     {
         conv1.RMSProp(lr, rho, decay, clipGrad);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].RMSProp(lr, rho, decay, clipGrad); }
         head.RMSProp(lr, rho, decay, clipGrad);
+        if (useSpatialAttn) { attn.RMSProp(lr, rho, decay, clipGrad); }
     }
     void Adam(float lr, float alpha, float beta, float alpha_, float beta_,
               float decay, bool clipGrad) override
@@ -500,17 +608,20 @@ public:
             blk[i].Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
         }
         head.Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad);
+        if (useSpatialAttn) { attn.Adam(lr, alpha, beta, alpha_, beta_, decay, clipGrad); }
     }
     void clamp(float c0, float cn) override
     {
         conv1.clamp(c0, cn);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].clamp(c0, cn); }
         head.clamp(c0, cn);
+        if (useSpatialAttn) { attn.clamp(c0, cn); }
     }
     double gradNorm2() const override
     {
         double s = conv1.gradNorm2() + head.gradNorm2();
         for (std::size_t i = 0; i < blk.size(); i++) { s += blk[i].gradNorm2(); }
+        if (useSpatialAttn) { s += attn.gradNorm2(); }
         return s;
     }
     void scaleGrad(float s) override
@@ -518,12 +629,14 @@ public:
         conv1.scaleGrad(s);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].scaleGrad(s); }
         head.scaleGrad(s);
+        if (useSpatialAttn) { attn.scaleGrad(s); }
     }
     void zeroGrad()
     {
         conv1.zeroGrad();
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].zeroGrad(); }
         head.zeroGrad();
+        if (useSpatialAttn) { attn.zeroGrad(); }
     }
     void copyTo(iLayer *layer) override
     {
@@ -532,6 +645,7 @@ public:
         conv1.copyParamsTo(p->conv1);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].copyParamsTo(p->blk[i]); }
         head.copyParamsTo(p->head);
+        if (useSpatialAttn && p->useSpatialAttn) { attn.copyParamsTo(p->attn); }
     }
     void softUpdateTo(iLayer *layer, float alpha) override
     {
@@ -542,26 +656,73 @@ public:
             blk[i].softUpdateParamsTo(p->blk[i], alpha);
         }
         head.softUpdateParamsTo(p->head, alpha);
+        if (useSpatialAttn && p->useSpatialAttn) { attn.softUpdateParamsTo(p->attn, alpha); }
     }
 
-    /* 写序 (权重格式的一部分, 不许改): conv1(w,b) → 各块(w,b) → head(w,b) */
+    /*
+       写序 (权重格式的一部分, 不许改): conv1(w,b) → 各块(w,b) → head(w,b) → [attn(w,b)]。
+       [§T7] 空间注意力的两行**只在开着的时候追加在末尾** ⇒ 关掉时是**老格式**一个字节都不多;
+       开着时 paramCount 多 19 ⇒ 与旧检查点的指纹不符 ⇒ 载入时被守卫拒绝 (不会错位读入)。
+    */
     void write(std::ostream &file) override
     {
         conv1.writeTo(file);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].writeTo(file); }
         head.writeTo(file);
+        if (useSpatialAttn) { attn.writeTo(file); }
     }
     void read(std::istream &file) override
     {
         conv1.readFrom(file);
         for (std::size_t i = 0; i < blk.size(); i++) { blk[i].readFrom(file); }
         head.readFrom(file);
+        if (useSpatialAttn) { attn.readFrom(file); }
     }
 
 private:
     const std::vector<float> &lastAct() const
     {
         return blk.empty() ? conv1.act : blk.back().act;
+    }
+
+    /* ============================================================
+     *  [2026-12-18 §T7] 空间注意力前向
+     * ============================================================
+     *  a (chans, CELLS) -> attnOut (chans, CELLS):
+     *    1) 逐格跨通道 avg 与 max (记下 argmax 通道, 反向要用);
+     *    2) 两通道拼成 (2, CELLS) 图像 -> im2col -> conv3x3 → z (1, CELLS);
+     *    3) mask = sigmoid(z); out = a ⊙ mask (逐格一个标量, 跨通道共享)。
+     *  缓冲 `colA/attnFeat/attnMask/attnArgmax/attnOut` 都在 init 里按需分配;
+     *  `attn.pre` 由 convFwd 写好 (本层无激活, 所以 pre == z)。
+     * ============================================================ */
+    void spatialAttnForward(const std::vector<float> &a)
+    {
+        for (int c = 0; c < CELLS; c++) {
+            float sum = 0.0f;
+            float best = -3.0e38f;
+            int arg = 0;
+            for (int cc = 0; cc < chans; cc++) {
+                const float v = a[(std::size_t)(cc * CELLS + c)];
+                sum += v;
+                if (v > best) { best = v; arg = cc; }
+            }
+            attnFeat[(std::size_t)c] = sum / (float)(chans > 0 ? chans : 1);
+            attnFeat[(std::size_t)(CELLS + c)] = best;
+            attnArgmax[(std::size_t)c] = arg;
+        }
+        im2col(attnFeat.data(), 2, 3, colA.data());
+        convFwd(attn, colA, false);
+        for (int c = 0; c < CELLS; c++) {
+            const float z = attn.pre[(std::size_t)c];
+            const float m = 1.0f / (1.0f + std::exp(-z));
+            attnMask[(std::size_t)c] = m;
+        }
+        for (int cc = 0; cc < chans; cc++) {
+            for (int c = 0; c < CELLS; c++) {
+                const std::size_t at = (std::size_t)(cc * CELLS + c);
+                attnOut[at] = a[at] * attnMask[(std::size_t)c];
+            }
+        }
     }
 
     /* 线性部分 + 激活, 缓存 pre/act */
@@ -640,7 +801,30 @@ struct ExpertFactory<ConvResNetExpert>
     static ConvResNetExpert make(int d_model, int hidden, bool withGrad)
     {
         const int ch = (hidden > 0) ? hidden : CONV_RESNET_CHANNELS;
-        return ConvResNetExpert(d_model, ch, CONV_RESNET_BLOCKS, withGrad, true);
+        /*
+           [2026-12-18 §T7] 空间注意力的开关: `CHESS_CONV_SPATIAL_ATTN > 0` 时打开。
+           为什么走环境变量: 专家是在**建网时**由这个工厂造出来的 (GUI / 台架 / 测试都走
+           这里), 没有哪条 CLI 能传到这一层; 而它是**结构性**改动 (每专家 +19 参数,
+           参数量指纹变了) ⇒ 必须是显式 opt-in, 默认关、与既有检查点兼容。
+           生效时响亮报一行 (静默改网络结构是本工程反复栽过的坑)。
+        */
+        bool attn = false;
+        const char *env = std::getenv("CHESS_CONV_SPATIAL_ATTN");
+        if (env != nullptr && *env != '\0') {
+            attn = (std::atof(env) > 0.0);
+        }
+        if (attn) {
+            static bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr,
+                             "[ConvResNetExpert] 空间注意力**已开** (CHESS_CONV_SPATIAL_ATTN): "
+                             "每个专家 +19 参数 (conv3x3 2→1); 与未开注意力训练的检查点"
+                             "**不兼容** (参数量指纹会拒载)。\n");
+                std::fflush(stderr);
+            }
+        }
+        return ConvResNetExpert(d_model, ch, CONV_RESNET_BLOCKS, withGrad, true, attn);
     }
 };
 

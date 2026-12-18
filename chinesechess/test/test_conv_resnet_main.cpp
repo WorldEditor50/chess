@@ -386,6 +386,133 @@ int main()
         }
     }
 
+    /* ================= [5b] 空间注意力 (§T7) ================= */
+    std::printf("\n[5b] 空间注意力 (CBAM 的 spatial 那一半; 默认关)\n");
+    {
+        /* 默认关: 参数量/MAC 与改动前逐位相同 */
+        RL::ConvResNetExpert off(D, RL::PPO::CONV_CHANNELS, RL::PPO::CONV_BLOCKS, true, true);
+        RL::ConvResNetExpert on(D, RL::PPO::CONV_CHANNELS, RL::PPO::CONV_BLOCKS, true, true, true);
+        std::printf("    关: 参数量 %lld / MAC %lld | 开: 参数量 %lld / MAC %lld\n",
+                    off.paramCount(), off.forwardMac(), on.paramCount(), on.forwardMac());
+        CHECK(!off.spatialAttnInUse() && on.spatialAttnInUse(),
+              "默认关 / 显式开着才建空间注意力");
+        CHECK(off.paramCount() == 44275LL,
+              "关掉时参数量 == 44,275 (与改动前逐位相同 ⇒ 存量检查点照旧能载)");
+        CHECK(on.paramCount() - off.paramCount() == 19LL,
+              "开着时每专家 **+19** 参数 (conv3x3 2→1: 2*9 + 1)");
+        const long long macDelta = 2LL * 32 * 90 + 2LL * 9 * 90 + 32LL * 90;
+        CHECK(on.forwardMac() - off.forwardMac() == macDelta,
+              "前向 MAC 只多 10,260 (avg/max + 3x3 conv + 掩码乘法)");
+
+        /* 初始化: w=0, b=+2 ⇒ 掩码恒 = sigmoid(2) ≈ 0.881 (接近恒等, 不是 0.5) */
+        on.forward(x);
+        double mMin = 1.0, mMax = 0.0;
+        for (int c = 0; c < RL::ConvResNetExpert::CELLS; c++) {
+            mMin = std::min(mMin, (double)on.attnMask[(std::size_t)c]);
+            mMax = std::max(mMax, (double)on.attnMask[(std::size_t)c]);
+        }
+        const double want = 1.0 / (1.0 + std::exp(-2.0));
+        std::printf("    初始掩码: min %.6f max %.6f (解析 sigmoid(2) = %.6f)\n",
+                    mMin, mMax, want);
+        CHECK(std::fabs(mMin - want) < 1e-6 && std::fabs(mMax - want) < 1e-6,
+              "初始掩码 == sigmoid(2) ≈ 0.881 (w=0,b=2 ⇒ 接近恒等)");
+        CHECK(mMin > 0.0 && mMax < 1.0, "掩码严格落在 (0,1) 内 (sigmoid 的输出)");
+
+        /*
+           ⚠ 判据的重点: 解析梯度 == 中心差分, 而且**掩码真的动了**
+           (w 初始化为 0 ⇒ 若反向写错, attn.gw 会恒为 0 而"看起来没报错")。
+           把 w 换成一个非零小量再测, 才能让 dL/da 的三段链式法则都进梯度。
+        */
+        RL::Random::setSeed(777u);
+        /*
+           把 w 放到 **0.3 量级、b=0** (掩码在 0.5 附近的敏感区) 而不是 w=0.05:
+           初始 w=0 时梯度恒为 0 ("没报错"但也没测到东西); w 太小则 dL/dw ~1e-3,
+           而中心差分的噪声地板 = |L|·1.2e-7/(2·eps) ⇒ 相对误差卡在 3e-2 阈值边上
+           (实测 w=0.05 时 3.17e-2 = 假红)。放大信号才是对的修法, 不是放宽阈值。
+        */
+        for (std::size_t i = 0; i < on.attn.w.numel(); i++) {
+            on.attn.w[i] = 0.3f * (float)std::sin((double)i * 1.7);
+        }
+        on.attn.b.fill(0.0f);
+        analyticGrad(on, x, e);
+        double gsum = 0.0, gmax = 0.0;
+        for (std::size_t i = 0; i < on.attn.gw.numel(); i++) {
+            gsum += std::fabs((double)on.attn.gw[i]);
+            gmax = std::max(gmax, std::fabs((double)on.attn.gw[i]));
+        }
+        std::printf("    attn.w 梯度: |g|max = %.4e, Σ|g| = %.4e\n", gmax, gsum);
+        CHECK(gmax > 1e-8, "attn.w 的梯度非零 (掩码真的收到上游梯度)");
+        FdResult ra = finiteDiff(on, x, e, on.attn.w, on.attn.gw, 18);
+        std::printf("    attn.w : ana=%+.6e num=%+.6e 相对误差=%.2e (idx %d)\n",
+                    ra.ana, ra.num, ra.worstRel, ra.idx);
+        CHECK(ra.worstRel < 3e-2, "attn.w 的解析梯度 == 中心差分");
+        FdResult rb = finiteDiff(on, x, e, on.attn.b, on.attn.gb, 1);
+        std::printf("    attn.b : ana=%+.6e num=%+.6e 相对误差=%.2e\n",
+                    rb.ana, rb.num, rb.worstRel);
+        CHECK(rb.worstRel < 3e-2, "attn.b 的解析梯度 == 中心差分");
+
+        /* 上游梯度也必须能穿过注意力回传到输入 (否则整条链在注意力处断掉) */
+        {
+            RL::Tensor eiOff((std::size_t)D, 1), eiOn((std::size_t)D, 1);
+            eiOff.fill(0.0f);
+            eiOn.fill(0.0f);
+            off.e.fill(0.0f);
+            for (int i = 0; i < D; i++) { off.e[(std::size_t)i] = e[(std::size_t)i]; }
+            off.forward(x);
+            off.backward(x, eiOff);
+            on.e.fill(0.0f);
+            for (int i = 0; i < D; i++) { on.e[(std::size_t)i] = e[(std::size_t)i]; }
+            on.forward(x);
+            on.backward(x, eiOn);
+            double nOn = 0.0, diff = 0.0;
+            for (int i = 0; i < D; i++) {
+                nOn += std::fabs((double)eiOn[(std::size_t)i]);
+                diff += std::fabs((double)eiOn[(std::size_t)i] - (double)eiOff[(std::size_t)i]);
+            }
+            std::printf("    输入梯度: 开着 Σ|dL/dx| = %.4e, 与关着之差 = %.4e\n", nOn, diff);
+            CHECK(nOn > 1e-6, "开着注意力时输入梯度仍然非零 (链没有断在注意力处)");
+            CHECK(diff > 1e-9, "开着与关着的输入梯度**不同** (注意力确实改变了前向)");
+        }
+
+        /* 权重往返 (开着时写序多两行 ⇒ paramCount 一致才是同一个口径) */
+        {
+            std::ostringstream os;
+            on.write(os);
+            RL::ConvResNetExpert dst(D, RL::PPO::CONV_CHANNELS, RL::PPO::CONV_BLOCKS, false, true, true);
+            std::istringstream is(os.str());
+            dst.read(is);
+            RL::Tensor o1 = on.forward(x);
+            std::vector<float> a((std::size_t)D);
+            for (int i = 0; i < D; i++) { a[(std::size_t)i] = o1[(std::size_t)i]; }
+            RL::Tensor o2 = dst.forward(x);
+            double dd = 0.0;
+            for (int i = 0; i < D; i++) {
+                dd = std::max(dd, std::fabs((double)a[(std::size_t)i] - (double)o2[(std::size_t)i]));
+            }
+            std::printf("    开着注意力的专家级往返: 同输入输出最大差 = %.3e\n", dd);
+            CHECK(dd == 0.0, "开着空间注意力的 write→read 往返: 同一输入**逐位相同**");
+            CHECK(dst.paramCount() == on.paramCount(), "往返两边参数量一致 (attn 两行都在)");
+        }
+
+        /*
+           跨口径必须被拒: 开了注意力的权重 (44,294) 载进没开的专家 (44,275)。
+           ⚠ 这里在**专家级**读同一份文本流 —— `read` 只按顺序读, 多余的两行不会被读,
+           所以能读出正确的前 44,275 个值 —— 这正是"参数量守卫在 Net 级才能挡住"的原因,
+           也是本文件顶部"写序是权重格式的一部分"那条的延伸。
+        */
+        {
+            std::ostringstream os;
+            on.write(os);
+            RL::ConvResNetExpert plain(D, RL::PPO::CONV_CHANNELS, RL::PPO::CONV_BLOCKS, false, true, false);
+            std::istringstream is(os.str());
+            plain.read(is);
+            CHECK(plain.paramCount() == 44275LL,
+                  "没开注意力的专家读同一份流只拿前 44,275 个值 (多出的两行不读)");
+            CHECK(on.paramCount() != plain.paramCount(),
+                  "两个口径的参数量**不同** ⇒ Net 级指纹守卫会拒载 (不会静默串权重)");
+        }
+    }
+
     /* ================= [6] 一次 forward+backward 的墙钟 (读数, 不是断言) ================= */
     std::printf("\n[6] 墙钟读数 (只印不断言: 本机计时跨会话能漂好几倍, 见 seq 文档 §8.4)\n");
     {
