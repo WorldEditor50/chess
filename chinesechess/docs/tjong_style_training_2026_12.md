@@ -121,19 +121,49 @@ BcOutcome bcGradSparse(state, legalIdx, targetIdx, targetProb, float weight = 1.
   不是"对手在我任何走法之后怎么应"。
 * **镜像增广**那一支**不**带辅助目标（对手着法在镜像后的下标要另算；半份目标比没有更糟）。
 
-### 2.4 S4 · 统一训练流程（计划）
-
-一套脚本把三段串起来，**每段结束都落 checkpoint + 读数**：
+### 2.4 S4 · 统一训练流程（已实现：`chinesechess/tools/train_pipeline_tjong_2026_12_18.ps1`）
 
 ```
-SFT 预热 (软目标, 50 轮)                       ← 已有：sft_ab5_soft_100_rounds_2026_12.ps1 的框架
-  ↓  (可选) AWR 预热: CHESS_PPO_AWR_BETA=β 的加权监督
-RL 自我对弈 (vs mcts-800 → vs ab-1..4 → 混合, 各 50 轮, rollout 64 手)
-  ↓  同一套奖励口径 (drawDense/fanBack 全段一致, 不许混)
-辅助任务混入 (auxOppCoef > 0, 与上面两段同时开)
+stage 0  seed   : 基线检查点 → 工作前缀（可续跑：已存在就不覆盖）
+stage 1  SFT    : train_bc.exe --soft=1（多深度投票，最多到 --soft-depths）
+                  ⚠ 这一段走 `bcGradSparse` ⇒ AWR / 和棋稠密化 / fan backward **都不生效**
+                    （BC 没有回报）——它只塑形先验
+stage 2  RL     : bench_agent_arena --mode=train --a=ppo --b=ppo（自对弈）
+                  **Tjong 的三个旋钮只在这一段生效**（环境变量）
+stage 3  eval   : vs mcts-800（sims 1600/800）+ vs ab-2，每段一张读数
 ```
 
-验收：每段一张"vs mcts-800 / vs ab-2 / vs ab-4(等时与等模拟) + 材料差 + t 值"的表。
+**为了这个流程修的两处工具缺陷（都在同一个提交里）**：
+
+| 缺陷 | 症状 | 修法 |
+|---|---|---|
+| `--mode=train` **不载入** `--load-a/--load-b`（只有 match 模式载入） | "从上一段检查点接着练"在这条路上**做不到**，只能从随机初始化练 | train 分支里载入；**载入失败直接退出**（否则"接着练"变成"从头练"而读数上看不出来） |
+| `--a=ppo --b=ppo` 两个 agent 的 `kindName` 相同 ⇒ 存盘**同一个文件** | A 先存、B 后存 ⇒ **A 的训练成果被静默覆盖** | 两侧 kind 相同时存盘前缀加 `_a_` / `_b_`（不相同时逐字不变） |
+
+**两个实测的坑（写在脚本注释里，别再踩）**：
+
+1. **池子必须 ≥ `replayBatchSize`(=64) 才有更新**：2 局 × 20 手 ≈ 40 条样本 ⇒
+   `awrLearnFromReplay` 直接返回 false、**一步优化器都不走**，而日志每一行看起来都"成功"。
+   实测判据 = 训练前后 `_actor` 的 **SHA256**（相同就是没学）。脚本在每轮 RL 后比对哈希，
+   相同就响亮报 `WARN ... BIT-IDENTICAL`。
+2. **PowerShell 变量大小写不敏感**：脚本里写 `$out = & tool.exe …` 会把参数 `$Out`
+   （工作检查点前缀）**覆盖成工具的输出文本** ⇒ 下一条命令变成
+   `--load-a=<整段 BC 日志>`，报"权重载入失败"。判据就是那条错误信息里居然印着日志正文。
+   现在捕获变量叫 `$toolOut`。
+3. ⚠ **本轮我自己犯过规则 1 一次**：用 `Get-Content -Raw` + `[IO.File]::WriteAllText` 改这个
+   脚本的变量名，PS 5.1 按 ANSI 读 BOM-less UTF-8 ⇒ 把脚本里唯一一处中文字面量写成了乱码
+   （顺带说明它本来就不该有中文：PS 5.1 会把中文字面量读成乱码并吞掉引号）。
+   已用 `edit` 工具改回 ASCII 匹配（脚本现在 **0 个非 ASCII 字节**）。
+   —— 这条正是 AGENTS 规则 1 那条"读全文 → 内存里改 → 原地截断写回"的老病灶，别再用。
+
+**验收（本轮实测，冒烟配置 `SftRounds=1 SftPositions=4 SftDepth=2 RlGames=4 RlSims=64 RlPlies=60`）**：
+四段全通、`rl round 1` 之后 `_actor` 哈希**变了**（真的学了）、无 `WARN`、
+日志里能读到三行口径报告：
+`[PPO] 辅助头（对手决策预测）已建: h=64 -> 8100, 526500 参数`、
+`[PPOMCTS] Tjong 风格训练口径: AWR β=0.500 (clip 5.00) / 和棋稠密化=0.300 / fan backward=0.150 / 辅助任务(对手决策)=0.500`。
+
+**待做**：用这套流程跑真正的三臂对照（老口径 / AWR / AWR+辅助），每臂 ≥50 轮自我对弈，
+再各自对 mcts-800 与 ab-2 出读数表。
 
 ---
 
@@ -177,9 +207,11 @@ RL 自我对弈 (vs mcts-800 → vs ab-1..4 → 混合, 各 50 轮, rollout 64 �
   6. 系数 0 ⇒ `auxOppSamples==0 && auxOppLossSum==0`（与改动前同一条路径）。
 * **待做**：棋力读数（`CHESS_PPO_AUX_OPP` 开/关的等时对局）。
 
-### S4（计划）
-* 一套脚本串起" SFT 预热 → RL 自我对弈 → 辅助任务混入"，每段落 checkpoint + 读数。
-* 验收：脚本跑通 + 每段 checkpoint；三条臂（老口径 / AWR / AWR+辅助）各一张读数表。
+### S4（已做）
+* 改动：`chinesechess/tools/train_pipeline_tjong_2026_12_18.ps1`（四段流程 + 哈希守卫）、
+  `bench_agent_arena` 的 train 模式载入权重 + 同名 kind 的分名存盘。
+* 验收：见 §2.4 末尾（四段全通、RL 段哈希**变了**、三行口径报告可读、无 `WARN`）。
+* **待做**：三臂对照的长跑（老口径 / AWR / AWR+辅助，各 ≥50 轮）。
 
 ---
 

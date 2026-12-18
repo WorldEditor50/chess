@@ -2074,6 +2074,29 @@ int main(int argc, char **argv)
             tracef("[trace] %s 结束 %.1f s\n", tag, secs);
         };
 
+        /*
+           [2026-12-18 §T6] **train 模式也支持 `--load-a/--load-b`** (原来只有 match 模式
+           载入 ⇒ "从上一段的检查点接着练"在这条路上做不到, 只能从随机初始化练起)。
+           为什么需要它: 统一训练流程 = SFT 预热 → RL 自我对弈 → 辅助任务混入, 每段都要
+           **接上一段的权重**(见 docs/tjong_style_training_2026_12.md §2.4)。
+           ⚠ 载入失败**直接退出**而不是静默从随机权重练 (那样"接着练"变成"从头练",
+             而读数上看不出来 —— 本工程最忌讳的假读数)。
+        */
+        if (!g_cfg.loadA.empty() && !loadWeights(A, g_cfg.loadA)) {
+            std::printf("VERDICT: FAIL (A 权重载入失败: %s)\n", g_cfg.loadA.c_str());
+            return 1;
+        }
+        if (!g_cfg.loadB.empty() && !loadWeights(B, g_cfg.loadB)) {
+            std::printf("VERDICT: FAIL (B 权重载入失败: %s)\n", g_cfg.loadB.c_str());
+            return 1;
+        }
+        if (!g_cfg.loadA.empty()) {
+            std::printf("  train 模式: A 从 %s 接着练\n", g_cfg.loadA.c_str());
+        }
+        if (!g_cfg.loadB.empty()) {
+            std::printf("  train 模式: B 从 %s 接着练\n", g_cfg.loadB.c_str());
+        }
+
         trainOne(A, "A", aTrainSec);
         trainOne(B, "B", bTrainSec);
 
@@ -2088,12 +2111,21 @@ int main(int argc, char **argv)
            载入时会被守卫拒绝 —— 但"训练完发现权重是别人的"这件事本身就是缺陷)。
            现在用 `kindName()` 直接落在文件名里, 命名与内容一致。
         */
+        /*
+           [2026-12-18 §T6] **两侧类型相同时必须分名字**: `--a=ppo --b=ppo` (自我对弈训练
+           的标准用法, 统一训练流程就是这么调它的) 时 `kindName(A)==kindName(B)` ⇒
+           上面那段说的碰撞**真的会发生**: A 先存、B 后存, A 的训练成果被静默覆盖。
+           现在 kinds 相同时加 `_a_` / `_b_` 位置前缀, 不相同时与改动前逐字相同。
+        */
+        const bool sameKind = (std::strcmp(kindName(A.kind), kindName(B.kind)) == 0);
+        const std::string kA = std::string(sameKind ? "a_" : "") + kindName(A.kind);
+        const std::string kB = std::string(sameKind ? "b_" : "") + kindName(B.kind);
         const std::string pA = g_cfg.savePrefix.empty()
                                    ? std::string()
-                                   : g_cfg.savePrefix + "_" + kindName(A.kind);
+                                   : g_cfg.savePrefix + "_" + kA;
         const std::string pB = g_cfg.savePrefix.empty()
                                    ? std::string()
-                                   : g_cfg.savePrefix + "_" + kindName(B.kind);
+                                   : g_cfg.savePrefix + "_" + kB;
         const std::string rA = saveWeights(A, pA);
         const std::string rB = saveWeights(B, pB);
 

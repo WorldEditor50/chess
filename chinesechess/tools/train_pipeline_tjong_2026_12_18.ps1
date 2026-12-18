@@ -1,0 +1,170 @@
+# 2026-12-18  Unified training pipeline (user's wording: "SFT warmup + RL self-play + auxiliary tasks").
+#
+#   stage 0  seed    : copy the base checkpoint into the working prefix (resumable)
+#   stage 1  SFT     : train_bc.exe, SOFT targets (multi-depth vote, depths 1..N)
+#   stage 2  RL      : bench_agent_arena --mode=train --a=ppo --b=ppo  (self-play, loads+saves)
+#                      --> this stage is where the Tjong knobs live:
+#                          CHESS_PPO_AWR_BETA / CHESS_PPO_DRAW_DENSE / CHESS_PPO_FAN_BACK /
+#                          CHESS_PPO_AUX_OPP   (all default 0 = the old mouth)
+#   stage 3  eval    : vs mcts-800 (equal sims of the GUI budget) and vs ab-2
+#
+# Why the stages look like this (measured facts, not taste):
+#   * SFT is the only stage that uses `bcGradSparse` => the reward knobs (draw/fan) and AWR
+#     do NOT apply there (BC has no rewards); it only shapes the policy prior.
+#   * RL self-play is where `commitEpisode` runs => that is where AWR / draw-densify /
+#     fan-backward / the opponent-decision auxiliary head all take effect.
+#   * `--mode=train` used to ignore `--load-a/--load-b` (weights loaded only in match mode)
+#     => "continue from the last checkpoint" was impossible; that is fixed in this same commit
+#     and this script is the reason it had to be fixed.
+#
+# NOTE: ASCII-ONLY on purpose (PS 5.1 reads BOM-less UTF-8 as ANSI; a Chinese literal inside
+#       a double-quoted string swallows the closing quote). All tool output is dumped verbatim.
+#
+# Typical smoke run (about 15-25 min):
+#   powershell -NoProfile -File chinesechess/tools/train_pipeline_tjong_2026_12_18.ps1
+# Full run:
+#   ... -SftRounds=20 -RlRounds=4 -RlGames=10 -RlSims=800 -Awr=0.5 -DrawDense=0.3 -FanBack=0.15 -AuxOpp=0.5
+param(
+    [string]$Out      = 'weights/_tjong_mlp',
+    [string]$Base     = 'weights/_temp_train_ppomcts_mlp_cot',
+    [int]$SftRounds   = 4,
+    [int]$SftPositions = 32,
+    [int]$SftDepth    = 4,
+    [int]$RlRounds    = 1,
+    [int]$RlGames     = 8,
+    [int]$RlSims      = 400,
+    [int]$RlPlies     = 80,
+    [double]$Awr      = 0.0,
+    [double]$DrawDense = 0.0,
+    [double]$FanBack  = 0.0,
+    [double]$AuxOpp   = 0.0,
+    [int]$EvalGames   = 8,
+    [int]$EvalSimsPpo = 1600,
+    [int]$EvalSimsMcts = 800
+)
+$ErrorActionPreference = 'Continue'
+$bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release'
+$log = Join-Path $env:TEMP ('pipeline_tjong_' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '.log')
+Set-Location $bin
+
+function Say([string]$s) {
+    $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $s
+    $line | Out-File -FilePath $log -Append -Encoding utf8
+    Write-Host $line
+}
+
+Say ("pipeline start. out={0} base={1} sft={2} rl={3}x{4}games@{5}sims awr={6} draw={7} fan={8} aux={9}" -f `
+    $Out, $Base, $SftRounds, $RlRounds, $RlGames, $RlSims, $Awr, $DrawDense, $FanBack, $AuxOpp)
+Say "log = $log"
+
+# ---------------------------------------------------------------- stage 0: seed
+if (-not (Test-Path ($Out + '_actor'))) {
+    if (-not (Test-Path ($Base + '_actor'))) {
+        Say ("FAIL: base checkpoint not found: " + $Base + "_actor")
+        exit 1
+    }
+    foreach ($suf in '_actor', '_critic') { Copy-Item ($Base + $suf) ($Out + $suf) -Force }
+    Say "stage0: seeded $Out from $Base"
+} else {
+    Say "stage0: working checkpoint already exists, keeping it (resumable)"
+}
+
+# ---------------------------------------------------------------- stage 3 helper (eval)
+function Eval-Against([string]$tag, [string]$prefix, [string]$opp, [int]$depth) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($opp -eq 'mcts') {
+        $toolOut = & .\bench_agent_arena.exe --mode=match --a=ppo --b=mcts `
+            "--games=$EvalGames" "--sims-a=$EvalSimsPpo" "--sims-b=$EvalSimsMcts" `
+            '--plies=200' '--opening=4' '--seed=20261218' '--paired-openings' `
+            '--backbone-ppo-a=mlp' "--load-a=$prefix" 2>&1
+    } else {
+        $toolOut = & .\bench_agent_arena.exe --mode=match --a=ppo --b=ab "--depth=$depth" `
+            "--games=$EvalGames" "--sims-a=$EvalSimsPpo" "--sims-b=1" `
+            '--plies=200' '--opening=4' '--seed=20261218' '--paired-openings' `
+            '--backbone-ppo-a=mlp' "--load-a=$prefix" 2>&1
+    }
+    Say ("eval[{0}] vs {1}: wall={2:N1}s exit={3}" -f $tag, $opp, $sw.Elapsed.TotalSeconds, $LASTEXITCODE)
+    $toolOut | Out-File -FilePath $log -Append -Encoding utf8
+    # ASCII-only match on purpose: PS 5.1 reads a BOM-less UTF-8 script as ANSI, so a Chinese
+    # literal here is both mojibake and (worse) it breaks parsing when it swallows a quote.
+    $toolOut | Where-Object { $_ -match 'VERDICT|Elo|ms/' } | ForEach-Object { Write-Host ("    " + $_) }
+}
+
+Eval-Against 'stage0' $Out 'mcts' 0
+Eval-Against 'stage0' $Out 'ab' 2
+
+# ---------------------------------------------------------------- stage 1: SFT warmup
+$t1 = Get-Date
+for ($r = 1; $r -le $SftRounds; $r++) {
+    $seed = 20261400 + $r
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $toolOut = & .\train_bc.exe --agent=ppo-mlp "--positions=$SftPositions" "--depth=$SftDepth" `
+        '--epochs=1' '--batch=16' '--lr=0.001' '--opening=8' "--seed=$seed" '--holdout=0' `
+        '--soft=1' "--soft-depths=$SftDepth" "--load=$Out" "--save=$Out" 2>&1
+    Say ("sft round {0} seed={1} wall={2:N1}s exit={3}" -f $r, $seed, $sw.Elapsed.TotalSeconds, $LASTEXITCODE)
+    $toolOut | Out-File -FilePath $log -Append -Encoding utf8
+}
+Say ("stage1 done in {0:N1} min" -f ((Get-Date) - $t1).TotalMinutes)
+Eval-Against 'stage1-SFT' $Out 'mcts' 0
+
+# ---------------------------------------------------------------- stage 2: RL self-play
+$envNames = 'CHESS_PPO_AWR_BETA', 'CHESS_PPO_AWR_CLIP', 'CHESS_PPO_DRAW_DENSE', 'CHESS_PPO_FAN_BACK', 'CHESS_PPO_AUX_OPP'
+foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
+if ($Awr -gt 0)       { Set-Item -Path 'Env:CHESS_PPO_AWR_BETA'   -Value "$Awr" }
+if ($DrawDense -gt 0) { Set-Item -Path 'Env:CHESS_PPO_DRAW_DENSE' -Value "$DrawDense" }
+if ($FanBack -gt 0)   { Set-Item -Path 'Env:CHESS_PPO_FAN_BACK'   -Value "$FanBack" }
+if ($AuxOpp -gt 0)    { Set-Item -Path 'Env:CHESS_PPO_AUX_OPP'    -Value "$AuxOpp" }
+
+$t2 = Get-Date
+for ($r = 1; $r -le $RlRounds; $r++) {
+    $sp = 'weights/_tjong_rl'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    # Hash BEFORE training: a round that changes nothing looks identical to a successful round
+    # in every log line. Measured cause of a zero-change round: the replay pool stays smaller
+    # than `replayBatchSize` (=64) => `learnFromReplay` / `awrLearnFromReplay` returns false and
+    # NO optimizer step happens (pool after 2 games x 20 plies is ~40 samples). So keep
+    # RlGames x RlPlies well above 64, and check the hash.
+    $hBefore = (Get-FileHash ($Out + '_actor')).Hash
+    # --a=ppo --b=ppo: each side runs its OWN self-play half; the A side's weights are kept.
+    # (same kind on both sides now gets an `_a_` / `_b_` prefix -- before this commit the two
+    #  sides wrote the SAME file and A's work was silently overwritten by B's.)
+    $toolOut = & .\bench_agent_arena.exe --mode=train --a=ppo --b=ppo `
+        "--games=$RlGames" "--sims=$RlSims" "--plies=$RlPlies" '--seed=20261218' `
+        '--backbone-ppo-a=mlp' '--backbone-ppo-b=mlp' `
+        "--load-a=$Out" "--load-b=$Out" "--save-prefix=$sp" 2>&1
+    Say ("rl round {0} wall={1:N1}s exit={2}" -f $r, $sw.Elapsed.TotalSeconds, $LASTEXITCODE)
+    $toolOut | Out-File -FilePath $log -Append -Encoding utf8
+    if (Test-Path ($sp + '_a_ppo_actor')) {
+        foreach ($suf in '_actor', '_critic') {
+            Copy-Item ($sp + '_a_ppo' + $suf) ($Out + $suf) -Force
+        }
+        Say "rl round ${r}: A side weights copied back to $Out"
+    } else {
+        # kindName(PPO) is the agent LABEL (e.g. "PPO+MCTS"), not the string "ppo", so glob for it.
+        $cand = Get-ChildItem ($sp + '_a_*_actor') -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($null -ne $cand) {
+            $stem = $cand.FullName.Substring(0, $cand.FullName.Length - 6)   # strip "_actor"
+            foreach ($suf in '_actor', '_critic') {
+                Copy-Item ($stem + $suf) ($Out + $suf) -Force
+            }
+            Say "rl round ${r}: A side weights copied back to $Out (from $stem)"
+        } else {
+            Say ("FAIL: rl round {0} produced no {1}_a_*_actor (see log)" -f $r, $sp)
+            break
+        }
+    }
+    if (($r % 2) -eq 0) { Eval-Against ("stage2-r$r") $Out 'mcts' 0 }
+    $hAfter = (Get-FileHash ($Out + '_actor')).Hash
+    if ($hAfter -eq $hBefore) {
+        Say ("WARN rl round {0}: weights are BIT-IDENTICAL to before => no optimizer step happened" -f $r)
+        Say "     (most likely: replay pool < replayBatchSize=64 => games x plies too small)"
+    }
+}
+foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
+Say ("stage2 done in {0:N1} min" -f ((Get-Date) - $t2).TotalMinutes)
+
+# ---------------------------------------------------------------- stage 3: final eval
+Eval-Against 'final' $Out 'mcts' 0
+Eval-Against 'final' $Out 'ab' 2
+Say "pipeline done. log = $log"
