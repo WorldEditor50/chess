@@ -75,6 +75,8 @@ static void verifyTransientWeightPathsOnce()
             /* [2026-12] 循环深度那一支的临时前缀也在这条检查里:
                漂出 `weights/_temp` 前缀 ⇒ "对弈期间不落盘"对它静默失效 */
             TMP_WEIGHTS_PPOMCTS_SEQLOOP,
+            /* [2026-12-18] MoE conv 专家 + 思维链 那一支的临时前缀同理 */
+            TMP_WEIGHTS_PPOMCTS_CONV_MOE_COT,
             TMP_WEIGHTS_SACAZ,
             TMP_WEIGHTS_SACAZ_MOE,
             TMP_WEIGHTS_SACAZ_MOE_MLP,

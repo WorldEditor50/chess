@@ -131,6 +131,17 @@ const AgentChoice kAgents[] = {
     */
     { "PPO+MCTS (深卷积残差,无MoE)",  ChessBoard::AGENT_PPOMCTS_CONV },
     /*
+       [2026-12-18 用户口径] **MoE 卷积残差 + 思维链** —— 用户:
+       "增加 ppo + mcts + alphazero + moe + convres + cot agent 到 gui 程序"。
+         * 骨干 = `Backbone::ConvExperts`（稀疏 MoE + conv2d/ResNet 专家, E=4 top-1,
+           4 个残差块, 23 通道）—— 与上面那一支（ConvDense, 无 MoE, 6 块, 独立类）**不是同一支**;
+         * 思维链 = 实测档（只开 C2 复核 `verifyPass`; 候选带恒 0）;
+         * 权重前缀沿用 `weights/ppomcts_conv_agent.dat`（MoE 版 conv 的既有检查点,
+           actor 1,291,884 参数, 与本支骨干逐位相同）⇒ 装上界面就有真权重;
+         * 模拟预算跟档位走（`cotMainSims()`, 与 MLP+思维链 同一口径）。
+    */
+    { "PPO+MCTS (MoE卷积残差+思维链)", ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT },
+    /*
        [2026-10 第五轮 用户口径] PPO+MCTS 的**第四个骨干** —— 用户:
        "整理以上方法实现新的 agent, 实现全新的 Transformer 适配方案, MLP 专家也同样适配优化"。
        它 = 序列 Transformer **提特征** -> 全局摘要适配 (逐平面均值/最大值 -> 逐平面偏置)
@@ -341,6 +352,8 @@ bool agentIsTrainable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
     /* [2026-12] 循环深度: 两个文件 (actor + critic; 带 #LOOP:2 标记) */
     case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE 卷积残差 + 思维链: 两个文件 (actor + critic) */
+    case ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT:
         return true;
     default:
         return false;
@@ -2494,6 +2507,9 @@ void MainWindow::selfCheckWorkerLoop()
             ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL,
             /* [2026-12] 循环深度: 面板要能看见"MoE 负载" (与 seq 同口径) 与循环深度读数 */
             ChessBoard::AGENT_PPOMCTS_SEQLOOP,
+            /* [2026-12-18] MoE 卷积残差 + 思维链: 面板要能看见"MoE 负载"那一节
+               (conv2d+ResNet 专家 E=4/top-1) 与思维链档位读数 (verifyRuns/verifySwaps) */
+            ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT,
 
             /* [2026-10] SAC 59e5233 还原版两支同样删除 (同上: 不再预加载, 列出来只是噪声)。
                两个类与它们的自检文本都还在, `test_sacaz` [14] 节仍在断言。 */

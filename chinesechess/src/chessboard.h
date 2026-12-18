@@ -533,6 +533,29 @@ public:
         */
         AGENT_PPOMCTS_SEQLOOP,
         /*
+           ================================================================
+           [2026-12-18] **PPO+MCTS+MoE+ConvResNet+思维链** (界面类型 AGENT_PPOMCTS_CONV_MOE_COT)
+           ================================================================
+           用户口径: "增加 ppo + mcts + alphazero + moe + convres + cot agent 到 gui 程序"。
+           它补上的是**当前界面缺的那一格**:
+             * `AGENT_PPOMCTS_CONV` 是**无 MoE 的深 ConvResNet** (独立类 `PPOMCTSConvAgent`,
+               `Backbone::ConvDense`) —— 它的 MoE 前身 (2026-10-17 之前那一支) 已从界面上撤掉;
+             * 本支 = **有 MoE 的 conv2d+ResNet 专家** (`Backbone::ConvExperts`,
+               `SparseMoE<ConvResNetExpert, 4, 1>`) **+ 实测档思维链** (`verifyPass`)。
+
+           三条口径:
+             1. **权重前缀沿用 `weights/ppomcts_conv_agent.dat`** —— 那份检查点就是 MoE 版
+                conv 的 (1,291,884 参数), 与本支的骨干**逐位相同** ⇒ 界面一启动就能载入真权重
+                (不是空网)。旧文档里"该前缀不再被读取"这句话因此作废: 它现在归本支。
+             2. **思维链只加 C2 复核**（`cotProfileAppliesTo()` 把它列进去）—— 2026-12-18 的
+                实测（80 局并账 34 胜 12 负 = 63.75%）支持"C2 复核在叶子值修好之后是正收益",
+                C3 候选带保持关（实测档）。
+             3. **模拟预算 = `PPO_SIMS`**（与 seq / seq-dense-conv 同档; MoE conv 专家比
+                6 块 dense conv 便宜, 但为了与既有读数可比不单独调）。
+            ⚠ **必须追加在枚举末尾** (同上面几条的理由): 值经 GUI 下拉框 userData 传出去。
+        */
+        AGENT_PPOMCTS_CONV_MOE_COT,
+        /*
            ---- [2026-11 结构优化 · 阶段 0.3] 哨兵: **必须是最后一个, 永远不要给它赋值** ----
 
            为什么要有它: agent 类型在 5 处**必须同时登记** (kPpoVariants[] /
@@ -1424,6 +1447,8 @@ private:
     Step bgDecide_PPOMCTS_TOKMOE_SHARED(int color, AgentType agentType);
     /* [2026-12] 循环深度 (1 块 × loopK, 权重共享; A2 臂) */
     Step bgDecide_PPOMCTS_SEQLOOP(int color, AgentType agentType);
+    /* [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 */
+    Step bgDecide_PPOMCTS_CONV_MOE_COT(int color, AgentType agentType);
 
     /*
        ========================================================================
@@ -1451,6 +1476,8 @@ private:
     Step bgThink_PPOMCTS_TOKMOE_SHARED(int color);
     /* [2026-12] 循环深度 (1 块 × loopK, 权重共享; A2 臂) */
     Step bgThink_PPOMCTS_SEQLOOP(int color);
+    /* [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 */
+    Step bgThink_PPOMCTS_CONV_MOE_COT(int color);
     Step bgThink_DQNMCTS(int color);
     Step bgThink_EVAB(int color);
     Step bgThink_SACAZ(int color);
@@ -1581,6 +1608,12 @@ private:
     static PPOMCTSAgent *m_sfPPOMCTSSeqLoop;
     /* 同上, 骨干换成 conv2d + ResNet 专家 (AGENT_PPOMCTS_CONV) */
     static PPOMCTSAgent *m_sfPPOMCTSConv;
+    /*
+       [2026-12-18] `AGENT_PPOMCTS_CONV_MOE_COT`: 有 MoE 的 conv2d+ResNet 专家 (ConvExperts)
+       + 实测档思维链。**必须有自己的常驻实例** —— 思维链档位 (verifyPass) 是实例成员,
+       与 AGENT_PPOMCTS_CONV(ConvDense, 无档位) 共用实例就会改到那一支的行为。
+    */
+    static PPOMCTSAgent *m_sfPPOMCTSConvMoeCot;
     static DQNMCTSAgent *m_sfDQNMCTS;
     static EVABAgent *m_sfEVAB;
     static SACAZAgent *m_sfSACAZ;
@@ -2092,7 +2125,9 @@ public:
                || type == AGENT_PPOMCTS_MLP_KILL
                || type == AGENT_PPOMCTS_TOKMOE_KILL
                /* [2026-12] 循环深度 (seq-loop) 的 critic 同样是标量 V(s) (同一个类) */
-               || type == AGENT_PPOMCTS_SEQLOOP;
+               || type == AGENT_PPOMCTS_SEQLOOP
+               /* [2026-12-18] MoE conv2d+ResNet 专家 + 思维链: 同一个类的 critic, 同样是标量 V(s) */
+               || type == AGENT_PPOMCTS_CONV_MOE_COT;
     }
     /*
      * 这一对选手**能不能**开"对局中克隆": 只要**至少一侧**是能做 BC 的学生就行 ——

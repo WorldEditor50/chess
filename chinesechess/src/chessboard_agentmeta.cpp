@@ -114,6 +114,13 @@ QString agentDisplayName(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
         return QStringLiteral("PPO+MCTS (seq主干/循环深度)");
     /*
+       [2026-12-18] **MoE + ConvResNet + 思维链**。名字必须同时写"MoE卷积残差"与"思维链":
+       它与 `AGENT_PPOMCTS_CONV`(无 MoE 的深卷积残差, 无档位) 是**同一族的两格**,
+       比分表上若同名就完全没法归因。
+    */
+    case ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT:
+        return QStringLiteral("PPO+MCTS (MoE卷积残差+思维链)");
+    /*
        [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (新类 SharedTrunkNet)。
        名字里必须写"共享trunk" —— 它与 "seq+token级MoE" 是**同一个骨干只换头怎么接**,
        两者若同名, 比分表上就完全没法归因 (这也正是它存在的意义)。
@@ -185,6 +192,8 @@ static bool agentCanExplore(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
     /* [2026-12] 循环深度 (seq-loop): 同一个类, 同样实现了 exploreAndTrain */
     case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类, 同样实现了 exploreAndTrain */
+    case ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT:
         return true;
     default:
         return false;
@@ -231,6 +240,8 @@ bool agentHasLearningRewardTable(ChessBoard::AgentType type)
     case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
     /* [2026-12] 循环深度 (seq-loop): 同一个类, 奖励口径逐字相同 */
     case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类, 奖励口径逐字相同 (档位不改奖励) */
+    case ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT:
     case ChessBoard::AGENT_DQNMCTS:
     case ChessBoard::AGENT_SACAZ:
     case ChessBoard::AGENT_SACAZ_MOE:
@@ -465,7 +476,9 @@ std::vector<std::string> ChessBoard::agentWeightFilesOf(AgentType type)
    算一次 —— 于是任何"跟运行时开关走"的取值 (档位 setCotTier / 口径开关) 一旦直接写成
    `f()` 就会被冻在启动那一刻的值上, 表现为"改了档位, 预算不变"。
    这类条目必须把函数挂在 `dyn` 上 (每次查表实时算), 把 `value` 留 0。
-   当前只有 AGENT_PPOMCTS_MLP_COT 属于这一类 —— 它由 setCotTier 决定 (1280 / 1160)。
+   当前属于这一类的是**开花所有"带思维链档位"的 PPO 变体**: AGENT_PPOMCTS_MLP_COT 与
+   AGENT_PPOMCTS_CONV_MOE_COT (2026-12-18 新增) —— 它们的预算由 setCotTier 决定
+   (实测档 1280 / 旧档 1160), 所以必须挂 `dyn = &ChessBoard::cotMainSims`。
 */
 struct AgentSimsEntry
 {
@@ -482,6 +495,12 @@ static const AgentSimsEntry kAgentSimsTable[] = {
     { ChessBoard::AGENT_PPOMCTS_SEQPLAIN, PPO_SIMS },
     /* [2026-12] 循环深度: 每模拟代价与 seq 同档 (实测 213 ms/步 @200 sims) ⇒ 同预算 */
     { ChessBoard::AGENT_PPOMCTS_SEQLOOP, PPO_SIMS },
+    /*
+       [2026-12-18] MoE conv2d+ResNet 专家 + 思维链: 它开着实测档的 C2 复核 ⇒ 预算必须
+       **跟档位走** (与 MLP+思维链 同一行口径: 按总模拟数对齐; 静态初始化时求值会失效,
+       所以挂 `dyn` 而不是写常数)。
+    */
+    { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT, 0, &ChessBoard::cotMainSims },
     { ChessBoard::AGENT_PPOMCTS_TOKMOE, PPO_TOKMOE_SIMS },
     /* [2026-11 O17] 共享 trunk: 每模拟只跑**一次**骨干 ⇒ 同墙钟能给更多模拟 (见常量) */
     { ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED, PPO_TOKMOE_SHARED_SIMS },
@@ -576,6 +595,8 @@ void ChessBoard::resetAgentNonParamState(AgentType type)
     case AGENT_PPOMCTS_SEQPLAIN:
     /* [2026-12] 循环深度: 同一个类, loss-free 偏置同样在"不参数化"那一类里 */
     case AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类, 同样要清 loss-free 偏置 */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
     case AGENT_PPOMCTS_TOKMOE:
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 同一个类, loss-free 均衡偏置同样在"不参数化"那一类里 ——

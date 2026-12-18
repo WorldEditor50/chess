@@ -167,6 +167,8 @@ ChessBoard::HumanEndChannel ChessBoard::humanEndChannel(AgentType type)
     case AGENT_PPOMCTS_TOKMOE_KILL:
     /* [2026-12] 循环深度: 同一个类, 终局回填通道逐字相同 */
     case AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类, 终局回填通道逐字相同 (档位不影响这条通道) */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
         return HUMAN_END_REAL_SAMPLE;
     /* 显式列出而不是 default: 见上面的理由 (新增一支时编译器会提醒这里要想一次) */
     case AGENT_PG:
@@ -278,6 +280,8 @@ bool ChessBoard::notifyHumanGameEnd(int result)
         case AGENT_PPOMCTS_TOKMOE_SHARED: agent = m_sfPPOMCTSTokMoeShared; break;
         /* [2026-12] 循环深度: 自己的实例 (拿错会把终局值写进另一支的样本池) */
         case AGENT_PPOMCTS_SEQLOOP: agent = m_sfPPOMCTSSeqLoop; break;
+        /* [2026-12-18] MoE conv 专家 + 思维链: 自己的实例 (与 AGENT_PPOMCTS_CONV 不是同一个对象) */
+        case AGENT_PPOMCTS_CONV_MOE_COT: agent = m_sfPPOMCTSConvMoeCot; break;
         default:                                             break;
         }
         instanceExists = (agent != nullptr);
@@ -758,6 +762,34 @@ Step ChessBoard::bgThink_PPOMCTS_SEQLOOP(int color)
     });
 }
 
+Step ChessBoard::bgThink_PPOMCTS_CONV_MOE_COT(int color)
+{
+    /*
+       [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 (AGENT_PPOMCTS_CONV_MOE_COT)。
+       构造必须走 makePpomctsConvMoeCotAgent (ConvExperts + 实测档思维链) —— 手抄参数会让
+       参数量/档位与权重对不上。模拟预算 = `agentSimsOf(...)` = `cotMainSims()`
+       (它开着 C2 复核, 预算跟档位走, 与 MLP+思维链 同一个口径)。
+    */
+    if (m_sfPPOMCTSConvMoeCot == nullptr) {
+        m_sfPPOMCTSConvMoeCot = makePpomctsConvMoeCotAgent(env);
+        applyPpoBalance(*m_sfPPOMCTSConvMoeCot);
+        auto it = s_weightPaths.find(AGENT_PPOMCTS_CONV_MOE_COT);
+        if (it != s_weightPaths.end())
+            m_sfPPOMCTSConvMoeCot->loadModel(it->second);
+    }
+    preTrainThenDecide(m_sfPPOMCTSConvMoeCot, color);
+    /*
+       [2026-12-18] 决策前**再写一次**思维链档位 —— 与 token-MoE / MLP+思维链 那两个入口
+       同一写法, 于是 `ChessBoard::setCotEnabled` 在运行期就生效 (构造时装配与决策时装配
+       调的是同一个 `applyCotProfile`, 不会长出两套口径)。
+    */
+    applyCotProfile(m_sfPPOMCTSConvMoeCot, AGENT_PPOMCTS_CONV_MOE_COT);
+    return finishDecisionSearchPPO(m_sfPPOMCTSConvMoeCot, [&] {
+        return m_sfPPOMCTSConvMoeCot->selectMove(color,
+                                                 agentSimsOf(AGENT_PPOMCTS_CONV_MOE_COT), 0.0f);
+    });
+}
+
 Step ChessBoard::bgThink_PPOMCTS_TOKMOE_SHARED(int color)
 {
     /*
@@ -1156,6 +1188,9 @@ Step ChessBoard::aiThinkRawLocked(int color)
     /* [2026-12] 循环深度 (1 块 × loopK): 同一套搜索/训练, 只有骨干里的循环不同 */
     case AGENT_PPOMCTS_SEQLOOP:
         return bgThink_PPOMCTS_SEQLOOP(color);
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一套搜索/训练, 骨干 = ConvExperts + 实测档 */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
+        return bgThink_PPOMCTS_CONV_MOE_COT(color);
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return bgThink_PPOMCTS_TOKMOE_SHARED(color);
     case AGENT_DQNMCTS:
@@ -1872,6 +1907,32 @@ Step ChessBoard::bgDecide_PPOMCTS_SEQLOOP(int color, AgentType agentType)
     });
 }
 
+Step ChessBoard::bgDecide_PPOMCTS_CONV_MOE_COT(int color, AgentType agentType)
+{
+    /*
+       [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 的决策入口。
+       与其它 PPO 共享同一份实现, 只有骨干 (ConvExperts) + 实测档思维链不同;
+       构造走 makePpomctsConvMoeCotAgent (一处给全), 模拟预算 = cotMainSims()
+       (档位跟预算一起走, 与 MLP+思维链 同口径)。
+    */
+    PPOMCTSAgent *ag = decisionInstance(m_sfPPOMCTSConvMoeCot, AGENT_PPOMCTS_CONV_MOE_COT);
+    if (ag == nullptr) {
+        m_sfPPOMCTSConvMoeCot = makePpomctsConvMoeCotAgent(env);
+        applyPpoBalance(*m_sfPPOMCTSConvMoeCot);
+        ag = m_sfPPOMCTSConvMoeCot;
+        auto it = s_weightPaths.find(AGENT_PPOMCTS_CONV_MOE_COT);
+        if (it != s_weightPaths.end()) {
+            ag->loadModel(it->second);
+        }
+    }
+    preTrainThenDecide(ag, color);
+    /* [2026-12-18] 决策前再写一次思维链档位 ⇒ setCotEnabled 运行期生效 (同 MLP+思维链) */
+    applyCotProfile(ag, AGENT_PPOMCTS_CONV_MOE_COT);
+    return finishDecisionSearchPPO(ag, [&] {
+        return ag->selectMove(color, agentSimsOf(AGENT_PPOMCTS_CONV_MOE_COT), 0.0f);
+    });
+}
+
 Step ChessBoard::bgDecide_PPOMCTS_TOKMOE_SHARED(int color, AgentType agentType)
 {
     /*
@@ -1952,6 +2013,9 @@ Step ChessBoard::decideOnEnvRawLocked(int color, AgentType agentType)
     /* [2026-12] 循环深度 (1 块 × loopK): 同一套决策, 只有骨干里的循环不同 */
     case AGENT_PPOMCTS_SEQLOOP:
         return bgDecide_PPOMCTS_SEQLOOP(color, agentType);
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一套决策, 骨干 = ConvExperts + 实测档 */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
+        return bgDecide_PPOMCTS_CONV_MOE_COT(color, agentType);
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return bgDecide_PPOMCTS_TOKMOE_SHARED(color, agentType);
     default:

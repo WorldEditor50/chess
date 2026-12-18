@@ -320,6 +320,13 @@ static const char *TMP_WEIGHTS_PPOMCTS_SEQPLAIN = "weights/_temp_train_ppomcts_s
 */
 static const char *TMP_WEIGHTS_PPOMCTS_SEQLOOP = "weights/_temp_train_ppomcts_seqloop";
 /*
+   [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 (AGENT_PPOMCTS_CONV_MOE_COT) 的临时前缀。
+   同样**必须独立**: 它写出的也是 `<prefix>_actor` / `<prefix>_critic`, 与 AGENT_PPOMCTS_CONV
+   的临时前缀 (`weights/_temp_train_ppomcts_conv`) 只差一个名字 —— 共用就会把"另一支跑剩的
+   那一轮"当成本轮的起点读到 (结构指纹相同 ⇒ 守卫拦不住, 这正是最坏的那种静默)。
+*/
+static const char *TMP_WEIGHTS_PPOMCTS_CONV_MOE_COT = "weights/_temp_train_ppomcts_conv_moe_cot";
+/*
    [2026-11 O17] actor/critic **共享 trunk** 那一支 (AGENT_PPOMCTS_TOKMOE_SHARED) 的临时前缀。
    必须独立, 而且理由比上面几支更强: 它的权重**文件布局**就不同 ——
    `_actor` = [骨干|策略头], `_critic` = **[价值头]** (不含骨干)。
@@ -458,6 +465,8 @@ PPOMCTSAgent *makePpomctsTokMoeAgent(Chess &env);
 PPOMCTSAgent *makePpomctsSeqPlainAgent(Chess &env);
 /* [2026-12] 循环深度 (1 块 × loopK, 权重共享; A2 臂) —— 见 chessboard_agentprofile.cpp */
 PPOMCTSAgent *makePpomctsSeqLoopAgent(Chess &env);
+/* [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 (AGENT_PPOMCTS_CONV_MOE_COT) */
+PPOMCTSAgent *makePpomctsConvMoeCotAgent(Chess &env);
 PPOMCTSAgent *makePpomctsMlpCotAgent(Chess &env);
 PPOMCTSAgent *makePpomctsMlpKillAgent(Chess &env);
 PPOMCTSAgent *makePpomctsTokMoeKillAgent(Chess &env);
@@ -595,6 +604,12 @@ QString mixedOpponentRoundLine(const PPOMCTSAgent &ag);
    启动加载 (chessboard_lifecycle.cpp 的 startupLoad) 按这张表扫 weights/;
    加一支有权重的 agent 必须同时进这张表, 否则它永远不会被预加载。
 */
-extern const ChessBoard::AgentType kWeightAgents[17];   /* 长度固定: 见定义处的 17 个条目 */
+/*
+   ⚠ **长度必须与定义处的条目数一致** (这里写死了 18):
+   2026-12-18 加 AGENT_PPOMCTS_CONV_MOE_COT 时这里还是 17 ⇒ 编译报
+   `C2078 初始值设定项太多` —— 那其实是这条声明在替你数条目 (好消息,
+   但如果有人"改成不写长度"就失去了这个提醒)。加一支 agent 时**两处一起改**。
+*/
+extern const ChessBoard::AgentType kWeightAgents[18];   /* 长度固定: 见定义处的 18 个条目 */
 
 #endif  /* CHESSBOARD_INTERNAL_HPP */

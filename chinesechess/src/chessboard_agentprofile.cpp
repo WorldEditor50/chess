@@ -409,6 +409,19 @@ static const PpoVariantSpec kPpoVariants[] = {
        读数见 chinesechess/docs/loop_transformer_agent_2026_12.md §9.3/§9.4 (P2 gate = No-Go 但用户口径要求接入)。
     */
     { ChessBoard::AGENT_PPOMCTS_SEQLOOP,   RL::PPO::Backbone::SeqLoop,           0, true, 0, true, 4, 1, true, 0.0f, false, false, false, true,  PpoRewardProfile::None, false, false, /*loopK=*/2 },
+    /*
+       [2026-12-18] **MoE conv2d+ResNet 专家 + 思维链**（用户口径:"增加 ppo + mcts +
+       alphazero + moe + convres + cot agent 到 gui 程序"）。
+         * 骨干 = `Backbone::ConvExperts`（`SparseMoE<ConvResNetExpert, 4, 1>`, 4 个残差块,
+           23 通道含坐标/区域通道）—— 与 `AGENT_PPOMCTS_CONV` 的 **ConvDense**（无 MoE,
+           6 块, 独立类 `PPOMCTSConvAgent`）**不是同一支**：这一支有门控/专家/负载均衡;
+         * 奖励口径 = `Cot` ⇒ 实测档的 **C2 复核**（`verifyPass`），候选带保持 0;
+         * `cvCls = false`（走 `PPOMCTSAgent` 那一份代码，不是独立类）,
+           `pos2d = false`（conv 骨干没有位置编码旋钮，构造点刻意不调 applyPpomctsPosMode）。
+         ⚠ 权重前缀沿用 `weights/ppomcts_conv_agent.dat`（MoE 版 conv 的既有检查点,
+           1,291,884 参数, 与本支骨干**逐位相同**）⇒ 一装上界面就有真权重, 不是空网。
+    */
+    { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT, RL::PPO::Backbone::ConvExperts,   0, true, 0, true, 4, 1, true, 0.0f, false, false, false, false, PpoRewardProfile::Cot,  false, false },
 };
 static const int kPpoVariantCount = (int)(sizeof(kPpoVariants) / sizeof(kPpoVariants[0]));
 
@@ -543,7 +556,16 @@ bool ChessBoard::cotProfileAppliesTo(AgentType type)
               注意**不是**给 AGENT_PPOMCTS_MLP 打开 —— 那一支是对照用的便宜骨干,
               它的读数必须保持逐位可比; 这一支是"换了个实验条件的同一骨干"。
            */
-           (type == ChessBoard::AGENT_PPOMCTS_MLP_COT);
+           (type == ChessBoard::AGENT_PPOMCTS_MLP_COT) ||
+           /*
+              [2026-12-18 用户口径] MoE conv2d+ResNet 专家 + 思维链。
+              同样**不是**给 AGENT_PPOMCTS_CONV（无 MoE 的深卷积）打开: 那一支是对照臂。
+              这一支拿的是"实测档"——只开 C2 复核（`verifyPass`）, 候选带恒 0。
+              依据: 2026-12-18 的 80 局并账（同一权重两侧, 只差 `--cot-ppo-a=2`）
+              34 胜 12 负 34 和 = 63.75%; 见
+              `chinesechess/docs/agent_training_flow_2026_12.md` §7bis。
+           */
+           (type == ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT);
     /*
        ⚠ `AGENT_PPOMCTS_MLP_KILL` (MLP 专家 + 贪婪杀敌) **故意不在这张名单里**:
        那一支换的是**奖励口径** (`applyGreedyKillProfile`), 它要回答的问题是
@@ -1067,6 +1089,22 @@ PPOMCTSAgent *makePpomctsSeqLoopAgent(Chess &env)
     */
     return makePpomctsVariant(env, ChessBoard::AGENT_PPOMCTS_SEQLOOP);
 }
+/*
+ * ================================================================
+ *  [2026-12-18 用户口径] **AGENT_PPOMCTS_CONV_MOE_COT 的构造点**
+ * ================================================================
+ *  "ppo + mcts + alphazero + moe + convres + cot agent"。
+ *  参数全在 `kPpoVariants[]` 那一行 (backbone = ConvExperts, reward = Cot,
+ *  cvCls = false, pos2d = false), 所以**这里只转调那一处** ——
+ *  手抄参数就是"训练用的那一支与决策用的那一支对不上"的老路。
+ *  ⚠ 思维链档位由 `applyPpoInferenceDefaults` 那一段的 `applyCotProfile` 接线
+ *    (实测档: verifyPass=true, candidateBand=0)。
+ * ================================================================
+ */
+PPOMCTSAgent *makePpomctsConvMoeCotAgent(Chess &env)
+{
+    return makePpomctsVariant(env, ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT);
+}
 PPOMCTSAgent *makePpomctsSeqPlainAgent(Chess &env)
 {
     /* [2026-11 阶段 0.1] 构造转调 spec 表 (posMode2d = true) */
@@ -1315,6 +1353,8 @@ static const TmpWeightsEntry kTmpWeightsTable[] = {
     { ChessBoard::AGENT_PPOMCTS_SEQPLAIN, TMP_WEIGHTS_PPOMCTS_SEQPLAIN },
     /* [2026-12] 循环深度: 自己的临时前缀 (权重带 #LOOP:2 标记, 与没有标记的任何一支互不通用) */
     { ChessBoard::AGENT_PPOMCTS_SEQLOOP, TMP_WEIGHTS_PPOMCTS_SEQLOOP },
+    /* [2026-12-18] MoE conv 专家 + 思维链: 自己的临时前缀 (与 conv-dense 那一支同名结构, 必须分开) */
+    { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT, TMP_WEIGHTS_PPOMCTS_CONV_MOE_COT },
     /* [2026-11 O17] 共享 trunk: 自己的临时前缀 (权重布局与 tok-moe 不同, 见常量定义) */
     { ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED, TMP_WEIGHTS_PPOMCTS_TOKMOE_SHARED },
     /* [2026-11] MLP 专家 + 思维链: 自己的临时前缀 */

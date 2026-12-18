@@ -80,6 +80,8 @@ AgentBase *ChessBoard::agentInstance(AgentType type) const
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain;
     /* [2026-12] 循环深度 (1 块 × loopK, 权重共享): 自己的常驻实例 */
     case AGENT_PPOMCTS_SEQLOOP: return m_sfPPOMCTSSeqLoop;
+    /* [2026-12-18] MoE conv 专家 + 思维链: 自己的常驻实例 (档位是实例成员, 不能与 conv-dense 共用) */
+    case AGENT_PPOMCTS_CONV_MOE_COT: return m_sfPPOMCTSConvMoeCot;
     case AGENT_DQNMCTS:     return m_sfDQNMCTS;
     case AGENT_EVAB:        return m_sfEVAB;
     case AGENT_SACAZ:       return m_sfSACAZ;
@@ -258,6 +260,16 @@ AgentBase *ChessBoard::makeAgentInstance(AgentType type)
         applyPpoBalance(*ag);
         return ag;
     }
+    case AGENT_PPOMCTS_CONV_MOE_COT: {
+        /*
+           [2026-12-18] MoE conv2d+ResNet 专家 + 思维链: 参数 (ConvExperts + 实测档思维链)
+           只有 makePpomctsConvMoeCotAgent 一处给全 —— 同一条纪律: 手抄参数就是
+           "训练/决策两支结构或档位对不上"的老路。
+        */
+        PPOMCTSAgent *ag = makePpomctsConvMoeCotAgent(env);
+        applyPpoBalance(*ag);
+        return ag;
+    }
     case AGENT_PPOMCTS_TOKMOE_SHARED: {
         /*
            [2026-11 O17] 共享 trunk: 参数 (含 E/K + 2d 位置编码 + 思维链档位 +
@@ -340,6 +352,9 @@ bool ChessBoard::saveWeightsOf(AgentBase *inst, AgentType type, const std::strin
     /* [2026-12] 循环深度: 同一个类, 写自己前缀的 _actor/_critic (带 #LOOP:2 标记) */
     case AGENT_PPOMCTS_SEQLOOP:
         return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类, 写自己前缀的 _actor/_critic */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
+        return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
     /* [2026-11 O17] 共享 trunk: 同样两个文件 (`_critic` 里只有价值头, 见 save 的说明) */
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return static_cast<PPOMCTSAgent *>(inst)->saveModel(filepath);
@@ -380,6 +395,8 @@ bool ChessBoard::loadWeightsInto(AgentBase *inst, AgentType type, const std::str
     case AGENT_PPOMCTS_SEQPLAIN: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     /* [2026-12] 循环深度: 读自己前缀的 _actor/_critic (带 #LOOP:2 标记, 错配响亮失败) */
     case AGENT_PPOMCTS_SEQLOOP: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
+    /* [2026-12-18] MoE conv 专家 + 思维链: 读自己前缀的 _actor/_critic (ConvExperts 结构) */
+    case AGENT_PPOMCTS_CONV_MOE_COT: return static_cast<PPOMCTSAgent *>(inst)->loadModel(filepath);
     /* [2026-11 O17] 共享 trunk: 读自己的 _actor (骨干+策略头) / _critic (价值头) */
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-11] MLP 专家 + 思维链: 读自己的 _actor/_critic */
@@ -483,6 +500,15 @@ static const DefaultWeightPathEntry kDefaultWeightPathTable[] = {
     复用任何前缀都会让"载入时结构不匹配"变成一次看起来像文件损坏的失败。
     */
     { ChessBoard::AGENT_PPOMCTS_SEQLOOP, "weights/ppomcts_seqloop_agent.dat" },
+    /*
+    [2026-12-18 用户口径] **MoE conv2d+ResNet 专家 + 思维链** 的正式前缀。
+    它**刻意沿用** `weights/ppomcts_conv_agent.dat` —— 那份 6.9 MB 的检查点就是 MoE 版
+    conv 的 (actor 1,291,884 参数), 与本支的骨干 (Backbone::ConvExperts, E=4 top-1)
+    **逐位相同** ⇒ 界面一装上就有真权重, 不是空网。上面 AGENT_PPOMCTS_CONV 那段注释里
+    "该前缀不再被读取"这句因此作废: 它现在归本支 (那一支用的是
+    `ppomcts_conv_dense_agent.dat`, 无 MoE, 两者结构不同, 互不通用)。
+    */
+    { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT, "weights/ppomcts_conv_agent.dat" },
     /*
     [2026-10-17 用户口径] **AGENT_PPOMCTS_CONV 换成独立类** (`PPOMCTSConvAgent`:
     无 MoE 的深 ConvResNet, 6 个残差块)。前缀**必须随结构换名** —— 新结构少 3 份专家
@@ -678,6 +704,8 @@ bool ChessBoard::hasAgentInstance(AgentType agentType) const
     case AGENT_PPOMCTS_SEQPLAIN: return m_sfPPOMCTSSeqPlain != nullptr;
     /* [2026-12] 循环深度: 自己的常驻实例 */
     case AGENT_PPOMCTS_SEQLOOP: return m_sfPPOMCTSSeqLoop != nullptr;
+    /* [2026-12-18] MoE conv 专家 + 思维链: 自己的常驻实例 */
+    case AGENT_PPOMCTS_CONV_MOE_COT: return m_sfPPOMCTSConvMoeCot != nullptr;
     default:              return false;
     }
 }
@@ -864,6 +892,15 @@ bool ChessBoard::loadAgentModel(AgentType agentType, const std::string &filepath
             applyPpoBalance(*m_sfPPOMCTSSeqLoop);
         }
         return m_sfPPOMCTSSeqLoop->loadModel(filepath);
+    }
+    case AGENT_PPOMCTS_CONV_MOE_COT: {
+        /* [2026-12-18] MoE conv 专家 + 思维链: 参数 (ConvExperts + 实测档思维链) 只有
+           makePpomctsConvMoeCotAgent 一处给全 */
+        if (m_sfPPOMCTSConvMoeCot == nullptr) {
+            m_sfPPOMCTSConvMoeCot = makePpomctsConvMoeCotAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSConvMoeCot);
+        }
+        return m_sfPPOMCTSConvMoeCot->loadModel(filepath);
     }
     case AGENT_PPOMCTS_TOKMOE_SHARED: {
         /* [2026-11 O17] 共享 trunk: 参数 (含 E/K + 2d 编码 + 档位 + 融合开关) 只有

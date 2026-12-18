@@ -74,6 +74,8 @@ bool ChessBoard::bcSupported(AgentType type)
     case AGENT_PPOMCTS_TOKMOE_SHARED:
     /* [2026-12] 循环深度: 同一个类 + 同一套胶水层 (BC 走 bcGradSparse 合法列口径) */
     case AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类 + 同一套胶水层 (档位不改 BC 通路) */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
     case AGENT_SACAZ:
     case AGENT_SACAZ_MOE:
     case AGENT_SACAZ_MOE_MLP:
@@ -425,6 +427,10 @@ void ChessBoard::bcOnStudentMove(AgentType studentType, const Chess &pos, int co
         break;
     /* [2026-12] 循环深度: 同一个类, 同一份采集 */
     case AGENT_PPOMCTS_SEQLOOP:
+        bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
+        break;
+    /* [2026-12-18] MoE conv 专家 + 思维链: 同一个类, 同一份采集 */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
         bcCollectFromStudent(static_cast<PPOMCTSAgent *>(base), pos, color, teacher, softMoves, softProbs);
         break;
     /* [2026-11 O17] 共享 trunk: 同一个类, 同一份采集 */

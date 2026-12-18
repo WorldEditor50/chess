@@ -266,6 +266,12 @@ std::string ChessBoard::getAgentSelfCheck(AgentType type) const
             return m_sfPPOMCTSSeqLoop->selfCheckReport();
         }
         break;
+    /* [2026-12-18] MoE conv 专家 + 思维链 的自检: 同一个类的 selfCheckReport (按 Backbone 分支) */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
+        if (m_sfPPOMCTSConvMoeCot != nullptr) {
+            return m_sfPPOMCTSConvMoeCot->selfCheckReport();
+        }
+        break;
     /* [2026-11 O17] 共享 trunk 的自检: 同一个类的 selfCheckReport (里面多一节"共享口径") */
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         if (m_sfPPOMCTSTokMoeShared != nullptr) {
@@ -580,6 +586,23 @@ bool ChessBoard::getMoeLoad(AgentType type, MoeLoadSnapshot &out) const
             m_liveMoeProbe.store(m_sfPPOMCTSSeqLoop->moeRouteProbe(), std::memory_order_release);
         }
         break;
+    /*
+       [2026-12-18] MoE conv2d+ResNet 专家 + 思维链: 有棋盘级 MoE (SparseMoE<ConvResNetExpert,
+       4, 1>) ⇒ 负载读数与 SEQMLP/TOKMOE/SEQLOOP 同一套 (同一个类)。
+    */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
+        out.capable = true;
+        if (m_sfPPOMCTSConvMoeCot != nullptr) {
+            out.experts = m_sfPPOMCTSConvMoeCot->moeExpertCount();
+            out.topK = m_sfPPOMCTSConvMoeCot->moeTopK();
+            m_sfPPOMCTSConvMoeCot->moeUsage(out.total);
+            m_sfPPOMCTSConvMoeCot->moeUsageSplit(out.train, out.infer);
+            out.splitReady = !out.train.empty();
+            out.applicable = (out.experts > 0);
+            m_liveMoeProbe.store(m_sfPPOMCTSConvMoeCot->moeRouteProbe(),
+                                 std::memory_order_release);
+        }
+        break;
     default:
         break;
     }
@@ -805,6 +828,8 @@ bool ChessBoard::valueProbeOf(AgentType type, Chess &pos, int color, double &out
     /* [2026-11 O17] 共享 trunk 的 value 头也是标量 V(s) —— 值校准曲线同样成立 */
     /* [2026-12] 循环深度 (seq-loop) 的 critic 也是标量 V(s) (同一个类), 值校准成立 */
     case AGENT_PPOMCTS_SEQLOOP:
+    /* [2026-12-18] MoE conv 专家 + 思维链 的 critic 也是标量 V(s) (同一个类) */
+    case AGENT_PPOMCTS_CONV_MOE_COT:
     case AGENT_PPOMCTS_TOKMOE_SHARED:
         return static_cast<PPOMCTSAgent *>(base)->valueOfPosition(pos, color, out);
     default:

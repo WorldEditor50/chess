@@ -49,6 +49,8 @@ PPOMCTSAgent *ChessBoard::m_sfPPOMCTSTokMoe = nullptr;
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqPlain = nullptr;
 /* [2026-12] 循环深度那一支 (AGENT_PPOMCTS_SEQLOOP): 同一个类, 不同 Backbone (SeqLoop) + loopK */
 PPOMCTSAgent *ChessBoard::m_sfPPOMCTSSeqLoop = nullptr;
+/* [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 (AGENT_PPOMCTS_CONV_MOE_COT): 同一个类 */
+PPOMCTSAgent *ChessBoard::m_sfPPOMCTSConvMoeCot = nullptr;
 /*
    [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (AGENT_PPOMCTS_TOKMOE_SHARED):
    同一个类 (PPOMCTSAgent), 不同 Backbone (SeqTokenMoeShared) —— 骨干只有一份,
@@ -372,6 +374,19 @@ void ChessBoard::startupLoad()
             m_sfPPOMCTSSeqPlain = makePpomctsSeqPlainAgent(env);
             applyPpoBalance(*m_sfPPOMCTSSeqPlain);
         }, s_weightPaths[AGENT_PPOMCTS_SEQPLAIN], "PPO+MCTS (seq主干/无路由)");
+    }
+    if (s_weightPaths.count(AGENT_PPOMCTS_CONV_MOE_COT)) {
+        /*
+           [2026-12-18] MoE conv2d+ResNet 专家 + 思维链 的预加载: 与上面几块对称。
+           构造必须走 makePpomctsConvMoeCotAgent (ConvExperts + 实测档思维链) ——
+           手抄一遍会让"参数量 / 档位"与权重对不上。前缀沿用
+           `weights/ppomcts_conv_agent.dat`（MoE 版 conv 的既有检查点, 1,291,884 参数）。
+        */
+        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (MoE卷积残差+思维链) 权重…"));
+        loadInto(m_sfPPOMCTSConvMoeCot, nullptr, [&]() {
+            m_sfPPOMCTSConvMoeCot = makePpomctsConvMoeCotAgent(env);
+            applyPpoBalance(*m_sfPPOMCTSConvMoeCot);
+        }, s_weightPaths[AGENT_PPOMCTS_CONV_MOE_COT], "PPO+MCTS (MoE卷积残差+思维链)");
     }
     if (s_weightPaths.count(AGENT_DQNAB)) {
         emit busyMessage(QStringLiteral("正在载入 DQN+AB 权重… (主干 146 MB + 两个头)"));

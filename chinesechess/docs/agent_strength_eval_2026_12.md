@@ -1281,3 +1281,57 @@ bench_agent_arena.exe --mode=match --a=ppo --b=mcts --games=8 \
 `AGENT_PPOMCTS_TOKMOE_SHARED`、`AGENT_PPOMCTS_SEQLOOP`、`AGENT_PPOMCTS_CONV`
 （新前缀 `ppomcts_conv_dense_agent.dat`）。给它们补权重（BC 或 RL）是另一件事。
 
+---
+
+## 14. 2026-12-18 新增 GUI agent：**PPO+MCTS+MoE+ConvResNet+思维链**（`AGENT_PPOMCTS_CONV_MOE_COT`）
+
+用户口径："增加 ppo + mcts + alphazero + moe + convres + cot agent 到 gui 程序"。
+它补上的是界面上缺的那一格：`AGENT_PPOMCTS_CONV` 是**无 MoE 的深 ConvResNet**（独立类
+`PPOMCTSConvAgent`，ConvDense，6 块），而 **MoE 版 conv（ConvExperts）** 自 2026-10-17 起
+就不在界面上了 —— 这一支把「MoE + conv2d/ResNet 专家 + 实测档思维链」重新接进来。
+
+### 14.1 规格（`kPpoVariants[]` 那一行是唯一来源）
+
+| 项 | 值 |
+|---|---|
+| 枚举 / 显示名 | `AGENT_PPOMCTS_CONV_MOE_COT` / `PPO+MCTS (MoE卷积残差+思维链)` |
+| 骨干 | `Backbone::ConvExperts` = `SparseMoE<ConvResNetExpert, 4, 1>`（4 个残差块，23 通道含坐标/区域通道） |
+| 可训练参数 | **1,291,884**（actor；critic 1,980,795 字节级不同，见权重文件） |
+| 权重前缀 | **沿用 `weights/ppomcts_conv_agent.dat`** —— 那份 6.9 MB 的检查点就是 MoE 版 conv 的，与本支骨干**逐位相同** ⇒ 界面一装上就有真权重（不是空网） |
+| 思维链 | `PpoRewardProfile::Cot` ⇒ **实测档**：`verifyPass=true`、`candidateBand=0`（依据：2026-12-18 的 80 局并账 34 胜 12 负 = 63.75%，见 `agent_training_flow_2026_12.md` §7bis） |
+| 位置编码 | 无（conv 骨干没有旋钮；`posMode2d=false`，全仓唯一构造点刻意不调 `applyPpomctsPosMode`） |
+| 模拟预算 | `agentSimsOf()` = **`cotMainSims()` = 1280**（实测档；跟档位走，与 MLP+思维链 同值） |
+| 临时权重前缀 | `weights/_temp_train_ppomcts_conv_moe_cot`（与 conv-dense 那一支分开，防"读到另一支的残留"） |
+| 推理口径 | 与其它 PPO 变体同一份：`b=1.0 / K=2.0 / evaluatePositional() / c_puct=0.7`（`makePpomctsVariant` 那一段） |
+
+⚠ 与 `AGENT_PPOMCTS_CONV` **互不通用**：那一支是 `ConvDense`（无 MoE、6 块、独立类），
+参数 872,119，前缀 `ppomcts_conv_dense_agent.dat`。两者结构指纹不同 ⇒ 载错会被守卫拒。
+
+### 14.2 接线清单（"漏一处 = 静默"的那张表，一共 18 处）
+
+枚举（**追加在 `AGENT_PPOMCTS_SEQLOOP` 之后、`AGENT_COUNT` 之前**）+ 常驻实例指针
+（`m_sfPPOMCTSConvMoeCot`）+ 五处必登记：`kPpoVariants[]`、`kBgTrainableAgents[]`、
+`bgTrainRoundDispatch`、`decideOnEnvRawLocked`、`aiThinkRawLocked`；
+再加：`makeAgentInstance` / `agentInstance` / `hasAgentInstance` / `saveWeightsOf` /
+`loadWeightsInto` / `defaultWeightPath`（表）/ `TMP_WEIGHTS_*`（含 weightio 的自检名单）/
+`agentDisplayNameOf` / `agentCanExploreOf` / `agentHasLearningRewardTable` / `agentSimsOf` /
+`resetNonParamState`（loss-free 偏置）/ `cotProfileAppliesTo` / `valueProbeOfSupported` /
+`valueProbeOf` / `moeUsage` / `getAgentSelfCheck` / startupLoad 预加载块 /
+`mainwindow.cpp` 的 `kAgents`、`hasStorableWeights`、自检面板名单 /
+`test_gui_seq_wiring`（4 张表）+ `test_match`（3 张表）。
+
+⚠ **踩到的一个坑**：`chessboard_internal.hpp` 里 `kWeightAgents` 的 extern **写死了长度**
+（`extern const AgentType kWeightAgents[17];`）⇒ 加了第 18 个条目后编译报
+`C2078: 初始值设定项太多`（报错点在定义处最后一行，看起来像"另有一个数组"）。
+已改成 `[18]` 并在注释里写明"加一支 agent 时两处一起改"。
+
+### 14.3 验证
+
+| 项 | 读数 |
+|---|---|
+| 全量构建 | **exit 0** |
+| `test_gui_seq_wiring`（含 4 条新断言） | **107 条断言 / 0 失败 / exit 0**：显示名+前缀+文件清单（2 个文件）· 预算 1280 = `MLP+思维链` 的 1280 · **档位只给新支、不给 `AGENT_PPOMCTS_CONV` 对照臂** · `makePpomctsVariant` 口径 `b=1.00 K=2.00 局面项=1 c_puct=0.70` |
+| GUI 启动（offscreen，cwd=`chinesechess`） | `[weights] PPO+MCTS (MoE卷积残差+思维链): 212 ms` ⇒ **真权重载入成功**（不是空网） |
+| 组成口径的棋力冒烟（arena：`--backbone-ppo-a=conv --load-a=…/ppomcts_conv_agent.dat --cot-ppo-a=2 --hand-blend-ppo-a=1.0`） | 等时 150 ms、4 局：**4 胜 0 负 0 和**、材料 +2.0 |
+| 快速 `ctest -j 4`（排除 6 个 slow） | **39/40**，唯一失败是既存的 `test_value_head [1]`（P18，已归因，与本改动无关） |
+

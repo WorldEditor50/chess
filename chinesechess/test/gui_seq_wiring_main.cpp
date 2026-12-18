@@ -232,7 +232,10 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
             ChessBoard::AGENT_PPOMCTS_MLP_KILL,
             /* [2026-11] token-MoE + 贪婪杀敌: 把同一套优化应用到 transformer 骨干的第一支;
                它进这张表才能被"有显示名/有前缀/有文件清单"三条断言检查到 */
-            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL
+            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL,
+            /* [2026-12-18] MoE 卷积残差 + 思维链: 新类型必须进这张表, 否则"有显示名/
+               有前缀/有文件清单"三条断言根本检查不到它 */
+            ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT
         };
         int fallbackCnt = 0;
         int dupCnt = 0;
@@ -280,6 +283,9 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         const int ppoPlain  = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQPLAIN);
         /* [2026-12] 循环深度: 每模拟代价与 seq 同档 (A2 与 A1 本是同算力对照) ⇒ 同预算 */
         const int ppoSeqLoop = CB::agentSimsOf(CB::AGENT_PPOMCTS_SEQLOOP);
+        /* [2026-12-18] MoE 卷积残差 + 思维链: 开着 C2 复核 ⇒ 预算跟档位走 (同 COT 那一档) */
+        const int ppoConvMoeCot = CB::agentSimsOf(CB::AGENT_PPOMCTS_CONV_MOE_COT);
+        const int ppoMlpCot = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
         const int ppoTokMoe = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE);
         /* [2026-11 O17] 共享 trunk: 每模拟只跑一次骨干 ⇒ 预算**刻意**比 tok-moe 多 */
         const int ppoTokMoeShared = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE_SHARED);
@@ -304,6 +310,14 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
               "(c) PPO 的四支骨干预算刻意对齐 (等预算对弈的前提; seq-loop 与 seq 同档)");
         check(ppoTokMoe != ppoSeq,
               "(c) tok-moe 单独一档 (它每模拟贵 1.15x, 预算不同是刻意的)");
+        /*
+           [2026-12-18] MoE 卷积残差 + 思维链 的预算必须**跟 COT 那一档一致**
+           (`cotMainSims()` —— 它开着 C2 复核, 与 MLP+思维链 同一口径)。
+           漏挂 `dyn` 会让它在静态初始化时取一个过期值 ⇒ 这条断言会红。 */
+        std::printf("     COT 档位预算: MLP+思维链=%d, MoE卷积残差+思维链=%d\n",
+                    ppoMlpCot, ppoConvMoeCot);
+        check(ppoConvMoeCot > 0 && ppoConvMoeCot == ppoMlpCot,
+              "(c) MoE 卷积残差 + 思维链 的预算跟档位走 (与 MLP+思维链 同值)");
         /*
            [2026-11 O17] 共享 trunk 的预算是**另一个方向**的不同: 它每模拟只跑一次
            骨干 (tok-moe 跑两次), 所以同墙钟能搜更多 ⇒ 预算 > tok-moe 的预算。
@@ -392,6 +406,8 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
             { CB::AGENT_PPOMCTS_MLP_KILL,  "PPO-mlp-kill",     true,  true  },
             /* [2026-11] token-MoE + 贪婪杀敌: 有权重 + 两个文件 (结构同基座, 前缀必须独立) */
             { CB::AGENT_PPOMCTS_TOKMOE_KILL, "PPO-tokmoe-kill", true,  true  },
+            /* [2026-12-18] MoE 卷积残差 + 思维链: 有权重 + 两个文件 (前缀沿用 MoE 版 conv) */
+            { CB::AGENT_PPOMCTS_CONV_MOE_COT, "PPO-conv-moe-cot", true, true  },
             { CB::AGENT_DQNMCTS,            "DQNMCTS",          true,  true  },
             { CB::AGENT_DQNMCTS_MOE,        "DQNMCTS-moe",      true,  true  },
             { CB::AGENT_EVAB,               "EVAB",             true,  true  },
@@ -492,6 +508,19 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
                     (int)mlpCotOn, (int)mlpPlainOn);
         check(defaultOn && mlpCotOn, "(a) MLP 专家 + 思维链 那一支拿到档位");
         check(!mlpPlainOn, "(a) 对照臂 AGENT_PPOMCTS_MLP **不**拿档位 (历史读数可比)");
+        /*
+           [2026-12-18] MoE 卷积残差 + 思维链 同理: 拿档位的是"新开的那一支",
+           而**对照臂** AGENT_PPOMCTS_CONV (无 MoE 的深卷积) 必须保持不拿 ——
+           否则那一支的历史读数就全废了。
+        */
+        const bool convMoeCotOn = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_CONV_MOE_COT);
+        const bool convPlainOn  = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_CONV);
+        std::printf("     新 agent: MoE卷积残差+思维链=%d, 而 深卷积残差(对照)=%d\n",
+                    (int)convMoeCotOn, (int)convPlainOn);
+        check(defaultOn && convMoeCotOn,
+              "(a) MoE 卷积残差 + 思维链 那一支拿到档位");
+        check(!convPlainOn,
+              "(a) 对照臂 AGENT_PPOMCTS_CONV (无 MoE 深卷积) **不**拿档位 (历史读数可比)");
 
         CB::setCotEnabled(false);
         const bool offTok = CB::cotProfileAppliesTo(CB::AGENT_PPOMCTS_TOKMOE);
@@ -1028,7 +1057,9 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
             ChessBoard::AGENT_PPOMCTS_SEQLOOP,
             ChessBoard::AGENT_PPOMCTS_MLP_COT,
             ChessBoard::AGENT_PPOMCTS_MLP_KILL,
-            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL
+            ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL,
+            /* [2026-12-18] MoE 卷积残差 + 思维链 (ConvExperts + 实测档) */
+            ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT
         };
         const int kN = (int)(sizeof(kTypes) / sizeof(kTypes[0]));
         for (int i = 0; i < kN; i++) {

@@ -412,6 +412,14 @@ int main(int argc, char *argv[])
             { ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
               "PPO+MCTS (seq主干/无路由)", true },
             /*
+               [2026-12-18] PPO+MCTS 的 **MoE 卷积残差 + 思维链** (AGENT_PPOMCTS_CONV_MOE_COT)。
+               理由与上面几支逐字相同: 新增的界面 agent 类型必须覆盖"下拉框里选得到 +
+               显示名对得上 + 对弈时真的上报训练损失"; 漏掉这一行会**静默跳过它**。
+               代价: ConvExperts (1,291,884 参数) 与 conv 那一支同档, 10 手一局在预算内。
+            */
+            { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT,
+              "PPO+MCTS (MoE卷积残差+思维链)", true },
+            /*
                [2026-09 dev-dqnmcts-moetb] DQN+MCTS 的 **MoE+TB 专家骨干**那一支
                (独立类 DQNMCTSMOETbAgent)。它与上面 DQN+MCTS 那一支**不是同一个类**,
                而这里钉的是接口层面两件事: 下拉框里选得到它 (名字就是 agentDisplayName
@@ -1999,7 +2007,10 @@ int main(int argc, char *argv[])
             ChessBoard::AGENT_PPOMCTS_SEQMLP,
             /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一套轻量接口
                (没有实例时自检返回空串 —— 不引入建网开销) */
-            ChessBoard::AGENT_PPOMCTS_SEQPLAIN
+            ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
+            /* [2026-12-18] MoE 卷积残差 + 思维链: 同一套轻量接口
+               (没有实例时自检返回空串 —— 不引入建网开销) */
+            ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT
         };
         int reported = 0;
         for (ChessBoard::AgentType t : all) {
@@ -2825,7 +2836,9 @@ int main(int argc, char *argv[])
                                              /* [2026-10 第五轮] 新骨干同样存"真实决策样本" */
                                              CB::AGENT_PPOMCTS_SEQMLP,
                                              /* [2026-10 第五轮 · 下一步实验] 无路由对照臂: 同一个类 */
-                                             CB::AGENT_PPOMCTS_SEQPLAIN };
+                                             CB::AGENT_PPOMCTS_SEQPLAIN,
+                                             /* [2026-12-18] MoE 卷积残差 + 思维链: 同一个类 */
+                                             CB::AGENT_PPOMCTS_CONV_MOE_COT };
         const CB::AgentType rollout[] = { CB::AGENT_DQN, CB::AGENT_DQNMCTS,
                                           CB::AGENT_DQNAB, CB::AGENT_EVAB,
                                           CB::AGENT_SACAZ_OLD, CB::AGENT_SACAZ_OLD_MOE };
