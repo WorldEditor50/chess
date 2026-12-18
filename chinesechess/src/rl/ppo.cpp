@@ -1834,8 +1834,18 @@ void RL::PPO::bcGradDense(const Tensor &state, const Tensor &target)
 RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
                                         const std::vector<int> &legalIdx,
                                         const std::vector<int> &targetIdx,
-                                        const std::vector<float> &targetProb)
+                                        const std::vector<float> &targetProb,
+                                        float weight)
 {
+    /*
+       [2026-12-18 §T2] AWR 的逐样本权重（默认 1.0f ⇒ 与改动前逐位相同）。
+       `weight != 1.0f` 时**只允许**走稀疏(合法列掩码)口径: 全量那一支的梯度是
+       `p − t` 的稠密版, 没法用"缩目标"表达加权 CE ⇒ 宁可拒绝并计数, 不静默按 1 学。
+    */
+    const bool weighted = !(weight == 1.0f);
+    if (weighted && !(weight > 0.0f)) {
+        return BcOutcome::TargetMissed;   /* w ≤ 0: 该样本在 AWR 目标里"不该学" */
+    }
     /*
        ---- 0) 目标必须落在合法集里 (两个口径都要查) ----
        这一条**不是**可选的健全性检查: 目标落空时损失恒为 0 (读数完美), 而梯度是
@@ -1867,6 +1877,11 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
     /* ---- 回退/对照: 全量口径 ---- */
     if (!maskedTrainHead || head == nullptr || legalIdx.empty() ||
         !actorP.sparseOutputSupported() || head->g.w.numel() < head->w.numel()) {
+        if (weighted) {
+            /* [2026-12-18 §T2] 加权样本不允许偷偷按 1.0 学 ⇒ 丢弃并计数 (AWR 读数会显示) */
+            awrSkippedNoLegal++;
+            return BcOutcome::TargetMissed;
+        }
         Tensor dense;
         denseTarget(dense);
         bcGradDense(state, dense);
@@ -1896,7 +1911,9 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
     std::vector<float> dlogit(n, 0.0f);
     if (!degenerate) {
         for (std::size_t i = 0; i < n; i++) {
-            dlogit[i] = probs[i] - tgt[i];
+            /* [2026-12-18 §T2] 权重只乘在 dlogit 上: w=1.0f 时 `1.0f*x == x` ⇒ 逐位不变。
+               AWR 的"加权 CE"梯度就是 w·(p − t)（CE 对 logit 的导数乘常数）。 */
+            dlogit[i] = weighted ? (weight * (probs[i] - tgt[i])) : (probs[i] - tgt[i]);
         }
     }
 
@@ -1914,7 +1931,12 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
 
     sparsePolicyBackward(state, legalIdx, dlogit);
 
-    bcLossSum += ce;
+    /*
+       [2026-12-18 §T2] 损失账本改成**加权 CE**：`(double)1.0f == 1.0` 逐位精确 ⇒
+       `weight == 1.0f`（BC / DAgger 的全部既有路径）与改动前**逐位相同**。
+       `weight != 1.0f` 时这就是 AWR 的目标函数值 Σ(w·CE)（见 awrLearnFromReplay）。
+    */
+    bcLossSum += (double)weight * ce;
     bcSampleCount++;
     bcSamples++;
     bcSparseSteps++;
@@ -1958,6 +1980,119 @@ void RL::PPO::bcApplyGradients(float lr)
     }
     bcLossSum = 0.0;
     bcSampleCount = 0;
+}
+
+/* ==================================================================
+ *  [2026-12-18 §T2] AWR：Advantage-Weighted Regression
+ *
+ *    max_θ  E_{(s,π)~replay} [ w(s) · CE(π_target(s), π_θ(s|·)) ]
+ *    w(s) = exp( clamp( (G(s) − V(s)) / β , −weightClip , +weightClip ) )
+ *
+ *  为什么 AWR 而不是 PPO 的 ratio/裁剪（本仓库的具体处境）：
+ *    1. 回放池里既有"刚采的"也有几百轮前的样本，`oldProb` 早就不可信 ⇒
+ *       ratio 的分子分母不同源，裁剪与 KL 都在跟一个假基准较劲；
+ *    2. 我们**已经有**一条被 test_bc 的解析梯度闸门钉死的监督路径
+ *       (`bcGradSparse`)，加权 CE 就是 `dlogit = w·(p − t)`（CE 对 logit 的导数
+ *       乘常数），多一个乘号 ⇒ 数值风险几乎为零；
+ *    3. 象棋的回报分布**和棋占大头**，PPO 的 GAE 在这些样本上优势≈0（学不到东西），
+ *       AWR 的权重同样是 ≈1，但配合 §T3 的和棋稠密化奖励后，权重才有分辨力。
+ *
+ *  口径（逐条写死，读数按这个解释）：
+ *    * 优势 A = `s.valueTarget − value(s.state)`：`valueTarget` 是 `commitEpisode`
+ *      折现出来的 G（走子方视角），`value()` 是**同一个视角**的当前 V ⇒ 相减合法。
+ *      ⚠ 这里**每个样本多一次 critic 前向**（AWR 必须知道 A）。这是 AWR 相对 BC 的
+ *      固定成本：批大小 × epochs 次 critic 前向。
+ *    * 权重端点必须打出来（规则 4 的同一条教训）：β 太小 ⇒ 全部样本挤在 ±clip，
+ *      这时 AWR 退化成"只学最好与最坏的两撮"，`awrWeightMin/Max` 会立刻暴露它。
+ *    * 没有完整合法集的样本**跳过并计数**（`awrSkippedNoLegal`）：权重无法在稠密
+ *      口径里表达，静默按 1.0 学会让读数（批平均权重）变成一个假数。
+ *    * `awrLossSum` = 本函数调用期间的 `bcLossSum` 增量 = Σ(w·CE)（`bcGradSparse`
+ *      里的 `bcLossSum += (double)weight * ce`，`weight==1.0f` 时与改动前逐位相同）。
+ *    * 优化器/裁剪/RMSProp 口径**完全复用** `bcApplyGradients`（只动 actor，只写
+ *      `lastActorLoss`）⇒ AWR 不引入第二条数值路径。
+ * ================================================================== */
+bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
+                                 float beta, float weightClip)
+{
+    if (epochs <= 0 || batchSize == 0 || replay.size() < batchSize) {
+        return false;
+    }
+    /* β 是"优势换算成指数权重"的温度：β ≤ 0 会让 exp 指数爆炸 ⇒ 退回 1.0 并继续 */
+    if (!(beta > 1e-6f)) { beta = 1.0f; }
+    /* 端点裁剪必须给：没有它，一条 A=+8 的样本就能给出 w=2981，把整批梯度带走 */
+    if (!(weightClip > 0.0f)) { weightClip = 5.0f; }
+
+    std::uniform_int_distribution<std::size_t> pick(0, replay.size() - 1);
+    const double lossBefore = bcLossSum;
+    const long long learnedBefore = awrSamples;
+
+    resetMoeBatchStats();
+    /*
+       AWR 走 `bcGradSparse` 的逐样本反向路径 ⇒ **不开**延迟权重梯度
+       （延迟是 `learnFromReplay` 的批口径优化，见那里的长注释；这里口径必须与 BC 一致）。
+    */
+    deferDWGrad() = false;
+
+    for (int e = 0; e < epochs; e++) {
+        for (std::size_t b = 0; b < batchSize; b++) {
+            const std::size_t di = pickReplayIndex(pick);
+            ReplaySample &s = replay[di];
+            s.drawCount = (std::uint16_t)std::min<int>(65535, (int)s.drawCount + 1);
+            noteDraw(s);
+            /*
+               合法集是加权的前提（见上面"口径"第三条）。`actionIdx` 空 = 这条样本
+               没有可学目标（采样时被丢掉的），同样跳过。
+            */
+            if (!maskedTrainHead || s.legalIdx.empty() || s.actionIdx.empty()) {
+                awrSkippedNoLegal++;
+                continue;
+            }
+            /* A = G − V(s)，同一视角（走子方） */
+            const float vNow = value(s.state);
+            const float adv = s.valueTarget - vNow;
+            if (!std::isfinite((double)adv)) {
+                awrSkippedNoLegal++;
+                continue;
+            }
+            float x = adv / beta;
+            if (x > weightClip) { x = weightClip; }
+            if (x < -weightClip) { x = -weightClip; }
+            const float w = (float)std::exp((double)x);
+
+            const BcOutcome oc =
+                bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w);
+            if (oc != BcOutcome::Sparse) {
+                /* 目标落空 / 无稀疏头: `bcGradSparse` 内部已计数，这里不再计一次权重 */
+                continue;
+            }
+            if (awrSamples == 0) {
+                awrWeightMin = (double)w;
+                awrWeightMax = (double)w;
+            } else {
+                if ((double)w < awrWeightMin) { awrWeightMin = (double)w; }
+                if ((double)w > awrWeightMax) { awrWeightMax = (double)w; }
+            }
+            awrWeightSum += (double)w;
+            awrSamples++;
+        }
+    }
+    awrLossSum += (bcLossSum - lossBefore);
+    /*
+       一条样本都没学到 (全是"没有完整合法集"被跳过) 时**不调优化器**: RMSProp 即使
+       拿到的梯度恒为 0 也会走一步 (v 衰减 + 权重衰减), 那等于用一条空批改权重 ——
+       而 `bcSteps` (优化器步数) 会跟着涨, 面板上看起来"学了一轮"。这正是本工程最忌讳
+       的"读数与事实不符"。读数: `awrSkippedNoLegal == batchSize×epochs && awrSamples 不变`.
+    */
+    if (awrSamples > learnedBefore) {
+        finalizeMoeBatch();
+        bcApplyGradients(lr);
+    }
+    /*
+       批账本清零（与 `learnFromReplay` / `bcApplyGradients` 同一约定）：`bcLossSum` 已由
+       `bcApplyGradients` 复位；`awr*` 是**累计**读数，故意不清 —— 训练循环在每轮打印后
+       自己取差分。
+    */
+    return true;
 }
 
 /* ==================================================================

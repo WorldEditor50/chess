@@ -825,6 +825,71 @@ public:
     }
 
     /*
+     *  ================================================================
+     *   [2026-12-18 §T3] 终局值的两种"稠密化" (参考麻将 agent Tjong 的 fan backward)
+     *     fanBackwardScale : 番数加权 —— 赢的价值随"赢得有多彻底"缩放
+     *     drawDenseScale   : 和棋稠密化 —— 和棋不再是 0, 而是"落子后局面谁更好"
+     *  ================================================================
+     *
+     *  为什么需要 (本仓库的实测处境, 不是论文里的动机):
+     *    * 训练局里**判和占大头** (rl/ppo.h 记 87%); 和棋的终局值恒为 0 ⇒ 那一大批
+     *      样本的 MC 目标是 0, critic 只能学到一个常数, 策略项也没法区分
+     *      "我优势但没赢下来"与"我劣势但守和了" —— 这正是 `drawRewardFraction`
+     *      (整体惩罚和棋) 之外**缺的另一半**: 后者只说"和棋不好", 不说"哪一种和棋"。
+     *    * 赢局的终局值恒为 +1 ⇒ "二十回合前就赢定的碾压"与"对手送将的侥幸"
+     *      在价值目标上**一模一样**, 而 PPO 的优势估计完全依赖这个差别。
+     *
+     *  两者用的都是**同一个**量, 也必须是同一个 (否则两处口径会漂):
+     *      scoreLastMover = −Φ(s_end+1) = −trajectory.back().potential
+     *    它在 (−1,1) 内, 是"要走下一步的那一方(对手)"的势能取负 ⇒ **最后一步走子方**
+     *    对落子后局面的价值判断, 与 `finalOutcome` 同一视角 (胜 +1 / 负 −1)。
+     *    ⚠ 视角错这一步不会报错, 只会把"优势但和棋"学成"该庆幸" —— 所以两个系数的
+     *      注释里都写清"乘的是走子方视角的量"。
+     *
+     *  落点 (都在 `commitEpisode` 内, 各只有一处):
+     *    * 和棋: `finalOutcome = drawTerminalValue() + drawDenseScale × scoreLastMover`
+     *      (在 `terminalIsDraw` 分支里, 与 `drawRewardFraction` 同一处);
+     *    * 番数: `finalOutcome += fanBackwardScale × scoreLastMover`, 且**只在分胜负的
+     *      真终局**生效, 两个闸门都要过:
+     *        - `!terminalIsDraw` —— 和棋已由 `drawDenseScale` 用**同一个** scoreLastMover
+     *          稠密化过, 两个一起开就变成 (d+f)·scoreLastMover = 同一个量乘两遍;
+     *        - `!outcomeAlreadyShaped` —— 那是截断局自举 (`bootstrapOutcome()` 返回 ±V),
+     *          在自举局上再加"终局看起来多好"等于把价值函数算两遍 (症状是价值头来回漂,
+     *          不会报错)。
+     *    ⚠ 两个系数默认 **0.0f** ⇒ `0.0f * x == 0` 且 `finalOutcome + 0 == finalOutcome`
+     *      ⇒ 与改动前**逐位相同** (可以放 A/B: 开关只在这里)。
+     *    ⚠ 它们**不进权重文件** (和 `drawRewardFraction` 一样是训练口径), 面板读数请
+     *      看 `selfCheckReport` 的"防黑客"一节。
+     */
+    float drawDenseScale    = 0.0f;   /* 和棋终局值 += scale × scoreLastMover */
+    float fanBackwardScale  = 0.0f;   /* 终局值 += scale × scoreLastMover (仅真终局) */
+
+    /* 最后一步走子方对"落子后局面"的位置分 (见上面 §T3 的说明), ∈ (−1,1) */
+    float finalScoreLastMover(const std::vector<RL::Step> &trajectory) const
+    {
+        if (trajectory.empty()) {
+            return 0.0f;
+        }
+        return -trajectory.back().potential;
+    }
+
+    /*
+     *  ================================================================
+     *   [2026-12-18 §T2] AWR 的训练开关 + 唯一分派口
+     *  ================================================================
+     *  `awrBeta > 0` ⇒ 每步学习走 `RL::PPO::awrLearnFromReplay` (加权回归),
+     *  `awrBeta <= 0` (默认 0) ⇒ 与改动前**逐位相同**的 `learnFromReplay`。
+     *  用"非零"而不是"bool 开关 + 温度"两个旋钮: 本工程栽过"旋钮看起来接上了、
+     *  其实被另一个默认值短路"的事故 (见 `reuseTarget` 那一段), 一个数最能生效。
+     *  `awrMaxWeight` 是 exp 指数的端点裁剪 (权重的上界 e^w), 默认 5.0 ⇒ w ∈ [0.0067,148].
+     *  三个调用点 (`commitEpisode` / 两个在线口径) 全部走 `learnFromReplayDispatch()` ——
+     *  只改一处的话, 会出现"离线用 AWR、在线用 PPO"而**看不出**的混合口径。
+     */
+    float awrBeta      = 0.0f;   /* >0 才生效: AWR 的温度 β (优势 → 权重) */
+    float awrMaxWeight = 5.0f;   /* exp 指数端点裁剪 */
+    bool learnFromReplayDispatch();
+
+    /*
      *  贪婪口径下"吃这一手值多少"的唯一写法 (显式那一半; 势能那一半在 Φ 里)。
      *  与 `stone.h` 的 `stepReward()` 同源: 吃将不单设 (它是终局, 由 (3) 承担),
      *  不吃子只留每步代价。`victimValue` 取 `Stone::value`。

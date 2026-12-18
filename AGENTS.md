@@ -229,6 +229,7 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 | `chinesechess/docs/agent_strength_fixes_2026_12.md` | **棋力线一页速查**：问题清单（症状 / 根因 / 优化方法 / 读数 / 提交 / 回退开关）+ 方法学 + 无效方向 + 复跑清单 + 回归闸门 |
 | `chinesechess/docs/agent_strength_eval_2026_12.md` | 棋力线的**原始读数**（§9–§13 是 2026-12 的修复与逐 agent 对局；口径 / CI / 配对检验都在这里） |
 | `chinesechess/docs/agent_training_flow_2026_12.md` | **训练流程记录**（SFT→vs mcts-800→vs ab-1..4→混合，rollout 64 手、SFT 软目标）+ **ab-agent 深度阶梯的实测代价**（ab-5..9 哪些能做）+ seq/mlp 的对齐对照 |
+| `chinesechess/docs/tjong_style_training_2026_12.md` | **Tjong 风格训练**：AWR（`awrLearnFromReplay`）+ fan backward + 和棋稠密化 + 辅助任务（计划）+ 统一训练流程（计划）；规则 10 的四段评估、读数与待决策点 |
 | `rlcore/docs/architecture.md` | rlcore 分层与类契约（本文件规则 9 的展开，参考 MetaNN 组织） |
 | `rlcore/docs/migration_from_srcrl_2026_12.md` | `chinesechess/src/rl` → rlcore 的迁移路线与可行性评估（规则 10 的样板） |
 | `CLAUDE.md` / `README.md` | 构建方式与总体结构 |

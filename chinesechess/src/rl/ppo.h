@@ -1503,11 +1503,60 @@ public:
     BcOutcome bcGradSparse(const Tensor &state,
                            const std::vector<int> &legalIdx,
                            const std::vector<int> &targetIdx,
-                           const std::vector<float> &targetProb);
+                           const std::vector<float> &targetProb,
+                           /*
+                              [2026-12-18 §T2 AWR] **逐样本权重**（Advantage-Weighted
+                              Regression 的 exp(A/β)）: 只乘在这一条样本的 dlogit 上
+                              (`dlogit[i] = w·(p_i − t_i)`), 于是"加权交叉熵"的梯度。
+                              ⚠ 默认 **1.0f** ⇒ `1.0f * x == x`
+                              ⇒ 既有路径（BC / DAgger）**逐位不变**。
+                              ⚠ 只在**稀疏(合法列掩码)口径**下生效 —— 全量/回退那一支
+                              (`bcGradDense`) 无法用"缩小目标"表达加权 CE (p − w·t ≠ w(p − t)),
+                              所以 `weight != 1.0f` 走到回退时**丢弃该样本并计数**
+                              (`awrDenseRefused`), 而不是静默按 1.0 学。
+                           */
+                           float weight = 1.0f);
     /* 全量口径的 actor 交叉熵 (对照臂 / 稀疏路径不可用时的回退) */
     void bcGradDense(const Tensor &state, const Tensor &target);
     /* 应用累积的 BC 梯度: 只更新 actor, 只写 lastActorLoss */
     void bcApplyGradients(float lr);
+    /*
+       ================================================================
+       [2026-12-18 §T2] **AWR：Advantage-Weighted Regression**（off-policy 加权回归）
+       ================================================================
+       动机（参考麻将 agent Tjong 一类"监督 + 自对弈"的混合路线，以及 AWR 原文
+       Peng et al. 2019）：PPO 的 ratio/裁剪在**回放池里有大量陈旧样本**时很脆；
+       AWR 把策略更新换成一个**纯监督**的目标：
+
+           max_θ  E_{(s,π)~回放} [ w(s) · CE(π_target(s), π_θ(s|·)) ],
+           w(s) = exp( clamp( (G(s) − V(s)) / β , −clip , +clip ) )
+
+       好处（本仓库为什么值得试）：
+         * 它**没有** ratio 裁剪、没有 KL 项 ⇒ 与 `bcGradSparse` 同一套数值路径
+           （已由 test_bc 的解析梯度闸门钉住），可以拿现成的 masked softmax；
+         * 它的权重是"优势越大越像监督"，在**和棋占大头**的象棋里天然给"赢面"
+           样本更高权重（与 §T3"和棋稠密化"配套）；
+         * 它与 `bcGradSparse` 共用实现 ⇒ 出问题只在"权重怎么算"这一处。
+       ⚠ 默认**不动任何既有路径**：`awrLearnFromReplay` 只有显式调用才会跑到
+         （AWR 的开关是 `PPOMCTSAgent::awrEnabled`，默认 false）。
+       ================================================================
+    */
+    bool awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
+                            float beta, float weightClip);
+    /*
+       AWR 的读数（只读累计；口径=上面那个公式）：
+         awrSamples       : 真正参与更新的样本数
+         awrSkippedNoLegal: 因"没有完整合法集"被跳过的样本数（回退口径无法加权）
+         awrWeightSum     : Σw（批平均权重 = awrWeightSum / awrSamples）
+         awrWeightMin/Max : 实际用到的权重端点（**必须打出来**：β 选错时全挤在一个端点）
+         awrLossSum       : Σ (w·CE) —— 与 awrWeightSum 一起给出"加权后的批平均 CE"
+    */
+    long long awrSamples = 0;
+    long long awrSkippedNoLegal = 0;
+    double awrWeightSum = 0.0;
+    double awrWeightMin = 0.0;
+    double awrWeightMax = 0.0;
+    double awrLossSum = 0.0;
 
     /*
        BC 的读数 (**只读累计**, 不参与任何计算):

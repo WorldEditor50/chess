@@ -664,6 +664,116 @@ void section8(Chess &env)
     }
 }
 
+/* ================================================================
+ *  [9] §T3 终局值稠密化 (fan backward / 和棋稠密化) 的解析闸门
+ * ================================================================
+ *  [2026-12-18] 两个新系数 (`drawDenseScale` / `fanBackwardScale`, 默认 0) 都乘
+ *  `finalScoreLastMover = −Φ(s_end+1)`, 落在 `commitEpisode` 里。这里用**一条手工造的
+ *  1 步轨迹**把整条公式算到底 —— 不只断言"变了", 而是断言"变成了解析值":
+ *
+ *     reward_0        = 0 + 0 + γ·p                       (势能塑形, Φ_init=0)
+ *     和棋 + drawDenseScale=d : finalOutcome = −d·p,  回报 = −γ·d·p
+ *     胜/负 + fanBackwardScale=f: finalOutcome = ±1 − f·p, 回报 = γ·(±1 − f·p)
+ *
+ *  为什么值得这么细: "视角差一个负号"在这条链路上**不会报错**, 只会把
+ *  "我优势但和棋"学成"该庆幸"。解析闸门是唯一能立刻看出符号反了的东西。
+ * ================================================================ */
+void section9(Chess &env)
+{
+    using A = PPOMCTSAgent;
+    std::printf("\n[9] 终局值稠密化 (fan backward / 和棋稠密化) 的解析闸门\n");
+    env.reset();
+    const int a0 = 10 * 90 + 30;
+    const int a1 = 12 * 90 + 40;
+
+    /* 一条 1 步轨迹, 落子后势能 p = −0.6 (对手视角 ⇒ 最后走子方领先 0.6) */
+    const float p = -0.6f;
+
+    /* 返回 commitEpisode 后最后一个样本的 valueTarget (= returns[0]) */
+    auto oneStepReturn = [&](bool isDraw, float drawScale, float fanScale) {
+        A agent(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                RL::PPO::Backbone::MlpExperts);
+        agent.replayBatchSize = 0;      /* 只入池, 不学习 */
+        agent.ppo.clearReplay();
+        agent.drawDenseScale = drawScale;
+        agent.fanBackwardScale = fanScale;
+        agent.mirrorAugment = false;
+        RL::Tensor state(A::STATE_DIM, 1);
+        state.fill(0.0f);
+        agent.encodeState(state);
+        RL::Tensor target(A::ACTION_DIM, 1);
+        target.fill(0.0f);
+        target[a0] = 0.7f;
+        target[a1] = 0.3f;
+        std::vector<RL::Step> traj;
+        traj.emplace_back(state, target, 0.0f);
+        traj.back().potential = p;
+        agent.commitEpisode(traj, isDraw ? 0.0f : 1.0f, nullptr, 0.0f, false,
+                            /*outcomeAlreadyShaped*/ false, /*terminalIsDraw*/ isDraw);
+        if (agent.ppo.replaySize() == 0) { return 1.0e30f; }
+        return agent.ppo.replay.back().valueTarget;
+    };
+
+    const float gamma = 0.99f;
+    const float baseDraw = oneStepReturn(true, 0.0f, 0.0f);
+    const float baseWin  = oneStepReturn(false, 0.0f, 0.0f);
+    std::printf("  基线 (两个系数 0): 和棋回报 %+.6f, 胜局回报 %+.6f\n",
+                (double)baseDraw, (double)baseWin);
+    check(std::fabs((double)baseDraw) < 1e-6,
+          "默认 (全 0): 和棋的折现回报**恰好**为 0 (势能塑形自己相消)");
+    check(std::fabs((double)baseWin - (double)gamma) < 1e-5,
+          "默认 (全 0): 胜局回报 == γ·(+1) (与改动前同一个数)");
+
+    const float d = 0.5f;
+    const float drawDense = oneStepReturn(true, d, 0.0f);
+    const float wantDrawDense = -gamma * d * p;      /* = +0.297 */
+    std::printf("  和棋稠密化 d=%.2f: 回报 %+.6f (解析值 %+.6f)\n",
+                (double)d, (double)drawDense, (double)wantDrawDense);
+    check(std::fabs((double)drawDense - (double)wantDrawDense) < 1e-5,
+          "和棋稠密化: 回报 == −γ·d·Φ(s_end+1) (优势守和 ⇒ 正回报, 符号与推导一致)");
+
+    const float f = 0.4f;
+    const float fanWin = oneStepReturn(false, 0.0f, f);
+    const float wantFanWin = gamma * (1.0f - f * p);  /* = 0.99*(1+0.24) */
+    std::printf("  fan backward f=%.2f: 胜局回报 %+.6f (解析值 %+.6f)\n",
+                (double)f, (double)fanWin, (double)wantFanWin);
+    check(std::fabs((double)fanWin - (double)wantFanWin) < 1e-5,
+          "fan backward: 胜局回报 == γ·(1 − f·Φ(s_end+1)) (赢得越彻底 ⇒ 目标越大)");
+
+    /* 两个系数同时开: 和棋那一支只吃 drawDense, 胜局那一支只吃 fanBack */
+    const float both = oneStepReturn(true, d, f);
+    check(std::fabs((double)both - (double)wantDrawDense) < 1e-5,
+          "fan backward 不影响和棋分支 (和棋只吃 drawDenseScale)");
+
+    /* 截断局自举 (outcomeAlreadyShaped=true) 不吃 fan backward: 否则价值会算两遍 */
+    {
+        A agent(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                RL::PPO::Backbone::MlpExperts);
+        agent.replayBatchSize = 0;
+        agent.ppo.clearReplay();
+        agent.fanBackwardScale = 0.4f;
+        agent.mirrorAugment = false;
+        RL::Tensor state(A::STATE_DIM, 1);
+        state.fill(0.0f);
+        agent.encodeState(state);
+        RL::Tensor target(A::ACTION_DIM, 1);
+        target.fill(0.0f);
+        target[a0] = 1.0f;
+        std::vector<RL::Step> traj;
+        traj.emplace_back(state, target, 0.0f);
+        traj.back().potential = p;
+        /* outcomeAlreadyShaped=true = 截断局自举 (±V): 不许再加"终局看起来多好" */
+        agent.commitEpisode(traj, 0.5f, nullptr, 0.0f, false, true, false);
+        const float boot = (agent.ppo.replaySize() > 0)
+                               ? agent.ppo.replay.back().valueTarget : 1.0e30f;
+        const float wantBoot = gamma * (p + 0.5f);   /* 势能项 γ·p + γ·自举值 (不减边界项) */
+        std::printf("  截断局自举 + fan f=0.40: 回报 %+.6f (解析值 %+.6f)\n",
+                    (double)boot, (double)wantBoot);
+        check(std::fabs((double)boot - (double)wantBoot) < 1e-5,
+              "截断局自举**不吃** fan backward (自举局上再加终局分 = 把价值算两遍)");
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -691,6 +801,7 @@ int main(int argc, char *argv[])
     section4And5(env);
     section6(env);
     section8(env);
+    section9(env);
 
     std::printf("\n========================================================\n");
     std::printf("  %d 项检查, %d 项失败\n", g_checks, g_failed);

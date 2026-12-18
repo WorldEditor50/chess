@@ -882,6 +882,176 @@ static void testSoftTargets()
     }
 }
 
+/* ============================================================
+ *  [10] AWR (Advantage-Weighted Regression)
+ * ============================================================
+ *  [2026-12-18 §T2] 四条承诺, 每条一个闸门 (默认路径逐位不变是第四条):
+ *    1. 加权 CE 的梯度就是 `w·(p − t)` (解析, 不是"看起来像");
+ *    2. 权重 = exp(clamp(A/β)), 端点必须真的被打到 (β 小 ⇒ 饱和) 或真的≈1 (β 大);
+ *    3. 没有完整合法集的样本**跳过并计数**, 且整批都跳过时**不动优化器**;
+ *    4. 端到端: β→∞ (权重≈1) 时 AWR 退化成 BC ⇒ P(老师) 一样能过拟合到 > 0.9。
+ */
+static void testAwr()
+{
+    std::printf("\n[10] AWR: 加权 CE 的梯度 / exp(A/β) 权重与端点 / 跳过与空批\n");
+    RL::Random::setSeed(27182u);
+
+    Chess env;
+    env.reset();
+
+    /* ---- 造样本 ---- */
+    int illegal = 0;
+    std::vector<RL::BCSample> set;
+    {
+        PPOMCTSAgent lab(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                         RL::PPO::Backbone::MlpExperts);
+        set = label(lab, 3, 2, 4, 77u, illegal);
+    }
+    CHECK(set.size() >= 2, "造出 ≥2 条样本 (AWR 的素材)");
+
+    /* ---- (1) 加权 dlogit 的解析闸门: w=4 必须**恰好**是 w=1 的四倍 ---- */
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        const RL::BCSample &s0 = set[0];
+        std::vector<float> p1, p4;
+        g.ppo.gradProbe = &p1;
+        g.ppo.bcGradSparse(s0.state, s0.legalIdx, s0.targetIdx, s0.targetProb, 1.0f);
+        g.ppo.gradProbe = &p4;
+        g.ppo.bcGradSparse(s0.state, s0.legalIdx, s0.targetIdx, s0.targetProb, 4.0f);
+        g.ppo.gradProbe = nullptr;
+        CHECK(!p1.empty() && p1.size() == p4.size(), "gradProbe 拿到了两条同长度的梯度");
+        double worst = 0.0;
+        int worstI = -1;
+        float worstA = 0.0f, worstB = 0.0f;
+        for (std::size_t i = 0; i + 1 < p1.size(); i += 2) {
+            const double want = 4.0 * (double)p1[i + 1];
+            const double got = (double)p4[i + 1];
+            const double d = std::fabs(got - want);
+            if (d > worst) { worst = d; worstI = (int)(i / 2); worstA = (float)want; worstB = (float)got; }
+        }
+        std::printf("    w=4 与 4×w=1 的最大差 = %.3e (最坏点 i=%d: %.6f vs %.6f)\n",
+                    worst, worstI, (double)worstA, (double)worstB);
+        CHECK(worst < 1e-6, "dlogit(w=4) == 4×dlogit(w=1) (加权 CE 的梯度 = w·(p − t))");
+
+        /* w=1.0f 走的是**未加权**分支 ⇒ 与不传 weight 的默认调用逐位相同 */
+        std::vector<float> pd;
+        g.ppo.gradProbe = &pd;
+        g.ppo.bcGradSparse(s0.state, s0.legalIdx, s0.targetIdx, s0.targetProb);
+        g.ppo.gradProbe = nullptr;
+        bool same = (pd.size() == p1.size());
+        for (std::size_t i = 0; same && i < pd.size(); i++) { if (pd[i] != p1[i]) { same = false; } }
+        CHECK(same, "weight 默认值 == 1.0f, 且与改动前的 dlogit/probs **逐位**相同");
+
+        /* w ≤ 0 的样本在 AWR 目标里"不该学" ⇒ 丢弃 + 计数 */
+        const long long miss0 = g.ppo.bcTargetMisses;
+        const long long sp0 = g.ppo.bcSamples;
+        const RL::PPO::BcOutcome oc =
+            g.ppo.bcGradSparse(s0.state, s0.legalIdx, s0.targetIdx, s0.targetProb, 0.0f);
+        CHECK(oc == RL::PPO::BcOutcome::TargetMissed, "w=0 的样本被判成 TargetMissed");
+        CHECK(g.ppo.bcSamples == sp0 && g.ppo.bcTargetMisses == miss0,
+              "w=0 不计进 bcSamples 与 bcTargetMisses (它既没学也不是目标落空)");
+    }
+
+    /* ---- (2) 权重端点: β 大 ⇒ ≈1; β 小 ⇒ 两端都打到 exp(±clip) ---- */
+    /* 每条样本各入两遍, 价值目标 +1 / −1 ⇒ 优势有正有负, 权重两端才都会被抽到 */
+    auto fillPool = [&](PPOMCTSAgent &g) {
+        for (std::size_t i = 0; i < set.size(); i++) {
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb,
+                            1.0f, set[i].legalIdx, std::vector<float>());
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb,
+                            -1.0f, set[i].legalIdx, std::vector<float>());
+        }
+    };
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        fillPool(g);
+        CHECK(g.ppo.replaySize() == 2 * set.size(), "回放池装进了全部样本 (每条 +1/−1 各一遍)");
+        /* ⚠ `awrLearnFromReplay` 要求 pool >= batch (与 learnFromReplay 同一前置条件) */
+        const int batch = (int)g.ppo.replaySize(), epochs = 20;
+        const bool ok = g.ppo.awrLearnFromReplay((std::size_t)batch, epochs, 0.001f,
+                                                 /*beta*/ 1.0e6f, /*clip*/ 5.0f);
+        CHECK(ok, "β=1e6 的 AWR 跑通");
+        const double wMean = (g.ppo.awrSamples > 0)
+                                 ? (g.ppo.awrWeightSum / (double)g.ppo.awrSamples) : 0.0;
+        std::printf("    β=1e6: 样本 %lld 条 (期望 %d), 权重 min %.6f max %.6f 均值 %.6f\n",
+                    g.ppo.awrSamples, batch * epochs,
+                    g.ppo.awrWeightMin, g.ppo.awrWeightMax, wMean);
+        CHECK(g.ppo.awrSamples == (long long)batch * epochs,
+              "β=1e6: 参与更新的样本数 == batch×epochs (一条都没丢)");
+        CHECK(std::fabs(g.ppo.awrWeightMin - 1.0) < 1e-3 &&
+                  std::fabs(g.ppo.awrWeightMax - 1.0) < 1e-3,
+              "β=1e6 ⇒ 权重两端都 ≈ 1 (AWR 退化成 BC)");
+    }
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        fillPool(g);
+        const int batch = (int)g.ppo.replaySize(), epochs = 20;
+        const float clip = 3.0f;
+        const bool ok = g.ppo.awrLearnFromReplay((std::size_t)batch, epochs, 0.001f,
+                                                 /*beta*/ 0.001f, clip);
+        CHECK(ok, "β=0.001 的 AWR 跑通");
+        if (!ok) {
+            std::printf("    ⚠ β=0.001 那一臂没跑通 (pool=%zu, batch=%d)\n",
+                        g.ppo.replaySize(), batch);
+        }
+        const double hi = std::exp((double)clip), lo = std::exp(-(double)clip);
+        std::printf("    β=0.001 clip=%.1f: 权重 min %.6f (下端点 %.6f) max %.6f (上端点 %.6f)\n",
+                    (double)clip, g.ppo.awrWeightMin, lo, g.ppo.awrWeightMax, hi);
+        CHECK(std::fabs(g.ppo.awrWeightMax - hi) / hi < 2e-3,
+              "β 很小时上端点**真的**被裁到 exp(+clip)");
+        CHECK(std::fabs(g.ppo.awrWeightMin - lo) / lo < 5e-2,
+              "β 很小时下端点**真的**被裁到 exp(−clip)");
+        const double wMean = g.ppo.awrWeightSum / (double)g.ppo.awrSamples;
+        std::printf("    权重均值 %.4f (两端都在 ⇒ 批平均权重不是 1)\n", wMean);
+        CHECK(wMean > 1.0, "优势有正有负时批平均权重 > 1 (读数与「两端饱和」一致)");
+    }
+
+    /* ---- (3) 没有完整合法集的样本: 跳过 + 计数 + **不动优化器** ---- */
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        g.ppo.addReplay(set[0].state, set[0].targetIdx, set[0].targetProb, 1.0f,
+                        std::vector<int>() /* 没有合法集 */, std::vector<float>());
+        const long long steps0 = g.ppo.bcSteps;
+        const long long samples0 = g.ppo.bcSamples;
+        /* pool = 1 ⇒ batch 只能取 1 (前置条件 pool >= batch), 靠 epochs 攒出 8 次抽取 */
+        const bool ok = g.ppo.awrLearnFromReplay(1, 8, 0.001f, 1.0f, 5.0f);
+        CHECK(ok, "全是无合法集样本时也返回 true (只是没学到东西)");
+        CHECK(g.ppo.awrSkippedNoLegal == 8, "无合法集的样本被**逐条**跳过并计数 (1×8=8)");
+        CHECK(g.ppo.awrSamples == 0, "没有任何样本参与更新");
+        CHECK(g.ppo.bcSteps == steps0, "整批都被跳过时**优化器一步都不走** (bcSteps 不变)");
+        CHECK(g.ppo.bcSamples == samples0, "bcSamples 不变 (不会虚报学了一轮)");
+    }
+
+    /* ---- (4) 端到端: β→∞ 时 AWR == BC, 一样能过拟合到 P(老师) > 0.9 ---- */
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        std::vector<RL::BCSample> one(1, set[0]);
+        g.ppo.addReplay(set[0].state, set[0].targetIdx, set[0].targetProb, 1.0f,
+                        set[0].legalIdx, std::vector<float>());
+        BC::Metrics before, after;
+        BC::evaluate(g, one, before);
+        for (int it = 0; it < 200; it++) {
+            g.ppo.awrLearnFromReplay(1, 1, 0.02f, /*beta*/ 1.0e6f, /*clip*/ 5.0f);
+        }
+        BC::evaluate(g, one, after);
+        std::printf("    AWR(β=1e6): P(老师) %.5f -> %.5f, CE %.4f -> %.4f (样本 %lld 条)\n",
+                    before.pTeacher, after.pTeacher, before.ce, after.ce, g.ppo.awrSamples);
+        CHECK(after.pTeacher > 0.9, "AWR 把 P(老师) 推到 > 0.9 (梯度路径真的在改策略)");
+        CHECK(after.ce < 0.15, "AWR 的 CE -> 接近 0");
+        /* 加权 CE 账本: w≈1 时 awrLossSum 与 bc 的 CE 账本同量级 */
+        const double avgWce = g.ppo.awrLossSum / (double)g.ppo.awrSamples;
+        const double avgW = g.ppo.awrWeightSum / (double)g.ppo.awrSamples;
+        std::printf("    Σ(w·CE)=%.4f, Σw=%.1f ⇒ 加权批平均 CE=%.4f, 平均权重=%.4f\n",
+                    g.ppo.awrLossSum, g.ppo.awrWeightSum, avgWce, avgW);
+        CHECK(avgWce > 0.0 && avgW > 0.0, "加权 CE 账本有读数 (不是 0 —— 不是空账)");
+    }
+}
+
 int main()
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -892,6 +1062,7 @@ int main()
     testOverfitAndNegativeControl();
     testSAC();
     testSoftTargets();
+    testAwr();
 
     std::printf("\n=== 断言 %d 项, 失败 %d 项 ===\n", g_checks, g_failed);
     if (g_failed == 0) {

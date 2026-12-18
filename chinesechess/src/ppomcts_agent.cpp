@@ -2692,6 +2692,28 @@ float PPOMCTSAgent::bootstrapOutcome()
     return v;
 }
 
+/* ------------------------------------------------------------------
+ *  learnFromReplayDispatch: 每步学习的**唯一**分派口 (§T2)
+ *
+ *  `awrBeta > 0` ⇒ AWR (加权回归, 见 ppo.h 的推导与 `awrLearnFromReplay`);
+ *  否则 ⇒ 原来的 `learnFromReplay` (PPO ratio/裁剪)。
+ *  为什么必须有这个函数: 学习步有**三个**调用点 (决策收尾 / 两条在线口径),
+ *  各自写一遍 `if (awrBeta>0)` 就必然有一天漏一处 —— 那时"离线 AWR + 在线 PPO"
+ *  会同时生效, 而两者的权重口径不同, 症状只是"loss 曲线怪", 查起来极贵。
+ *  返回值口径与 `learnFromReplay` 完全一致 (是否真的更新了一次)。
+ * ------------------------------------------------------------------ */
+bool PPOMCTSAgent::learnFromReplayDispatch()
+{
+    if (awrBeta > 0.0f) {
+        return ppo.awrLearnFromReplay((std::size_t)replayBatchSize,
+                                      replayEpochs,
+                                      learningRate,
+                                      awrBeta,
+                                      awrMaxWeight);
+    }
+    return ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate);
+}
+
 void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                                  float finalOutcome,
                                  const std::vector<std::vector<int>> *legalPerStep,
@@ -2712,7 +2734,32 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
        不会因为某个调用点忘了给而半生效 —— 本工程反复栽的正是那类"某条路径漏一处"。
     */
     if (terminalIsDraw) {
-        finalOutcome = drawTerminalValue();
+        /*
+           [2026-12-18 §T3] 和棋稠密化: 和棋不再是常数 0, 而是"落子后局面谁更好"。
+             scoreLastMover = −Φ(s_end+1) 是**最后一步走子方**的视角 (与 finalOutcome
+             同视角) ⇒ "我优势但和了"得到负值、"我劣势但守和"得到正值。
+           ⚠ `drawDenseScale == 0.0f` 时 `0.0f * x == 0.0f` 且 `v + 0.0f == v`
+             ⇒ 与改动前**逐位相同**（A/B 的开关就在这一行）。
+           ⚠ 必须在 `applyPotentialShaping` **之前**读 `potential` —— 塑形只改 reward,
+             不改 potential, 但把顺序写死可以防后人把这段挪到累加之后。
+        */
+        finalOutcome = drawTerminalValue() + drawDenseScale * finalScoreLastMover(trajectory);
+    }
+    /*
+       [2026-12-18 §T3] fan backward（Tjong 的"番数回溯"在本工程的等价物）:
+       终局值再按"这一局赢得有多彻底"加一笔 `fanBackwardScale × scoreLastMover`。
+       ⚠ 只在**分胜负的真终局**生效, 两个闸门:
+         1. `terminalIsDraw` ⇒ 跳过: 和棋已经由 `drawDenseScale` 用**同一个**
+            scoreLastMover 稠密化过 ⇒ 两个系数一起开就会变成 (d+f)·scoreLastMover,
+            那只是把同一个量乘了两遍 (读数上看不出, 调参时会以为两个旋钮各自有效);
+         2. `outcomeAlreadyShaped == true` ⇒ 跳过: 那是截断局自举
+            (`bootstrapOutcome()` 返回 ±V), 在自举局上再按局面加分 = 把价值算两遍。
+       ⚠ 放在 `terminalRewardScale()` 缩放**之前** ⇒ 贪婪杀敌口径下它跟着同比例缩小,
+         与"终局有多值钱"保持一致 (否则那一支会变成"赢的 +1 缩成 0.15、番数部分却不缩")。
+       ⚠ `fanBackwardScale == 0.0f` ⇒ 逐位不变。
+    */
+    if (fanBackwardScale != 0.0f && !terminalIsDraw && !outcomeAlreadyShaped) {
+        finalOutcome += fanBackwardScale * finalScoreLastMover(trajectory);
     }
     /*
        ================================================================
@@ -2973,7 +3020,7 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             }
         }
         for (int i = 0; i < steps; i++) {
-            if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
+            if (learnFromReplayDispatch()) {
                 learnSteps++;    /* 决策收尾的上报判据 (见头文件 learnSteps) */
             }
         }
@@ -3361,7 +3408,7 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
     if (learn && replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
         ppoTrainTrace("[lfs] step batch 达到 (pool=%zu >= %d), 调 learnFromReplay\n",
                       ppo.replaySize(), replayBatchSize);
-        if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
+        if (learnFromReplayDispatch()) {
             learnSteps++;
             ppoTrainTrace("[lfs] step 更新完成 learnSteps=%d loss=%g\n",
                           learnSteps, (double)getLastTrainLoss());
@@ -3404,7 +3451,7 @@ bool PPOMCTSAgent::notifyGameResult(int chessResult, int perspective)
                                          * terminalRewardScale();
         it->valueTarget = it->rawReward + it->phiBeforeScaled + gamma * terminal;
         if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
-            if (ppo.learnFromReplay((std::size_t)replayBatchSize, replayEpochs, learningRate)) {
+            if (learnFromReplayDispatch()) {
                 learnSteps++;
             }
         }
