@@ -140,11 +140,12 @@ BcOutcome bcGradSparse(state, legalIdx, targetIdx, targetProb, float weight = 1.
 * Φ 目标的位置与 `applyPotentialShaping` 读 `phiBefore` **同一处来源**：t=0 是 `m_phiInit`，
   之后是上一步记下的 `potential`（`potential` 记的是"落子后、轮到对手"那一刻的势能 =
   **下一步走子方**视角）。视角搞反不会报错，只会教出一个符号相反的评估头。
-* 危险格子的三步推导（都可验）：动作索引 = `from*90 + to` ⇒ `to = idx % 90`；
-  `trajectory[t]` 的规范视角是**我**、`trajectory[t+1]` 的是**对手**，两框差一次
-  `ChessState::mirrorCell` ⇒ 把 `to` 镜像回我的视角；该格在 s_t 张量里有 `type*2+0`
-  （己方）平面 ⇒ 那一步会吃掉我的子。**没有下一步（最后一步）时不带这个目标**
-  —— 不能把"未知"当成"不丢子"。
+* 危险格子的推导（**2026-12-18 逐项验证改对过一次**，见 §6）：
+  动作索引 = `from*90 + to` ⇒ `to = idx % 90`（对手视角）；
+  该格上是否站着我方子**在 s_{t+1} 的张量里判**（`isMine=1` 平面 = 我的子，因为 s_{t+1}
+  的走子方是对手）；报出去时再 `ChessState::mirrorCell` 一次换回**我的视角**（头吃 h(s_t)）。
+  ⚠ **用 s_t 判是错的**：a_t 已经走过了，被吃掉的常常是**刚被我送到那一格**的子
+  （最常见的送子）。**没有下一步（最后一步）时不带这个目标** —— 不能把"未知"当成"不丢子"。
 * 为什么用 91 类分类而不是"每格一个 sigmoid"：对手**一手里只能吃一个子**；多标签会把
   "同时悬三个子"这种错误答案也算合法，而我们要的正是"哪一枚"。
 * ⚠ 口径噪音（和对手决策预测同类）：标签是**以 a_t 已发生为条件**采到的，输入在 a_t 之前。
@@ -315,9 +316,11 @@ stage 3  eval   : vs mcts-800（sims 1600/800）+ vs ab-2，每段一张读数
 ```
 python chinesechess/tools/safe_replace.py ...（本轮未用脚本改文件，走 edit 工具）
 chinesechess\tools\build_targets.bat test_bc test_reward_diag test_gui_seq_wiring
-chinesechess\build\...\test_bc.exe                         → 断言 218 项, 失败 0 项
+chinesechess\build\...\test_bc.exe                         → 断言 231 项, 失败 0 项
 chinesechess\build\...\test_reward_diag.exe --games=1 ...  → 27 项检查, 0 项失败
 chinesechess\build\...\test_gui_seq_wiring.exe             → 断言 107 条, 失败 0 条
+powershell -NoProfile -ExecutionPolicy Bypass -File chinesechess\tools\verify_tjong_2026_12_18.ps1
+                                                           → 16 项全过（见 §6）
 powershell -NoProfile -File chinesechess/tools/check_text_encoding.ps1 -Root .   （硬门禁）
 ```
 
@@ -334,3 +337,77 @@ set CHESS_PPO_DRAW_DENSE=0.3 (另一臂 0)
 set CHESS_PPO_FAN_BACK=0.15  (另一臂 0)
 bench_agent_arena.exe --mode=train --a=ppo --b=mcts --sims-a=1600 --timebox-b=1056
 ```
+
+---
+
+## 6. 逐项验证（2026-12-18，用户口径："逐项验证优化内容"）
+
+一条命令跑完所有项：`chinesechess/tools/verify_tjong_2026_12_18.ps1`
+（日志 `%TEMP%\verify_tjong_2026_12_18.log`）。四种证据，缺一不可：
+
+* **A 回归套件**（把**旧行为**钉住的那几条）—— 本轮所有新旋钮默认都是关的，所以它们通过
+  就等于"默认 = 与改动前逐位相同"；
+* **B 新闸门**（解析 / 有限差分 / 端到端自对弈）；
+* **C 旋钮冒烟**：每个环境变量必须被**真的读到**（响亮报告那一行出现）且跑完 exit 0
+  —— "旋钮被静默忽略"是本工程反复栽的坑；
+* **D 零值 == 不设**：把全部旋钮显式设成 0，对局结果必须与不设**完全相同**
+  （同种子、同开局对，确定性）。
+
+### 6.1 16 项结果（**16 项通过 / 0 失败**）
+
+| # | 项 | 类别 | 结果 |
+|---|---|---|---|
+| 1 | `test_bc`（S1/S2/S3/S5/S6 + 端到端自对弈） | A+B | **231 断言 / 0 失败**（5.1 s） |
+| 2 | `test_reward_diag --games=1 --sims=8 --moves=20` | B（S1 解析） | **27 项检查 / 0 失败**（14.8 s） |
+| 3 | `test_conv_resnet` | B（P26 空间注意力） | **47 断言 / 0 失败**（0.7 s） |
+| 4 | `test_ppo_backbone` | A（ConvExperts 回归） | **79 断言 / 0 失败**（5.5 s） |
+| 5 | `test_gui_seq_wiring` | A（界面默认值未变） | **107 断言 / 0 失败**（1.9 s） |
+| 6 | `test_ppomcts`（全量搜索套件） | A（最重那条） | **PASS / exit 0**（694.4 s） |
+| 7 | 旋钮：`AWR β=0.5` | C | exit 0，报告 `Tjong` 行 |
+| 8 | 旋钮：`draw-dense=0.3 + fan-back=0.15` | C | exit 0，报告 `Tjong` 行 |
+| 9 | 旋钮：`aux-opp=0.5` | C | exit 0，报告 `Tjong` + `[PPO] 辅助头…` 行 |
+| 10 | 旋钮：`aux-eval=0.25` | C | 同上 |
+| 11 | 旋钮：`aux-danger=0.25` | C | 同上 |
+| 12 | 旋钮：退火 `β 1e6→0.5 @12 局` | C | exit 0，报告 `Tjong` 行 |
+| 13 | 旋钮：`CHESS_CONV_SPATIAL_ATTN=1` + `--backbone-ppo-a=conv` | C | exit 0，报告 `[ConvResNetExpert]` 行 |
+| 14 | 基线（什么都不设） | D | exit 0，**没有任何**报告行（默认路径一声不响） |
+| 15 | 全部旋钮显式设 0 | D | exit 0 |
+| 16 | **零值 == 不设**（同种子同开局对） | D | 得分行**完全相同**：`0/0/2 得分率=50.0% Elo-0` |
+
+### 6.2 这次逐项验证**抓到并修掉的两个真 bug**
+
+1. **只开 `AUX_DANGER` 时一条目标都填不出来（静默）**
+   —— 危险目标要用"对手的着手列表"，而那份列表原来只在 `auxOppCoef != 0` 时摊开。
+   症状会很像是"危险棋子这个辅助任务没用"（头收不到样本，读数全 0，**不报错**）。
+   修：`if (auxOppCoef != 0 || auxDangerCoef != 0)`。闸门：`test_bc [13]`(b) 专门跑
+   "只开 DANGER"那一臂（修复前池内危险目标 = **0**，修复后 **38**）。
+2. **危险标签用错了状态张量**
+   —— 判"这一格上站着我方子"原来查 **s_t**，但 a_t（我这一手）已经走过了：被吃掉的常常是
+   **刚被我送到那一格**的子（送子是最该学的一类）。用 s_t 判会把这类局面标成"不丢子"（假负例）。
+   修：改查 **s_{t+1}** 的 `isMine=1` 平面（它的走子方是对手 ⇒ 那是我的子），落点直接用
+   对手视角的 `toOpp`、不必镜像；**报出去的值**再过一次 `mirrorCell` 换回我的视角
+   （头吃的是 h(s_t)）。判据：同一批自对弈里"真会丢子"的标签从 **13 → 12**
+   （正好是那一类局面被改对）。
+
+### 6.3 本轮新增的端到端闸门（`test_bc [13]`，13 条断言）
+
+走**生产线**（真 `trainSelfPlay` → 真 `commitEpisode` → 真学习），盯的是"目标有没有从
+commitEpisode 一路填进 PPO 的辅助损失"这条链 —— 单元测试全绿而这条链断掉最难查。
+
+实测读数（2 局 × 8 模拟/步 × ≤20 手，`replayBatchSize=8`）：
+
+* 池子 **80** 条，`totalEpisodes=2`；
+* 池内目标：对手决策 **38** / 局面评估 **40** / 危险棋子 **38**（其中"真会丢子" **12**）；
+* 学习读数：AWR 样本 **16**，辅助样本 对手 **4** / 评估 **4** / 危险 **4**；
+* 只开 DANGER 那一臂：池内危险目标 **38**、危险头样本 **5**；
+* 退火（起点 1e4 → 0.5，4 局）在真训练里：**10000.0 → 5000.2**（ep=2）。
+
+### 6.4 仍未做的验证（老实写明）
+
+* **棋力读数**：全部新旋钮的等时对局 A/B（第一屏 base/reward/awr/both 在跑；
+  第二屏 aux-eval / aux-danger / 退火 / 全开的脚本已就绪）。
+* **`bench_vs_mcts.exe` 这一轮没法重建**：后台 A/B 正在用它 ⇒ 链接 `LNK1104 无法打开文件`。
+  其余 763 步里除它以外全部构建通过（`build_main.bat` exit 1 的唯一原因就是它）。
+* 空间注意力的 A/B、以及"开了注意力后权重必须重训"的端到端载入拒绝，只在**专家级/Net 级
+  单元闸门**里验过，还没有真跑一次"用旧检查点开注意力"的失败路径（目录里那份
+  `weights/ppomcts_conv_agent.dat` 可以用来补这条，下一轮做）。

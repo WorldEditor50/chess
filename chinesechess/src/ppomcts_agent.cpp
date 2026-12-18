@@ -3025,7 +3025,13 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     */
     std::vector<std::vector<int>>   oppIdxAll;
     std::vector<std::vector<float>> oppProbAll;
-    if (auxOppCoef != 0.0f) {
+    /*
+       ⚠ [2026-12-18 逐项验证抓到的坑] 这里原来只判 `auxOppCoef != 0` —— 于是
+       **只开危险棋子预测 (AUX_DANGER) 而不开对手决策预测 (AUX_OPP)** 时,
+       `oppIdxAll` 全是空 ⇒ 危险目标一条都填不出来, 而且**不报错**(读数只会显示
+       "危险头没学到东西", 看起来像"这个辅助任务没用")。现在两个系数任一非 0 都摊开。
+    */
+    if (auxOppCoef != 0.0f || auxDangerCoef != 0.0f) {
         const std::size_t N = trajectory.size();
         oppIdxAll.assign(N, std::vector<int>());
         oppProbAll.assign(N, std::vector<float>());
@@ -3049,11 +3055,11 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
            记的就是"落子后、轮到对手"那一刻的势能, 也就是**下一步走子方**视角。
            视角搞反不会报错, 只会教出一个"符号相反"的评估头, 所以只读这一处来源。
          * 危险棋子预测: 目标 = 第 t 步的**对手**在第 t+1 步落子上站着的**我的子**的格子。
-           推导 (三步, 都可以验): 动作索引 = `from*90 + to` ⇒ `to = idx % 90`;
-           `trajectory[t]` 的规范视角是**我**, `trajectory[t+1]` 的是**对手**, 两框差一次
-           左右镜像 (`ChessState::mirrorCell`) ⇒ 把 `to` 镜像回我的视角;
-           该格上若在 s_t 的张量里有 `type*2+0`(=己方) 的平面 ⇒ 那一步会吃掉我的子;
-           否则 = "不丢子"(标签 90, `dangerCell = -1`)。
+           推导 (三步, 都可以验): 动作索引 = `from*90 + to` ⇒ `to = idx % 90` (对手视角);
+           该格上是否站着我方子, **在 s_{t+1} 的张量里判** (`isMine=1` 平面 = 我的子,
+           因为 s_{t+1} 的走子方是对手); 报出去时再过一次 `ChessState::mirrorCell`
+           换回**我的视角** (头吃的是 h(s_t))。否则 = "不丢子"(标签 90, `dangerCell = -1`)。
+           ⚠ 用 s_t 判是**错的**: a_t 已经走过, 被吃掉的常常是刚被我送到那一格的子。
            ⚠ 没有"下一步"(最后一步) 时**不带**这个目标 (不能把"未知"当成"不丢子")。
     */
     const std::size_t Ntraj = trajectory.size();
@@ -3080,26 +3086,36 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
             std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
                 return oppProbAll[t][a] > oppProbAll[t][b];
             });
-            const RL::Tensor &st = trajectory[t].state;
+            /*
+               ⚠ [2026-12-18 逐项验证改对的一处] 判"这一格上站着我方子"必须用 **s_{t+1}**
+               的张量, 不是 s_t 的 —— 因为我这一手 a_t 已经走过了: 被吃的子可能正是
+               **刚被我走到那一格**的那个子 (最常见的情形: 我把子送到对方嘴里)。
+               用 s_t 判会把这一类局面标成"不丢子" (假负例), 而它恰恰是最该学的一类。
+               口径:
+                 * s_{t+1} 的走子方是**对手** ⇒ 其中的 `isMine=1` 平面 = **我的子**
+                   (`plane = type*2 + 1`), 落点 `toOpp` 就是对手视角的格子, **不用镜像**;
+                 * 目标值仍报**我的视角**的格子 (头吃的是 h(s_t), 那是我的视角),
+                   所以对外仍过一次 `mirrorCell`。
+            */
+            const RL::Tensor &stNext = trajectory[t + 1].state;
             const std::size_t cells = (std::size_t)ChessState::CELLS;
+            const bool shapeOk = (cells > 0) &&
+                                 (stNext.numel() >= cells * (std::size_t)(kPiecePlanes * 2));
             int found = -1;
-            if (cells > 0 && st.numel() >= cells * (std::size_t)(kPiecePlanes * 2)) {
+            if (shapeOk) {
                 for (std::size_t oi = 0; oi < order.size() && found < 0; oi++) {
                     const int idx = oppIdxAll[t][order[oi]];
                     const int toOpp = idx % (int)cells;
-                    const int x = toOpp / 9;
-                    const int y = toOpp % 9;
-                    const int toMe = ChessState::mirrorCell(x, y);
                     for (int tp = 0; tp < kPiecePlanes; tp++) {
-                        const std::size_t plane = (std::size_t)(tp * 2 + 0);   /* 己方子 */
-                        if (st[plane * cells + (std::size_t)toMe] > 0.5f) {
-                            found = toMe;
+                        const std::size_t plane = (std::size_t)(tp * 2 + 1);  /* 对手视角的"对方" = 我 */
+                        if (stNext[plane * cells + (std::size_t)toOpp] > 0.5f) {
+                            found = ChessState::mirrorCell(toOpp / 9, toOpp % 9);
                             break;
                         }
                     }
                 }
             }
-            if (cells == 0 || st.numel() < cells * (std::size_t)(kPiecePlanes * 2)) {
+            if (!shapeOk) {
                 continue;   /* 张量形状不符: 不给目标 (宁可不带, 也不给错标签) */
             }
             hasDangerAll[t] = 1;

@@ -1353,6 +1353,115 @@ static void testAuxEvalDangerAndAnneal()
     }
 }
 
+/* ============================================================
+ *  [13] 端到端 (逐项验证): 真自对弈 → commitEpisode → 回放池 → AWR + 三个辅助头
+ * ============================================================
+ *  前面几节都是**单元级**闸门 (把样本手工塞进池子)。这一节走**生产线**:
+ *  真跑 `trainSelfPlay` (真正的搜索 + commitEpisode + 学习), 于是它盯的是
+ *  "目标到底有没有从 commitEpisode 一路填到 PPO 的辅助损失里"这条链 ——
+ *  单元测试全绿而这条链断掉的情形(某处忘了填/被某个 if 短路)才是最难查的。
+ *
+ *  这一节专抓的一个坑 (本轮逐项验证抓到的):
+ *    `danger` 目标要用到对手的着手列表, 而那份列表原来只在 `auxOppCoef != 0` 时摊开
+ *    ⇒ **只开 AUX_DANGER** 时危险头一条目标都收不到, 且**不报错**。
+ *    这里专门跑一个"只开 DANGER"的臂来钉住它。
+ */
+static void testEndToEndSelfPlay()
+{
+    std::printf("\n[13] 端到端: 真自对弈 → commitEpisode → 池子 → AWR + 三个辅助头\n");
+    RL::Random::setSeed(20261218u);
+
+    Chess env;
+    env.reset();
+
+    /* ---- (a) 三个辅助任务 + AWR 全开: 池子里三类目标都要有, 三个头都要吃到样本 ---- */
+    setEnv("CHESS_PPO_AUX_OPP", "0.5");
+    setEnv("CHESS_PPO_AUX_EVAL", "0.25");
+    setEnv("CHESS_PPO_AUX_DANGER", "0.25");
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.01f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        CHECK(g.ppo.auxOppHeadEnabled() && g.ppo.auxEvalHeadEnabled() &&
+                  g.ppo.auxDangerHeadEnabled(),
+              "端到端: 三个辅助头都建出来了 (环境变量在构造前设)");
+        g.awrBeta = 0.5f;
+        g.replayBatchSize = 8;      /* 池子要 ≥ batch 才有更新 (默认 64 在 2 局短局里够不到) */
+        g.replayEpochs = 1;
+        g.openingPlies = 4;         /* 两局要是同一个开局, 池子里就是同一盘棋 */
+        g.trainSelfPlay(2, 8, 20, /*verbose*/ false);
+        std::printf("    自对弈 2 局 (8 模拟/步, ≤20 手): 池子 %lld 条, totalEpisodes=%d\n",
+                    g.ppo.replaySize(), g.getTotalEpisodes());
+        CHECK(g.getTotalEpisodes() >= 2, "真的提交了 ≥2 局 (commitEpisode 走到了)");
+        CHECK(g.ppo.replaySize() >= 8, "回放池够大 (≥ 8 = replayBatchSize)");
+
+        long long nOpp = 0, nEval = 0, nDanger = 0, nDangerHit = 0;
+        for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
+            const RL::PPO::ReplaySample &s = g.ppo.replay[i];
+            if (s.hasOppAux()) { nOpp++; }
+            if (s.hasPosEval) { nEval++; }
+            if (s.hasDanger) { nDanger++; if (s.dangerCell >= 0) { nDangerHit++; } }
+        }
+        std::printf("    池内目标: 对手决策 %lld / 局面评估 %lld / 危险棋子 %lld (其中'真会丢子' %lld)\n",
+                    nOpp, nEval, nDanger, nDangerHit);
+        CHECK(nOpp > 0, "commitEpisode 把**对手决策**目标填进了池子");
+        CHECK(nEval > 0, "commitEpisode 把**局面评估**目标 (Φ) 填进了池子");
+        CHECK(nDanger > 0, "commitEpisode 把**危险棋子**目标填进了池子");
+        std::printf("    学习读数: AWR 样本 %lld | 辅助样本 对手 %lld / 评估 %lld / 危险 %lld\n",
+                    g.ppo.awrSamples, g.ppo.auxOppSamples,
+                    g.ppo.auxEvalSamples, g.ppo.auxDangerSamples);
+        CHECK(g.ppo.awrSamples > 0, "AWR 路径真的被走到 (awrSamples > 0 ⇒ 不是老 PPO 口径)");
+        CHECK(g.ppo.auxOppSamples > 0 && g.ppo.auxEvalSamples > 0 &&
+                  g.ppo.auxDangerSamples > 0,
+              "三个辅助头都在真训练里吃到了样本");
+    }
+
+    /* ---- (b) 只开 DANGER (不开 OPP): 危险目标仍然要填得出来 ---- */
+    setEnv("CHESS_PPO_AUX_OPP", "");
+    setEnv("CHESS_PPO_AUX_EVAL", "");
+    setEnv("CHESS_PPO_AUX_DANGER", "0.25");
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.01f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        CHECK(!g.ppo.auxOppHeadEnabled() && !g.ppo.auxEvalHeadEnabled() &&
+                  g.ppo.auxDangerHeadEnabled(),
+              "只开危险棋子头 (另两个不建)");
+        g.awrBeta = 0.5f;
+        g.replayBatchSize = 8;
+        g.replayEpochs = 1;
+        g.openingPlies = 4;
+        g.trainSelfPlay(2, 8, 20, /*verbose*/ false);
+        long long nDanger = 0;
+        for (std::size_t i = 0; i < g.ppo.replay.size(); i++) {
+            if (g.ppo.replay[i].hasDanger) { nDanger++; }
+        }
+        std::printf("    只开 DANGER: 池内危险目标 %lld 条, 危险头样本 %lld\n",
+                    nDanger, g.ppo.auxDangerSamples);
+        CHECK(nDanger > 0,
+              "只开 DANGER 也能填出目标 (本轮修掉的坑: 对手着法列表原来只在 AUX_OPP 时摊开)");
+        CHECK(g.ppo.auxDangerSamples > 0, "只开 DANGER 时危险头也真的吃到了样本");
+    }
+
+    /* ---- (c) 退火在真训练里生效: 局数涨 ⇒ 有效 β 降 ---- */
+    setEnv("CHESS_PPO_AUX_DANGER", "");
+    {
+        PPOMCTSAgent g(env, 16, 0.99f, 0.01f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        g.awrBeta = 0.5f;
+        g.awrBetaStart = 1.0e4f;
+        g.awrAnnealEpisodes = 4;
+        g.replayBatchSize = 8;
+        g.replayEpochs = 1;
+        g.openingPlies = 4;
+        const float b0 = g.awrBetaEffective();
+        g.trainSelfPlay(2, 8, 20, /*verbose*/ false);
+        const float b1 = g.awrBetaEffective();
+        std::printf("    β 退火 (起点 1e4 → 0.5, 4 局): 训练前 %.1f → 训练后 %.1f (ep=%d)\n",
+                    (double)b0, (double)b1, g.getTotalEpisodes());
+        CHECK(b1 < b0, "真训练之后有效 β 真的降了 (退火跟着 totalEpisodes 走)");
+        CHECK(b1 >= 0.5f - 1e-6f, "退火不会退过终点 awrBeta");
+    }
+}
+
 int main()
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1366,6 +1475,7 @@ int main()
     testAwr();
     testAuxOpp();
     testAuxEvalDangerAndAnneal();
+    testEndToEndSelfPlay();
 
     std::printf("\n=== 断言 %d 项, 失败 %d 项 ===\n", g_checks, g_failed);
     if (g_failed == 0) {
