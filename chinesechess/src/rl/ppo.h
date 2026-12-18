@@ -1692,6 +1692,22 @@ public:
     bool awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
                             float beta, float weightClip);
     /*
+       [2026-12-18 §T2-fix] AWR 里**价值头也要训**（默认开）。
+
+       为什么必须补这一条（不是"顺手加的"）：AWR 的权重是 `w = exp((G − V(s))/β)`，
+       `V(s)` 来自 critic；而 `bcGradSparse` + `bcApplyGradients` **只动 actor** ⇒
+       只用它的话, critic 在这一支里**一个字节都不动**, 优势永远是一个冻结的 V 算出来的。
+       实测症状: `train_ppo` 的报告在这一支里打出"优化器步数: 0 步"（它读的是在线
+       `learningSteps` 计数, 而 AWR 走 BC 那条优化器），而**权重其实已经变了**
+       （哈希不同）—— 读数与事实不一致, 这是本仓库明确禁止的那种读数。
+       现在: 批内所有 `A` 用**更新前**的 V 算（否则同批样本的权重尺度会被中途改掉）,
+       批尾再做一次价值回归（`valueGrad` 逐条 + `valueApplyGradients`，目标 = `valueTarget`,
+       与在线口径同一个目标）。
+       ⚠ `awrTrainCritic=false` 可以退回"只训 actor"（做消融用）；默认 true。
+    */
+    bool awrTrainCritic = true;
+    long long awrSteps = 0;   /* AWR 实际做了多少次优化器更新 (报告用; bcSteps 那一族之外) */
+    /*
        AWR 的读数（只读累计；口径=上面那个公式）：
          awrSamples       : 真正参与更新的样本数
          awrSkippedNoLegal: 因"没有完整合法集"被跳过的样本数（回退口径无法加权）

@@ -103,6 +103,7 @@ BcOutcome bcGradSparse(state, legalIdx, targetIdx, targetProb, float weight = 1.
 | `CHESS_PPO_AUX_DANGER_HORIZON` | 4（手） | 危险棋子的预测视野（单位 = 半手 / ply） |
 | `CHESS_PPO_AWR_BETA_START` | 0（不退火） | SFT→RL 退火的 β 起点（建议 1e6 = 纯监督） |
 | `CHESS_PPO_AWR_ANNEAL_EPISODES` | 0（不退火） | 在这么多局内线性退到 `CHESS_PPO_AWR_BETA` |
+| `CHESS_PPO_AWR_CRITIC` | 1（训 critic） | AWR 是否**同时训价值头**（0 = 回到"只训 actor"的旧行为，复现旧读数用） |
 
 ### 2.3 S3 · 辅助任务"站在对方位置思考决策"（已实现：对手决策预测）
 
@@ -530,3 +531,44 @@ awr / both 的"不掉"也是真不掉。）
 > ⚠ `aux_ablation_mcts` 那条 screen（MCTS-800 协议）在**旧二进制**上跑，
 > 它的 `aux_danger` / `aux_all` 两臂仍是**旧口径**，读数同样作废（`bench_vs_mcts.exe`
 > 当时被第一屏占用，未能重建）。
+
+### 7.4 第三屏：**对着教师训练**（AB 1..4 + 冻结快照锚，16 局）
+
+工具 `train_ppo --opponents=mixed --mcts-share=0 --ab-max-depth=4 --snapshot=<起点权重>
+--snapshot-share=0.3`（对手池 = AB 深度 1..4 各 25% + "冻结的过去的自己" 23%）。
+16 局 @400 模拟/步，随机开局 8 手。评测同前（8 局 @1600 模拟，同一批开局对）。
+
+| 臂 | vs **ab-4（教师）** | vs ab-3 |
+|---|---|---|
+| 未训练（基线） | **37.5%**（2/4/2） | 31.2%（1/4/3） |
+| base 老口径 | 12.5%（1/7/0） | 50.0%（3/3/2） |
+| awr β=0.5 | 6.2%（0/7/1） | 50.0%（3/3/2） |
+| reward | 6.2%（0/7/1） | 50.0%（3/3/2） |
+| **all**（AWR 退火 + reward + 三辅助头） | 12.5%（0/6/2） | **62.5%**（4/2/2） |
+
+**结论**：**对着 AB(1..4) 训练 16 局，对 ab-3 明显变好（31.2% → 50~62.5%），
+对教师 ab-4 反而掉（37.5% → 6.2~12.5%）** —— 四个臂方向一致，不是噪声。
+对手池里 75% 是深度 1..3 的弱对手 ⇒ 策略被拉向"吃掉弱对手"，而 ab-4 会惩罚这种打法
+（典型的 specification gaming）。**要让"超越教师"成立，对手池必须偏向最强的那一档**
+（例如 `--ab-max-depth=4` 且只放深度 4，或提高快照/教师份额）—— 这是下一轮要试的。
+
+### 7.5 这一轮读数里发现的一个真 bug：**AWR 不训 critic**
+
+`awrLearnFromReplay` 只走 `bcGradSparse` + `bcApplyGradients`（**只动 actor**）⇒
+AWR 的权重 `w = exp((G − V(s))/β)` 里的 `V` **永远是冻结的**，价值头在这一支里
+一个字节都不动。同时 `train_ppo` 的"优化器步数"读的是在线计数器 `learningSteps`，
+AWR 走 BC 优化器 ⇒ 报告打出"**0 步**"，**而权重已经变了**（哈希不同）。
+
+两件事都已修（默认行为改了，因此**上面 §7.1/§7.2/§7.3/§7.4 的 AWR 读数都是"critic 冻结"那一版**）：
+
+* `awrLearnFromReplay` 批尾加一次价值回归（`valueGrad` 逐条 + `valueApplyGradients`，
+  目标 = 该样本的 `valueTarget`，与在线口径同一个）—— 顺序必须**在批尾**：批内的
+  `A = G − V` 都要用**更新前**的 V 算，否则同批样本的权重尺度被中途改掉；
+* 新增 `awrTrainCritic`（默认 **true**）与 `CHESS_PPO_AWR_CRITIC=0`（回到旧行为，
+  复现旧读数用）；新增 `ppo.awrSteps` 计数，`train_ppo` 现在打
+  `优化器步数: 本轮 N 步 (在线) + M 步 (AWR/BC 路径) = N+M 步`。
+
+**验证（冒烟，6 局 @32 模拟、对手 AB(1..4)）**：
+`优化器步数: 本轮 0 步 (在线) + 5 步 (AWR/BC 路径) = 5 步`；
+critic 权重哈希 **默认开 = `82A2A4B6…`（变了）**，`CHESS_PPO_AWR_CRITIC=0` = `38DC553D…`
+（= 原始哈希，冻结）；actor 两次都变（`1897E5A8…`）。`test_bc` **232 断言 / 0 失败**。

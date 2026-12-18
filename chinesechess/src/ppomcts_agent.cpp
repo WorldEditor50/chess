@@ -2762,6 +2762,19 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
     if (!(awrClip > 0.0f)) { awrClip = 5.0f; }   /* 端点裁剪必须给: 没有它 w 能到 e^8 */
     ag->awrBeta = awrBeta;
     ag->awrMaxWeight = awrClip;
+    /*
+       [2026-12-18 §T2-fix] AWR 要不要**同时训价值头**（默认 1 = 要）。
+       为什么有开关: 2026-12-18 之前的所有 AWR 读数（第一屏 / 教师屏 / 对教师训练屏）
+       都是"critic 冻结"那一版测出来的 —— 把它们与新口径混在一起就不能归因了。
+       设 0 = 回到只训 actor 的老行为（复现旧读数用）。
+    */
+    {
+        const char *vc = std::getenv("CHESS_PPO_AWR_CRITIC");
+        if (vc != nullptr && *vc != '\0') {
+            ag->ppo.awrTrainCritic = (std::atoi(vc) != 0);
+            anySet = true;
+        }
+    }
     /* [2026-12-18 §T6] SFT→RL 退火: β 起点与退火局数 (默认 0 = 不退火, 逐位不变) */
     {
         /* [2026-12-18 §T5-rev] 危险棋子的预测视野 (半手数; 默认 4 = 不动) */

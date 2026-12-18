@@ -866,6 +866,7 @@ int main(int argc, char **argv)
         std::printf("[配置] critic 已冻结 (只更新 actor; 叶子估值仍走 critic 的前向)\n");
     }
     const int stepsBefore = ag.ppo.learningSteps;
+    const long long awrStepsBefore = ag.ppo.awrSteps;   /* [§T2-fix] AWR/BC 路径的步数基线 */
     /*
        [2026-11 验证] **探针 V**: 训练前后的权重位移读数。
        为什么需要它: 本工程最核心的一条机制论断是"逐张量 L2 归一化把每步位移定死成 ~lr,
@@ -1197,15 +1198,26 @@ int main(int argc, char **argv)
                         d.satCount, d.total,
                         100.0 * (double)d.satCount / (double)d.total);
         }
-        std::printf("  优化器步数: 本轮 %d 步 (每局 %d 次批学习) | "
-                    "critic/actor 的位移被逐张量 L2 归一化定死成 ~lr, 所以步数是唯一杠杆\n",
-                    steps, ag.learnStepsPerEpisode);
+        /*
+           [2026-12-18 §T2-fix] 步数**两个计数器都要读**: `learningSteps` 只由在线
+           `applyGradients` 递增, 而 AWR 走的是 BC 那条优化器 (`bcApplyGradients`) ——
+           只读前者时 AWR 臂会打出"0 步"而**权重其实已经变了** (哈希不同)。
+           读数与事实不一致是本仓库明确禁止的那类事, 所以两个分量都印出来。
+        */
+        const long long awrStepsDelta = ag.ppo.awrSteps - awrStepsBefore;
+        std::printf("  优化器步数: 本轮 %d 步 (在线) + %lld 步 (AWR/BC 路径) = %lld 步 "
+                    "(每局 %d 次批学习) | critic/actor 的位移被逐张量 L2 归一化定死成 ~lr, "
+                    "所以步数是唯一杠杆\n",
+                    steps, awrStepsDelta, (long long)steps + awrStepsDelta,
+                    ag.learnStepsPerEpisode);
         /* [2026-11 验证] 探针 V 的位移: "步数是唯一杠杆"的端到端读数 */
         {
             const double vAfter = ag.ppo.value(probeState);
-            std::printf("  探针 V    : %.6f -> %.6f (|dV|=%.6f) | 步数 %d ⇒ 每步平均 |dV|/步 = %.6f\n",
-                        vBefore, vAfter, std::fabs(vAfter - vBefore), steps,
-                        (steps > 0) ? (std::fabs(vAfter - vBefore) / (double)steps) : 0.0);
+            /* [§T2-fix] 分母用**两个计数器之和** (AWR 那一支只有 awrSteps 会动) */
+            const long long stepsTotal = (long long)steps + awrStepsDelta;
+            std::printf("  探针 V    : %.6f -> %.6f (|dV|=%.6f) | 步数 %lld ⇒ 每步平均 |dV|/步 = %.6f\n",
+                        vBefore, vAfter, std::fabs(vAfter - vBefore), stepsTotal,
+                        (stepsTotal > 0) ? (std::fabs(vAfter - vBefore) / (double)stepsTotal) : 0.0);
             /*
                [2026-11 Q3] critic **优化器状态**规模 Σ|v|+Σ|m|。
                冻结 critic 期间它必须一动不动: 旧实现 (Adam 下把 lr 设成 0) 会让 m/v

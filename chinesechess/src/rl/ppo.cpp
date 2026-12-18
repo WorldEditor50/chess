@@ -2407,6 +2407,17 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
     std::uniform_int_distribution<std::size_t> pick(0, replay.size() - 1);
     const double lossBefore = bcLossSum;
     const long long learnedBefore = awrSamples;
+    /*
+       [2026-12-18 §T2-fix] 价值回归要在**批尾**做, 但目标是批内每个样本各一份 ⇒
+       循环里先把 (state, valueTarget) 记下来 (深拷贝 state, 因为 `Tensor` 赋值是深拷贝,
+       而轨迹里的 state 不会被改写)。
+    */
+    std::vector<Tensor> criticStates;
+    std::vector<float> criticTargets;
+    if (awrTrainCritic) {
+        criticStates.reserve(batchSize * (std::size_t)epochs);
+        criticTargets.reserve(batchSize * (std::size_t)epochs);
+    }
 
     resetMoeBatchStats();
     /*
@@ -2480,6 +2491,11 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
             }
             awrWeightSum += (double)w;
             awrSamples++;
+            /* [§T2-fix] 记一份价值回归的目标 (批尾统一做; 目标 = 折现回报, 与在线口径一致) */
+            if (awrTrainCritic) {
+                criticStates.push_back(s.state);
+                criticTargets.push_back(s.valueTarget);
+            }
         }
     }
     awrLossSum += (bcLossSum - lossBefore);
@@ -2492,6 +2508,19 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
     if (awrSamples > learnedBefore) {
         finalizeMoeBatch();
         bcApplyGradients(lr);
+        /*
+           [2026-12-18 §T2-fix] **价值头也要学**（详见 ppo.h 的说明）：只用 `bcGradSparse`
+           + `bcApplyGradients` 的话 critic 一个字节都不动, 而 AWR 的权重 `exp((G−V)/β)`
+           全靠 V —— 于是优势永远来自一个冻结的价值头。
+           顺序: 批尾（此时本批的 `A` 都已经用**更新前**的 V 算完了）。
+        */
+        if (awrTrainCritic) {
+            for (std::size_t i = 0; i < criticStates.size(); i++) {
+                valueGrad(criticStates[i], criticTargets[i]);
+            }
+            valueApplyGradients(lr);
+        }
+        awrSteps++;   /* [§T2-fix] 报告用: 这一支的优化器步数 (bcSteps 那一族之外) */
     }
     /*
        批账本清零（与 `learnFromReplay` / `bcApplyGradients` 同一约定）：`bcLossSum` 已由
