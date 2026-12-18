@@ -1181,6 +1181,178 @@ static void testAuxOpp()
 #endif
 }
 
+/* ============================================================
+ *  [12] 另外两个辅助任务（局面评估预测 / 危险棋子预测）+ SFT→RL 退火
+ * ============================================================
+ *  承诺:
+ *    1. 两个头都是"构造时决定"的层; 默认不建; 建了也**不进** `paramCount()`
+ *       (局面评估头 = h+1 = 17 参数; 危险棋子头 = 91h+91 = 1547 参数 @h=16);
+ *    2. 局面评估预测的损失 (Φ(s_t) 的 MSE) 真的降;
+ *    3. 危险棋子预测的损失 (91 类 CE, 含"不丢子"那一类) 真的降;
+ *    4. 非法目标 (NaN / 越界格子) 跳过并计数, 不学;
+ *    5. 退火: `awrBetaEffective()` 从 `awrBetaStart` 线性降到 `awrBeta`
+ *       (按 totalEpisodes), 默认 **不退火** ⇒ 与改动前逐位相同。
+ */
+static void setEnv(const char *name, const char *val)
+{
+#if defined(_MSC_VER)
+    _putenv_s(name, val);
+#else
+    if (val == nullptr || *val == '\0') { unsetenv(name); }
+    else { setenv(name, val, 1); }
+#endif
+}
+
+static void testAuxEvalDangerAndAnneal()
+{
+    std::printf("\n[12] 辅助任务（局面评估预测/危险棋子预测）+ SFT→RL 退火\n");
+    RL::Random::setSeed(3141592u);
+
+    Chess env;
+    env.reset();
+    const int H = 16;
+
+    long long baseParams = 0;
+    {
+        PPOMCTSAgent twin(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                          RL::PPO::Backbone::MlpExperts);
+        baseParams = twin.ppo.paramCount();
+        CHECK(!twin.ppo.auxEvalHeadEnabled() && !twin.ppo.auxDangerHeadEnabled(),
+              "默认: 局面评估头与危险棋子头**都没有**建");
+        CHECK(twin.ppo.auxEvalParamCount() == 0 && twin.ppo.auxDangerParamCount() == 0,
+              "默认: 两个头的参数量读数都是 0");
+        CHECK(twin.auxEvalCoef == 0.0f && twin.auxDangerCoef == 0.0f,
+              "默认: agent 侧两个系数都是 0");
+    }
+
+    setEnv("CHESS_PPO_AUX_EVAL", "0.25");
+    setEnv("CHESS_PPO_AUX_DANGER", "0.25");
+    int illegal = 0;
+    std::vector<RL::BCSample> set;
+    {
+        PPOMCTSAgent lab(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                         RL::PPO::Backbone::MlpExperts);
+        set = label(lab, 3, 2, 4, 55u, illegal);
+    }
+    {
+        PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        CHECK(g.ppo.auxEvalHeadEnabled() && g.ppo.auxDangerHeadEnabled(),
+              "CHESS_PPO_AUX_EVAL / _DANGER > 0 ⇒ 两个头都建出来了");
+        std::printf("    局面评估头 %lld 参数 (解析 %d), 危险棋子头 %lld 参数 (解析 %d),"
+                    " paramCount %lld (对照 %lld)\n",
+                    g.ppo.auxEvalParamCount(), H + 1,
+                    g.ppo.auxDangerParamCount(), 91 * (H + 1),
+                    g.ppo.paramCount(), baseParams);
+        CHECK(g.ppo.auxEvalParamCount() == (long long)(H + 1),
+              "局面评估头 = 一层 Tanh(h→1)（多一个 bias）");
+        CHECK(g.ppo.auxDangerParamCount() == (long long)(91 * (H + 1)),
+              "危险棋子头 = 一层 Softmax(h→91)（90 格 + 不丢子）");
+        CHECK(g.ppo.paramCount() == baseParams,
+              "两个新头都**不进** paramCount ⇒ 权重文件格式仍然不变");
+
+        /* 池: 每条样本带 Φ 目标 (交替 +0.5/−0.5) 与危险格子 (含"不丢子"那一类) */
+        for (std::size_t i = 0; i < set.size(); i++) {
+            const float pe = ((i % 2) == 0) ? 0.5f : -0.5f;
+            const int cell = ((i % 3) == 0) ? -1 : (int)(10 * (i % 7) + 4);
+            g.ppo.addReplay(set[i].state, set[i].targetIdx, set[i].targetProb, 1.0f,
+                            set[i].legalIdx, std::vector<float>(),
+                            std::vector<int>(), std::vector<int>(), std::vector<float>(),
+                            /*hasPosEval*/ true, pe, /*hasDanger*/ true, cell);
+        }
+        const int batch = (int)g.ppo.replaySize();
+        /*
+           ⚠ 判据必须是**窗口平均**而不是单批读数: 每批只有 `batch`=3 条样本, 而主任务的
+           骨干也在同步更新 ⇒ 单批读数会在 0.04~0.33 之间大幅抖动 (实测)。前 5 批的均值
+           vs 最后 5 批的均值才是"头在学"的判据。
+        */
+        const int kWindow = 5;
+        double firstEval = 0.0, lastEval = 0.0, firstDanger = 0.0, lastDanger = 0.0;
+        int nFirst = 0, nLast = 0;
+        const int kSteps = 40;
+        for (int it = 0; it < kSteps; it++) {
+            const long long e0 = g.ppo.auxEvalSamples, d0 = g.ppo.auxDangerSamples;
+            const double el0 = g.ppo.auxEvalLossSum, dl0 = g.ppo.auxDangerLossSum;
+            g.ppo.awrLearnFromReplay((std::size_t)batch, 1, 0.02f, 1.0e6f, 5.0f);
+            const long long de = g.ppo.auxEvalSamples - e0;
+            const long long dd = g.ppo.auxDangerSamples - d0;
+            const bool inFirst = (it < kWindow);
+            const bool inLast = (it >= kSteps - kWindow);
+            if (de > 0 && dd > 0) {
+                const double ve = (g.ppo.auxEvalLossSum - el0) / (double)de;
+                const double vd = (g.ppo.auxDangerLossSum - dl0) / (double)dd;
+                if (inFirst) { firstEval += ve; firstDanger += vd; nFirst++; }
+                if (inLast) { lastEval += ve; lastDanger += vd; nLast++; }
+            }
+        }
+        if (nFirst > 0) {
+            firstEval /= (double)nFirst;
+            firstDanger /= (double)nFirst;
+        }
+        if (nLast > 0) {
+            lastEval /= (double)nLast;
+            lastDanger /= (double)nLast;
+        }
+        std::printf("    局面评估 MSE: 前 %d 批均值 %.5f -> 后 %d 批均值 %.5f\n",
+                    nFirst, firstEval, nLast, lastEval);
+        std::printf("    危险棋子 CE : 前 %d 批均值 %.5f -> 后 %d 批均值 %.5f\n",
+                    nFirst, firstDanger, nLast, lastDanger);
+        CHECK(firstEval > 0.0 && lastEval < firstEval * 0.9,
+              "局面评估预测的 MSE 真的在降 (窗口均值 -10% 以上)");
+        CHECK(firstDanger > 0.0 && lastDanger < firstDanger * 0.9,
+              "危险棋子预测的 CE 真的在降 (窗口均值 -10% 以上)");
+
+        /* 非法目标: NaN 的 Φ / 越界格子 ⇒ 跳过并计数 */
+        {
+            const long long s0 = g.ppo.auxEvalSkipped, d0 = g.ppo.auxDangerSkipped;
+            RL::PPO::BcAuxTargets bad;
+            bad.hasPosEval = true;
+            bad.posEvalTarget = std::nanf("");
+            bad.auxEvalCoef = 0.25f;
+            bad.hasDanger = true;
+            bad.dangerCell = 200;          /* 越界 (合法只有 -1 与 0..89) */
+            bad.auxDangerCoef = 0.25f;
+            g.ppo.bcGradSparse(set[0].state, set[0].legalIdx, set[0].targetIdx,
+                               set[0].targetProb, 1.0f, bad);
+            std::printf("    非法目标: evalSkipped %lld->%lld, dangerSkipped %lld->%lld\n",
+                        s0, g.ppo.auxEvalSkipped, d0, g.ppo.auxDangerSkipped);
+            CHECK(g.ppo.auxEvalSkipped == s0 + 1, "NaN 的 Φ 目标被跳过并计数");
+            CHECK(g.ppo.auxDangerSkipped == d0 + 1, "越界的危险格子被跳过并计数");
+        }
+    }
+    setEnv("CHESS_PPO_AUX_EVAL", "");
+    setEnv("CHESS_PPO_AUX_DANGER", "");
+
+    /* ---- (5) SFT→RL 退火: awrBetaEffective() 的线性退火 ---- */
+    {
+        PPOMCTSAgent g(env, H, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                       RL::PPO::Backbone::MlpExperts);
+        g.awrBeta = 0.5f;
+        g.awrBetaStart = 0.0f;
+        g.awrAnnealEpisodes = 100;
+        CHECK(g.awrBetaEffective() == 0.5f,
+              "默认 (不提退火起点) ⇒ awrBetaEffective() == awrBeta, 与改动前逐位相同");
+        g.awrBetaStart = 1.0e6f;
+        g.totalEpisodes = 0;
+        const float b0 = g.awrBetaEffective();
+        g.totalEpisodes = 50;
+        const float b50 = g.awrBetaEffective();
+        g.totalEpisodes = 100;
+        const float b100 = g.awrBetaEffective();
+        g.totalEpisodes = 250;
+        const float b250 = g.awrBetaEffective();
+        std::printf("    β 退火 (起点 1e6 → 0.5, 100 局): ep0=%.3f ep50=%.3f ep100=%.3f ep250=%.3f\n",
+                    (double)b0, (double)b50, (double)b100, (double)b250);
+        CHECK(std::fabs((double)b0 - 1.0e6) < 1.0, "ep0 ⇒ β == 起点 (纯监督那一端)");
+        CHECK(std::fabs((double)b50 - 500000.25) < 1.0, "ep50 ⇒ 线性中点 500000.25");
+        CHECK(std::fabs((double)b100 - 0.5) < 1e-6, "ep100 ⇒ β == awrBeta (退火到头)");
+        CHECK(std::fabs((double)b250 - 0.5) < 1e-6, "超过退火窗口 ⇒ 夹在 awrBeta (不越界)");
+        g.awrBeta = 0.0f;
+        CHECK(!(g.awrBetaEffective() > 0.0f),
+              "awrBeta<=0 (AWR 关) ⇒ 原样返回 <=0 ⇒ 仍然走老的 PPO 路径");
+    }
+}
+
 int main()
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1193,6 +1365,7 @@ int main()
     testSoftTargets();
     testAwr();
     testAuxOpp();
+    testAuxEvalDangerAndAnneal();
 
     std::printf("\n=== 断言 %d 项, 失败 %d 项 ===\n", g_checks, g_failed);
     if (g_failed == 0) {

@@ -640,7 +640,10 @@ public:
                     ⚠ 必须在**构造时**给: 构造完再设成员不会把层建出来 (静默 no-op)。
                     默认 false ⇒ 与改动前逐位相同。
                  */
-                 bool auxOppHead = false);
+                 bool auxOppHead = false,
+                 /* [2026-12-18 §T5] 另两个辅助头（同样必须构造时给; 默认 false ⇒ 逐位不变） */
+                 bool auxEvalHead = false,
+                 bool auxDangerHead = false);
     virtual ~PPO(){}
 
     /*
@@ -668,16 +671,30 @@ public:
        ================================================================
     */
     bool auxOppHeadEnabled() const { return auxOppHead_; }
+    bool auxEvalHeadEnabled() const { return auxEvalHead_; }
+    bool auxDangerHeadEnabled() const { return auxDangerHead_; }
     /* 辅助损失的系数 (0 = 完全不用它; 默认 0 ⇒ 与改动前逐位相同) */
     float auxOppCoef = 0.0f;
+    float auxEvalCoef = 0.0f;
+    float auxDangerCoef = 0.0f;
     long long auxOppSkipped = 0;   /* 目标没落在合法集里 / 没有 h: 丢弃并计数 */
+    long long auxEvalSkipped = 0;
+    long long auxDangerSkipped = 0;
     /* 辅助头的规模（测试/自检用）: 0 = 没建 */
     long long auxOppParamCount() const { return auxOppHead_ ? auxOpp_.paramCount() : 0; }
-    /* 只读累计读数: 参与了辅助损失的样本数 / Σ辅助 CE (口径 = 掩码 CE, 乘以系数) */
+    long long auxEvalParamCount() const { return auxEvalHead_ ? auxEval_.paramCount() : 0; }
+    long long auxDangerParamCount() const { return auxDangerHead_ ? auxDanger_.paramCount() : 0; }
+    /* 只读累计读数: 参与了辅助损失的样本数 / Σ辅助损失 (已乘系数) */
     long long auxOppSamples = 0;
     double auxOppLossSum = 0.0;
+    long long auxEvalSamples = 0;
+    double auxEvalLossSum = 0.0;
+    long long auxDangerSamples = 0;
+    double auxDangerLossSum = 0.0;
     /* 本批的辅助样本数 (批边界由 `bcApplyGradients` 复位; 用来决定"要不要动辅助头的优化器") */
     long long auxOppBatchCount = 0;
+    long long auxEvalBatchCount = 0;
+    long long auxDangerBatchCount = 0;
 
     /* Forward - returns policy (Softmax) probabilities */
     Tensor &action(const Tensor &state);
@@ -1065,6 +1082,18 @@ public:
             return !oppLegalIdx.empty() && !oppTargetIdx.empty() &&
                    oppTargetIdx.size() == oppTargetProb.size();
         }
+        /*
+           [2026-12-18 §T5] 另两个辅助任务的目标（缺省 = 这条样本不带它们）:
+             * `posEvalTarget`: 走子方视角的势能 Φ(s_t) ∈ (−1,1)（局面评估预测）；
+             * `dangerCell`   : 对手下一步落点上站着的**我的子**的格子 (0..89),
+                               `-1` = 明确"下一步不丢子"。
+           ⚠ `hasDanger` 与 `dangerCell == -1` 是两件事: 前者说"这条样本带这个目标",
+             后者是它的取值 ("不丢子" 也是一条要学的信息, 不能当"没给")。
+        */
+        bool  hasPosEval = false;
+        float posEvalTarget = 0.0f;
+        bool  hasDanger = false;
+        int   dangerCell = -1;
 
         /*
            ================================================================
@@ -1562,6 +1591,50 @@ public:
         Dense,           /* 退回全量 8100 维口径 (对照臂 / 头不支持稀疏) */
         TargetMissed     /* **目标不在合法集里**: 丢弃这条样本, 计数, 不反向 */
     };
+    /*
+       ================================================================
+       [2026-12-18 §T5] **三个辅助任务的目标**（一条样本可以同时带多个）
+       ================================================================
+       用户口径: "辅助任务（如站在对方位置思考决策）" + "可以加入棋局局面评估预测、
+       危险棋子预测"。三条都是**自监督**（目标都在轨迹里 / 在状态编码里），不需要额外搜索:
+
+         1. `opp*`     对手决策预测（站在对方位置思考）:
+                      目标 = 对手在**下一步**的决策分布, 合法集 = 那一步的完整合法集。
+         2. `posEval`  **局面评估预测**: 目标 = 走子方视角的势能 Φ(s_t) ∈ (−1,1)
+                      (`Chess::evaluatePositional()` 的 tanh 归一; 即经典评估器的蒸馏)。
+                      ⚠ 这条信号**不是**价值头那份 (价值头学的是折现回报 G);
+                        两者一个"看得懂局面"、一个"看得懂胜负", 目标函数不同。
+         3. `danger`   **危险棋子预测**: 目标 = 对手下一步落点上**站着我的哪个子**
+                      (90 格 one-hot, 或"不丢子"那一类)。
+                      为什么这条值得做: 状态编码里只有"我这格被攻击"的平面, 而"对手
+                      下一步会不会真的吃到它"要靠预测对手的着法 —— 网络自己必须把
+                      "对手的意图"与"我的悬子"两件事凑起来才算得对。
+       ================================================================
+    */
+    struct BcAuxTargets {
+        /* 1) 对手决策预测（稀疏: 合法集 + 目标分布） */
+        const std::vector<int>   *oppLegalIdx = nullptr;
+        const std::vector<int>   *oppTargetIdx = nullptr;
+        const std::vector<float> *oppTargetProb = nullptr;
+        float auxOppCoef = 0.0f;
+        /* 2) 局面评估预测: Φ(s_t), 走子方视角 */
+        bool  hasPosEval = false;
+        float posEvalTarget = 0.0f;
+        float auxEvalCoef = 0.0f;
+        /* 3) 危险棋子预测: 落点格 0..89; -1 = "不丢子" */
+        bool  hasDanger = false;
+        int   dangerCell = -1;
+        float auxDangerCoef = 0.0f;
+        bool any() const
+        {
+            return (auxOppCoef != 0.0f && oppLegalIdx != nullptr && oppTargetIdx != nullptr &&
+                    oppTargetProb != nullptr && !oppLegalIdx->empty() &&
+                    !oppTargetIdx->empty() &&
+                    oppTargetIdx->size() == oppTargetProb->size()) ||
+                   (hasPosEval && auxEvalCoef != 0.0f) ||
+                   (hasDanger && auxDangerCoef != 0.0f);
+        }
+    };
     BcOutcome bcGradSparse(const Tensor &state,
                            const std::vector<int> &legalIdx,
                            const std::vector<int> &targetIdx,
@@ -1577,18 +1650,19 @@ public:
                               所以 `weight != 1.0f` 走到回退时**丢弃该样本并计数**
                               (`awrDenseRefused`), 而不是静默按 1.0 学。
                            */
-                           float weight = 1.0f,
-                           /*
-                              [2026-12-18 §T5] 辅助任务（"站在对方位置思考决策"）:
-                              四项都可省, 省掉 ⇒ 与改动前**逐位相同**。
-                              给了 ⇒ 在同一次骨干反向上**多加一份** dL/dh（辅助头的
-                              dL/dh 与策略头的 dL/dh 相加后再反传一次 —— 反两次等于
-                              骨干反向成本翻倍）。`auxCoef` 是辅助损失的系数。
-                           */
-                           const std::vector<int> &oppLegalIdx = std::vector<int>(),
-                           const std::vector<int> &oppTargetIdx = std::vector<int>(),
-                           const std::vector<float> &oppTargetProb = std::vector<float>(),
-                           float auxCoef = 0.0f);
+                           float weight = 1.0f);
+    /*
+       [2026-12-18 §T5] 带辅助任务的重载: 与上面那个**同一条数值路径**, 只是把辅助损失的
+       dL/dh 与策略头的 dL/dh 相加后**一次**反传 (`aux.any() == false` 时与上面逐位相同)。
+       为什么单独一个重载而不是继续往参数表里塞: 目标已经是一个 7 字段的结构, 塞进签名里
+       每个既有调用点都要多读 7 个默认参数才能确认"我没改口径"。
+    */
+    BcOutcome bcGradSparse(const Tensor &state,
+                           const std::vector<int> &legalIdx,
+                           const std::vector<int> &targetIdx,
+                           const std::vector<float> &targetProb,
+                           float weight,
+                           const BcAuxTargets &aux);
     /* 全量口径的 actor 交叉熵 (对照臂 / 稀疏路径不可用时的回退) */
     void bcGradDense(const Tensor &state, const Tensor &target);
     /* 应用累积的 BC 梯度: 只更新 actor, 只写 lastActorLoss */
@@ -1744,6 +1818,16 @@ public:
                           float coef,
                           std::vector<float> &eiAccum);
     /*
+       [2026-12-18 §T5] 另外两个辅助头的一步梯度（同样的契约: 只动自己的权重 + 把
+       dL/dh 累加进 `eiAccum`; 形状不符/未建头 ⇒ 计数并返回 false, 不静默学错东西）:
+         `auxEvalGrad`   : h → 1 (Tanh), 目标 = Φ(s_t) ∈ (−1,1), 损失 = coef·(y−t)²
+         `auxDangerGrad` : h → 91 (Softmax: 90 格 + "不丢子"那一类), 损失 = coef·CE
+    */
+    bool auxEvalGrad(const Tensor &h, float target, float coef,
+                     std::vector<float> &eiAccum);
+    bool auxDangerGrad(const Tensor &h, int cell, float coef,
+                       std::vector<float> &eiAccum);
+    /*
        [2026-11 O17] dL/dlogit 的**唯一**算法 (ratio 裁剪 + 熵项 + 纯 CE 三种口径)。
 
        抽成独立函数是因为"共享 trunk"这一支也需要同一份 dlogit: 它与分离口径的差别
@@ -1778,7 +1862,12 @@ public:
                    */
                    const std::vector<int> &oppLegalIdx = std::vector<int>(),
                    const std::vector<int> &oppTargetIdx = std::vector<int>(),
-                   const std::vector<float> &oppTargetProb = std::vector<float>());
+                   const std::vector<float> &oppTargetProb = std::vector<float>(),
+                   /* [2026-12-18 §T5] 局面评估预测 / 危险棋子预测的目标（可省） */
+                   bool hasPosEval = false,
+                   float posEvalTarget = 0.0f,
+                   bool hasDanger = false,
+                   int dangerCell = -1);
     /*
        从回放池随机采样 batchSize 条、过 epochs 遍, 累积梯度后做**一次**优化器更新。
        返回 false 表示池子不够大或 epochs<=0 (什么都没做)。
@@ -2216,6 +2305,11 @@ public:
     */
     bool auxOppHead_ = false;
     Net auxOpp_;
+    /* [2026-12-18 §T5] 另两个辅助头: 局面评估预测 (h→1 Tanh) 与 危险棋子预测 (h→91 Softmax) */
+    bool auxEvalHead_ = false;
+    Net auxEval_;
+    bool auxDangerHead_ = false;
+    Net auxDanger_;
 
     /*
        ================================================================

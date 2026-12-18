@@ -35,9 +35,13 @@ param(
     [int]$RlSims      = 400,
     [int]$RlPlies     = 80,
     [double]$Awr      = 0.0,
+    [double]$AwrStart = 0.0,
+    [int]$AwrAnnealEpisodes = 0,
     [double]$DrawDense = 0.0,
     [double]$FanBack  = 0.0,
     [double]$AuxOpp   = 0.0,
+    [double]$AuxEval  = 0.0,
+    [double]$AuxDanger = 0.0,
     [int]$EvalGames   = 8,
     [int]$EvalSimsPpo = 1600,
     [int]$EvalSimsMcts = 800
@@ -53,8 +57,9 @@ function Say([string]$s) {
     Write-Host $line
 }
 
-Say ("pipeline start. out={0} base={1} sft={2} rl={3}x{4}games@{5}sims awr={6} draw={7} fan={8} aux={9}" -f `
-    $Out, $Base, $SftRounds, $RlRounds, $RlGames, $RlSims, $Awr, $DrawDense, $FanBack, $AuxOpp)
+Say ("pipeline start. out={0} base={1} sft={2} rl={3}x{4}games@{5}sims awr={6} start={7}/{8} draw={9} fan={10} aux(opp/eval/danger)={11}/{12}/{13}" -f `
+    $Out, $Base, $SftRounds, $RlRounds, $RlGames, $RlSims, $Awr, $AwrStart, $AwrAnnealEpisodes, `
+    $DrawDense, $FanBack, $AuxOpp, $AuxEval, $AuxDanger)
 Say "log = $log"
 
 # ---------------------------------------------------------------- stage 0: seed
@@ -108,12 +113,24 @@ Say ("stage1 done in {0:N1} min" -f ((Get-Date) - $t1).TotalMinutes)
 Eval-Against 'stage1-SFT' $Out 'mcts' 0
 
 # ---------------------------------------------------------------- stage 2: RL self-play
-$envNames = 'CHESS_PPO_AWR_BETA', 'CHESS_PPO_AWR_CLIP', 'CHESS_PPO_DRAW_DENSE', 'CHESS_PPO_FAN_BACK', 'CHESS_PPO_AUX_OPP'
+$envNames = 'CHESS_PPO_AWR_BETA', 'CHESS_PPO_AWR_CLIP', 'CHESS_PPO_AWR_BETA_START', `
+    'CHESS_PPO_AWR_ANNEAL_EPISODES', 'CHESS_PPO_DRAW_DENSE', 'CHESS_PPO_FAN_BACK', `
+    'CHESS_PPO_AUX_OPP', 'CHESS_PPO_AUX_EVAL', 'CHESS_PPO_AUX_DANGER'
 foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
 if ($Awr -gt 0)       { Set-Item -Path 'Env:CHESS_PPO_AWR_BETA'   -Value "$Awr" }
 if ($DrawDense -gt 0) { Set-Item -Path 'Env:CHESS_PPO_DRAW_DENSE' -Value "$DrawDense" }
 if ($FanBack -gt 0)   { Set-Item -Path 'Env:CHESS_PPO_FAN_BACK'   -Value "$FanBack" }
 if ($AuxOpp -gt 0)    { Set-Item -Path 'Env:CHESS_PPO_AUX_OPP'    -Value "$AuxOpp" }
+if ($AuxEval -gt 0)   { Set-Item -Path 'Env:CHESS_PPO_AUX_EVAL'   -Value "$AuxEval" }
+if ($AuxDanger -gt 0) { Set-Item -Path 'Env:CHESS_PPO_AUX_DANGER' -Value "$AuxDanger" }
+# SFT -> RL annealing: beta starts huge (= pure supervised CE) and decays to $Awr over
+# $AwrAnnealEpisodes episodes. Both default 0 = no annealing (bit-identical to before).
+if ($AwrStart -gt 0) {
+    Set-Item -Path 'Env:CHESS_PPO_AWR_BETA_START' -Value "$AwrStart"
+    if ($AwrAnnealEpisodes -gt 0) {
+        Set-Item -Path 'Env:CHESS_PPO_AWR_ANNEAL_EPISODES' -Value "$AwrAnnealEpisodes"
+    }
+}
 
 $t2 = Get-Date
 for ($r = 1; $r -le $RlRounds; $r++) {

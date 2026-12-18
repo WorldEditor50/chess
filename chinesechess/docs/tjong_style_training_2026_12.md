@@ -98,6 +98,10 @@ BcOutcome bcGradSparse(state, legalIdx, targetIdx, targetProb, float weight = 1.
 | `CHESS_PPO_DRAW_DENSE` | 0 | 和棋稠密化系数 |
 | `CHESS_PPO_FAN_BACK` | 0 | fan backward 系数 |
 | `CHESS_PPO_AUX_OPP` | 0（关） | 辅助任务（对手决策预测）系数；**必须在构造前设** |
+| `CHESS_PPO_AUX_EVAL` | 0（关） | 辅助任务（局面评估预测）系数；**必须在构造前设** |
+| `CHESS_PPO_AUX_DANGER` | 0（关） | 辅助任务（危险棋子预测）系数；**必须在构造前设** |
+| `CHESS_PPO_AWR_BETA_START` | 0（不退火） | SFT→RL 退火的 β 起点（建议 1e6 = 纯监督） |
+| `CHESS_PPO_AWR_ANNEAL_EPISODES` | 0（不退火） | 在这么多局内线性退到 `CHESS_PPO_AWR_BETA` |
 
 ### 2.3 S3 · 辅助任务"站在对方位置思考决策"（已实现：对手决策预测）
 
@@ -120,6 +124,58 @@ BcOutcome bcGradSparse(state, legalIdx, targetIdx, targetProb, float weight = 1.
   而输入 h(s_t) 在 a_t 之前 ⇒ 这个任务学的是"对手在这个局面下通常怎么应"，
   不是"对手在我任何走法之后怎么应"。
 * **镜像增广**那一支**不**带辅助目标（对手着法在镜像后的下标要另算；半份目标比没有更糟）。
+
+### 2.3-bis S5 · 另外两个辅助任务（局面评估预测 / 危险棋子预测）
+
+用户口径："辅助任务可以加入棋局局面评估预测、危险棋子预测"。两者都只增一个头 + 一条损失，
+**同一个 `h`**、同一次骨干反向、同样**不进 `paramCount()`**（权重格式不变）、同样默认关。
+
+| 任务 | 头 | 目标 | 损失 | 开关 |
+|---|---|---|---|---|
+| **局面评估预测** | `Tanh(h → 1)`（**17** 参数 @h=16） | 走子方视角的势能 **Φ(s_t)** ∈ (−1,1) = `Chess::evaluatePositional()` 的 tanh 归一 | `coef·(y−t)²`，`dL/dz = 2·coef·(y−t)(1−y²)` | `CHESS_PPO_AUX_EVAL` |
+| **危险棋子预测** | `Softmax(h → 91)`（**1547** 参数 @h=16；90 格 + "不丢子"类） | 对手下一步**落点上站着的我的子**的格子（0..89），无则 = 类 90 | 91 类掩码 CE，`dlogit = coef·(p−t)` | `CHESS_PPO_AUX_DANGER` |
+
+**两条都必须是"自监督"**（目标都在轨迹/状态编码里，不需要额外搜索）：
+
+* Φ 目标的位置与 `applyPotentialShaping` 读 `phiBefore` **同一处来源**：t=0 是 `m_phiInit`，
+  之后是上一步记下的 `potential`（`potential` 记的是"落子后、轮到对手"那一刻的势能 =
+  **下一步走子方**视角）。视角搞反不会报错，只会教出一个符号相反的评估头。
+* 危险格子的三步推导（都可验）：动作索引 = `from*90 + to` ⇒ `to = idx % 90`；
+  `trajectory[t]` 的规范视角是**我**、`trajectory[t+1]` 的是**对手**，两框差一次
+  `ChessState::mirrorCell` ⇒ 把 `to` 镜像回我的视角；该格在 s_t 张量里有 `type*2+0`
+  （己方）平面 ⇒ 那一步会吃掉我的子。**没有下一步（最后一步）时不带这个目标**
+  —— 不能把"未知"当成"不丢子"。
+* 为什么用 91 类分类而不是"每格一个 sigmoid"：对手**一手里只能吃一个子**；多标签会把
+  "同时悬三个子"这种错误答案也算合法，而我们要的正是"哪一枚"。
+* ⚠ 口径噪音（和对手决策预测同类）：标签是**以 a_t 已发生为条件**采到的，输入在 a_t 之前。
+
+**验收**（`test_bc` 新增的 [12] 段，**17 条断言**；全套 **218/218**）：
+头参数 17 / 1547（与解析值一致）、`paramCount()` **1,127,333 不变**；
+`局面评估 MSE` 前 5 批均值 **0.19567 → 后 5 批 0.07933**；
+`危险棋子 CE` 前 5 批均值 **0.99809 → 后 5 批 0.37500**；
+NaN 的 Φ / 越界格子（200）被**跳过并计数**。
+⚠ 判据必须是**窗口均值**：每批只有 3 条样本而骨干同时在动 ⇒ 单批读数实测在
+0.04~0.33 之间抖（第一版用"首批 vs 末批"判就是假红）。
+
+### 2.3-ter S6 · SFT 预热 → RL 的**退火**切换
+
+用户口径："SFT 预热或许可以以退火方式切换到 RL 训练"。
+
+在 AWR 里 **β 就是"监督 ↔ RL"的插值参数**：
+
+* β → ∞ ⇒ `w = exp(A/β) ≡ 1` ⇒ 目标退化成**纯监督交叉熵**（= SFT 那一套）；
+* β → 小 ⇒ 只有优势大的样本权重大 ⇒ 激进 RL。
+
+于是"平滑切换"就是让 **β 从 `awrBetaStart` 线性降到 `awrBeta`**，
+退火写法与 `shapingAlphaEffective()` 完全一致（按 `totalEpisodes`，
+这样"一局里调两次"的两条路径退火速度相同 —— 那是上一轮踩过的坑）。
+
+* `awrBetaEffective()` 是 β 的**唯一读取口**（`learnFromReplayDispatch()` 只读它）；
+* 开关：`CHESS_PPO_AWR_BETA_START`（建议 1e6 = 纯监督那一端）+ `CHESS_PPO_AWR_ANNEAL_EPISODES`；
+* **默认不退火**（起点 ≤0 或局数 ≤0）⇒ `awrBetaEffective() == awrBeta` ⇒ 逐位不变；
+* `awrBeta <= 0`（AWR 关）时该函数原样返回 ≤0 ⇒ 仍走老的 `learnFromReplay`。
+* 验收（同 [12] 段）：ep0 ⇒ **1,000,000.000**、ep50 ⇒ **500,000.250**（线性中点）、
+  ep100 ⇒ **0.500**、ep250 ⇒ **0.500**（夹住不越界）；不提退火起点 ⇒ 恒等于 `awrBeta`。
 
 ### 2.4 S4 · 统一训练流程（已实现：`chinesechess/tools/train_pipeline_tjong_2026_12_18.ps1`）
 
@@ -213,6 +269,13 @@ stage 3  eval   : vs mcts-800（sims 1600/800）+ vs ab-2，每段一张读数
 * 验收：见 §2.4 末尾（四段全通、RL 段哈希**变了**、三行口径报告可读、无 `WARN`）。
 * **待做**：三臂对照的长跑（老口径 / AWR / AWR+辅助，各 ≥50 轮）。
 
+### S5 + S6（已做）
+* 改动：`rl/ppo.h/.cpp`（两个新辅助头 `Tanh(h→1)` / `Softmax(h→91)` + `BcAuxTargets`
+  结构 + `auxEvalGrad/auxDangerGrad` + `bcGradSparse` 的辅助重载）、
+  `ppomcts_agent.h/.cpp`（两个新系数 + Φ/危险格子的目标推导 + `awrBetaEffective()` 退火
+  + 4 个新环境变量）、`tools/train_pipeline_tjong_2026_12_18.ps1`（新旋钮）。
+* 验收：`test_bc` **218/218**（新增 [12] 段 17 条，读数见 §2.3-bis / §2.3-ter）。
+
 ---
 
 ## 4. 风险、边界与待决策点
@@ -252,7 +315,7 @@ stage 3  eval   : vs mcts-800（sims 1600/800）+ vs ab-2，每段一张读数
 ```
 python chinesechess/tools/safe_replace.py ...（本轮未用脚本改文件，走 edit 工具）
 chinesechess\tools\build_targets.bat test_bc test_reward_diag test_gui_seq_wiring
-chinesechess\build\...\test_bc.exe                         → 断言 201 项, 失败 0 项
+chinesechess\build\...\test_bc.exe                         → 断言 218 项, 失败 0 项
 chinesechess\build\...\test_reward_diag.exe --games=1 ...  → 27 项检查, 0 项失败
 chinesechess\build\...\test_gui_seq_wiring.exe             → 断言 107 条, 失败 0 条
 powershell -NoProfile -File chinesechess/tools/check_text_encoding.ps1 -Root .   （硬门禁）

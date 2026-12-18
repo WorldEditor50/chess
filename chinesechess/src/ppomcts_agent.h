@@ -873,6 +873,14 @@ public:
      *    在 agent 侧可读 (入池处按它决定填不填对手目标)。
      */
     float auxOppCoef = 0.0f;
+    /*
+     *  [2026-12-18 §T5] 另外两个辅助任务的系数（用户口径: "局面评估预测、危险棋子预测"）:
+     *    `auxEvalCoef`   : 预测走子方视角的势能 Φ(s_t)（= 经典评估器的蒸馏）;
+     *    `auxDangerCoef` : 预测"对手下一步会吃我哪一格的子"（90 格 + 不丢子）。
+     *  同样**头是建网时决定的** (CHESS_PPO_AUX_EVAL / CHESS_PPO_AUX_DANGER 要在构造前设)。
+     */
+    float auxEvalCoef   = 0.0f;
+    float auxDangerCoef = 0.0f;
 
     /* 最后一步走子方对"落子后局面"的位置分 (见上面 §T3 的说明), ∈ (−1,1) */
     float finalScoreLastMover(const std::vector<RL::Step> &trajectory) const
@@ -897,6 +905,28 @@ public:
      */
     float awrBeta      = 0.0f;   /* >0 才生效: AWR 的温度 β (优势 → 权重) */
     float awrMaxWeight = 5.0f;   /* exp 指数端点裁剪 */
+    /*
+     *  ================================================================
+     *   [2026-12-18 §T6] **SFT 预热 → RL 的退火切换**
+     *  ================================================================
+     *  用户口径: "SFT 预热或许可以以退火方式切换到 RL 训练"。
+     *
+     *  在 AWR 里 β 就是"监督 ↔ RL"的插值参数:
+     *    β → ∞  ⇒ w = exp(A/β) ≡ 1        ⇒ 目标退化成**纯监督交叉熵**(= SFT 那一套);
+     *    β → 小 ⇒ 只有优势大的样本权重大  ⇒ 激进 RL。
+     *  所以"从 SFT 预热平滑切到 RL"就是**让 β 从 `awrBetaStart` 线性降到 `awrBeta`**,
+     *  退火写法与 `shapingAlphaEffective()` 完全一致 (按 `totalEpisodes`), 这样
+     *  "一局里调两次"的两条路径退火速度相同 (那是上一轮踩过的坑)。
+     *
+     *  ⚠ 默认 `awrBetaStart <= 0` 或 `awrAnnealEpisodes <= 0` ⇒ **不退火**,
+     *    `awrBetaEffective() == awrBeta` ⇒ 与改动前逐位相同。
+     *  ⚠ 退火只在 `awrBeta > 0` (AWR 开着) 时有意义: `awrBeta <= 0` 时这个函数原样返回。
+     *  ⚠ 起点不要写成 0 或很小的数: 那等于"从最激进开始退火", 与"预热"相反。
+     * ================================================================
+     */
+    float awrBetaStart      = 0.0f;   /* >0 才生效: 退火起点 (建议 1e6 = 纯监督) */
+    int   awrAnnealEpisodes = 0;      /* >0 才生效: 在这么多局内线性退到 awrBeta */
+    float awrBetaEffective() const;
     bool learnFromReplayDispatch();
 
     /*

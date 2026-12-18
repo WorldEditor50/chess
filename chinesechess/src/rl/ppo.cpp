@@ -287,7 +287,7 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              int tokenMoeE_, int tokenMoeK_, bool tokenMoeLastOnly_,
              float tokenMoeAuxCoef_,
              bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__,
-             int loopK__, bool auxOppHead__)
+             int loopK__, bool auxOppHead__, bool auxEvalHead__, bool auxDangerHead__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -297,7 +297,8 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
      hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
      boundedCriticHead(boundedCriticHead__),
-     loopK(loopK__), auxOppHead_(auxOppHead__),
+     loopK(loopK__), auxOppHead_(auxOppHead__), auxEvalHead_(auxEvalHead__),
+     auxDangerHead_(auxDangerHead__),
      gamma(0.99f), exploringRate(1.0f),
      moeAuxCoef(moeAuxCoef_), learningSteps(0)
 {
@@ -584,6 +585,37 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
                      "[PPO] 辅助头（对手决策预测）已建: h=%d -> %d, %lld 参数"
                      "（训练用、不进权重文件；见 docs/tjong_style_training_2026_12.md §2.3）\n",
                      hDim, actionDim, auxOpp_.paramCount());
+        std::fflush(stderr);
+    }
+    /*
+       [2026-12-18 §T5] 另两个辅助头（用户口径: "可以加入棋局局面评估预测、危险棋子预测"）:
+         * 局面评估预测: h → 1, **Tanh** 输出 ⇒ 天然落在 (−1,1), 与势能 Φ 同一量纲;
+         * 危险棋子预测: h → 91, **Softmax** 输出 (90 个格子 + 1 个"不丢子"类)。
+       与上面那个头同一套契约: 吃同一个 h、不进 paramCount、不存盘、默认不建。
+    */
+    if (auxEvalHead_ || auxDangerHead_) {
+        RL::iFcLayer *phead = (actorP.size() >= 1)
+                                  ? dynamic_cast<RL::iFcLayer *>(actorP[actorP.size() - 1])
+                                  : nullptr;
+        const int hDim = (phead != nullptr) ? (int)phead->inputDim : hiddenDim;
+        if (auxEvalHead_) {
+            Net::Layers l;
+            l.push_back(Layer<Tanh>::_(hDim, 1, true, withGrad));
+            auxEval_ = Net(l);
+            scaleLayerInit(auxEval_);
+            std::fprintf(stderr,
+                         "[PPO] 辅助头（局面评估预测）已建: h=%d -> 1 (Tanh), %lld 参数\n",
+                         hDim, auxEval_.paramCount());
+        }
+        if (auxDangerHead_) {
+            Net::Layers l;
+            l.push_back(Layer<Softmax>::_(hDim, 91, true, withGrad));
+            auxDanger_ = Net(l);
+            scaleLayerInit(auxDanger_);
+            std::fprintf(stderr,
+                         "[PPO] 辅助头（危险棋子预测）已建: h=%d -> 91 (90 格 + 不丢子), %lld 参数\n",
+                         hDim, auxDanger_.paramCount());
+        }
         std::fflush(stderr);
     }
 }
@@ -1279,7 +1311,11 @@ void RL::PPO::addReplay(const Tensor &state,
                         const std::vector<float> &oldProb,
                         const std::vector<int> &oppLegalIdx,
                         const std::vector<int> &oppTargetIdx,
-                        const std::vector<float> &oppTargetProb)
+                        const std::vector<float> &oppTargetProb,
+                        bool hasPosEval,
+                        float posEvalTarget,
+                        bool hasDanger,
+                        int dangerCell)
 {
     if (actionIdx.empty()) {
         return;
@@ -1300,6 +1336,11 @@ void RL::PPO::addReplay(const Tensor &state,
         s.oppTargetIdx = oppTargetIdx;
         s.oppTargetProb = oppTargetProb;
     }
+    /* [2026-12-18 §T5] 局面评估预测 / 危险棋子预测的目标 (默认不带 ⇒ 逐位不变) */
+    s.hasPosEval = hasPosEval;
+    s.posEvalTarget = posEvalTarget;
+    s.hasDanger = hasDanger;
+    s.dangerCell = dangerCell;
     /*
        信任域样本: 只在"长度与 legalIdx 一致"时才收 —— 长度不符说明调用方给错了东西,
        宁可不裁剪 (退化成纯交叉熵) 也不能拿错位的分母算 ratio (那会把梯度方向弄反,
@@ -1574,6 +1615,102 @@ bool RL::PPO::auxOppGradSparse(const Tensor &h,
     auxOppLossSum += ce * (double)coef;
     auxOppSamples++;
     auxOppBatchCount++;
+    return true;
+}
+
+/*
+ * ------------------------------------------------------------------
+ *  [2026-12-18 §T5] 辅助任务 2: **局面评估预测**
+ * ------------------------------------------------------------------
+ *  目标 = 走子方视角的势能 Φ(s_t) ∈ (−1,1)（`evaluatePositional()` 的 tanh 归一,
+ *  即经典评估器的蒸馏）。损失 = coef·(y − t)²，输出层是 Tanh ⇒ 天然落在 (−1,1),
+ *  与目标同量纲 (用 Linear 输出会需要额外缩放, 那就多了一个要调的数)。
+ *  dL/dz = 2·coef·(y − t)·(1 − y²)  —— Tanh 的导数用的是**输出** y, 不是 z,
+ *  所以这里不需要再存一份 pre-activation (与 `Tanh::df` 同一条公式)。
+ * ------------------------------------------------------------------
+ */
+bool RL::PPO::auxEvalGrad(const Tensor &h, float target, float coef,
+                          std::vector<float> &eiAccum)
+{
+    if (!auxEvalHead_ || auxEval_.size() == 0 || eiAccum.empty()) {
+        return false;
+    }
+    if (!(coef != 0.0f) || !std::isfinite((double)target)) {
+        auxEvalSkipped++;
+        return false;
+    }
+    RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(auxEval_[auxEval_.size() - 1]);
+    if (head == nullptr || head->inputDim != h.numel()) {
+        auxEvalSkipped++;
+        return false;
+    }
+    Tensor &out = auxEval_.forward(h);
+    if (out.numel() < 1) {
+        auxEvalSkipped++;
+        return false;
+    }
+    const double y = (double)out[0];
+    const double err = y - (double)target;
+    const double dydz = 1.0 - y * y;
+    std::vector<int> row(1, 0);
+    std::vector<float> dlogit(1, (float)(2.0 * (double)coef * err * dydz));
+    headBackwardSparse(head, h, row, dlogit, eiAccum);
+    auxEvalLossSum += (double)coef * err * err;
+    auxEvalSamples++;
+    auxEvalBatchCount++;
+    return true;
+}
+
+/*
+ * ------------------------------------------------------------------
+ *  [2026-12-18 §T5] 辅助任务 3: **危险棋子预测**
+ * ------------------------------------------------------------------
+ *  输出 91 类 softmax: 0..89 = "对手下一步会吃我这格上的子", 90 = "下一步不丢子"。
+ *  为什么用分类而不是"每格一个 sigmoid": 对手**一手里只能吃一个子** —— 多标签会把
+ *  "同时悬着三个子"的错误答案也当成合法答案, 而我们要的正是"哪一枚"。
+ *  dlogit_i = coef·(p_i − t_i) 对所有 91 类 ⇒ 直接喂给同一个 `headBackwardSparse`
+ *  (合法集 = 全部 91 行), 于是辅助头与策略头用的是**同一份**头部反向内核。
+ * ------------------------------------------------------------------
+ */
+bool RL::PPO::auxDangerGrad(const Tensor &h, int cell, float coef,
+                            std::vector<float> &eiAccum)
+{
+    if (!auxDangerHead_ || auxDanger_.size() == 0 || eiAccum.empty()) {
+        return false;
+    }
+    const int kCells = 90;
+    const int kNone = kCells;
+    if (!(coef != 0.0f) || cell < -1 || cell >= kCells) {
+        auxDangerSkipped++;
+        return false;
+    }
+    RL::iFcLayer *head = dynamic_cast<RL::iFcLayer *>(auxDanger_[auxDanger_.size() - 1]);
+    if (head == nullptr || head->inputDim != h.numel() || head->w.numel() < 0) {
+        auxDangerSkipped++;
+        return false;
+    }
+    const std::size_t rows = (std::size_t)(kCells + 1);
+    Tensor &probs = auxDanger_.forward(h);
+    if (probs.numel() < rows) {
+        auxDangerSkipped++;
+        return false;
+    }
+    const int tgt = (cell < 0) ? kNone : cell;
+    std::vector<int> row(rows);
+    std::vector<float> dlogit(rows, 0.0f);
+    double ce = 0.0;
+    for (std::size_t i = 0; i < rows; i++) {
+        row[i] = (int)i;
+        const double t = ((int)i == tgt) ? 1.0 : 0.0;
+        dlogit[i] = (float)((double)coef * ((double)probs[i] - t));
+        if (t > 0.0) {
+            ce = -std::log((double)probs[i] + 1e-8);
+        }
+    }
+    headBackwardSparse(head, h, row, dlogit, eiAccum);
+    auxDangerLossSum += ce * (double)coef;
+    auxDangerSamples++;
+    auxDangerBatchCount++;
     return true;
 }
 
@@ -1985,11 +2122,22 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
                                         const std::vector<int> &legalIdx,
                                         const std::vector<int> &targetIdx,
                                         const std::vector<float> &targetProb,
+                                        float weight)
+{
+    /*
+       [2026-12-18 §T5] 老签名 = 不带任何辅助目标的那个重载 (空 `BcAuxTargets`)。
+       `aux.any() == false` ⇒ 走的是原来的 `sparsePolicyBackward` ⇒ **逐位相同**。
+    */
+    BcAuxTargets none;
+    return bcGradSparse(state, legalIdx, targetIdx, targetProb, weight, none);
+}
+
+RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
+                                        const std::vector<int> &legalIdx,
+                                        const std::vector<int> &targetIdx,
+                                        const std::vector<float> &targetProb,
                                         float weight,
-                                        const std::vector<int> &oppLegalIdx,
-                                        const std::vector<int> &oppTargetIdx,
-                                        const std::vector<float> &oppTargetProb,
-                                        float auxCoef)
+                                        const BcAuxTargets &aux)
 {
     /*
        [2026-12-18 §T2] AWR 的逐样本权重（默认 1.0f ⇒ 与改动前逐位相同）。
@@ -2084,22 +2232,30 @@ RL::PPO::BcOutcome RL::PPO::bcGradSparse(const Tensor &state,
     }
 
     /*
-       [2026-12-18 §T5] 辅助任务 ("站在对方位置思考决策"):
-       `auxCoef == 0` 或没给对手目标 ⇒ 走原来的 `sparsePolicyBackward`（逐位不变）。
-       给了 ⇒ 策略头的 dL/dh 与辅助头的 dL/dh **相加后反传一次**（分两次 = 骨干反向
-       成本翻倍）。两条路的头梯度写法是同一个 `headBackwardSparse`。
+       [2026-12-18 §T5] 三个辅助任务（对手决策预测 / 局面评估预测 / 危险棋子预测）:
+       `aux.any() == false` ⇒ 走原来的 `sparsePolicyBackward`（逐位不变）。
+       给了 ⇒ 策略头的 dL/dh 与各辅助头的 dL/dh **相加后反传一次**（分几次反传 = 骨干
+       反向成本翻几倍）。所有头的权重梯度写法都是同一个 `headBackwardSparse`。
     */
-    const bool useAux = (auxCoef != 0.0f) && auxOppHead_ &&
-                        !oppLegalIdx.empty() && !oppTargetIdx.empty();
-    if (!useAux) {
+    if (!aux.any()) {
         sparsePolicyBackward(state, legalIdx, dlogit);
     } else {
         Tensor &h = actorP[headIndex - 1]->o;
         const std::size_t in = head->inputDim;
         std::vector<float> ei(in, 0.0f);
         headBackwardSparse(head, h, legalIdx, dlogit, ei);
-        /* 形状不符/目标落空/没建头: `auxOppGradSparse` 内部计数并返回 false (只做主业) */
-        auxOppGradSparse(h, oppLegalIdx, oppTargetIdx, oppTargetProb, auxCoef, ei);
+        if (aux.auxOppCoef != 0.0f && aux.oppLegalIdx != nullptr &&
+            aux.oppTargetIdx != nullptr && aux.oppTargetProb != nullptr) {
+            /* 形状不符/目标落空/没建头: 内部计数并返回 false (只做主业) */
+            auxOppGradSparse(h, *aux.oppLegalIdx, *aux.oppTargetIdx,
+                             *aux.oppTargetProb, aux.auxOppCoef, ei);
+        }
+        if (aux.hasPosEval && aux.auxEvalCoef != 0.0f) {
+            auxEvalGrad(h, aux.posEvalTarget, aux.auxEvalCoef, ei);
+        }
+        if (aux.hasDanger && aux.auxDangerCoef != 0.0f) {
+            auxDangerGrad(h, aux.dangerCell, aux.auxDangerCoef, ei);
+        }
         if (headIndex >= 1) {
             Tensor &eiTensor = actorP[headIndex - 1]->e;
             eiTensor = Tensor(in, 1);
@@ -2155,7 +2311,15 @@ void RL::PPO::bcApplyGradients(float lr)
     if (auxOppHead_ && auxOppBatchCount > 0 && auxOpp_.size() > 0) {
         auxOpp_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
     }
+    if (auxEvalHead_ && auxEvalBatchCount > 0 && auxEval_.size() > 0) {
+        auxEval_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
+    if (auxDangerHead_ && auxDangerBatchCount > 0 && auxDanger_.size() > 0) {
+        auxDanger_.RMSPropMode(lr, 0.9f, weightDecay, gradClipMode, gradClipNorm);
+    }
     auxOppBatchCount = 0;
+    auxEvalBatchCount = 0;
+    auxDangerBatchCount = 0;
     bcSteps++;
 
     /*
@@ -2249,16 +2413,31 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
             const float w = (float)std::exp((double)x);
 
             /*
-               [2026-12-18 §T5] 辅助任务与 AWR 在**同一次**更新里: 这条样本若带对手
-               目标 (`hasOppAux`), 就顺带把"对手下一步会怎么走"那份 CE 一起反传
-               (同一个 h, 一次骨干反向)。`auxOppCoef == 0` ⇒ 与改动前逐位相同。
+               [2026-12-18 §T5] 三个辅助任务与 AWR 在**同一次**更新里: 样本带了哪些目标
+               就一起反传（同一个 h, 一次骨干反向）。三个系数全为 0 (默认) 时
+               `aux.any() == false` ⇒ 与改动前**逐位相同**。
             */
+            BcAuxTargets aux;
+            if (auxOppHead_ && auxOppCoef != 0.0f && s.hasOppAux()) {
+                aux.oppLegalIdx = &s.oppLegalIdx;
+                aux.oppTargetIdx = &s.oppTargetIdx;
+                aux.oppTargetProb = &s.oppTargetProb;
+                aux.auxOppCoef = auxOppCoef;
+            }
+            if (auxEvalHead_ && auxEvalCoef != 0.0f && s.hasPosEval) {
+                aux.hasPosEval = true;
+                aux.posEvalTarget = s.posEvalTarget;
+                aux.auxEvalCoef = auxEvalCoef;
+            }
+            if (auxDangerHead_ && auxDangerCoef != 0.0f && s.hasDanger) {
+                aux.hasDanger = true;
+                aux.dangerCell = s.dangerCell;
+                aux.auxDangerCoef = auxDangerCoef;
+            }
             const BcOutcome oc =
-                (auxOppHead_ && auxOppCoef != 0.0f && s.hasOppAux())
-                    ? bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w,
-                                   s.oppLegalIdx, s.oppTargetIdx, s.oppTargetProb,
-                                   auxOppCoef)
-                    : bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w);
+                aux.any() ? bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb,
+                                         w, aux)
+                          : bcGradSparse(s.state, s.legalIdx, s.actionIdx, s.actionProb, w);
             if (oc != BcOutcome::Sparse) {
                 /* 目标落空 / 无稀疏头: `bcGradSparse` 内部已计数，这里不再计一次权重 */
                 continue;
