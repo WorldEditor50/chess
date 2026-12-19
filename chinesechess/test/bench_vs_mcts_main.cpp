@@ -117,6 +117,17 @@ EvalResult evalVsMcts(PPOMCTSAgent &ag, int mctsSims, int pairs, int maxPlies, u
 {
     EvalResult r;
     auto t0 = std::chrono::steady_clock::now();
+    /*
+       [2026-12-19] **每个阶段都从同一颗种子重播随机流。**
+       以前 ①②③ 三段是连续跑的: ①之后训练消耗掉一截 `RL::Random`、②之后又消耗一截,
+       于是"训练前 / 训练后 / 重新载回原权重"三段看到的根本不是同一条随机流 ——
+       三段之`间`的差里混着"换了一批随机数", 只有拿 ③ 当噪声尺才勉强能看
+       (实测 ③ 与 ① 本应相同, 却差出 15pp: 90.0% vs 75.0%)。
+       修后: ①与③(重载原权重) **必须逐位相同** —— 工具在 ④ 里自己断言这一条,
+       它同时是"随机流真的钉住了"的自检。见 docs/tjong_style_training_2026_12.md §10.7。
+    */
+    RL::Random::setSeed(seed);
+    RL::Random::setLegacySeed(seed);
     for (int p = 0; p < pairs; p++) {
         for (int swap = 0; swap < 2; swap++) {
             Chess c;
@@ -406,6 +417,23 @@ int main(int argc, char **argv)
             std::printf("  ⇒ 成绩**回到**训练前 ⇒ 参数确实被这轮训练改变了\n");
         } else {
             std::printf("  ⇒ 两边都不像 ⇒ n 太小或有其它混淆, 不要下结论\n");
+        }
+        /*
+           [2026-12-19] **随机流自检**: ①②③ 现在都从同一颗种子重播 (见 evalVsMcts 开头),
+           所以"重新载回原权重"必须与"训练前"**逐位相同**。不同 ⇒ 要么随机流没钉住
+           (锚点/开局/施工不一致), 要么训练污染了**非参数状态**(置换表/偏置/先验缓存)。
+           这一条是**闸门**: 它不过, 上面的 Δ 一个都不能读。
+        */
+        const bool sameRec = (before.wins == reloaded.wins) && (before.losses == reloaded.losses)
+                          && (before.draws == reloaded.draws)
+                          && (std::fabs(before.materialSum - reloaded.materialSum) < 1e-9);
+        std::printf("  [自检] ③ 与 ① 逐位相同: %s  (%d/%d/%d 材料 %+.2f  vs  %d/%d/%d 材料 %+.2f)\n",
+                    sameRec ? "是 ⇒ 随机流钉住了, 上面的 Δ 可读" : "**否 ⇒ 这条读数不能用**",
+                    reloaded.wins, reloaded.losses, reloaded.draws, reloaded.materialSum,
+                    before.wins, before.losses, before.draws, before.materialSum);
+        if (!sameRec) {
+            std::printf("  ⇒ 两者不同意味: (a) 随机流仍未钉住 (锚点 MCTS 走 std::rand, 随机开局"
+                        " 走 RL::Random), 或 (b) 训练把**非参数状态**弄脏了; 先查 (a) 再查 (b)\n");
         }
     }
     std::printf("  ⚠ 这是**绝对读数** (对固定锚点), 不受配对实验的 seed 零带影响;"
