@@ -308,6 +308,7 @@ Start-Process chess.exe -WorkingDirectory <build 目录或 chinesechess 目录> 
 | `test_ppomcts` 全量（24 节） | `leafHandBlend=0` 的**默认路径**与 PUCT 相关断言没被碰坏 | 24/24 PASS / exit 0 / 683–728 s |
 | 快速 `ctest -j 4`（排除 6 个 slow） | 全仓 | **39/40**（唯一失败是既存的 `test_value_head [1]`，已归因 = P18） |
 | `test_seed_determinism` 第三段（2026-12-19 新增） | `RL::Random::setLegacySeed`：**环境里没有 `CHESS_SEED`** 时两次跨进程运行的 MCTS 走法序列逐字节相同（工具 `--seed` 那条入口）；阴性对照 `SEED_DET_NEGATIVE=1`（换种子）必须失败 | **9 断言 / 0 失败**（阴性对照 3 失败） |
+| `bench_vs_mcts` 的 `[自检]` 行（2026-12-19 新增） | ③（**重新载回原权重**）与 ①（训练前）必须**逐位相同** —— 钉住"①②③ 三段从同一颗种子重播随机流"；不同就印"这条读数不能用" | 修后三臂都印 `是`（9/1/2 材料 +4.20 两边同）；修前 ③ 与 ① 差 **15.0~31.7pp** |
 | 编码闸门 `check_text_encoding.ps1` | 全仓文本 | 852 文件全绿 |
 | 全量构建 | 778 步 | exit 0 / 0 error |
 
