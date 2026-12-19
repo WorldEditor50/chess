@@ -143,3 +143,60 @@
 - 不把象棋规则、编码器、GUI 接线搬进 `rlcore`（它们留在 `chinesechess/`）。
 - 不在迁移的同时改算法语义（一次一项）。
 - 不为了"整齐"重命名既有生产内核的对外 API（先搬家、后收敛接口）。
+
+---
+
+## 7. [2026-12-19] 迁移现状**实测复核**（三处更正 + 一处新发现）
+
+用户口径："继续验证问题" —— 把"为什么象棋没有完全用 rlcore"这句话背后的每条数字重新量一遍。
+
+### 7.1 成立的（实测确认）
+
+| 论断 | 实测 |
+|---|---|
+| T4 的 v1 张量已删干净 | `\bTensor_\b` 在代码里 **0 处**（18 处命中全在注释里追述 v1）；`tensor_v1.hpp` 两棵树都不存在 |
+| **象棋侧张量已统一** | `chinesechess/src/rl/tensor.hpp` 只剩 **136 行**，内容就是 `#include "data/tensor.h"` + `linalg/elementwise.h`；实现落在 `rlcore/src/data/{shape,storage,tensor}.{h,cpp}`（144/163/114/425 行） |
+| 分层纪律 | `rlcore` 引游戏头（chess/stone/ppomcts/abagent）**0 处**；`src/rl` 的 `#include "../"` **0 处** |
+| 那 3 处"引游戏头"不是违规 | `action_space.h:31 chess.h`、`:32 stone.h`、`context_encode.h:29 chess.h` —— 正是 §5 定的"`src/rl` 保留为象棋适配"的落点 |
+| C12（待拍板）成立 | `rlcore/src/alg/selfplay.{h,cpp}` = 161 + 611 = **772 行**，内含 `Trainer::AlphaZero`、`ppoPolicyGrad(...)`、PPO clip 语义；`intlchess` 引用 **4 处** |
+| 命名空间决策未落地 | `RL::` 594（src/rl）/486（rlcore）；`rlcore::` 只有 1/9，且那 9 处是别名 `namespace rlcore = RL;`（`mcts.h` / `selfplay.h` / `ienv.h` / `nn_net.h`） |
+| 掩码耦合最集中 | `legalIdx|legalMoves` 136 处 → **124 处非注释**：`ppo.cpp` 55、`ppo.h` 28、`shared_trunk.hpp` 27、`bc.cpp` 5、`bc.h` 4 |
+
+### 7.2 三处更正
+
+1. **"30 个文件引用 rlcore（多为转发 shim）"错在"多为"**。实测只有 **10 个是纯 shim（合计 68 行）**：
+   `backend.hpp` / `block.hpp` / `mlp.hpp` / `opencl_dyn.hpp` / `ppo.hpp` / `avx2func.hpp` /
+   `sse2func.hpp` / `alignallocator.hpp` / `simd_ops.hpp` / `tensor_codec.hpp`；
+   另外 **20 个是 hybrid（15,586 行）** —— 引了 rlcore 原语但主体仍是本地实现：
+   `ppo.h` 2,523 / `seq_transformer.hpp` 2,182 / `attention.hpp` 1,307 / `concat.hpp` 1,294 /
+   `layer.h` 1,130 / `token_moe.hpp` 1,059 / `shared_trunk.hpp` 1,004 / `conv_resnet.hpp` 837 /
+   `mamba.cpp` 651 / `util.hpp` 616 …
+   ⇒ 准确说法是：**后端与张量搬完了，层/骨干/算法仍在本地**（46 个文件 / 14,588 行完全不引 rlcore）。
+2. **`8100` 的耦合被高估**：46 处命中里只有 **25 处非注释**（`ppo.h` 13、`ppo.cpp` 6、
+   `ilayer.h` 2、`shared_trunk.hpp` 1、`action_space.h` 1）—— 不是 §1 表里写的 44 处。
+3. **P3 不是"没做"，是"写好了没接线"**：`rlcore/src/optim` 已经有类版实现
+   （`optimizer.h` 194 / `sgd.h` 119 / `rmsprop.h` 111 / `adam.h` 97 / `clamp.h` 67 = **588 行**），
+   而 `chinesechess` **0 处 include** 它们，仍在用本地 `optimize.h` 的 6 个自由函数
+   （`SGD` / `SGDM` / `Adagrad` / `AdaDelta` / `RMSProp` / `Adam` + `clamp`）。
+   另外 ctest 规模实测 **chinesechess 40 / rlcore 46**（文档里沿用的"42 项"是旧数）。
+
+### 7.3 新发现：**两套张量实现仍然并存**（P2 的验收项没达到）
+
+| 实现 | 文件 | 谁在用（实测） |
+|---|---|---|
+| **统一版** `data/tensor.{h,cpp}`（+ shape/storage/codec/io） | 114+425（+ 144+163+355+253） | `chinesechess`（经 136 行 shim）、`rlcore/test` **38** 个测试 |
+| **旧版** `nn/nn_tensor.h/.cpp`（`class Tensor` + `class Rng`，cpu float32 独立实现 + `nn_simd`） | 164+501（+ 47+158） | **`intlchess` 只用这条链**（`nn_tensor` 1 处、`nn_net|nn_layers|nn_simd` 9 处、`data/tensor` **0** 处）；`rlcore/test` 2 个（`test_rlcore_nn.cpp`、`test_rlcore_sampling.cpp`） |
+
+⇒ P2 的验收句"`rlcore` 内 `nn_*` 仅剩封装壳"**不成立**：它是 501 行的独立实现，而且
+**`intlchess` 整条链都架在它上面**。这就是"不能直接删 `nn_*`"的直接证据 —— 要收口必须先
+把 `intlchess` 迁到 `data/tensor`（或给 `nn::Tensor` 写一层真转发），同时改那 2 个测试。
+
+### 7.4 于是"为什么没完全用 rlcore"的**修订版答案**
+
+* **已统一**：后端（simd/gpu）、张量（象棋侧）、线性代数、张量编解码 —— 10 个纯 shim +
+  `tensor.hpp`/`linalg` 适配；
+* **仍是本地**：20 个 hybrid（15.6k 行，含 `ppo.h/.cpp`）+ 46 个完全本地文件（14.6k 行）；
+* **硬阻塞**：`legalIdx` 124 处 / `8100` 25 处 / `rlcore/src/actions` 只有 93 行雏形 ⇒ P5；
+* **接线未做**：`optim/` 类版已有但象棋侧不引；命名空间别名未统一；
+* **归属待拍板**：`alg/selfplay`（PPO/AZ 本体在 rlcore，intlchess 依赖）；
+* **最后一块硬骨头**：`nn::Tensor` 与 `data::Tensor` 并存，`intlchess` 依赖前者。
