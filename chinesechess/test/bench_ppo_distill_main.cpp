@@ -211,7 +211,9 @@ int main(int argc, char *argv[])
     */
     RL::PPO::Backbone backbone = RL::PPO::Backbone::TbExperts;
     if (g_backbone == "mlp") { backbone = RL::PPO::Backbone::MlpExperts; }
-    else if (g_backbone == "conv") { backbone = RL::PPO::Backbone::ConvDense; }
+    /* [2026-12-19 修] `conv` = ConvExperts / `conv-dense` = ConvDense（同 backboneName） */
+    else if (g_backbone == "conv") { backbone = RL::PPO::Backbone::ConvExperts; }
+    else if (g_backbone == "conv-dense") { backbone = RL::PPO::Backbone::ConvDense; }
     else if (!g_backbone.empty() && g_backbone != "tb") {
         std::fprintf(stderr, "未知骨干: %s (可选 tb/mlp/conv)\n", g_backbone.c_str());
         return 2;
