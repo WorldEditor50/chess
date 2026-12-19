@@ -257,7 +257,7 @@ b=0（叶子值全靠 critic）、c_puct=1.414、叶子只走 `evaluate()`。
 
   ⇒ 墙在 **depth 2 → depth 3 之间**（旧的 0–2.5% 是 sims=64/400 的读数）。
   ⚠ 最后一行是关键：**ab-4 每步墙钟 121 ms ≈ 本 agent 105 ms**，却赢 88% —— 差距**不是**预算不足，
-  而是**搜索结构**（浅层 alpha-beta + 剪枝 vs AZ 式模拟）。下一步落点见 tjong 文档 §12.4。
+  而是**搜索结构**（浅层 alpha-beta + 剪枝 vs AZ 式模拟）。下一步落点见 tjong 文档 §12.5。
 - ~~**三支没有检查点**~~ ⇒ **2026-12-20 全部补齐**：
   - `AGENT_PPOMCTS_MLP` → `weights/ppomcts_mlp_agent.dat`（载入成功）
   - `AGENT_PPOMCTS_SEQLOOP` → `weights/ppomcts_seqloop_agent.dat`（**2d**，必须 `--pos-ppo-a=2d`）
