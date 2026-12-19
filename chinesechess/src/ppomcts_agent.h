@@ -1178,13 +1178,29 @@ public:
     */
     int leafQuiesce = 0;
     /*
+       [2026-12-21 Q1-b] 两个修正项（默认都关 ⇒ 与 Q1 原样逐位相同）：
+         * `leafQuiesceDecoupled = true`：**吃子搜索内部改用材质+PST**（`evaluate()`），
+           静止分仍是 `evaluatePositional()`，增量按材质增量补回。理由：Q1 的八个配置全部
+           变差，怀疑"取吃子最大值"把局面项（将安全/空间/机动性）的噪声一起放大了 ——
+           那些项是给"根节点静态估值"写的，不是给"哪一步吃子最好"当排序函数用的。
+         * `leafQuiesceCap > 0`（原始单位，0.5 ≈ 一个車）：把吃子带来的增量**夹在** [0, cap]。
+           理由：stand-pat + 取最大值让每个叶子都被往**走子方**推，无剪枝的 MCTS + tanh
+           会把 Q 的动态范围压平。
+    */
+    bool leafQuiesceDecoupled = false;
+    float leafQuiesceCap = 0.0f;
+    /*
        叶子静态搜索：返回**走子方视角**的原始分（`evaluatePositional()` 单位）。
        `const` 是因为它只通过 `chess` 这个**引用成员**做 moveForward/moveBack（引用成员在
        const 成员函数里仍是非 const 引用），而调用点 `blendHandEval` 是 const —— 这条
        "在 const 函数里下棋再还原"的写法与 `valueOfPosition`（同样靠 `chess = before` 还原）
        是同一族约定。
+       `positionalInside` = 吃子搜索**内部**用哪份分（true 局面评估 / false 材质+PST）。
     */
-    double quiesceSearch(int color, double alpha, double beta, int depth) const;
+    double quiesceSearch(int color, double alpha, double beta, int depth,
+                         bool positionalInside) const;
+    /* 静止分（走子方视角）；`positional` 选局面评估 / 材质+PST */
+    double quiesceStandScore(int color, bool positional) const;
     /* 把 v_net 按 leafHandBlend/leafHandK 混上手工评估（b=0 时原样返回） */
     double blendHandEval(double vNet) const;
 

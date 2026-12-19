@@ -224,6 +224,13 @@ struct Cfg {
     */
     int quiesceA = -1, quiesceB = -1;
     /*
+       [2026-12-21 Q1-b] 两个修正项（见 ppomcts_agent.h 的 leafQuiesceDecoupled / leafQuiesceCap）：
+         --quiesce-decouple-ppo-a/b=0|1  吃子搜索内部改用材质+PST（默认 0 = 与 Q1 原样相同）
+         --quiesce-cap-ppo-a/b=F         把吃子增量夹在 [0, F]（原始单位，0.5 ≈ 一个車；0 = 不夹）
+    */
+    int quiesceDecoupleA = -1, quiesceDecoupleB = -1;
+    float quiesceCapA = -1.0f, quiesceCapB = -1.0f;
+    /*
        [2026-12 P2 收尾] 逐侧**时间闸**（`--timebox-a/--timebox-b=MS`，0 = 关）。
        与 `--budget-*` 的区别:
          * `--budget`：先标定 ms/模拟 → 反推一个**固定的 sims**（可复现，但每步成本
@@ -1594,6 +1601,10 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--spatial-attn-ppo-b")) { g_cfg.spatialAttnB = std::atoi(v); }
     else if (const char *v = val("--quiesce-ppo-a")) { g_cfg.quiesceA = std::atoi(v); }
     else if (const char *v = val("--quiesce-ppo-b")) { g_cfg.quiesceB = std::atoi(v); }
+    else if (const char *v = val("--quiesce-decouple-ppo-a")) { g_cfg.quiesceDecoupleA = std::atoi(v); }
+    else if (const char *v = val("--quiesce-decouple-ppo-b")) { g_cfg.quiesceDecoupleB = std::atoi(v); }
+    else if (const char *v = val("--quiesce-cap-ppo-a")) { g_cfg.quiesceCapA = (float)std::atof(v); }
+    else if (const char *v = val("--quiesce-cap-ppo-b")) { g_cfg.quiesceCapB = (float)std::atof(v); }
     else if (const char *v = val("--timebox-a")) { g_cfg.timeBoxA = (float)std::atof(v); }
     else if (const char *v = val("--timebox-b")) { g_cfg.timeBoxB = (float)std::atof(v); }
     else if (const char *v = val("--timebox-sims-cap")) { g_cfg.timeBoxSimsCap = std::atoi(v); }
@@ -1917,6 +1928,24 @@ int main(int argc, char **argv)
         std::printf("  [叶子静态搜索] A: depth=%d | B: depth=%d  (0 = 关/静态分；1 = 一层吃子；"
                     "只对 b≥1 的手工评估叶子有意义)\n",
                     A.ppo ? A.ppo->leafQuiesce : 0, B.ppo ? B.ppo->leafQuiesce : 0);
+    }
+    /* [2026-12-21 Q1-b] 两个修正项：逐侧覆盖并打印（只在给了的时候印） */
+    if (g_cfg.quiesceDecoupleA >= 0 && A.ppo) {
+        A.ppo->leafQuiesceDecoupled = (g_cfg.quiesceDecoupleA != 0);
+    }
+    if (g_cfg.quiesceDecoupleB >= 0 && B.ppo) {
+        B.ppo->leafQuiesceDecoupled = (g_cfg.quiesceDecoupleB != 0);
+    }
+    if (g_cfg.quiesceCapA >= 0.0f && A.ppo) { A.ppo->leafQuiesceCap = g_cfg.quiesceCapA; }
+    if (g_cfg.quiesceCapB >= 0.0f && B.ppo) { B.ppo->leafQuiesceCap = g_cfg.quiesceCapB; }
+    if (g_cfg.quiesceDecoupleA >= 0 || g_cfg.quiesceDecoupleB >= 0 ||
+        g_cfg.quiesceCapA >= 0.0f || g_cfg.quiesceCapB >= 0.0f) {
+        std::printf("  [静态搜索修正] A: 解耦=%d 夹紧=%.2f | B: 解耦=%d 夹紧=%.2f "
+                    "(解耦 = 吃子搜索内部只用材质+PST；夹紧 = 吃子增量上限，0 = 不夹)\n",
+                    A.ppo ? (int)A.ppo->leafQuiesceDecoupled : 0,
+                    A.ppo ? (double)A.ppo->leafQuiesceCap : 0.0,
+                    B.ppo ? (int)B.ppo->leafQuiesceDecoupled : 0,
+                    B.ppo ? (double)B.ppo->leafQuiesceCap : 0.0);
     }
     /*
        [2026-12] 逐侧 PUCT 常数（必须放在 `--budget` 之前 —— 它改变每步成本结构，

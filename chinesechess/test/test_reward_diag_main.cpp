@@ -1053,6 +1053,71 @@ void section9(Chess &env)
               "[Q1] stand-pat 性质: quiesce 在任何局面都不低于静态叶子 (q = max(stand, 吃子))");
         agent.leafQuiesce = 0;
     }
+    /*
+       ================= [10b] Q1-b: 解耦 + 夹紧 (2026-12-21) =================
+       两条都要证"**真的起作用**"（空测是最容易发生的事）+ "**边界在哪里**"：
+         * 夹紧 cap=0.5 ⇒ 叶子值不超过 tanh((stand + 0.5) / K)（解析上界），且仍 ≥ 静态叶子；
+         * 解耦 ⇒ 至少在某些局面换掉值（吃子搜索内部改用材质+PST）。
+    */
+    std::printf("\n[10b] Q1-b 静态搜索的两个修正 (解耦 / 夹紧)\n");
+    {
+        Chess pos2;
+        pos2.reset();
+        PPOMCTSAgent agent(pos2, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, false);
+        agent.leafHandBlend = 1.0f;
+        agent.leafHandPositional = true;
+        agent.leafQuiesce = 1;
+        int n2 = 0, nCappedLower = 0, nDecoupDiff = 0, nBelowStand = 0;
+        double worstOverCap = 0.0;
+        RL::Random::setSeed(20261221u);
+        for (int walk = 0; walk < 200 && n2 < 120; walk++) {
+            pos2.reset();
+            const int plies = 8 + (walk % 13);
+            double rw = 0.0;
+            bool okWalk = true;
+            for (int k = 0; k < plies; k++) {
+                std::vector<Step *> legal;
+                pos2.sample(pos2.sideToMove, legal);
+                if (legal.empty()) { okWalk = false; break; }
+                Step *pick = legal[(std::size_t)(RL::Random::generator() % legal.size())];
+                pos2.moveForward(pick, rw);
+            }
+            if (!okWalk || pos2.getResult(pos2.sideToMove) != Chess::RESULT_ONGOING) { continue; }
+            n2++;
+
+            agent.leafQuiesce = 0;
+            agent.leafQuiesceDecoupled = false;
+            agent.leafQuiesceCap = 0.0f;
+            const double q0 = agent.blendHandEval(0.0);
+            agent.leafQuiesce = 1;
+            const double q1 = agent.blendHandEval(0.0);          /* Q1 原样 */
+            agent.leafQuiesceCap = 0.5f;
+            const double qc = agent.blendHandEval(0.0);          /* 夹紧 */
+            agent.leafQuiesceCap = 0.0f;
+            agent.leafQuiesceDecoupled = true;
+            const double qd = agent.blendHandEval(0.0);          /* 解耦 */
+
+            const double stand = agent.quiesceStandScore(pos2.sideToMove, true);
+            const double k = (double)agent.leafHandK;
+            const double capBound = std::tanh((stand + 0.5) / k);
+            worstOverCap = std::max(worstOverCap, qc - capBound);
+            if (qc < q1 - 1e-12) { nCappedLower++; }
+            if (std::fabs(qd - q1) > 1e-9) { nDecoupDiff++; }
+            if (qc < q0 - 1e-12) { nBelowStand++; }
+        }
+        std::printf("  %d 个局面 | 夹紧超出解析上界的最大值 = %+.3e | 夹紧真压低了 %d 个 | "
+                    "解耦真换了值 %d 个 | 夹紧后掉到静态之下的 %d 个\n",
+                    n2, worstOverCap, nCappedLower, nDecoupDiff, nBelowStand);
+        check(n2 >= 60, "[Q1-b] 样本足够 (>= 60 个局面)");
+        check(worstOverCap <= 1e-12,
+              "[Q1-b] 夹紧 cap=0.5 ⇒ 叶子值不超过 tanh((stand+0.5)/K)（解析上界）");
+        check(nCappedLower >= 1, "[Q1-b] 夹紧至少在一个局面真的起作用 (否则是空测)");
+        check(nDecoupDiff >= 1, "[Q1-b] 解耦至少在一个局面真的换了值 (否则是空测)");
+        check(nBelowStand == 0, "[Q1-b] 夹紧后叶子值仍不低于静态叶子 (stand-pat 不变)");
+        agent.leafQuiesce = 0;
+        agent.leafQuiesceDecoupled = false;
+        agent.leafQuiesceCap = 0.0f;
+    }
 }
 
 } // namespace

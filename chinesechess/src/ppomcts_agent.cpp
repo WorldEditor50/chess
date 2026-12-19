@@ -1141,7 +1141,15 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
  *
  * 返回值 = **走子方视角**的原始分（`evaluatePositional()` 单位；吃将/被将杀用 ±kMate）。
  */
-double PPOMCTSAgent::quiesceSearch(int color, double alpha, double beta, int depth) const
+/* [2026-12-21 Q1-b] 静止分（走子方视角）；`positional` 选 `evaluatePositional()` / `evaluate()` */
+double PPOMCTSAgent::quiesceStandScore(int color, bool positional) const
+{
+    const double raw = positional ? chess.evaluatePositional() : chess.evaluate();
+    return (color == Stone::COLOR_BLACK) ? raw : -raw;
+}
+
+double PPOMCTSAgent::quiesceSearch(int color, double alpha, double beta, int depth,
+                                   bool positionalInside) const
 {
     constexpr double kMate = 1e6;   /* tanh(kMate / K) == 1.0（与终局 ±1 同值） */
     const int res = chess.getResult(color);
@@ -1150,8 +1158,17 @@ double PPOMCTSAgent::quiesceSearch(int color, double alpha, double beta, int dep
         if (winner == Stone::COLOR_NONE) { return 0.0; }
         return (winner == color) ? kMate : -kMate;
     }
-    /* 静止分: 黑方视角 → 走子方视角 */
-    const double raw = leafHandPositional ? chess.evaluatePositional() : chess.evaluate();
+    /*
+       静止分: 黑方视角 → 走子方视角。
+       [2026-12-21 Q1-b] `positionalInside` = 这次吃子搜索**内部**用哪一份分：
+         true  = `evaluatePositional()`（Q1 的原样：含 将安全/空间/机动性/士象）
+         false = `evaluate()`（材质+PST —— **只让材质决定"吃哪个"**）
+       为什么要有这个开关: Q1 的读数（tjong §12.6，八个配置全部变差）提示"取吃子最大值"
+       会把 `evaluatePositional()` 里那些**不干净**的局面项一起放大 —— 而局面项是给"根节点静态
+       估值"设计的，没打算被当作"哪一步吃子最好"的排序函数。解耦之后，静止分仍是局面评估，
+       只有**吃子增量**是纯材质。
+    */
+    const double raw = positionalInside ? chess.evaluatePositional() : chess.evaluate();
     double stand = (color == Stone::COLOR_BLACK) ? raw : -raw;
     if (depth <= 0) { return stand; }
     if (stand >= beta) { return beta; }
@@ -1218,7 +1235,7 @@ double PPOMCTSAgent::quiesceSearch(int color, double alpha, double beta, int dep
     double totalReward = 0.0;
     for (Step *s : caps) {
         chess.moveForward(s, totalReward);
-        const double v = -quiesceSearch(other, -beta, -alpha, depth - 1);
+        const double v = -quiesceSearch(other, -beta, -alpha, depth - 1, positionalInside);
         chess.moveBack(s, totalReward);
         if (v >= beta) { Steps::instance().put(caps); return beta; }
         if (v > alpha) { alpha = v; }
@@ -1256,7 +1273,25 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
        所以不再做红黑翻转。
     */
     if (leafQuiesce > 0) {
-        vSide = quiesceSearch(chess.sideToMove, -2e6, 2e6, leafQuiesce);
+        /*
+           [2026-12-21 Q1-b] 两个新的可调项（默认都关 ⇒ 与 Q1 的原样逐位相同）:
+             * `leafQuiesceDecoupled`：吃子搜索**内部**改用 `evaluate()`（材质+PST），
+               静止分仍是 `evaluatePositional()`；增量按"材质增量"补回静止分。
+               ⇒ 解决"取吃子最大值把局面项的噪声一起放大"这个怀疑。
+             * `leafQuiesceCap > 0`：把增量**夹在** [0, cap]（原始单位，0.5 ≈ 一个車）。
+               ⇒ 解决"每个叶子都被往走子方推、Q 动态范围被压平"这个怀疑。
+        */
+        const int me = chess.sideToMove;
+        const double stand = quiesceStandScore(me, leafHandPositional);
+        const bool posInside = !leafQuiesceDecoupled && leafHandPositional;
+        const double base0 = leafQuiesceDecoupled ? quiesceStandScore(me, false) : stand;
+        const double q = quiesceSearch(me, -2e6, 2e6, leafQuiesce, posInside);
+        double delta = q - base0;
+        if (delta < 0.0) { delta = 0.0; }   /* stand-pat: 不吃子总是一个选项 */
+        if (leafQuiesceCap > 0.0f && delta > (double)leafQuiesceCap) {
+            delta = (double)leafQuiesceCap;
+        }
+        vSide = stand + delta;
     }
     /*
        [2026-12] K 的来源：**默认 = `leafHandK`（2.0，量纲与 `evaluate()` 对齐）**。
