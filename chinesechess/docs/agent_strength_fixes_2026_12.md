@@ -248,9 +248,13 @@ b=0（叶子值全靠 critic）、c_puct=1.414、叶子只走 `evaluate()`。
 - **对 `ABAgent`（depth 2）仍 0–2.5%**（修好量纲后重测：sims=64 → 0.0%、sims=400 → 2.5%，
   材料 −1.5/−2.1）。AB 用的是**同一份 `evaluate()`** ⇒ 差距在**搜索结构**
   （浅层 alpha-beta + 剪枝 vs AZ 式模拟），不在叶子估值。
-- **三支没有检查点**：`AGENT_PPOMCTS_MLP`（`weights/ppomcts_mlp_agent.dat` 盘上不存在）、
-  `AGENT_PPOMCTS_TOKMOE_SHARED`、`AGENT_PPOMCTS_SEQLOOP` ⇒ 无棋力读数
-  （`AGENT_PPOMCTS_CONV` **2026-12-19 已补**：`_t41_conv_noattn/attn/warm`，见 conv 文档 §11）。
+- **三支没有检查点**（2026-12-20 复核后的现状）：
+  - ~~`AGENT_PPOMCTS_MLP`~~ **有**（`weights/ppomcts_mlp_agent.dat`，台架载入成功）
+  - ~~`AGENT_PPOMCTS_SEQLOOP`~~ **有**（`weights/ppomcts_seqloop_agent.dat`，但它是
+    **2d 位置编码** ⇒ 必须 `--pos-ppo-a=2d`，否则报"形状指纹不匹配"）
+  - **`AGENT_PPOMCTS_TOKMOE_SHARED` 仍然没有**（`weights/ppomcts_tokmoe_shared_agent.dat*`
+    盘上无文件，`train_bc` 也没有这一支的训练分支）⇒ 这三支里只剩它没有棋力读数。
+  （`AGENT_PPOMCTS_CONV` **2026-12-19 已补**：`_t41_conv_noattn/attn/warm`，见 conv 文档 §11。）
 - **~~`b=0.5`（critic 与手工评估混合）在修好量纲后没重测~~** ⇒ **已测**（tjong 文档 §11.3）：
   对 ab-4 的 24 局里 **b=1.0 → 16.7% / b=0.5 → 6.2% / b=0.0 → 2.1%** ⇒ "掺一半 critic"
   直接掉一半，**临界只能取 b=1.0**。

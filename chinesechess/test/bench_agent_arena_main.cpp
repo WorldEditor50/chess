@@ -2225,8 +2225,9 @@ int main(int argc, char **argv)
         */
         if (g_cfg.posPpoA.empty()) {
             std::printf("  [提示] 没有传 --pos-ppo-a。seq 系检查点的位置编码模式是文件自描述的一部分\n"
-                        "         （ppomcts_seq / tokmoe / seqplain 都是 2d，见\n"
-                        "          docs/agent_strength_eval_2026_12.md §1.1）⇒ 先试 --pos-ppo-a=2d。\n"
+                        "         （ppomcts_seq / tokmoe / seqplain / seqloop 都是 2d —— seqloop\n"
+                        "          那份文件里就是 `POS2D` 标记，2026-12-20 实测：加了它就载入成功，\n"
+                        "          见 docs/agent_strength_eval_2026_12.md §1.1）⇒ 先试 --pos-ppo-a=2d。\n"
                         "         ⚠ 载入失败时打印的\"参数量不匹配\"在这种情形下**不是**状态编码变了。\n");
         }
         /*
