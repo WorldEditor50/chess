@@ -54,6 +54,14 @@ bool   g_ab = false;
 bool   g_reuseAb = false;
 /* R2: c_puct 重扫 (PUCT 的探索常数; 先验口径改成"合法集上归一"之后它的含义变了) */
 float  g_cpuct = 1.414f;
+/*
+   [2026-12-19 §T8] `--backbone=mlp` —— 之前本探针**载不进 MLP 检查点**
+   （构造点用默认骨干 TbExperts，`loadModel` 直接"参数量不匹配"）⇒ 界面上现役那一支
+   (MlpExperts) 根本没法用它量。选点一致率比"24 局胜负"灵敏一个量级
+   （200 个局面的二值标准误 3.5%，见文件头），是"某个改动有没有改变策略"最便宜的量具。
+   默认仍是 TbExperts ⇒ 既有调用方逐位不变。
+*/
+std::string g_backbone;
 
 double nowMs()
 {
@@ -105,6 +113,7 @@ int main(int argc, char *argv[])
         else if (k == "--ab")     { g_ab = (std::atoi(v.c_str()) != 0); }
         else if (k == "--reuse-ab") { g_reuseAb = (std::atoi(v.c_str()) != 0); }
         else if (k == "--cpuct")    { g_cpuct = (float)atof(v.c_str()); }
+        else if (k == "--backbone") { g_backbone = v; }
         else { std::fprintf(stderr, "未知参数: %s\n", a.c_str()); return 2; }
     }
 
@@ -130,7 +139,15 @@ int main(int argc, char *argv[])
     envPpo.reset();
     envAb.reset();
 
-    PPOMCTSAgent ppo(envPpo, 64, 0.99f, 0.001f, g_cpuct, 64, 0.1f, true);
+    /* [2026-12-19 §T8] 骨干由 --backbone 决定 (默认 TbExperts = 改动前) */
+    RL::PPO::Backbone backbone = RL::PPO::Backbone::TbExperts;
+    if (g_backbone == "mlp") { backbone = RL::PPO::Backbone::MlpExperts; }
+    else if (g_backbone == "conv") { backbone = RL::PPO::Backbone::ConvDense; }
+    else if (!g_backbone.empty() && g_backbone != "tb") {
+        std::fprintf(stderr, "未知骨干: %s (可选 tb/mlp/conv)\n", g_backbone.c_str());
+        return 2;
+    }
+    PPOMCTSAgent ppo(envPpo, 64, 0.99f, 0.001f, g_cpuct, 64, 0.1f, true, backbone);
     ppo.replayBatchSize = 0;   /* 只做决策, 不学习 */
     if (!g_loadPrefix.empty()) {
         const bool ok = ppo.loadModel(g_loadPrefix);

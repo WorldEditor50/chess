@@ -1217,6 +1217,19 @@ int main(int argc, char **argv)
                     "所以步数是唯一杠杆\n",
                     steps, awrStepsDelta, (long long)steps + awrStepsDelta,
                     ag.learnStepsPerEpisode);
+        /*
+           [2026-12-19 §T24] AWR 批读数 —— 回答"训 critic 为什么反而变差":
+           w = exp((G − V)/β)，critic 越准 ⇒ |G−V| 越小 ⇒ w 越塌向 1.0 ⇒
+           AWR 退化成**无权重** BC（于是学到的是"照着自对弈里那些烂棋抄"）。
+           判据: |G−V| 均值 + w 的区间 [min, max]。critic 冻结时 |G−V| 大、区间宽。
+        */
+        if (ag.ppo.awrLastCount > 0) {
+            std::printf("  AWR 权重: 最近一批 N=%lld | w 区间 [%.4f, %.4f] 均值 %.4f | "
+                        "|G−V| 均值 %.4f (G 均值 %.4f, V 均值 %.4f)\n",
+                        ag.ppo.awrLastCount, ag.ppo.awrLastWMin, ag.ppo.awrLastWMax,
+                        ag.ppo.awrLastWMean, ag.ppo.awrLastAdvAbsMean,
+                        ag.ppo.awrLastGMean, ag.ppo.awrLastVMean);
+        }
         /* [2026-11 验证] 探针 V 的位移: "步数是唯一杠杆"的端到端读数 */
         {
             const double vAfter = ag.ppo.value(probeState);

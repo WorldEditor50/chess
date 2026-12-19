@@ -2671,6 +2671,19 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
     const double lossBefore = bcLossSum;
     const long long learnedBefore = awrSamples;
     /*
+       [2026-12-19 §T24] 本批的权重/优势读数（批末覆盖写进 awrLast*）。
+       判据: `awrLastAdvAbsMean` 与 `[awrLastWMin, awrLastWMax]` ——
+       critic 越准 ⇒ |G−V| 越小 ⇒ w→1 ⇒ AWR 退化成无权重 BC（这正是"训 critic 反而变差"
+       的候选机制，见 docs/tjong_style_training_2026_12.md §10.9）。
+    */
+    double bWMin = std::numeric_limits<double>::infinity();
+    double bWMax = -std::numeric_limits<double>::infinity();
+    double bWSum = 0.0;
+    double bAdvAbsSum = 0.0;
+    double bVSum = 0.0;
+    double bGSum = 0.0;
+    long long bCount = 0;
+    /*
        [2026-12-18 §T2-fix] 价值回归要在**批尾**做, 但目标是批内每个样本各一份 ⇒
        循环里先把 (state, valueTarget) 记下来 (深拷贝 state, 因为 `Tensor` 赋值是深拷贝,
        而轨迹里的 state 不会被改写)。
@@ -2704,7 +2717,13 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
                 continue;
             }
             /* A = G − V(s)，同一视角（走子方） */
-            const float vNow = value(s.state);
+            /*
+               [2026-12-19 §T24] `awrAdvBaselineRate > 0` 时基线换成**不走 critic** 的
+               EMA(ref)：`A = G − ref`，`ref` 在算出 A 之后才更新（同一批样本之间照样
+               慢慢追 G，但不会像 V 那样"拟合上就塌")。默认 0 ⇒ 与改动前**逐位相同**。
+            */
+            const bool useRef = (awrAdvBaselineRate > 0.0f);
+            const float vNow = useRef ? (float)awrRefV : value(s.state);
             const float adv = s.valueTarget - vNow;
             if (!std::isfinite((double)adv)) {
                 awrSkippedNoLegal++;
@@ -2775,6 +2794,24 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
             }
             awrWeightSum += (double)w;
             awrSamples++;
+            /* [2026-12-19 §T24] 本批读数（覆盖写, 不是累计） */
+            if ((double)w < bWMin) { bWMin = (double)w; }
+            if ((double)w > bWMax) { bWMax = (double)w; }
+            bWSum += (double)w;
+            bAdvAbsSum += (double)std::fabs(adv);
+            bVSum += (double)vNow;
+            bGSum += (double)s.valueTarget;
+            bCount++;
+            if (useRef) {
+                /* EMA 基线更新在**算完 A 之后**（本样本不参与自己的基线） */
+                if (awrRefVCount == 0) {
+                    awrRefV = (double)s.valueTarget;
+                } else {
+                    awrRefV = (1.0 - (double)awrAdvBaselineRate) * awrRefV
+                              + (double)awrAdvBaselineRate * (double)s.valueTarget;
+                }
+                awrRefVCount++;
+            }
             /* [§T2-fix] 记一份价值回归的目标 (批尾统一做; 目标 = 折现回报, 与在线口径一致) */
             if (awrTrainCritic) {
                 criticStates.push_back(s.state);
@@ -2805,6 +2842,16 @@ bool RL::PPO::awrLearnFromReplay(std::size_t batchSize, int epochs, float lr,
             valueApplyGradients(lr);
         }
         awrSteps++;   /* [§T2-fix] 报告用: 这一支的优化器步数 (bcSteps 那一族之外) */
+    }
+    /* [2026-12-19 §T24] 本批读数落盘（覆盖写；bCount==0 时保持上一批的值不动） */
+    if (bCount > 0) {
+        awrLastWMin = bWMin;
+        awrLastWMax = bWMax;
+        awrLastWMean = bWSum / (double)bCount;
+        awrLastAdvAbsMean = bAdvAbsSum / (double)bCount;
+        awrLastVMean = bVSum / (double)bCount;
+        awrLastGMean = bGSum / (double)bCount;
+        awrLastCount = bCount;
     }
     /*
        批账本清零（与 `learnFromReplay` / `bcApplyGradients` 同一约定）：`bcLossSum` 已由

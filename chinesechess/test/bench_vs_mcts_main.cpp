@@ -355,6 +355,18 @@ int main(int argc, char **argv)
         std::chrono::steady_clock::now() - tT).count();
     std::printf("[训练] 完成: %.1f s, 更新 %d 次, critic MSE=%.6f\n",
                 secT, ag.learnSteps, (double)ag.getLastTrainLoss());
+    /*
+       [2026-12-19 §T24] AWR 批读数 (判据见 train_ppo 的同名打印 / docs §10.9):
+       critic MSE=nan 不是数值爆炸 —— `lastLoss` 初值就是 NaN, 而 critic 冻结时没人写它
+       (CHESS_PPO_AWR_CRITIC=0 的对照臂就该是 nan)。真正要读的是 w 的区间与 |G−V|。
+    */
+    if (ag.ppo.awrLastCount > 0) {
+        std::printf("  AWR 权重: 最近一批 N=%lld | w 区间 [%.4f, %.4f] 均值 %.4f | "
+                    "|G−V| 均值 %.4f (G 均值 %.4f, V 均值 %.4f)\n",
+                    ag.ppo.awrLastCount, ag.ppo.awrLastWMin, ag.ppo.awrLastWMax,
+                    ag.ppo.awrLastWMean, ag.ppo.awrLastAdvAbsMean,
+                    ag.ppo.awrLastGMean, ag.ppo.awrLastVMean);
+    }
 
     /* ---- ③ 同一批局重测 ---- */
     ag.disableMixedOpponentTraining();

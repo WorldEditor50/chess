@@ -1009,6 +1009,70 @@ static void testAwr()
         CHECK(wMean > 1.0, "优势有正有负时批平均权重 > 1 (读数与「两端饱和」一致)");
     }
 
+    /* ---- (2b) [2026-12-19 §T24] AWR 批读数 + 可换的优势基线 (awrAdvBaselineRate) ----
+       为什么要有这一段: "AWR 顺带训 critic" 在实测里让读数掉 32~40pp (critic 冻结的对照臂
+       只动 +1.7pp), 候选机制是 V 拟合上 G ⇒ |G−V|→0 ⇒ w→1.0 ⇒ AWR 退化成**无权重** BC。
+       要判这件事必须先把读数打出来 (awrLast*), 并且要能把"经 V 耦合"与"critic 的批回归"
+       分开测 (emaRate>0 ⇒ 基线换成不走 critic 的 EMA)。
+       这里用**解析值**钉住: pool 只有 1 条 (G=+1), batch=1, epochs=1 ⇒
+         * 默认 (rate=0): A = G − V, `awrLastVMean` 必须等于**更新前**的 V;
+         * rate>0: 直接把 `awrRefV` 摆成 0.25 且 count=1 ⇒ A = 1 − 0.25 = 0.75 ⇒
+           w = exp(0.75/β) 是个解析数, 且 ref 事后被更新成 G。
+    */
+    {
+        /* (2b-1) 默认口径 (基线 = critic): 读数写到位, 且 V 读的是**更新前**的值 */
+        {
+            PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                           RL::PPO::Backbone::MlpExperts);
+            g.ppo.addReplay(set[0].state, set[0].targetIdx, set[0].targetProb, 1.0f,
+                            set[0].legalIdx, std::vector<float>());
+            const float v0 = g.ppo.value(set[0].state);
+            const bool ok = g.ppo.awrLearnFromReplay(1, 1, 0.001f, /*beta*/ 0.5f, 5.0f);
+            CHECK(ok, "[§T24] 默认口径 AWR 跑通");
+            std::printf("    [§T24] 默认: N=%lld | w [%.6f, %.6f] 均值 %.6f | "
+                        "|G−V| 均值 %.6f (G %.6f, V %.6f, 更新前 V %.6f)\n",
+                        g.ppo.awrLastCount, g.ppo.awrLastWMin, g.ppo.awrLastWMax,
+                        g.ppo.awrLastWMean, g.ppo.awrLastAdvAbsMean,
+                        g.ppo.awrLastGMean, g.ppo.awrLastVMean, (double)v0);
+            CHECK(g.ppo.awrLastCount == 1, "[§T24] 批读数记到 1 条样本");
+            CHECK(std::fabs(g.ppo.awrLastGMean - 1.0) < 1e-6, "[§T24] G 均值就是目标本身");
+            CHECK(std::fabs(g.ppo.awrLastVMean - (double)v0) < 1e-5,
+                  "[§T24] V 读的是**更新前**的 critic 输出 (批尾回归不能污染本批的 A)");
+            CHECK(std::fabs(g.ppo.awrLastAdvAbsMean - std::fabs(1.0 - (double)v0)) < 1e-5,
+                  "[§T24] |G−V| 均值与 |目标 − 更新前 V| 一致");
+        }
+        /* (2b-2) 换成 EMA 基线: w 变成解析数 exp((G − ref)/β), ref 事后更新成 G */
+        {
+            PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,
+                           RL::PPO::Backbone::MlpExperts);
+            g.ppo.addReplay(set[0].state, set[0].targetIdx, set[0].targetProb, 1.0f,
+                            set[0].legalIdx, std::vector<float>());
+            const float beta = 0.5f;
+            g.ppo.awrAdvBaselineRate = 1.0f;     /* rate=1 ⇒ ref 事后直接变成 G */
+            g.ppo.awrRefV = 0.25;                /* 假装前面已经见过一个样本 */
+            g.ppo.awrRefVCount = 1;
+            const bool ok = g.ppo.awrLearnFromReplay(1, 1, 0.001f, beta, 5.0f);
+            CHECK(ok, "[§T24] EMA 基线口径 AWR 跑通");
+            const double wantW = std::exp((1.0 - 0.25) / (double)beta);   /* exp(1.5) */
+            std::printf("    [§T24] EMA 基线: w [%.6f, %.6f] 均值 %.6f (解析 %.6f) | "
+                        "|G−ref| 均值 %.6f (解析 0.75) | ref %.6f\n",
+                        g.ppo.awrLastWMin, g.ppo.awrLastWMax, g.ppo.awrLastWMean, wantW,
+                        g.ppo.awrLastAdvAbsMean, g.ppo.awrRefV);
+            CHECK(std::fabs(g.ppo.awrLastWMean - wantW) / wantW < 1e-5,
+                  "[§T24] rate=1 时 w == exp((G − ref)/β) (解析值 exp(1.5)=4.481689)");
+            CHECK(std::fabs(g.ppo.awrLastAdvAbsMean - 0.75) < 1e-6,
+                  "[§T24] |G−ref| 均值 == 0.75 (基线真的不是 critic)");
+            CHECK(std::fabs(g.ppo.awrRefV - 1.0) < 1e-9,
+                  "[§T24] rate=1 ⇒ ref 事后被更新成本样本的 G");
+            /* 紧接着再来一批: ref 已是 G ⇒ A=0 ⇒ w=1.0 (端点塌到 1 的样子就看这两行) */
+            const bool ok2 = g.ppo.awrLearnFromReplay(1, 1, 0.001f, beta, 5.0f);
+            CHECK(ok2, "[§T24] 第二批跑通");
+            CHECK(std::fabs(g.ppo.awrLastWMean - 1.0) < 1e-6,
+                  "[§T24] ref 追上 G 之后 w 恰好 1.0 —— 这就是权重塌陷的形状");
+            CHECK(g.ppo.awrLastAdvAbsMean < 1e-9, "[§T24] 塌陷时 |G−ref| == 0");
+        }
+    }
+
     /* ---- (3) 没有完整合法集的样本: 跳过 + 计数 + **不动优化器** ---- */
     {
         PPOMCTSAgent g(env, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, true,

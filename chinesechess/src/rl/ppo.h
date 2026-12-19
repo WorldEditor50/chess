@@ -1799,6 +1799,32 @@ public:
     double awrWeightMin = 0.0;
     double awrWeightMax = 0.0;
     double awrLossSum = 0.0;
+    /*
+       [2026-12-19 §T24] **最近一次** AWR 批的读数（累计的 awrWeightMin/Max 会被早期离群值
+       钉死，看不出"权重塌到 1.0"这个随时间的趋势）。这一组是每批覆盖写的：
+         awrLastWMin/Max/Mean : 这一批实际用到的权重区间与均值
+         awrLastAdvAbsMean    : 这一批 |G − V| 的平均值（**能不能塌到 1.0 就看它**）
+         一旦 critic 把 G 拟合得很好 ⇒ |G−V|→0 ⇒ w=exp(A/β)→1 ⇒ AWR 退化成无权重 BC。
+         这就是"要不要训 critic"这个问题的判据，所以必须打出来。
+    */
+    double awrLastWMin = 0.0;
+    double awrLastWMax = 0.0;
+    double awrLastWMean = 0.0;
+    double awrLastAdvAbsMean = 0.0;
+    double awrLastVMean = 0.0;
+    double awrLastGMean = 0.0;
+    long long awrLastCount = 0;
+    /*
+       [2026-12-19 §T24] AWR 的**优势基线来源**：
+         0 (默认) : `V(s)` = 当前 critic 的输出 (原口径, 逐位不变)
+         > 0      : **不走 critic** 的 EMA 基线 — 每样本 `ref ← (1−rate)·ref + rate·G`,
+                    `A = G − ref`。用来把"w 经 V 耦合塌向 1.0"与"critic 批尾回归本身"
+                    分开归因 (见 ppomcts_agent.cpp 的环境变量注释 / docs §10.9)。
+       ⚠ 打开后**少一次 critic 前向/样本**（基线不再查网），所以这两条路的耗时也不同。
+    */
+    float awrAdvBaselineRate = 0.0f;
+    double awrRefV = 0.0;
+    long long awrRefVCount = 0;
 
     /*
        BC 的读数 (**只读累计**, 不参与任何计算):

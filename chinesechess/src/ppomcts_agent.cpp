@@ -2795,6 +2795,27 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
             anySet = true;
         }
     }
+    /*
+       [2026-12-19 §T24] AWR 的优势基线来源 (`CHESS_PPO_AWR_ADV_BASELINE=<rate>`):
+         * 不设 (默认 0) ⇒ 用当前 critic 的 `V(s)` —— 原口径, **逐位不变**;
+         * > 0          ⇒ 用**不走 critic** 的 EMA 基线 (每个样本
+           `ref ← (1−rate)·ref + rate·G`), 权重 w = exp((G − ref)/β)。
+       为什么要这个开关: 实测 (docs §10.7(e)) "AWR 顺带训 critic" 在 12 局 / 10 次更新上
+       让读数掉 32~40pp, 而 critic 冻结的对照臂只动 +1.7pp。候选机制: V 拟合上 G ⇒
+       |G−V|→0 ⇒ w→1 ⇒ AWR 退化成**无权重** BC。这个开关把"权重塌陷(经 V 耦合)"与
+       "critic 的批尾回归本身"分开测: critic 照样训、只换基线 ——
+       若掉幅消失 ⇒ 是耦合; 若照掉 ⇒ 是 critic 那一步的问题。
+    */
+    {
+        const char *vb = std::getenv("CHESS_PPO_AWR_ADV_BASELINE");
+        if (vb != nullptr && *vb != '\0') {
+            const float rate = (float)std::atof(vb);
+            if (rate > 0.0f) {
+                ag->ppo.awrAdvBaselineRate = rate;
+                anySet = true;
+            }
+        }
+    }
     /* [2026-12-18 §T6] SFT→RL 退火: β 起点与退火局数 (默认 0 = 不退火, 逐位不变) */
     {
         /* [2026-12-18 §T5-rev] 危险棋子的预测视野 (半手数; 默认 2) */
@@ -2889,6 +2910,19 @@ void applyTjongTrainingEnv(PPOMCTSAgent *ag)
                      (double)drawDense, (double)fanBack,
                      (double)auxOpp, (double)auxEval, (double)auxTermEval,
                      (double)auxDanger, (double)auxTactics, (double)auxEnd);
+        /*
+           [2026-12-19 §T24] 这两个"读出来才算数"的开关必须打出来 (本仓库最贵的一类错就是
+           "设了却没生效"): critic 是否参与训练、AWR 的优势基线是 critic 还是 EMA。
+        */
+        if (!ag->ppo.awrTrainCritic || ag->ppo.awrAdvBaselineRate > 0.0f) {
+            std::fprintf(stderr,
+                         "[PPOMCTS] AWR 口径: critic 训练=%s | 优势基线=%s (rate %.4f)\n",
+                         ag->ppo.awrTrainCritic ? "开" : "关(冻结, 复现旧读数用)",
+                         (ag->ppo.awrAdvBaselineRate > 0.0f)
+                             ? "EMA(不走 critic; CHESS_PPO_AWR_ADV_BASELINE)"
+                             : "critic V(s)",
+                         (double)ag->ppo.awrAdvBaselineRate);
+        }
         if (ag->awrBetaStart > 0.0f && ag->awrAnnealEpisodes > 0) {
             std::fprintf(stderr,
                          "[PPOMCTS] SFT→RL 退火: β 从 %.3f 在 %d 局内线性降到 %.3f "
