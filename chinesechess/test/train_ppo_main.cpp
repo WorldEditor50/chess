@@ -968,9 +968,15 @@ int main(int argc, char **argv)
         } else {
             std::printf("  价值目标: 纯终局 (β=0, 与改动前逐位相同)\n");
         }
+        /*
+           [2026-12-20 R7] 这里印的是**开局时**的权重（PFSP 已经按"统计全 0"重排过一次
+           ⇒ 它可能已经不等于命令行配的那组份额，例如 mctsShare=0.4 + PFSP 地板 0.5
+           会立刻变成 0.500）。两列一起印，"我配的"与"现在真要用的"当场分得开。
+        */
         const std::vector<PPOMCTSAgent::OpponentUse> pool = ag.trainOpponentUsage();
         for (std::size_t i = 0; i < pool.size(); i++) {
-            std::printf("           %-6s 占比 %.3f (%d 局 / %d 手)\n", pool[i].name.c_str(),
+            std::printf("           %-6s 配置 %.3f -> 开局 %.3f (%d 局 / %d 手)\n",
+                        pool[i].name.c_str(), (double)pool[i].initialWeight,
                         (double)pool[i].weight, pool[i].games, pool[i].plies);
         }
         std::printf("           ⚠ 对手的着法**不进学习方的样本** (只推进局面), 见 "
@@ -1435,14 +1441,36 @@ int main(int argc, char **argv)
         const int total = ag.mixedOpponentGames();
         std::printf("=== 混合对手采样直方图 (共 %d 局抽过对手 / 自计对局 %d) ===\n",
                     total, ag.getTotalEpisodes());
+        /*
+           [2026-12-20 R7] **两列权重分开印**: `初始` = 配置口径（池子建好、PFSP 还没动它
+           那一刻的归一化份额）, `当前` = 报告这一刻真正在用的份额（PFSP 每 N 局重排一次）。
+           为什么必须这样: 只印一列时读者会把它当成"我配的 50/12.5x4"，
+           而 PFSP 一开后那个数每 N 局都变 —— "PFSP 到底把谁压下去/抬起来"就无从归因。
+           实测直方图的**期望值**按 `当前` 算（那才是这一场真正用的采样分布）。
+        */
+        bool anyRescheduled = false;
+        for (std::size_t i = 0; i < pool.size(); i++) {
+            if (std::fabs((double)pool[i].weight - (double)pool[i].initialWeight) > 1e-6) {
+                anyRescheduled = true;
+            }
+        }
+        std::printf("  权重口径: 初始 = 配置(pool 建好时, PFSP 之前) | 当前 = 报告这一刻(%s)\n",
+                    ag.pfspOn() ? "PFSP 每 N 局重排" : "未开 PFSP, 两列应当相同");
         for (std::size_t i = 0; i < pool.size(); i++) {
             const double expect = (double)pool[i].weight * (double)total;
-            std::printf("  %-6s 权重 %.3f | 实测 %3d 局 (期望 %.1f, 偏差 %+d) | 走了 %4d 手"
-                        " | 回退 %d 次 | 得分率 %.3f (%d/%d 分)\n",
-                        pool[i].name.c_str(), (double)pool[i].weight, pool[i].games, expect,
+            std::printf("  %-6s 初始 %.3f -> 当前 %.3f | 实测 %3d 局 (期望 %.1f, 偏差 %+d)"
+                        " | 走了 %4d 手 | 回退 %d 次 | 得分率 %.3f (%d/%d 分)\n",
+                        pool[i].name.c_str(), (double)pool[i].initialWeight,
+                        (double)pool[i].weight, pool[i].games, expect,
                         pool[i].games - (int)(expect + 0.5), pool[i].plies,
                         pool[i].unmatched, (double)pool[i].scoreRate,
                         pool[i].score2, pool[i].games * 2);
+        }
+        if (anyRescheduled) {
+            std::printf("  ⚠ 两列**不同** ⇒ 这一场的采样分布是被 PFSP 重排过的, "
+                        "不要把它当成命令行配的那组份额\n");
+        } else if (ag.pfspOn()) {
+            std::printf("  (PFSP 开着但两列相同 ⇒ 这一场里统计还不足以让它改权重)\n");
         }
         std::printf("  学习方进轨迹的手数 = %d (对手的手不计, 这就是"
                     "\"对手不进样本\"的读数)\n", ag.learnerPlyCount());

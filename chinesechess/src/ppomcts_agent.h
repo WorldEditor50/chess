@@ -353,6 +353,13 @@ public:
         std::string name;            /* "MCTS" / "AB-L1" … (读数与日志用) */
         float weight = 0.0f;         /* 采样概率 (和为 1) */
         int abDepth = 0;             /* 0 = MCTS; >0 = ABAgent 的深度 */
+        /*
+           [2026-12-20 R7] **初始权重**: 池子刚建好（配置口径归一化后）那一刻的权重。
+           为什么不记它不行: 打开 PFSP 之后 `weight` 每 N 局就被重排一次，报告里那一列
+           是**归一化后的当前份额** ⇒ 读者会把它当成"我配的 50/12.5x4"，于是
+           "PFSP 到底把谁压下去了"只能靠猜。有 initialWeight 才能把两列并排看。
+        */
+        float initialWeight = 0.0f;
         std::shared_ptr<AgentBase> agent;   /* 绑定在**本 agent 的棋盘**上 */
         int games = 0;               /* 被抽中的局数 */
         int plies = 0;               /* 它真的走了多少手 */
@@ -368,6 +375,9 @@ public:
     {
         std::string name;
         float weight = 0.0f;
+        /* [2026-12-20 R7] 池子建好那一刻的权重 (PFSP 重排之前的配置口径)；
+           与 `weight` 并排印出来,"PFSP 把谁压下去/抬起来"才读得出来。 */
+        float initialWeight = 0.0f;
         int games = 0;
         int plies = 0;
         int unmatched = 0;

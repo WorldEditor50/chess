@@ -118,6 +118,10 @@ void PPOMCTSAgent::enableMixedOpponentTraining(float mctsShare, int mctsIteratio
         for (std::size_t i = 0; i < m_opponents.size(); i++) { m_opponents[i].weight /= sum; }
     }
     m_mixedOpponents = !m_opponents.empty();
+    /* [2026-12-20 R7] 记住"配置口径"的权重（PFSP 之后 `weight` 会被重排） */
+    for (std::size_t i = 0; i < m_opponents.size(); i++) {
+        m_opponents[i].initialWeight = m_opponents[i].weight;
+    }
 }
 
 void PPOMCTSAgent::disableMixedOpponentTraining()
@@ -143,16 +147,27 @@ void PPOMCTSAgent::addFrozenSnapshotOpponent(const std::string &name, float weig
     TrainOpponent o;
     o.name = name;
     o.weight = w;
+    o.initialWeight = w;   /* [2026-12-20 R7] 配置口径 */
     /* -2 = 冻结快照 (见 rl/mixed_opponents.hpp 的三值约定: 0=锚点, >0=AB, -2=快照) */
     o.abDepth = (abDepth == 0) ? -2 : abDepth;
     o.agent = agent;
     m_opponents.push_back(o);
 
-    /* 归一化: 与 enableMixedOpponentTraining 同一条纪律 ("权重"与"概率"是一回事) */
-    float sum = 0.0f;
-    for (std::size_t i = 0; i < m_opponents.size(); i++) { sum += m_opponents[i].weight; }
+    /* 归一化: 与 enableMixedOpponentTraining 同一条纪律 ("权重"与"概率"是一回事)。
+       [2026-12-20 R7] **两列各自归一** —— 当前份额与配置口径各自都是一个概率分布,
+       混用一个和会把"新加的一档把谁挤小了"算错。 */
+    float sum = 0.0f, sumInit = 0.0f;
+    for (std::size_t i = 0; i < m_opponents.size(); i++) {
+        sum += m_opponents[i].weight;
+        sumInit += m_opponents[i].initialWeight;
+    }
     if (sum > 0.0f) {
         for (std::size_t i = 0; i < m_opponents.size(); i++) { m_opponents[i].weight /= sum; }
+    }
+    if (sumInit > 0.0f) {
+        for (std::size_t i = 0; i < m_opponents.size(); i++) {
+            m_opponents[i].initialWeight /= sumInit;
+        }
     }
     m_mixedOpponents = !m_opponents.empty();
     /* 打开 PFSP 时立刻按新池子重排一次: 否则新加的这一档要等下一次边界才拿到权重 */
@@ -176,6 +191,10 @@ std::vector<PPOMCTSAgent::OpponentUse> PPOMCTSAgent::trainOpponentUsage() const
         OpponentUse u;
         u.name = m_opponents[i].name;
         u.weight = m_opponents[i].weight;
+        /* [2026-12-20 R7] 配置口径那一列（PFSP 重排之前） */
+        u.initialWeight = (m_opponents[i].initialWeight > 0.0f)
+                              ? m_opponents[i].initialWeight
+                              : m_opponents[i].weight;
         u.games = m_opponents[i].games;
         u.plies = m_opponents[i].plies;
         u.unmatched = m_opponents[i].unmatched;
