@@ -275,6 +275,26 @@ struct Cfg {
     float filterValueAbs = 0.0f;
     float valueMixSearch = 0.0f;
     /*
+       ================================================================
+       [2026-12-20 R1] **训练侧的叶子估值口径**（自对弈标签的来源）
+       ================================================================
+       为什么必须显式给: 本工具原来是 `PPOMCTSAgent ag(..., 1.414f, ...)` 直接构造 ——
+       于是训练时的自对弈搜索一直跑在
+         * `leafHandBlend = 0`（类默认 = **critic 叶子**）与
+         * `c_puct = 1.414`（2026-12 之前的探索常数）
+       这一对**旧口径**上，而界面/评测是 `b=1.0`（纯手工评估 `evaluatePositional()`）+ `c_puct=0.7`
+       ⇒ **2026-12 把叶子估值修好之后，训练侧从来没吃到过那三处修正**。
+       而 R1 的核心假设正是"标签来自自己的自对弈搜索，那个搜索比 SFT 先验更弱" ——
+       要检验它，先得让标签源跑在**生产口径**上。
+         * `--leaf-protocol=legacy`（默认）：原样（b=0 / c_puct=1.414）⇒ 既有读数逐位不变；
+         * `--leaf-protocol=prod`  ：b=1.0 + c_puct=0.7（+ 类默认 K=2.0 / `evaluatePositional()`）；
+         * `--hand-blend=F` / `--cpuct=F`：逐项覆盖（-1 / 0 = 不覆盖）。
+       ⚠ 只影响**训练时的自对弈搜索**（= 标签与轨迹的来源）；不改网络结构、不改权重布局。
+    */
+    std::string leafProtocol = "legacy";
+    float overrideHandBlend = -1.0f;
+    float overrideCpuct = -1.0f;
+    /*
        [2026-10 第六轮] 混合对手里的 MCTS 走 `std::rand()` (time 播种) ⇒ 不播种时
        "同一 seed 两次跑出不同对局", PFSP 的权重跟着不同。打开它 = 每局按 seed 播种,
        语义与 `bench_agent_arena --seed-mcts-rng` 完全相同。**默认关** (改动前口径)。
@@ -332,6 +352,10 @@ bool parseArgs(int argc, char **argv)
         /* [2026-10 第五轮] R-2: 混合对局里补齐"对手那一手造成的材质变化" */
         else if (k == "--mixed-material-delta") { g_cfg.mixedMaterialDelta = true; }
         else if (k == "--no-root-noise") { g_cfg.rootNoise = false; }
+        /* [2026-12-20 R1] 训练侧叶子口径: legacy(默认) / prod(= 界面口径 b=1.0 + c_puct=0.7) */
+        else if (k == "--leaf-protocol") { g_cfg.leafProtocol = v; }
+        else if (k == "--hand-blend") { g_cfg.overrideHandBlend = (float)std::atof(v.c_str()); }
+        else if (k == "--cpuct") { g_cfg.overrideCpuct = (float)std::atof(v.c_str()); }
         else if (k == "--learn-per-episode") { g_cfg.learnPerEpisode = std::atoi(v.c_str()); }
         /*
            [2026-10 第五轮] **`--lr=F`** —— 学习率。
@@ -473,7 +497,12 @@ bool parseArgs(int argc, char **argv)
                 "                 [--mcts-share=F]        MCTS 的对局占比 (默认 0.5)\n"
                 "                 [--opponent-mcts-sims=N] MCTS 对手每手的模拟次数 (默认 800 = 界面 MCTS)\n"
                 "                 [--ab-max-depth=N]      AB 对手的最高深度 (默认 4 ⇒ L1..L4 各 12.5%)\n"
-                "                 [--grad-clip=legacy|global|none] [--grad-clip-norm=F]\n"
+                "                 [--leaf-protocol=legacy|prod] [--hand-blend=F] [--cpuct=F]\n"
+"                       [2026-12-20 R1] 训练侧**叶子估值口径** (自对弈标签的来源):\n"
+"                       legacy(默认) = 类默认 (b=0 critic 叶子 + c_puct=1.414);\n"
+"                       prod = 界面/评测口径 (b=1.0 手工评估 + c_puct=0.7);\n"
+"                       --hand-blend/--cpuct 逐项覆盖 (-1/0 = 不覆盖)\n"
+"                 [--grad-clip=legacy|global|none] [--grad-clip-norm=F]\n"
                 "                 [--freeze-critic=0|1]   冻结 critic (只更新 actor; 默认 0)\n");
             return false;
         } else {
@@ -627,6 +656,36 @@ int main(int argc, char **argv)
        ⚠ 三个辅助头是**建网时**决定的层：它们的开关（CHESS_PPO_AUX_*）必须在进程启动前设好。
     */
     applyTjongTrainingEnv(&ag);
+    /*
+       [2026-12-20 R1] **训练侧叶子估值口径**（自对弈标签的来源）。
+       本工具的 agent 是 `PPOMCTSAgent ag(..., 1.414f, ...)` 直接构造的 ⇒ 两处**旧口径**
+       一直生效: `leafHandBlend = 0`（类默认 = critic 叶子）与 `c_puct = 1.414`
+       （2026-12 把探索常数改成 0.7 之后，训练侧没跟上）。`--leaf-protocol=prod` 把这两项
+       切到界面/评测口径（还有类默认的 `leafHandK=2.0` 与 `evaluatePositional()`）。
+       ⚠ 不传 = legacy ⇒ 与改动前逐位相同（既有读数可复现）。
+    */
+    {
+        if (g_cfg.leafProtocol != "legacy" && g_cfg.leafProtocol != "prod") {
+            std::printf("[错误] --leaf-protocol=%s 不认识 (可选 legacy | prod)\n",
+                        g_cfg.leafProtocol.c_str());
+            return 2;
+        }
+        if (g_cfg.leafProtocol == "prod") {
+            ag.leafHandBlend = 1.0f;
+            ag.c_puct = 0.7f;
+        }
+        if (g_cfg.overrideHandBlend >= 0.0f) { ag.leafHandBlend = g_cfg.overrideHandBlend; }
+        if (g_cfg.overrideCpuct > 0.0f) { ag.c_puct = g_cfg.overrideCpuct; }
+        std::printf("叶子估值: b=%.2f K=%.2f 局面项=%d c_puct=%.2f (%s)\n",
+                    (double)ag.leafHandBlend, (double)ag.leafHandK,
+                    (int)ag.leafHandPositional, (double)ag.c_puct,
+                    (g_cfg.leafProtocol == "prod") ? "prod = 界面口径"
+                                                   : "legacy = 类默认 (critic 叶子 + c_puct=1.414)");
+        if (g_cfg.leafProtocol == "legacy") {
+            std::printf("  ⚠ 训练标签来自**旧口径**的搜索 (b=0 用 critic 当叶子) ⇒ 不是生产/评测口径；"
+                        "要生产口径请加 --leaf-protocol=prod\n");
+        }
+    }
     if (g_cfg.boundedHead >= 0) {
         std::printf("[配置] critic 头: %s\n",
                     ag.ppo.boundedCriticHead
