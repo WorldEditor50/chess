@@ -34,6 +34,10 @@ param(
     [int]$RlGames     = 8,
     [int]$RlSims      = 400,
     [int]$RlPlies     = 80,
+    # [2026-12-19] stage 1b: AWR as its own stage (SFT -> AWR -> RL). 0 updates = skipped.
+    [int]$AwrStageGames   = 20,
+    [int]$AwrStageUpdates = 0,
+    [double]$AwrStageBeta = 0.5,
     [double]$Awr      = 0.0,
     [double]$AwrStart = 0.0,
     [int]$AwrAnnealEpisodes = 0,
@@ -112,11 +116,50 @@ for ($r = 1; $r -le $SftRounds; $r++) {
 Say ("stage1 done in {0:N1} min" -f ((Get-Date) - $t1).TotalMinutes)
 Eval-Against 'stage1-SFT' $Out 'mcts' 0
 
-# ---------------------------------------------------------------- stage 2: RL self-play
+# ---------------------------------------------------------------- stage 1b: AWR (offline)
+# [2026-12-19] AWR belongs BETWEEN SFT and RL -- NOT concurrent with the RL loop (user's
+# call, and the readings agree):
+#   * in-loop AWR (CHESS_PPO_AWR_BETA during self-play) DESTROYS the SFT prior:
+#     move-agreement probe 22.0% -> 18.5% (20 games), 10.5% (300 games), 2.5% (590 updates);
+#   * the online PPO mouth of the SAME 20 games went 22.0% -> 25.5% (from-move 35% -> 45.5%);
+#   * AWR that also trains the critic: -24.8pp over 40 self-checked games (frozen: +0.8pp).
+# So: collect a FIXED dataset with the SFT policy, run weighted regression with a FROZEN
+# critic (train_awr), then let stage 2 run plain online PPO (CHESS_PPO_AWR_BETA unset).
 $envNames = 'CHESS_PPO_AWR_BETA', 'CHESS_PPO_AWR_CLIP', 'CHESS_PPO_AWR_BETA_START', `
-    'CHESS_PPO_AWR_ANNEAL_EPISODES', 'CHESS_PPO_DRAW_DENSE', 'CHESS_PPO_FAN_BACK', `
+    'CHESS_PPO_AWR_ANNEAL_EPISODES', 'CHESS_PPO_AWR_CRITIC', 'CHESS_PPO_AWR_ADV_BASELINE', `
+    'CHESS_PPO_DRAW_DENSE', 'CHESS_PPO_FAN_BACK', `
     'CHESS_PPO_AUX_OPP', 'CHESS_PPO_AUX_EVAL', 'CHESS_PPO_AUX_DANGER'
+if ($AwrStageUpdates -gt 0) {
+    $t1b = Get-Date
+    foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
+    if ($DrawDense -gt 0) { Set-Item -Path 'Env:CHESS_PPO_DRAW_DENSE' -Value "$DrawDense" }
+    if ($FanBack -gt 0)   { Set-Item -Path 'Env:CHESS_PPO_FAN_BACK'   -Value "$FanBack" }
+    if ($AuxOpp -gt 0)    { Set-Item -Path 'Env:CHESS_PPO_AUX_OPP'    -Value "$AuxOpp" }
+    if ($AuxEval -gt 0)   { Set-Item -Path 'Env:CHESS_PPO_AUX_EVAL'   -Value "$AuxEval" }
+    if ($AuxDanger -gt 0) { Set-Item -Path 'Env:CHESS_PPO_AUX_DANGER' -Value "$AuxDanger" }
+    $hBefore = (Get-FileHash ($Out + '_actor')).Hash
+    $toolOut = & .\train_awr.exe "--load=$Out" "--save=$Out" "--games=$AwrStageGames" `
+        "--updates=$AwrStageUpdates" "--sims=$RlSims" '--moves=60' '--opening=6' `
+        '--seed=20261218' "--beta=$AwrStageBeta" '--clip=5.0' '--batch=64' '--epochs=2' `
+        '--lr=0.001' '--opponents=mixed' '--mcts-share=1' '--ab-max-depth=0' `
+        '--backbone=mlp' '--critic-train=0' '--quiet' 2>&1
+    Say ("stage1b AWR wall={0:N1}s exit={1}" -f ((Get-Date) - $t1b).TotalSeconds, $LASTEXITCODE)
+    $toolOut | Out-File -FilePath $log -Append -Encoding utf8
+    $toolOut | Where-Object { $_ -match 'AWR\]|pool|WARN' } | ForEach-Object { Write-Host ("    " + $_) }
+    foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
+    $hAfter = (Get-FileHash ($Out + '_actor')).Hash
+    if ($hAfter -eq $hBefore) { Say "WARN stage1b: AWR stage changed nothing (pool < batch?)" }
+    Eval-Against 'stage1b-AWR' $Out 'mcts' 0
+} else {
+    Say "stage1b: skipped (AwrStageUpdates=0) -- pass -AwrStageUpdates=200 to run the AWR stage"
+}
+
+# ---------------------------------------------------------------- stage 2: RL self-play
 foreach ($n in $envNames) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
+if ($Awr -gt 0) {
+    Say "WARN: -Awr (CHESS_PPO_AWR_BETA inside the RL loop) is the OLD mouth: measured to DESTROY"
+    Say "      the SFT prior (agreement 22.0% -> 18.5% at 20 games). Prefer -AwrStageUpdates."
+}
 if ($Awr -gt 0)       { Set-Item -Path 'Env:CHESS_PPO_AWR_BETA'   -Value "$Awr" }
 if ($DrawDense -gt 0) { Set-Item -Path 'Env:CHESS_PPO_DRAW_DENSE' -Value "$DrawDense" }
 if ($FanBack -gt 0)   { Set-Item -Path 'Env:CHESS_PPO_FAN_BACK'   -Value "$FanBack" }
