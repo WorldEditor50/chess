@@ -648,7 +648,17 @@ public:
                  bool auxTermEvalHead = false,
                  /* [2026-12-19 §T3/§T5] 战术事件头 (h→4) / 终局方式头 (h→5) */
                  bool auxTacticsHead = false,
-                 bool auxEndHead = false);
+                 bool auxEndHead = false,
+                 /*
+                    [2026-12-20 R14] conv 骨干的**空间注意力**（每专家 +19 参数）。
+                    `-1` = 不指定 ⇒ 沿用进程级环境变量 `CHESS_CONV_SPATIAL_ATTN`（旧行为，
+                    所有既有调用方逐位不变）；`0` = 强制关；`1` = 强制开。
+                    为什么要做成构造参数: 开/关的**参数量指纹不同**，于是"开注意力的 agent"
+                    与"不带的 agent"在同一进程里**必须能共存**（否则 conv+注意力 vs conv
+                    的配对头对头做不了 —— 那是 §11.3 留下的 R14）。取值在建网期间
+                    （`ConvSpatialAttnScope`）压进 override 槽，只作用于这一次建网。
+                 */
+                 int convSpatialAttn = -1);
     virtual ~PPO(){}
 
     /*
@@ -2252,6 +2262,19 @@ public:
        默认 0 ⇒ 不传的调用方行为逐位不变。
     */
     int loopK = 0;
+    /*
+       [2026-12-20 R14] conv 骨干的空间注意力（构造期量）: −1 未指定 / 0 关 / 1 开。
+       `convSpatialAttnInUse()` 读**实际生效**的值（从建好的网里读回来），
+       不是构造参数的回显 —— "设了却没生效"在本工程出现过，读回来才看得见。
+    */
+    int convSpatialAttn = -1;
+    /*
+       实际生效的空间注意力状态（构造期由 `resolveConvSpatialAttn()` 决定，conv 骨干才有
+       意义）。**网级证明**是 `paramCount()` 的 +19/专家（见 `test_conv_resnet` [5b] 与
+       R14 新增的 per-agent 用例），这里只是让台架/自检能把"这一支到底开没开"打出来。
+    */
+    bool convSpatialAttnOn_ = false;
+    bool convSpatialAttnInUse() const { return convSpatialAttnOn_; }
     float gamma;
     float exploringRate;
     /* 负载均衡辅助损失系数, <=0 关闭。与 SACAZAgent 的默认值一致 (0.1) */

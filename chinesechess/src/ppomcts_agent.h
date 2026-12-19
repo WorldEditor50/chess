@@ -1992,7 +1992,17 @@ public:
                     带默认值 0 ⇒ 既有调用方行为逐位不变; SeqLoop 骨干上必须 >= 1,
                     否则 RL::PPO 构造期响亮 abort。
                  */
-                 int loopK_ = 0);
+                 int loopK_ = 0,
+                 /*
+                    [2026-12-20 R14] conv 骨干的**空间注意力**（每专家 +19 参数），转交
+                    `RL::PPO` 的 `convSpatialAttn`。`-1` = 不指定 ⇒ 沿用进程级环境变量
+                    `CHESS_CONV_SPATIAL_ATTN`（旧行为，所有既有调用方逐位不变）；
+                    `0` = 强制关；`1` = 强制开。
+                    为什么要它: 开/关的参数量指纹不同 ⇒ 同一进程里"开注意力"与"不带"的
+                    两个 agent 以前**没法共存**（一侧开了会把另一侧的检查点拒载），
+                    于是 conv+注意力 vs conv 的配对头对头做不了（R14）。
+                 */
+                 int spatialAttn_ = -1);
 
     ~PPOMCTSAgent() = default;
 
@@ -2002,6 +2012,11 @@ public:
     Backbone getBackbone() const { return backbone; }
     /* [2026-12] 循环深度 (Backbone::SeqLoop 才非 0; 工具/自检用) */
     int loopDepth() const { return loopK; }
+    /*
+       [2026-12-20 R14] 空间注意力**实际生效**的状态 (从建好的网读回来, 不是构造参数回显)。
+       非 conv 系骨干恒 false。
+    */
+    bool spatialAttnInUse() const { return ppo.convSpatialAttnInUse(); }
 
     /* AgentBase interface */
     Step getBestMove(int color) override;

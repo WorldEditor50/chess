@@ -59,14 +59,28 @@ public:
                      int channels = CONV_CHANNELS,
                      int blocks = CONV_BLOCKS,
                      bool withGrad_ = true,
-                     bool coordPlanes = CONV_COORD_PLANES)
+                     bool coordPlanes = CONV_COORD_PLANES,
+                     /* [2026-12-20 R14] 空间注意力（per-agent）: -1 = 沿用
+                        `CHESS_CONV_SPATIAL_ATTN` 环境变量；0/1 = 强制关/开。 */
+                     int spatialAttn = -1)
         : PPOMCTSAgent(chess_, hiddenDim, gamma_, lr, cpuct,
                        /* expertHidden = 通道数 (与 ConvExperts 同语义) */ channels,
                        0.0f,
                        withGrad_,
                        RL::PPO::Backbone::ConvDense,
                        blocks,
-                       coordPlanes)
+                       coordPlanes,
+                       /*seqTokDim_=*/0,
+                       /*seqAdaptive_=*/true,
+                       /*tokenMoeE_=*/4,
+                       /*tokenMoeK_=*/1,
+                       /*tokenMoeLastOnly_=*/true,
+                       /*tokenMoeAuxCoef_=*/0.0f,
+                       /*hierPolicy_=*/false,
+                       /*thinkingHead_=*/false,
+                       /*boundedCriticHead_=*/false,
+                       /*loopK_=*/0,
+                       spatialAttn)
     {
     }
 

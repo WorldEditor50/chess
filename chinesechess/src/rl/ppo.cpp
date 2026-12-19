@@ -100,8 +100,10 @@ std::shared_ptr<RL::iLayer> makeMoeLayer(int stateDim, bool withGrad, int expert
     if (backbone == RL::PPO::Backbone::ConvDense) {
         const int ch = (expertHidden > 0) ? expertHidden : RL::PPO_CONV_CHANNELS;
         const int blk = (convBlocks > 0) ? convBlocks : RL::PPO::PPO_CONV_DENSE_BLOCKS;
+        /* [2026-12-20 R14] 空间注意力走同一个解析口（per-agent 优先，环境变量兜底） */
         return std::make_shared<RL::ConvResNetExpert>(stateDim, ch, blk, withGrad,
-                                                      convCoordPlanes);
+                                                      convCoordPlanes,
+                                                      RL::resolveConvSpatialAttn());
     }
     if (backbone == RL::PPO::Backbone::MlpExperts) {
         return std::make_shared<RL::SparseMoE<RL::MlpExpert,
@@ -288,7 +290,8 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
              float tokenMoeAuxCoef_,
              bool hierPolicy__, bool thinkingHead__, bool boundedCriticHead__,
              int loopK__, bool auxOppHead__, bool auxEvalHead__, bool auxDangerHead__,
-             bool auxTermEvalHead__, bool auxTacticsHead__, bool auxEndHead__)
+             bool auxTermEvalHead__, bool auxTacticsHead__, bool auxEndHead__,
+             int convSpatialAttn__)
     :stateDim(stateDim_), actionDim(actionDim_),
      expertHidden(expertHidden_ > 0 ? expertHidden_ : 64),
      backbone(backbone_),
@@ -298,7 +301,8 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
      tokenMoeLastOnly(tokenMoeLastOnly_), tokenMoeAuxCoef(tokenMoeAuxCoef_),
      hierPolicy_(hierPolicy__), thinkingHead_(thinkingHead__),
      boundedCriticHead(boundedCriticHead__),
-     loopK(loopK__), auxOppHead_(auxOppHead__), auxEvalHead_(auxEvalHead__),
+     loopK(loopK__), convSpatialAttn(convSpatialAttn__),
+     auxOppHead_(auxOppHead__), auxEvalHead_(auxEvalHead__),
      auxTermEvalHead_(auxTermEvalHead__), auxDangerHead_(auxDangerHead__),
      auxTacticsHead_(auxTacticsHead__), auxEndHead_(auxEndHead__),
      gamma(0.99f), exploringRate(1.0f),
@@ -337,11 +341,27 @@ RL::PPO::PPO(int stateDim_, int hiddenDim, int actionDim_,
        ConvThenSeq 的两个量: conv 通道数固定 `RL::PPO_CONV_CHANNELS`(32),
        序列的 token 宽度取 `expertHidden` (与 SeqExperts 骨干同语义)。
     */
+    /*
+       [2026-12-20 R14] 空间注意力在这里变成 **per-agent**：把构造参数压进 override 槽，
+       本构造函数内建出来的所有 conv 层（ConvExperts 的专家 / ConvDense / ConvThenSeq）
+       都读同一个 `resolveConvSpatialAttn()`，构造结束（RAII）即恢复 ⇒ 同一进程里
+       "开注意力的 agent"与"不带的 agent"可以共存（配对头对头才做得了）。
+       `convSpatialAttn == -1` 时这个 scope 什么都不改 ⇒ 旧的 `CHESS_CONV_SPATIAL_ATTN`
+       环境变量口径逐字保留。
+    */
+    const ConvSpatialAttnScope attnScope(convSpatialAttn);
+    /* 记下这一支**实际生效**的取值（只有 conv 系骨干会读它；其它骨干恒 false） */
+    convSpatialAttnOn_ = (backbone == Backbone::ConvExperts ||
+                          backbone == Backbone::ConvDense ||
+                          backbone == Backbone::ConvThenSeq)
+                             ? resolveConvSpatialAttn()
+                             : false;
     auto pushBackbone = [&](Net::Layers &L) {
         if (backbone == Backbone::ConvThenSeq) {
             const int blocks = (convBlocks > 0) ? convBlocks : PPO_CONV_DENSE_BLOCKS;
             L.push_back(std::make_shared<RL::ConvResNetExpert>(
-                stateDim, RL::PPO_CONV_CHANNELS, blocks, withGrad, convCoordPlanes));
+                stateDim, RL::PPO_CONV_CHANNELS, blocks, withGrad, convCoordPlanes,
+                resolveConvSpatialAttn()));
             L.push_back(std::make_shared<RL::PPOSeqExpert>(stateDim, expertHidden, withGrad));
             return;
         }

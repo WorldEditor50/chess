@@ -795,6 +795,70 @@ private:
 constexpr int CONV_RESNET_CHANNELS = 32;
 constexpr int CONV_RESNET_BLOCKS = 4;
 
+/* ============================================================
+ *  [2026-12-20 R14] 空间注意力的**建网期**开关: 从"进程级环境变量"升级成 per-agent
+ * ============================================================
+ *  原来只有 `CHESS_CONV_SPATIAL_ATTN`（进程级），而"开/关"会改变参数量指纹
+ *  （每专家 +19）⇒ 同一进程里两个 agent **只能同开同关**，而"conv+注意力 vs conv"
+ *  的配对头对头恰恰需要 **一开一关**同时存在（一侧开了会把另一侧检查点拒载）。
+ *
+ *  做法: 加一个**建网期 override 槽**（thread_local，默认 −1 = 用环境变量）。
+ *    1. `RL::PPO` 构造时把 per-agent 的取值（构造参数 `convSpatialAttn`）压进槽里，
+ *       建网结束（RAII）就恢复 —— 所以"哪个 agent 开、哪个关"由**构造参数**决定，
+ *       不再由进程环境决定；
+ *    2. 槽是 −1 时**逐字保持**旧行为（读 `CHESS_CONV_SPATIAL_ATTN`），所以不传新参数的
+ *       调用方（GUI / 测试 / 所有既有台架命令）一个字节都不变；
+ *    3. thread_local: 多线程分身训练里每个 worker 的建网互不干扰。
+ *  生效时**响亮报一行**（静默改网络结构是本工程反复栽过的坑），且状态**变化时**才报
+ *  （一开一关两个 agent 会各报一次，两种都看得见）。
+ */
+inline int &convSpatialAttnOverrideRef()
+{
+    static thread_local int v = -1;   /* -1 = 未设(读环境变量) / 0 = 强制关 / 1 = 强制开 */
+    return v;
+}
+
+/* 环境变量口径（旧行为，保留为兜底） */
+inline bool convSpatialAttnFromEnv()
+{
+    const char *env = std::getenv("CHESS_CONV_SPATIAL_ATTN");
+    if (env == nullptr || *env == '\0') {
+        return false;
+    }
+    return std::atof(env) > 0.0;
+}
+
+/* 建网期**唯一**的解析口（ExpertFactory 与 ConvDense 那一条都走这里） */
+inline bool resolveConvSpatialAttn()
+{
+    const int o = convSpatialAttnOverrideRef();
+    return (o >= 0) ? (o > 0) : convSpatialAttnFromEnv();
+}
+
+inline const char *convSpatialAttnSourceName()
+{
+    return (convSpatialAttnOverrideRef() >= 0) ? "per-agent 构造参数"
+                                               : "CHESS_CONV_SPATIAL_ATTN";
+}
+
+/* RAII: 建网期间把 per-agent 取值打进去（-1 = 不动 = 用环境变量） */
+class ConvSpatialAttnScope
+{
+public:
+    explicit ConvSpatialAttnScope(int mode) : prev_(convSpatialAttnOverrideRef())
+    {
+        if (mode >= 0) {
+            convSpatialAttnOverrideRef() = (mode > 0) ? 1 : 0;
+        }
+    }
+    ~ConvSpatialAttnScope() { convSpatialAttnOverrideRef() = prev_; }
+    ConvSpatialAttnScope(const ConvSpatialAttnScope &) = delete;
+    ConvSpatialAttnScope &operator=(const ConvSpatialAttnScope &) = delete;
+
+private:
+    int prev_;
+};
+
 template<>
 struct ExpertFactory<ConvResNetExpert>
 {
@@ -802,26 +866,25 @@ struct ExpertFactory<ConvResNetExpert>
     {
         const int ch = (hidden > 0) ? hidden : CONV_RESNET_CHANNELS;
         /*
-           [2026-12-18 §T7] 空间注意力的开关: `CHESS_CONV_SPATIAL_ATTN > 0` 时打开。
-           为什么走环境变量: 专家是在**建网时**由这个工厂造出来的 (GUI / 台架 / 测试都走
-           这里), 没有哪条 CLI 能传到这一层; 而它是**结构性**改动 (每专家 +19 参数,
-           参数量指纹变了) ⇒ 必须是显式 opt-in, 默认关、与既有检查点兼容。
-           生效时响亮报一行 (静默改网络结构是本工程反复栽过的坑)。
+           [2026-12-18 §T7] 空间注意力的开关: 原先只认 `CHESS_CONV_SPATIAL_ATTN > 0`。
+           [2026-12-20 R14] 改成走 `resolveConvSpatialAttn()`：per-agent 构造参数优先，
+           环境变量是兜底 ⇒ 同一进程里可以一个 agent 开、另一个关（配对头对头需要）。
+           它是**结构性**改动 (每专家 +19 参数, 参数量指纹变了) ⇒ 显式 opt-in, 默认关。
         */
-        bool attn = false;
-        const char *env = std::getenv("CHESS_CONV_SPATIAL_ATTN");
-        if (env != nullptr && *env != '\0') {
-            attn = (std::atof(env) > 0.0);
-        }
-        if (attn) {
-            static bool reported = false;
-            if (!reported) {
-                reported = true;
+        const bool attn = resolveConvSpatialAttn();
+        {
+            /* 状态**变化**时才报（一开一关两个 agent 各报一次；同一支的 E 个专家只报一次） */
+            static int reported = -1;
+            if (attn && reported != 1) {
+                reported = 1;
                 std::fprintf(stderr,
-                             "[ConvResNetExpert] 空间注意力**已开** (CHESS_CONV_SPATIAL_ATTN): "
+                             "[ConvResNetExpert] 空间注意力**已开** (来源: %s): "
                              "每个专家 +19 参数 (conv3x3 2→1); 与未开注意力训练的检查点"
-                             "**不兼容** (参数量指纹会拒载)。\n");
+                             "**不兼容** (参数量指纹会拒载)。\n",
+                             convSpatialAttnSourceName());
                 std::fflush(stderr);
+            } else if (!attn) {
+                reported = 0;
             }
         }
         return ConvResNetExpert(d_model, ch, CONV_RESNET_BLOCKS, withGrad, true, attn);

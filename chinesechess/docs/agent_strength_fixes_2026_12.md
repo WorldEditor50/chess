@@ -258,8 +258,12 @@ b=0（叶子值全靠 critic）、c_puct=1.414、叶子只走 `evaluate()`。
   叶子 b<1 仍然全 ≤6.2%；`bench_value_rank` 的 ρ(V, 搜索 Q) 只有 **0.176 → 0.224**
   ⇒ 瓶颈是**监督目标**（静态分 ≠ 搜索 Q），不是"critic 没训"。见 tjong 文档 §11.8。
 - **2026-12-19 新增的未解决项**（详见 tjong 文档 §12 的 R14–R17）：
-  - **R14** 空间注意力只有**进程级**环境变量 ⇒ 同一进程里两臂不能一开一关，
-    **conv+注意力 vs conv 的配对头对头做不了**（要先做 per-agent 开关）；
+  - ~~**R14** 空间注意力只有**进程级**环境变量 ⇒ 同一进程里两臂不能一开一关，
+    **conv+注意力 vs conv 的配对头对头做不了**~~ ⇒ **已做（2026-12-20）**：
+    per-agent 开关（`convSpatialAttn` 构造参数 + `ConvSpatialAttnScope`），
+    `test_conv_resnet [5c]` 11 条断言（同一进程两网 820,024 vs 819,948 = 19×4、
+    交叉载入被拒）+ 台架 `--spatial-attn-ppo-a/b` 一开一关实测共存。
+    **配对头对头现在能跑了**（读数待在 R16 的 ≥300 局里一起出）；
   - **R15** `ppomcts_conv_dense_agent.dat` **载不进**（`--backbone=conv-dense` 时 actor/critic 都被拒）；
   - **R16** conv 支只有一档 120 局读数（37.9/40.0/41.2/37.9%），CI ±9pp 全部重叠 ⇒ 要 ≥300 局；
   - **R17** 8 个 bench 工具各自手写 `--backbone` 字符串判断（仓库已有 `parseBackbone()`）。

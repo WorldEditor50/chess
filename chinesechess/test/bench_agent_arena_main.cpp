@@ -207,6 +207,16 @@ struct Cfg {
     */
     float cpuctPpoA = -1.0f, cpuctPpoB = -1.0f;
     /*
+       [2026-12-20 R14] **逐侧空间注意力**（`--spatial-attn-ppo-a/b=0|1`，默认 −1 = 不动
+       = 沿用进程级 `CHESS_CONV_SPATIAL_ATTN`）。
+       为什么需要: 开/关的参数量指纹不同（每专家 +19）⇒ 原来同一进程里"开注意力"与
+       "不带"的两个 agent **没法共存**（一侧开会把另一侧检查点拒载），于是
+       "conv+注意力 vs conv" 的配对头对头做不了。现在它走 `PPOMCTSAgent` 的构造参数
+       ⇒ 一开一关可以同时在同一个进程里跑。
+       ⚠ 只对 conv 系骨干（`conv` / `conv-dense` / `conv-seq`）有意义。
+    */
+    int spatialAttnA = -1, spatialAttnB = -1;
+    /*
        [2026-12 P2 收尾] 逐侧**时间闸**（`--timebox-a/--timebox-b=MS`，0 = 关）。
        与 `--budget-*` 的区别:
          * `--budget`：先标定 ms/模拟 → 反推一个**固定的 sims**（可复现，但每步成本
@@ -1254,7 +1264,11 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                        bool fetchFuse = false, bool fetchHier = false,
                        bool fetchThink = false,
                        /* [2026-12] 循环深度 (只对 seq-loop 生效; loopGiven=false 时取默认 2) */
-                       int loopK = 2, bool loopGiven = false)
+                       int loopK = 2, bool loopGiven = false,
+                       /* [2026-12-20 R14] conv 骨干的**空间注意力**（per-agent）:
+                          -1 = 沿用进程级 CHESS_CONV_SPATIAL_ATTN（旧行为）; 0/1 = 强制关/开。
+                          必须**构造时**给（它决定每个 conv 专家建不建注意力层 = 参数量指纹）。 */
+                       int spatialAttn = -1)
 {
     ag.kind = kind;
     /* [2026-10 第五轮 · 下一步实验] 出招温度 (两边同参数; 见 Agent::temp 的注释) */
@@ -1368,7 +1382,8 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                                       /*hierPolicy=*/isSharedBb && fetchHier,
                                       /*thinkingHead=*/isSharedBb && fetchThink,
                                       /*boundedCriticHead=*/false,
-                                      /*loopK=*/loopEff));
+                                      /*loopK=*/loopEff,
+                                      /*spatialAttn=*/spatialAttn));
         ag.ppo->fuseLeafEval = (isSharedBb && fetchFuse);
         ag.headDimUsed = headDim;
         /*
@@ -1403,6 +1418,12 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         }
         ag.backboneName = RL::PPO::backboneName(bb);
         ag.label = std::string("PPO+MCTS/") + ag.backboneName;
+        /* [2026-12-20 R14] conv 系骨干的标签里写清**空间注意力开没开**（从网里读回来）：
+           它是 +19 参数/专家的结构性差别，两臂的标签不带它就会在汇总里混成一条线。 */
+        if (bb == RL::PPO::Backbone::ConvExperts || bb == RL::PPO::Backbone::ConvDense ||
+            bb == RL::PPO::Backbone::ConvThenSeq) {
+            ag.label += ag.ppo->spatialAttnInUse() ? "/attn=1" : "/attn=0";
+        }
         if (bb == RL::PPO::Backbone::SeqLoop) {
             /* 标签里写清循环深度: 同一骨干的 K=1/2/4 是三种不同的算力/语义, 不看标签会混 */
             char lb[64];
@@ -1535,6 +1556,8 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--hand-pos-ppo-b")) { g_cfg.handPosB = std::atoi(v); }
     else if (const char *v = val("--cpuct-ppo-a")) { g_cfg.cpuctPpoA = (float)std::atof(v); }
     else if (const char *v = val("--cpuct-ppo-b")) { g_cfg.cpuctPpoB = (float)std::atof(v); }
+    else if (const char *v = val("--spatial-attn-ppo-a")) { g_cfg.spatialAttnA = std::atoi(v); }
+    else if (const char *v = val("--spatial-attn-ppo-b")) { g_cfg.spatialAttnB = std::atoi(v); }
     else if (const char *v = val("--timebox-a")) { g_cfg.timeBoxA = (float)std::atof(v); }
     else if (const char *v = val("--timebox-b")) { g_cfg.timeBoxB = (float)std::atof(v); }
     else if (const char *v = val("--timebox-sims-cap")) { g_cfg.timeBoxSimsCap = std::atoi(v); }
@@ -1706,11 +1729,11 @@ int main(int argc, char **argv)
     buildAgent(A, ka, board, g_cfg.backbonePpoA,
                g_cfg.posPpoA, g_cfg.dropoutPpoA, g_cfg.expertPpoA, g_cfg.hiddenPpoA,
                g_cfg.seqAdaptPpoA, tokA, g_cfg.fuseA, g_cfg.hierA, g_cfg.thinkA,
-               g_cfg.loopKPpoA, g_cfg.loopGivenA);
+               g_cfg.loopKPpoA, g_cfg.loopGivenA, g_cfg.spatialAttnA);
     buildAgent(B, kb, board, g_cfg.backbonePpoB,
                g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB,
                g_cfg.seqAdaptPpoB, tokB, g_cfg.fuseB, g_cfg.hierB, g_cfg.thinkB,
-               g_cfg.loopKPpoB, g_cfg.loopGivenB);
+               g_cfg.loopKPpoB, g_cfg.loopGivenB, g_cfg.spatialAttnB);
     /*
        [2026-11] 逐侧应用"第一档思维链档位"与逐侧模拟预算。
        档位只改决策路径 (复核 + 候选带宽), 不动权重 => 两侧共用一份权重时,
@@ -1849,6 +1872,24 @@ int main(int argc, char **argv)
         std::printf("  [PUCT] A: c=%.3f | B: c=%.3f  (默认 1.414; 探索项 c·P·√N/(1+n))\n",
                     (double)((g_cfg.cpuctPpoA >= 0.0f) ? g_cfg.cpuctPpoA : 1.414f),
                     (double)((g_cfg.cpuctPpoB >= 0.0f) ? g_cfg.cpuctPpoB : 1.414f));
+    }
+    /*
+       [2026-12-20 R14] 空间注意力的**实际生效值**（从建好的网读回来）。
+       只在 conv 系骨干上才有意义；只要任一侧是 conv，就把两侧都打出来 ——
+       "一开一关能不能共存"这件事必须能在报告里直接看到，而不是靠猜。
+    */
+    {
+        const auto isConvBackbone = [](const std::string &bb) {
+            return bb == "conv" || bb == "conv-dense" || bb == "conv-seq";
+        };
+        if (isConvBackbone(g_cfg.backbonePpoA) || isConvBackbone(g_cfg.backbonePpoB)) {
+            std::printf("  [空间注意力] A: %s | B: %s  (来源: per-agent 构造参数 = "
+                        "--spatial-attn-ppo-a=%d / -b=%d; -1 = 沿用 CHESS_CONV_SPATIAL_ATTN=%s)\n",
+                        (A.ppo && A.ppo->spatialAttnInUse()) ? "开" : "关",
+                        (B.ppo && B.ppo->spatialAttnInUse()) ? "开" : "关",
+                        g_cfg.spatialAttnA, g_cfg.spatialAttnB,
+                        RL::convSpatialAttnFromEnv() ? "1" : "0/未设");
+        }
     }
     /*
        [2026-12 P2 收尾] **时间闸**：与 `--budget` 互斥（都设时以 timebox 为准）。

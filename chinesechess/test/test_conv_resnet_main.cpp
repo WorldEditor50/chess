@@ -513,6 +513,90 @@ int main()
         }
     }
 
+    /* ================= [5c] 空间注意力的 per-agent 开关 (R14) ================= */
+    std::printf("\n[5c] 空间注意力 per-agent 开关 (R14: 一开一关可以在同一进程里共存)\n");
+    {
+        /*
+           要证的三件事（缺一条 R14 就还没做完）:
+             ① 解析口的优先级 = per-agent 构造参数 > 进程环境变量 > 关；
+             ② 同一进程里能同时建出"开注意力"与"不带注意力"两个 conv 网
+                （原来做不到：开的那一侧会把另一侧的检查点拒载）；
+             ③ 两个口径的检查点**互不串**：各自能载回自己那一份，交叉必被拒。
+        */
+        const int E = RL::PPO_MOE_CONV_EXPERTS;
+        /* --- ① 解析口优先级 --- */
+        _putenv_s("CHESS_CONV_SPATIAL_ATTN", "");
+        const bool r0 = RL::resolveConvSpatialAttn();
+        _putenv_s("CHESS_CONV_SPATIAL_ATTN", "1");
+        const bool rEnv = RL::resolveConvSpatialAttn();
+        bool rScope0 = true;
+        {
+            RL::ConvSpatialAttnScope s0(0);
+            rScope0 = RL::resolveConvSpatialAttn();
+        }
+        _putenv_s("CHESS_CONV_SPATIAL_ATTN", "");
+        bool rScope1 = false;
+        {
+            RL::ConvSpatialAttnScope s1(1);
+            rScope1 = RL::resolveConvSpatialAttn();
+        }
+        const bool rAfter = RL::resolveConvSpatialAttn();   /* scope 结束后必须恢复 */
+        std::printf("    解析口: 未设 env = %d | env=1 = %d | env=1 + scope(0) = %d | "
+                    "env 未设 + scope(1) = %d | scope 结束后 = %d\n",
+                    (int)r0, (int)rEnv, (int)rScope0, (int)rScope1, (int)rAfter);
+        CHECK(!r0, "未设环境变量时默认**关** (与改动前逐位相同)");
+        CHECK(rEnv, "环境变量 CHESS_CONV_SPATIAL_ATTN=1 仍然生效 (旧口径没坏)");
+        CHECK(!rScope0, "per-agent 的 0 **压过**环境变量的 1 (这才叫 per-agent)");
+        CHECK(rScope1, "环境变量为空时 per-agent 的 1 能打开");
+        CHECK(!rAfter, "scope 结束后自动恢复 (不会污染下一个 agent)");
+        _putenv_s("CHESS_CONV_SPATIAL_ATTN", "");
+
+        /* --- ② 同一进程里两个口径的网并存 --- */
+        RL::PPO onNet(D, 64, 8100, RL::PPO::CONV_CHANNELS, 0.1f, false,
+                      RL::PPO::Backbone::ConvExperts, 0, true, 0, true,
+                      4, 1, true, 0.0f, false, false, false, 0,
+                      false, false, false, false, false, false,
+                      /*convSpatialAttn=*/1);
+        RL::PPO offNet(D, 64, 8100, RL::PPO::CONV_CHANNELS, 0.1f, false,
+                       RL::PPO::Backbone::ConvExperts, 0, true, 0, true,
+                       4, 1, true, 0.0f, false, false, false, 0,
+                       false, false, false, false, false, false,
+                       /*convSpatialAttn=*/0);
+        const long long onP = onNet.actorParamCount();
+        const long long offP = offNet.actorParamCount();
+        std::printf("    同一进程两个 conv 网: attn=1 actor %lld | attn=0 actor %lld | "
+                    "差 %lld = 19 × %d 专家 (E=%d)\n",
+                    onP, offP, onP - offP, E, E);
+        CHECK(onNet.convSpatialAttnInUse() && !offNet.convSpatialAttnInUse(),
+              "两个网的**实际生效**状态各自正确 (从建网结果读回来, 不是参数回显)");
+        CHECK(offP > 0 && onP > offP, "attn=0 那份的参数量为正, 且开着的那份更大");
+        CHECK(onP - offP == 19LL * E,
+              "参数量之差 == 19 × 专家数 (空间注意力只建在开着的那一份里)");
+
+        /* --- ③ 两份检查点互不串 --- */
+        {
+            const std::string ap = "ppo_conv_attn_a.wgt";
+            const std::string cp = "ppo_conv_attn_c.wgt";
+            CHECK(onNet.save(ap, cp), "attn=1 的网存盘成功");
+            RL::PPO onDst(D, 64, 8100, RL::PPO::CONV_CHANNELS, 0.1f, false,
+                          RL::PPO::Backbone::ConvExperts, 0, true, 0, true,
+                          4, 1, true, 0.0f, false, false, false, 0,
+                          false, false, false, false, false, false, 1);
+            RL::PPO offDst(D, 64, 8100, RL::PPO::CONV_CHANNELS, 0.1f, false,
+                           RL::PPO::Backbone::ConvExperts, 0, true, 0, true,
+                           4, 1, true, 0.0f, false, false, false, 0,
+                           false, false, false, false, false, false, 0);
+            const bool okSame = onDst.load(ap, cp);
+            const bool okCross = offDst.load(ap, cp);
+            std::printf("    载回 attn=1 的检查点: 同口径 = %s | attn=0 那侧 = %s\n",
+                        okSame ? "成功" : "拒绝", okCross ? "成功" : "拒绝");
+            CHECK(okSame, "attn=1 的检查点能载回 attn=1 的网");
+            CHECK(!okCross, "attn=1 的检查点载进 attn=0 的网**被拒** (参数量指纹)");
+            std::remove(ap.c_str());
+            std::remove(cp.c_str());
+        }
+    }
+
     /* ================= [6] 一次 forward+backward 的墙钟 (读数, 不是断言) ================= */
     std::printf("\n[6] 墙钟读数 (只印不断言: 本机计时跨会话能漂好几倍, 见 seq 文档 §8.4)\n");
     {
