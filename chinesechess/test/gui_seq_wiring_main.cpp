@@ -1084,6 +1084,31 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
                   "PPO 变体的界面构造点给出同一份推理口径 (b=1/K=2/局面项/c_puct=0.7)");
             delete ag;
         }
+        /*
+           [2026-12-20 R15] conv-dense 那一支的**形态**必须与盘上的检查点一致。
+           为什么是闸门: 盘上 `weights/ppomcts_conv_dense_agent.dat` 是 **32 通道 / 6 块**
+           （actor 698,775 参数），而台架曾经对所有骨干一律取 64 通道 ⇒ 载入必被形状指纹拒
+           （网络 872,119 vs 文件 698,775）。界面这一支是 `PPOMCTSConvAgent`，它必须就是
+           32/6 —— 否则界面与台架/训练器三者又会各自漂一档。
+        */
+        {
+            PPOMCTSAgent *ag = makePpomctsVariant(env12, ChessBoard::AGENT_PPOMCTS_CONV);
+            if (ag == nullptr) {
+                check(false, "makePpomctsVariant(AGENT_PPOMCTS_CONV) 返回 nullptr");
+            } else {
+                std::printf("     conv-dense 形态: 骨干=%s 通道=%d 块=%d actor 参数=%lld\n",
+                            RL::PPO::backboneKey(ag->getBackbone()), ag->ppo.expertHidden,
+                            ag->ppo.convBlocks, ag->ppo.actorParamCount());
+                check(ag->getBackbone() == RL::PPO::Backbone::ConvDense,
+                      "AGENT_PPOMCTS_CONV 是 ConvDense (无 MoE 的深卷积主干)");
+                check(ag->ppo.expertHidden == RL::PPO_CONV_CHANNELS &&
+                      ag->ppo.convBlocks == RL::PPO::PPO_CONV_DENSE_BLOCKS,
+                      "conv-dense 通道数/块数 == 32 / 6 (与盘上检查点同一档)");
+                check(ag->ppo.actorParamCount() == 698775LL,
+                      "conv-dense actor 参数量 == 698,775 (= ppomcts_conv_dense_agent.dat_actor 的形态)");
+                delete ag;
+            }
+        }
     }
 
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);

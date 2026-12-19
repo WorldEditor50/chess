@@ -1322,7 +1322,34 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                         backbonePpo.c_str());
             std::exit(1);
         }
-        const int tokDim = (expertHidden > 0) ? expertHidden : 64;
+        /*
+           [2026-12-20 R15] `tokDim` 在这里同时是「MoE 专家的宽度」与「conv 主干的通道数」，
+           而两者的**库默认不同**：
+             * MoE 专家 / seq token 宽度：默认 64（历史口径，所有存量检查点都是它）；
+             * conv（`ConvDense`）通道数：库默认 `RL::PPO_CONV_CHANNELS` = **32**
+               （= 界面 `PPOMCTSConvAgent` 的默认 = 盘上 `ppomcts_conv_dense_agent.dat`
+                的 32 通道）。
+           台架原来对**所有**骨干一律取 64 ⇒ `--backbone-ppo-a=conv-dense
+           --load=../../weights/ppomcts_conv_dense_agent.dat` 必然被形状指纹拒载
+           （实测：网络 872,119 参数 vs 文件 698,794），而报错只说"参数形状不同"
+           ⇒ 这就是 §12 的 R15。修法：ConvDense 且没显式给 `--expert-ppo-*` 时取
+           **32**（`RL::PPO_CONV_CHANNELS` = 界面 `PPOMCTSConvAgent::CONV_CHANNELS`），
+           而不是 64。
+           ⚠ 注意：不能在台架里传 0 指望 `RL::PPO` 自己回落 —— `PPO` 的
+             `expertHidden` 成员把 0 归一成 64，`makeMoeLayer` 的
+             `ch = expertHidden>0 ? expertHidden : PPO_CONV_CHANNELS` 那个分支
+             从 PPO 这条路**永远到不了**（只有 `PPOMCTSConvAgent` 走得到，因为它
+             自己传 32）。所以这里必须**显式传 32**。
+           ⚠ `ConvExperts`（`--backbone=conv`）**不动**：存量 `ppomcts_conv_agent.dat`
+             与 T41 三份检查点都是 64 通道，改它会把 R16 的读数全部作废。
+        */
+        const bool convDenseBackbone = (bb == RL::PPO::Backbone::ConvDense);
+        const int tokDim = (expertHidden > 0) ? expertHidden
+                                              : (convDenseBackbone ? RL::PPO_CONV_CHANNELS : 64);
+        if (convDenseBackbone && expertHidden <= 0) {
+            std::printf("  [conv-dense] 通道数按与界面同一档取 %d (RL::PPO_CONV_CHANNELS); "
+                        "要别的宽度用 --expert-ppo-*=N\n", RL::PPO_CONV_CHANNELS);
+        }
         /*
            [2026-10 超参搜索] 头部瓶颈宽度: 0 = 不设置 = 默认 64 (行为与改动前逐位相同)。
            ⚠ 这两个数**都是权重形状的一部分** (`Tanh(STATE_DIM->h)` / `Softmax(h->8100)`),
@@ -2201,6 +2228,20 @@ int main(int argc, char **argv)
                         "         （ppomcts_seq / tokmoe / seqplain 都是 2d，见\n"
                         "          docs/agent_strength_eval_2026_12.md §1.1）⇒ 先试 --pos-ppo-a=2d。\n"
                         "         ⚠ 载入失败时打印的\"参数量不匹配\"在这种情形下**不是**状态编码变了。\n");
+        }
+        /*
+           [2026-12-20 R15] conv 系的第二个载入陷阱：**通道数**（`--expert-ppo-*`）也是
+           权重形状的一部分。台架原来对所有骨干一律 64 通道，而 conv-dense 的库默认是
+           32（`PPO_CONV_CHANNELS`）。没给 `--expert-ppo-*` 时把这条直接印出来 —— 报错
+           正文只有"参数形状不同"，看不出该调哪个数。
+        */
+        if (g_cfg.backbonePpoA == "conv" || g_cfg.backbonePpoA == "conv-dense" ||
+            g_cfg.backbonePpoA == "conv-seq") {
+            if (g_cfg.expertPpoA <= 0) {
+                std::printf("  [提示] conv 系骨干的通道数 = `--expert-ppo-a=N`（conv-dense 库默认 %d、"
+                            "conv(Experts) 存量检查点是 64）⇒ 检查点是哪一档要显式给。\n",
+                            RL::PPO_CONV_CHANNELS);
+            }
         }
         std::printf("VERDICT: FAIL (A 权重载入失败: %s)\n", g_cfg.loadA.c_str());
         return 1;

@@ -264,7 +264,12 @@ b=0（叶子值全靠 critic）、c_puct=1.414、叶子只走 `evaluate()`。
     `test_conv_resnet [5c]` 11 条断言（同一进程两网 820,024 vs 819,948 = 19×4、
     交叉载入被拒）+ 台架 `--spatial-attn-ppo-a/b` 一开一关实测共存。
     **配对头对头现在能跑了**（读数待在 R16 的 ≥300 局里一起出）；
-  - **R15** `ppomcts_conv_dense_agent.dat` **载不进**（`--backbone=conv-dense` 时 actor/critic 都被拒）；
+  - ~~**R15** `ppomcts_conv_dense_agent.dat` **载不进**（`--backbone=conv-dense` 时
+    actor/critic 都被拒）~~ ⇒ **已修（2026-12-20）**：台架把 conv 系的通道数一律取 64，
+    而盘上那份是 **32 通道/6 块**（actor 698,775 vs 建出来 872,119）⇒ 形状指纹拒载。
+    `ConvDense` 现在默认 32（= 界面 `PPOMCTSConvAgent` 那一档）+ 载入失败时印通道数提示；
+    `train_bc --agent=ppo-convd` 同步（文档写 32、实现是 64 的那个错位）；`test_gui_seq_wiring`
+    新增 3 条断言（110/0）；
   - **R16** conv 支只有一档 120 局读数（37.9/40.0/41.2/37.9%），CI ±9pp 全部重叠 ⇒ 要 ≥300 局；
   - **R17** 8 个 bench 工具各自手写 `--backbone` 字符串判断（仓库已有 `parseBackbone()`）。
 

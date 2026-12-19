@@ -116,6 +116,13 @@ struct Cfg {
     int hidden = 64;
     int expert = 64;
     /*
+       [2026-12-20 R15] `--expert=` 是否**显式给过**。
+       `--agent=ppo-convd` 的通道数默认与界面/台架同一档 (`RL::PPO_CONV_CHANNELS` = 32)：
+       这个类的文档一直写着"默认 32"，而实现取的是 64 ⇒ 训出来的检查点与界面
+       (`PPOMCTSConvAgent`, 32 通道) 不是同一形态。`--expert=` 给了就照给的来。
+    */
+    bool expertGiven = false;
+    /*
        [2026-10-17] 只对 `--agent=ppo-convd` (无 MoE 的深卷积主干) 生效的两个旋钮:
          convBlocks      : 残差块数 (默认 = RL::PPO::PPO_CONV_DENSE_BLOCKS = 6, 比 MoE 版的 4 深);
          convCoordPlanes : 是否拼 4 个零参数坐标/区域通道 (默认 1 = 23 通道, 0 = 19 通道)。
@@ -217,7 +224,7 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--holdout") { g_cfg.bc.holdoutEvery = std::atoi(v.c_str()); }
         else if (k == "--report-every") { g_cfg.bc.reportEvery = std::atoi(v.c_str()); }
         else if (k == "--hidden")  { g_cfg.hidden = std::atoi(v.c_str()); }
-        else if (k == "--expert")  { g_cfg.expert = std::atoi(v.c_str()); }
+        else if (k == "--expert")  { g_cfg.expert = std::atoi(v.c_str()); g_cfg.expertGiven = true; }
         else if (k == "--masked")  { g_cfg.masked = (std::atoi(v.c_str()) != 0); }
         /*
            [2026-10] 软目标 (用户问: "不直接使用 onehot、通过 abagent 计算概率分布再
@@ -453,6 +460,15 @@ int main(int argc, char *argv[])
             */
             bb = RL::PPO::Backbone::SeqLoop;
             label = "PPO+MCTS (序列Transformer,1块循环xK)";
+        }
+        /*
+           [2026-12-20 R15] conv-dense 的通道数默认 = 库默认 32（与界面 `PPOMCTSConvAgent`
+           同档）；显式 `--expert=` 时照给的来。见表里 `expertGiven` 的说明。
+        */
+        if (bb == RL::PPO::Backbone::ConvDense && !g_cfg.expertGiven) {
+            g_cfg.expert = RL::PPO_CONV_CHANNELS;
+            std::printf("[conv-dense] 通道数 = %d (RL::PPO_CONV_CHANNELS, 与界面同一档; "
+                        "要别的宽度用 --expert=N)\n", g_cfg.expert);
         }
         PPOMCTSAgent agent(env, g_cfg.hidden, 0.99f, 0.001f, 1.414f,
                            g_cfg.expert, 0.1f, true, bb,
