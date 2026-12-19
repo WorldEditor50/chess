@@ -49,6 +49,26 @@ struct Cfg
     unsigned seed = 20261218u;
     std::string csv;
     bool verbose = false;
+    /*
+       [2026-12-19 §T38] **对局结果目标**（Texel 式）：静态分那条目标已被证伪 ——
+       拟合到 ab-4 静态分让 R² 从 0.351 涨到 0.460，但 120 局对局**变差**
+       （ab-4 14.2%→10.8%、ab-3 42.9%→34.6%）。所以换目标：标签 = 对局最终结果
+       （走子方视角：胜 1 / 和 0.5 / 负 0），模型 = sigmoid(走子方视角的评估 / K)，
+       用**逻辑回归**（凸）拟合。`--from-games=N` 时才走这条路；默认仍走静态分拟合。
+    */
+    int fromGames = 0;          /* >0 = 用 N 局对局的结果当目标 */
+    int gamePlies = 100;        /* 对局手数上限 */
+    int gameDepths = 34;        /* 两位棋手的深度（默认 3 vs 4） */
+    float gameK = 2.0f;         /* sigmoid 的尺度（与 leafHandK 同口径） */
+    /*
+       [§T38] 正则：把拟合权重**拉向手写权重**（不是拉向 0）。
+       为什么必须拉向手写：14 个特征严重共线（例如"马材质"与"马机动"、"士象计数"与
+       "士象完整度"几乎同向），30 局那次拟合把 `mat_ma` 拟成 **−1.85**、
+       `mob_ma` 拟成 0.408（**204 倍**）—— 那是过拟合，不是知识。
+       惩罚项 = (lambda/2)·‖w' − w'_def‖²（标准化坐标里），lambda 相对于样本数。
+    */
+    float gameRidge = 0.05f;
+    int gameHoldoutEvery = 5;   /* 每 K 局留出 1 局（按**局**留出, 不是按局面） */
 };
 Cfg g;
 
@@ -126,6 +146,28 @@ void makePosition(int index, int plies, unsigned seed, Chess &out)
 
 } // namespace
 
+/*
+   ---- [2026-12-19 §T38] 目标 = **对局结果**（Texel 式逻辑回归）----
+   为什么换目标：静态分那条被证伪（docs §11.10：R² 0.351→0.460 但 120 局对局变差）。
+   这里用 N 局 ABAgent 对 ABAgent（深度 `--game-depths=34` = 3 对 4）的对局，把每个
+   局面（走子方）的**最终得分**（胜 1 / 和 0.5 / 负 0）当标签，模型
+       p = sigmoid( sign(走子方) · Σ w·f / K )
+   用**逻辑回归**（凸、14 维、牛顿法 20 步）拟合。K 默认 2.0（与 leafHandK 同口径）。
+   ⚠ 判据仍然只能是**对局**（120 局 ab-3），不是这里的对数损失。
+*/
+namespace {
+
+struct GameFit
+{
+    std::vector<double> feat;    /* n × K, 黑方视角 */
+    std::vector<double> z;       /* 走子方视角的最终得分 [0,1] */
+    std::vector<double> sign;    /* +1 = 黑走 / −1 = 红走 */
+    std::vector<int> hold;       /* 1 = 留出（按局留出） */
+    int games = 0, decisive = 0, draws = 0, truncated = 0;
+};
+
+} // namespace
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -140,6 +182,12 @@ int main(int argc, char **argv)
         else if (k == "--holdout") { g.holdout = std::atoi(v.c_str()); }
         else if (k == "--seed") { g.seed = (unsigned)std::strtoul(v.c_str(), nullptr, 10); }
         else if (k == "--csv") { g.csv = v; }
+        else if (k == "--from-games") { g.fromGames = std::atoi(v.c_str()); }
+        else if (k == "--game-plies") { g.gamePlies = std::atoi(v.c_str()); }
+        else if (k == "--game-depths") { g.gameDepths = std::atoi(v.c_str()); }
+        else if (k == "--game-k") { g.gameK = (float)std::atof(v.c_str()); }
+        else if (k == "--ridge") { g.gameRidge = (float)std::atof(v.c_str()); }
+        else if (k == "--holdout-games") { g.gameHoldoutEvery = std::atoi(v.c_str()); }
         else if (k == "--verbose") { g.verbose = true; }
         else { std::fprintf(stderr, "未知参数: %s\n", a.c_str()); return 2; }
     }
@@ -157,7 +205,183 @@ int main(int argc, char **argv)
     envAb.reset();
     ABAgent ab(envAb, g.depth);
 
-    /* ---- 1. 采特征 + 打标签 ---- */
+    /* ================= [§T38] 对局结果模式 ================= */
+    if (g.fromGames > 0) {
+        const int dRed = (g.gameDepths / 10) > 0 ? (g.gameDepths / 10) : 3;
+        const int dBlack = (g.gameDepths % 10) > 0 ? (g.gameDepths % 10) : 4;
+        std::printf("模式   : **对局结果目标** (逻辑回归) | %d 局, 手数上限 %d, 红深度 %d / 黑深度 %d, K=%.2f\n",
+                    g.fromGames, g.gamePlies, dRed, dBlack, (double)g.gameK);
+        GameFit gf;
+        gf.feat.reserve((std::size_t)g.fromGames * 40 * K);
+        gf.z.reserve((std::size_t)g.fromGames * 40);
+        gf.sign.reserve((std::size_t)g.fromGames * 40);
+        const double tg0 = nowSec();
+        Chess board;
+        for (int gi = 0; gi < g.fromGames; gi++) {
+            makePosition(gi, 4, g.seed, board);      /* 随机开局 4 手, 让对局各不相同 */
+            std::vector<std::vector<double>> localFeat;
+            std::vector<double> localSign;
+            int plies = 0;
+            bool truncated = false;
+            while (true) {
+                if (board.getResult(board.sideToMove) != Chess::RESULT_ONGOING) { break; }
+                if (plies >= g.gamePlies) { truncated = true; break; }
+                const int color = board.sideToMove;
+                double f[K];
+                board.evalFeatureVector(f);
+                localFeat.emplace_back(f, f + K);
+                localSign.push_back((color == Stone::COLOR_BLACK) ? 1.0 : -1.0);
+                envAb = board;
+                const Step m = ab.getBestMove(color, (color == Stone::COLOR_RED) ? dRed : dBlack);
+                if (!m.valid) { truncated = true; break; }
+                double dummy = 0.0;
+                board.moveForward(&m, dummy);
+                plies++;
+            }
+            if (truncated) { gf.truncated++; continue; }   /* 截断局没有终局结果 ⇒ 不给标签 */
+            const int res = board.getResult(board.sideToMove);
+            const int winner = (res == Chess::RESULT_RED_WIN) ? Stone::COLOR_RED
+                             : (res == Chess::RESULT_BLACK_WIN) ? Stone::COLOR_BLACK
+                             : Stone::COLOR_NONE;
+            if (winner == Stone::COLOR_NONE) { gf.draws++; } else { gf.decisive++; }
+            gf.games++;
+            const bool isHold = (g.gameHoldoutEvery > 1 && (gi % g.gameHoldoutEvery) == 0);
+            for (std::size_t t = 0; t < localFeat.size(); t++) {
+                const int mover = (localSign[t] > 0.0) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
+                const double z = (winner == Stone::COLOR_NONE) ? 0.5 : ((mover == winner) ? 1.0 : 0.0);
+                for (int j = 0; j < K; j++) { gf.feat.push_back(localFeat[t][(std::size_t)j]); }
+                gf.z.push_back(z);
+                gf.sign.push_back(localSign[t]);
+                gf.hold.push_back(isHold ? 1 : 0);
+            }
+        }
+        const int n = (int)gf.z.size();
+        std::printf("[1] 对局完成: %d 局 (分胜负 %d / 和棋 %d / 截断丢弃 %d) => %d 个带标签局面, %.1f s\n",
+                    gf.games, gf.decisive, gf.draws, gf.truncated, n, nowSec() - tg0);
+        if (n < 200) { std::printf("[错误] 带标签局面太少 (%d)\n", n); return 2; }
+
+        /* 列 RMS（标准化） */
+        double colRms[K];
+        for (int j = 0; j < K; j++) {
+            double s2 = 0.0;
+            for (int i = 0; i < n; i++) {
+                const double x = gf.feat[(std::size_t)i * K + j];
+                s2 += x * x;
+            }
+            colRms[j] = std::sqrt(s2 / (double)n);
+            if (colRms[j] < 1e-12) { colRms[j] = 1.0; }
+        }
+        auto logLoss = [&](const double *w, double &acc, int &cnt, int which) {
+            /* which: 0 = 全部, 1 = 训练, 2 = 留出 */
+            double L = 0.0;
+            acc = 0.0; cnt = 0;
+            int m = 0;
+            for (int i = 0; i < n; i++) {
+                if (which == 1 && gf.hold[(std::size_t)i]) { continue; }
+                if (which == 2 && !gf.hold[(std::size_t)i]) { continue; }
+                double e = 0.0;
+                for (int j = 0; j < K; j++) { e += w[j] * gf.feat[(std::size_t)i * K + j]; }
+                const double u = gf.sign[(std::size_t)i] * e / (double)g.gameK;
+                double p;
+                if (u >= 0.0) { p = 1.0 / (1.0 + std::exp(-u)); }
+                else          { const double ex = std::exp(u); p = ex / (1.0 + ex); }
+                const double z = gf.z[(std::size_t)i];
+                const double pc = std::min(1.0 - 1e-9, std::max(1e-9, p));
+                L += -(z * std::log(pc) + (1.0 - z) * std::log(1.0 - pc));
+                m++;
+                if (std::fabs(z - 0.5) > 0.25) {
+                    const bool agree = ((p > 0.5) == (z > 0.5));
+                    if (agree) { acc += 1.0; }
+                    cnt++;
+                }
+            }
+            return (m > 0) ? (L / (double)m) : 0.0;
+        };
+        double wDef[K];
+        defaultWeights(wDef);
+        double accDef = 0.0, accDefH = 0.0; int cntDef = 0, cntDefH = 0;
+        const double lossDef = logLoss(wDef, accDef, cntDef, 0);
+        const double lossDefH = logLoss(wDef, accDefH, cntDefH, 2);
+        std::printf("[2] 默认权重: 对数损失 %.5f (留出 %.5f) | 胜负方向正确率 %.1f%% (留出 %.1f%%)\n",
+                    lossDef, lossDefH,
+                    100.0 * accDef / (double)std::max(1, cntDef),
+                    100.0 * accDefH / (double)std::max(1, cntDefH));
+
+        /* 牛顿法逻辑回归（标准化坐标），岭把解**拉向手写权重** */
+        double wp[K];
+        double wpDef[K];
+        for (int j = 0; j < K; j++) {
+            wpDef[j] = wDef[j] * colRms[j];
+            wp[j] = wpDef[j];
+        }
+        int nTrainG = 0;
+        for (int i = 0; i < n; i++) { if (!gf.hold[(std::size_t)i]) { nTrainG++; } }
+        const double lam = (double)g.gameRidge * (double)std::max(1, nTrainG);
+        for (int it = 0; it < 40; it++) {
+            double grad[K];
+            double H[K][K];
+            for (int a = 0; a < K; a++) {
+                grad[a] = 0.0;
+                for (int c = 0; c < K; c++) { H[a][c] = 0.0; }
+            }
+            for (int i = 0; i < n; i++) {
+                if (gf.hold[(std::size_t)i]) { continue; }   /* 留出的不参与拟合 */
+                double v = 0.0;
+                for (int j = 0; j < K; j++) {
+                    v += wp[j] * (gf.feat[(std::size_t)i * K + j] / colRms[j]);
+                }
+                const double sg = gf.sign[(std::size_t)i];
+                const double u = sg * v / (double)g.gameK;
+                double p;
+                if (u >= 0.0) { p = 1.0 / (1.0 + std::exp(-u)); }
+                else          { const double ex = std::exp(u); p = ex / (1.0 + ex); }
+                const double gr = (p - gf.z[(std::size_t)i]) * sg / (double)g.gameK;
+                const double wgt = p * (1.0 - p) / ((double)g.gameK * (double)g.gameK);
+                double x[K];
+                for (int j = 0; j < K; j++) {
+                    x[j] = gf.feat[(std::size_t)i * K + j] / colRms[j];
+                }
+                for (int a = 0; a < K; a++) {
+                    grad[a] += gr * x[a];
+                    for (int c = 0; c < K; c++) { H[a][c] += wgt * x[a] * x[c]; }
+                }
+            }
+            /* 岭：grad += lambda (wp − wpDef), H += lambda I */
+            for (int j = 0; j < K; j++) {
+                grad[j] += lam * (wp[j] - wpDef[j]);
+                H[j][j] += lam;
+            }
+            double step[K];
+            if (!solveLinear(H, grad, step)) { break; }
+            double maxStep = 0.0;
+            for (int j = 0; j < K; j++) {
+                wp[j] -= step[j];
+                maxStep = std::max(maxStep, std::fabs(step[j]));
+            }
+            if (maxStep < 1e-8) { break; }
+        }
+        double wFit[K];
+        for (int j = 0; j < K; j++) { wFit[j] = wp[j] / colRms[j]; }
+        double accFit = 0.0, accFitH = 0.0; int cntFit = 0, cntFitH = 0;
+        const double lossFit = logLoss(wFit, accFit, cntFit, 0);
+        const double lossFitH = logLoss(wFit, accFitH, cntFitH, 2);
+        std::printf("[3] 拟合权重: 对数损失 %.5f (留出 %.5f) | 胜负方向正确率 %.1f%% (留出 %.1f%%)\n",
+                    lossFit, lossFitH,
+                    100.0 * accFit / (double)std::max(1, cntFit),
+                    100.0 * accFitH / (double)std::max(1, cntFitH));
+        std::printf("    岭 = %.3f x n_train (拉向手写权重), 训练样本 %d / 留出 %d\n",
+                    (double)g.gameRidge, nTrainG, n - nTrainG);
+        std::printf("    对照: 常数预测(全 0.5) 的对数损失 = %.5f\n", 0.6931472);
+        std::printf("[4] 权重对照:\n     %-18s %12s %12s %8s\n", "feature", "default", "fitted", "ratio");
+        for (int i = 0; i < K; i++) {
+            std::printf("     %-18s %12.6f %12.6f %8.2f\n", Chess::evalFeatureName(i),
+                        wDef[i], wFit[i], (std::fabs(wDef[i]) > 1e-12) ? wFit[i] / wDef[i] : 0.0);
+        }
+        std::printf("\n  CHESS_EVAL_WEIGHTS=");
+        for (int i = 0; i < K; i++) { std::printf("%s%.6f", (i == 0) ? "" : ",", wFit[i]); }
+        std::printf("\n");
+        return 0;
+    }
     std::vector<double> Feat;      /* positions × K */
     std::vector<double> Target;
     std::vector<int> Holdout;      /* 1 = 留出 */
