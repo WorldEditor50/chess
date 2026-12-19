@@ -2234,6 +2234,39 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(train_ppo)
 
+    # ------------------------------------------- AWR 阶段（SFT 之后、RL 之前）
+    # **不进 ctest**: 跑真实采集 + 离线加权回归, 分钟级。
+    #
+    # 为什么要有这个独立目标 (2026-12-19 用户口径): AWR 属于 **SFT 之后的离线阶段**,
+    # 与 RL 算法**并发执行**是错的 —— `learnFromReplayDispatch` 把两者放在同一个更新
+    # 槽位上互斥分派, 实测在环内用 AWR 会把 SFT 先验练坏 (探针一致率 22.0% → 18.5%),
+    # 而在同一协议下在线 PPO 是 **22.0% → 25.5%**。见
+    # `chinesechess/docs/tjong_style_training_2026_12.md` §11.4。
+    #   cmake --build <build> --target train_awr
+    #   <build>/train_awr --load=weights/base --save=weights/base_awr --games=20 --updates=200
+    add_executable(train_awr
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/train_awr_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/ppo_train_opponents.cpp
+        ${SRC_DIR}/mcts.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(train_awr PRIVATE ${SRC_DIR})
+    target_link_libraries(train_awr PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(train_awr PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(train_awr PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(train_awr)
+
     # ------------------------------------------- P0.3: 固定锚点评测
     # **不进 ctest**: 跑真实对局, 分钟级起。它给出"棋力有没有涨"的可证伪尺子:
     # 固定开局集 (确定性生成 + FNV 指纹) + 换先手成对计分 + 得分率/Elo 的 95% 区间。
