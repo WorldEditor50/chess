@@ -217,6 +217,13 @@ struct Cfg {
     */
     int spatialAttnA = -1, spatialAttnB = -1;
     /*
+       [2026-12-20 Q1] **逐侧叶子静态搜索深度**（`--quiesce-ppo-a/b=N`，默认 −1 = 不动 = 0 = 关）。
+       0 = 叶子只吃静态分（现行为）；1 = 只看一层吃子/回吃；2 = 两层。
+       为什么需要: 叶子静态评估在"我刚吃子、对方马上吃回来"的局面里照实给分，而 AZ 没有剪枝
+       去结构性消掉这种假象 ⇒ 对深度 3/4 的 AB 打不动（见 tjong 文档 §12.4 的 AB 阶梯）。
+    */
+    int quiesceA = -1, quiesceB = -1;
+    /*
        [2026-12 P2 收尾] 逐侧**时间闸**（`--timebox-a/--timebox-b=MS`，0 = 关）。
        与 `--budget-*` 的区别:
          * `--budget`：先标定 ms/模拟 → 反推一个**固定的 sims**（可复现，但每步成本
@@ -1585,6 +1592,8 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--cpuct-ppo-b")) { g_cfg.cpuctPpoB = (float)std::atof(v); }
     else if (const char *v = val("--spatial-attn-ppo-a")) { g_cfg.spatialAttnA = std::atoi(v); }
     else if (const char *v = val("--spatial-attn-ppo-b")) { g_cfg.spatialAttnB = std::atoi(v); }
+    else if (const char *v = val("--quiesce-ppo-a")) { g_cfg.quiesceA = std::atoi(v); }
+    else if (const char *v = val("--quiesce-ppo-b")) { g_cfg.quiesceB = std::atoi(v); }
     else if (const char *v = val("--timebox-a")) { g_cfg.timeBoxA = (float)std::atof(v); }
     else if (const char *v = val("--timebox-b")) { g_cfg.timeBoxB = (float)std::atof(v); }
     else if (const char *v = val("--timebox-sims-cap")) { g_cfg.timeBoxSimsCap = std::atoi(v); }
@@ -1889,6 +1898,25 @@ int main(int argc, char **argv)
                         "见 docs/agent_strength_fixes_2026_12.md §0 第 14 条）。"
                         "要界面口径就显式给 --hand-blend-ppo-a/b=1.0\n");
         }
+    }
+    /*
+       [2026-12-20 Q1] 叶子静态搜索深度（`--quiesce-ppo-a/b=N`，默认不传 = 0 = 关）。
+       传了就印出**实际生效**的值（从 agent 对象读），并且只在 b≥1（手工评估叶子）时有意义。
+    */
+    if (g_cfg.quiesceA >= 0 || g_cfg.quiesceB >= 0) {
+        if (g_cfg.quiesceA >= 0 && !A.ppo) {
+            std::printf("[错误] --quiesce-ppo-a 只对 PPO agent 有效 (A = %s)\n", A.label.c_str());
+            std::exit(1);
+        }
+        if (g_cfg.quiesceB >= 0 && !B.ppo) {
+            std::printf("[错误] --quiesce-ppo-b 只对 PPO agent 有效 (B = %s)\n", B.label.c_str());
+            std::exit(1);
+        }
+        if (g_cfg.quiesceA >= 0) { A.ppo->leafQuiesce = g_cfg.quiesceA; }
+        if (g_cfg.quiesceB >= 0) { B.ppo->leafQuiesce = g_cfg.quiesceB; }
+        std::printf("  [叶子静态搜索] A: depth=%d | B: depth=%d  (0 = 关/静态分；1 = 一层吃子；"
+                    "只对 b≥1 的手工评估叶子有意义)\n",
+                    A.ppo ? A.ppo->leafQuiesce : 0, B.ppo ? B.ppo->leafQuiesce : 0);
     }
     /*
        [2026-12] 逐侧 PUCT 常数（必须放在 `--budget` 之前 —— 它改变每步成本结构，

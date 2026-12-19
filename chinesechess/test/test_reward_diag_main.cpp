@@ -950,6 +950,109 @@ void section9(Chess &env)
                   "[§T4] 加性模式下 leafHandOnly() 为假 (需要 critic 的 V)");
         }
     }
+
+    /* ================= [10] 叶子静态搜索 (quiescence, Q1) ================= */
+    std::printf("\n[10] 叶子静态搜索 (Q1: 叶子只搜吃子, 默认关)\n");
+    {
+        Chess pos;
+        pos.reset();
+        /* withGrad=false: 本节的断言不需要梯度 (与别的节同一省法) */
+        PPOMCTSAgent agent(pos, 16, 0.99f, 0.001f, 1.414f, 16, 0.1f, false);
+        agent.leafHandBlend = 1.0f;
+        agent.leafHandPositional = true;
+        agent.leafQuiesce = 0;
+        /* --- ① 默认关: 与改动前逐位相同 (tanh(v/K)) --- */
+        {
+            const double vSide = (pos.sideToMove == Stone::COLOR_BLACK ? 1.0 : -1.0) *
+                                 pos.evaluatePositional();
+            const double want = std::tanh(vSide / 2.0);
+            const double got = agent.blendHandEval(0.0);
+            std::printf("  默认 (quiesce=0): %+.9f (解析 %+.9f)\n", got, want);
+            check(std::fabs(got - want) < 1e-12,
+                  "[Q1] leafQuiesce=0 时叶子值仍是 tanh(v_hand/K) (默认路径逐位不变)");
+        }
+        /*
+           在随机中局里找两类局面（确定性 RNG ⇒ 每次跑同一批）:
+             * `free`  : 走子方有一个**吃子不被回吃**的着法 (净赚 ≥ 0.3) ⇒ quiesce 必须比静态更大;
+             * 全部样本: quiesce **不能比静态更小** (stand-pat 的性质: q = max(stand, 吃子))。
+        */
+        int nPos = 0, nFree = 0, nQuiesceBigger = 0, nQuiesceSmaller = 0;
+        double worstDrop = 0.0, bestRiseOnFree = 0.0;
+        RL::Random::setSeed(20261220u);
+        auto pieceVal = [](int type) -> double {
+            switch (type) {
+            case Stone::TYPE_JIANG: return 0.0;
+            case Stone::TYPE_CHE:   return 0.5;
+            case Stone::TYPE_MA:    return 0.3;
+            case Stone::TYPE_PAO:   return 0.3;
+            case Stone::TYPE_SHI:   return 0.2;
+            case Stone::TYPE_XIANG: return 0.2;
+            case Stone::TYPE_BING:  return 0.1;
+            default:                return 0.1;
+            }
+        };
+        for (int walk = 0; walk < 400 && nPos < 400; walk++) {
+            pos.reset();
+            const int plies = 8 + (walk % 17);
+            double rw = 0.0;
+            bool okWalk = true;
+            for (int k = 0; k < plies; k++) {
+                std::vector<Step *> legal;
+                pos.sample(pos.sideToMove, legal);
+                if (legal.empty()) { okWalk = false; break; }
+                Step *pick = legal[(std::size_t)(RL::Random::generator() % legal.size())];
+                pos.moveForward(pick, rw);
+            }
+            if (!okWalk || pos.getResult(pos.sideToMove) != Chess::RESULT_ONGOING) { continue; }
+            nPos++;
+
+            agent.leafQuiesce = 0;
+            const double q0 = agent.blendHandEval(0.0);
+            agent.leafQuiesce = 1;
+            const double q1 = agent.blendHandEval(0.0);
+
+            /* 这个局面有没有"白吃的吃子"？(走子方视角的净赚, 只看一层) */
+            double bestFree = 0.0;
+            {
+                const int me = pos.sideToMove;
+                const int opp = (me == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
+                std::vector<Step *> legal;
+                pos.sample(me, legal);
+                std::vector<Step *> caps;
+                for (Step *s : legal) { if (s->nextId != Stone::ID_NONE) { caps.push_back(s); } }
+                for (Step *s : caps) {
+                    const double gain = pieceVal(pos.stones[s->nextId]->type);
+                    double rw2 = 0.0;
+                    pos.moveForward(s, rw2);
+                    double oppBest = 0.0;
+                    std::vector<Step *> reply;
+                    pos.sample(opp, reply);
+                    for (Step *r : reply) {
+                        if (r->nextId != Stone::ID_NONE) {
+                            oppBest = std::max(oppBest, pieceVal(pos.stones[r->nextId]->type));
+                        }
+                    }
+                    pos.moveBack(s, rw2);
+                    bestFree = std::max(bestFree, gain - oppBest);
+                }
+            }
+            if (bestFree >= 0.3) {
+                nFree++;
+                bestRiseOnFree = std::max(bestRiseOnFree, q1 - q0);
+                check(q1 > q0 + 1e-6, "[Q1] 有'吃子不被回吃'的局面: quiesce 严格大于静态叶子");
+            }
+            if (q1 > q0 + 1e-9) { nQuiesceBigger++; }
+            if (q1 < q0 - 1e-9) { nQuiesceSmaller++; worstDrop = std::min(worstDrop, q1 - q0); }
+        }
+        std::printf("  随机中局 %d 个 (其中'白吃吃子' %d 个): quiesce>静态 %d | quiesce<静态 %d "
+                    "(最差 %+.3e) | 白吃局最大抬升 %+.6f\n",
+                    nPos, nFree, nQuiesceBigger, nQuiesceSmaller, worstDrop, bestRiseOnFree);
+        check(nPos >= 100, "[Q1] 样本足够 (>= 100 个随机中局)");
+        check(nFree >= 5, "[Q1] 样本里确实有'白吃吃子'的局面 (否则上面那条是空测)");
+        check(nQuiesceSmaller == 0,
+              "[Q1] stand-pat 性质: quiesce 在任何局面都不低于静态叶子 (q = max(stand, 吃子))");
+        agent.leafQuiesce = 0;
+    }
 }
 
 } // namespace

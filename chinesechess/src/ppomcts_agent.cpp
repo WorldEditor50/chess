@@ -1125,6 +1125,108 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
  *
  * b=0 时**直接返回 vNet**（一次乘法都不做），保证默认路径逐位不变。
  */
+/*
+ * [2026-12-20 Q1] quiesceSearch — 叶子的**只搜吃子**静态搜索（null-window negamax）
+ *
+ * 与 `ABAgent::quiescenceSearch`（abagent.cpp:200）同一套写法，三处照抄的纪律:
+ *   1. `samplePseudo()` 生成、`isLegalMoveInternal()` 只对**吃子**逐个校验
+ *      （对几十个安静走法做"走后是否被将"的完整校验是纯浪费）；
+ *   2. MVV-LVA 排序（大子先吃、小兵先上），alpha/beta 剪枝；
+ *   3. 生成出来的 Step* 一律还给 `Steps::instance()` 对象池（热路径上不泄漏）。
+ * 两处与 ABAgent 不同（这是 MCTS 叶子，不是 AB 根）:
+ *   * 静止分用 `evaluatePositional()`（若 `leafHandPositional`），与叶子主口径一致
+ *     —— 用 `evaluate()` 会让"静止"与"叶子"两份分不同源；
+ *   * 每个 q 节点先判 `Chess::getResult()`（将杀/困毙/判和/重复/60 回合），与
+ *     `evaluateLeaf` 同口径 —— 否则"吃子吃到把对方将死"会被当成普通吃子。
+ *
+ * 返回值 = **走子方视角**的原始分（`evaluatePositional()` 单位；吃将/被将杀用 ±kMate）。
+ */
+double PPOMCTSAgent::quiesceSearch(int color, double alpha, double beta, int depth) const
+{
+    constexpr double kMate = 1e6;   /* tanh(kMate / K) == 1.0（与终局 ±1 同值） */
+    const int res = chess.getResult(color);
+    if (res != Chess::RESULT_ONGOING) {
+        const int winner = winnerOfResult(res);
+        if (winner == Stone::COLOR_NONE) { return 0.0; }
+        return (winner == color) ? kMate : -kMate;
+    }
+    /* 静止分: 黑方视角 → 走子方视角 */
+    const double raw = leafHandPositional ? chess.evaluatePositional() : chess.evaluate();
+    double stand = (color == Stone::COLOR_BLACK) ? raw : -raw;
+    if (depth <= 0) { return stand; }
+    if (stand >= beta) { return beta; }
+    if (stand > alpha) { alpha = stand; }
+
+    std::vector<Step *> all;
+    chess.samplePseudo(color, all);
+    std::vector<Step *> caps;
+    std::vector<Step *> quiet;
+    quiet.reserve(all.size());
+    for (Step *s : all) {
+        if (s->nextId != Stone::ID_NONE) { caps.push_back(s); } else { quiet.push_back(s); }
+    }
+    Steps::instance().put(quiet);
+    if (caps.empty()) { return alpha; }
+
+    /* 只对吃子做合法性校验（走后自己被将 / 照面） */
+    {
+        const bool inCheck = chess.isInCheck(color);
+        std::vector<Step *> legalCaps, rejected;
+        legalCaps.reserve(caps.size());
+        for (Step *s : caps) {
+            if (chess.isLegalMoveInternal(color, s, inCheck)) { legalCaps.push_back(s); }
+            else { rejected.push_back(s); }
+        }
+        if (!rejected.empty()) { Steps::instance().put(rejected); }
+        caps.swap(legalCaps);
+    }
+    if (caps.empty()) { return alpha; }
+
+    /* MVV-LVA: 先吃大子、先用小子吃 */
+    if (caps.size() > 1) {
+        auto pieceVal = [](int type) -> int {
+            switch (type) {
+            case Stone::TYPE_JIANG: return 0;
+            case Stone::TYPE_CHE:   return 6;
+            case Stone::TYPE_MA:    return 4;
+            case Stone::TYPE_PAO:   return 4;
+            case Stone::TYPE_SHI:   return 2;
+            case Stone::TYPE_XIANG: return 2;
+            case Stone::TYPE_BING:  return 1;
+            default:                return 1;
+            }
+        };
+        std::vector<int> sc(caps.size(), 0);
+        for (std::size_t i = 0; i < caps.size(); i++) {
+            Stone *v = chess.stones[caps[i]->nextId];
+            Stone *a = chess.stones[caps[i]->id];
+            if (v != nullptr && a != nullptr) {
+                sc[i] = pieceVal(v->type) * 100 - pieceVal(a->type);
+            }
+        }
+        for (std::size_t i = 0; i + 1 < caps.size(); i++) {
+            for (std::size_t j = i + 1; j < caps.size(); j++) {
+                if (sc[j] > sc[i]) {
+                    std::swap(caps[i], caps[j]);
+                    std::swap(sc[i], sc[j]);
+                }
+            }
+        }
+    }
+
+    const int other = (color == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
+    double totalReward = 0.0;
+    for (Step *s : caps) {
+        chess.moveForward(s, totalReward);
+        const double v = -quiesceSearch(other, -beta, -alpha, depth - 1);
+        chess.moveBack(s, totalReward);
+        if (v >= beta) { Steps::instance().put(caps); return beta; }
+        if (v > alpha) { alpha = v; }
+    }
+    Steps::instance().put(caps);
+    return alpha;
+}
+
 double PPOMCTSAgent::blendHandEval(double vNet) const
 {
     /*
@@ -1146,7 +1248,16 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
     */
     const double s = leafHandPositional ? chess.evaluatePositional() : chess.evaluate();
     /* 黑方视角: 正 = 黑有利 */
-    const double vSide = (chess.sideToMove == Stone::COLOR_BLACK) ? s : -s;
+    double vSide = (chess.sideToMove == Stone::COLOR_BLACK) ? s : -s;
+    /*
+       [2026-12-20 Q1] **叶子静态搜索**（`leafQuiesce > 0` 才走这里；默认 0 ⇒ 上面那两行原样执行）。
+       为什么在这里而不是在 `evaluateLeaf`: 叶子分只在 `blendHandEval` 这一处产生，把"吃什么
+       分"收进同一个函数 ⇒ 不会出现"两个地方各算一份手工评估"。返回值已经是**走子方**视角，
+       所以不再做红黑翻转。
+    */
+    if (leafQuiesce > 0) {
+        vSide = quiesceSearch(chess.sideToMove, -2e6, 2e6, leafQuiesce);
+    }
     /*
        [2026-12] K 的来源：**默认 = `leafHandK`（2.0，量纲与 `evaluate()` 对齐）**。
        `leafHandKAuto` 现在默认 **false**：它的原始依据（"深搜下 tanh 把量级压平"，来自

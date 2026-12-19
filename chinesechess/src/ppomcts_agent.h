@@ -1153,6 +1153,38 @@ public:
        读数与命令见 `chinesechess/docs/agent_strength_eval_2026_12.md` §12。
     */
     bool leafHandPositional = true;
+    /*
+       ================================================================
+       [2026-12-20 Q1] **叶子静态搜索 (quiescence)** —— 默认 0 = 关 (逐位不变)
+       ================================================================
+       为什么需要它（2026-12-20 的 AB 阶梯读数，见 tjong 文档 §12.4）:
+         * 生产口径下本 agent 对 ab-1/ab-2 是 87.5% / 71.2%，对 ab-3/ab-4 是 34.2% / 11.7%；
+         * 而 **ab-4 每步墙钟 121 ms ≈ 本 agent 105 ms** 却赢 88% ⇒ 差距不在预算。
+       结构差异是**静态叶子**：`evaluatePositional()` 在"我刚吃一个子、对方马上能吃回来"的
+       局面里照实给分，而 AZ 式搜索**没有剪枝**去结构性消掉这种静态假象（AB 有 quiescence）。
+       MCTS 只能靠访问数把它摊平 ⇒ 1600 模拟不够。
+
+       做法：叶子评估不再直接吃静态分，而是先跑一层**只搜吃子**的 negamax
+       (`quiesceSearch`，stand-pat + MVV-LVA 排序 + 窗口剪枝，与 `ABAgent::quiescenceSearch`
+       同一套写法)，深度 = `leafQuiesce`（1 = 只看一层吃子/回吃）。
+       量纲不变：原始分仍在 `evaluatePositional()` 的单位里，最后照旧 `tanh(q / leafHandK)`。
+       终局（将杀/困毙/判和）在每个 q 节点都按 `Chess::getResult()` 判 —— 与 `evaluateLeaf`
+       同口径，不吃将也不把"被将杀"当成普通吃子。
+       ⚠ 默认 `0` ⇒ `blendHandEval` 里一个分支都不多走（默认路径逐位不变）。
+       ⚠ 只对 `leafHandBlend > 0`（手工评估）那条路有意义；`b<1`（critic 叶子）时 q 值仍会
+         被混进手工那一半，但整条路本身已被证否（见 §11.8），不要用它做棋力判据。
+       代价（估算）：叶子 0.65 µs → ~10–15 µs（走法生成 ~6 µs + 每个吃子一次评估），
+       相对 190 µs/模拟约 +5–8%；实测见 tjong §12.4 的 Q1 读数。
+    */
+    int leafQuiesce = 0;
+    /*
+       叶子静态搜索：返回**走子方视角**的原始分（`evaluatePositional()` 单位）。
+       `const` 是因为它只通过 `chess` 这个**引用成员**做 moveForward/moveBack（引用成员在
+       const 成员函数里仍是非 const 引用），而调用点 `blendHandEval` 是 const —— 这条
+       "在 const 函数里下棋再还原"的写法与 `valueOfPosition`（同样靠 `chess = before` 还原）
+       是同一族约定。
+    */
+    double quiesceSearch(int color, double alpha, double beta, int depth) const;
     /* 把 v_net 按 leafHandBlend/leafHandK 混上手工评估（b=0 时原样返回） */
     double blendHandEval(double vNet) const;
 
