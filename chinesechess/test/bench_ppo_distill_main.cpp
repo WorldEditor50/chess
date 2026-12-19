@@ -63,6 +63,9 @@ int    g_batch = 64;
 float  g_lr = 0.002f;
 unsigned g_seed = 20240901u;
 std::string g_savePrefix;
+/* [2026-12-19 §T28] 可选: 骨干 (默认 tb = 改动前) 与既有检查点 (只蒸馏 critic, actor 原样) */
+std::string g_backbone;
+std::string g_loadPrefix;
 /*
  *  Step 3: **行为克隆预训练 actor**（--actor=1）。
  *
@@ -176,6 +179,8 @@ int main(int argc, char *argv[])
         else if (k == "--lr")       { g_lr = (float)atof(v.c_str()); }
         else if (k == "--seed")     { g_seed = (unsigned)strtoul(v.c_str(), nullptr, 10); }
         else if (k == "--save")     { g_savePrefix = v; }
+        else if (k == "--backbone") { g_backbone = v; }
+        else if (k == "--load")     { g_loadPrefix = v; }
         else if (k == "--actor")    { g_actor = (std::atoi(v.c_str()) != 0); }
         else if (k == "--actor-epochs") { g_actorEpochs = std::atoi(v.c_str()); }
         else if (k == "--actor-lr") { g_actorLr = (float)atof(v.c_str()); }
@@ -196,8 +201,29 @@ int main(int argc, char *argv[])
 
     Chess env;
     env.reset();
-    PPOMCTSAgent ppo(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true);
+    /*
+       [2026-12-19 §T28] 骨干可选 (`--backbone=mlp|conv`) + 可 `--load` 既有检查点。
+       为什么必须补: 本工具原来只能建默认骨干 (TbExperts) 的 agent, 而**界面与全部
+       现役检查点都是 MlpExperts** ⇒ `--save` 出来的权重对不上; 更糟的是它从**随机
+       初始化**开始, 于是"只换价值头"这件事会把 actor 也换成随机的 (那就不是只换价值头了)。
+       补 `--load` 之后: actor 原样保留 (可用 bench_policy_agreement 复核"没动"),
+       只蒸馏 critic。默认 (不传 --backbone/--load) 与改动前逐位相同。
+    */
+    RL::PPO::Backbone backbone = RL::PPO::Backbone::TbExperts;
+    if (g_backbone == "mlp") { backbone = RL::PPO::Backbone::MlpExperts; }
+    else if (g_backbone == "conv") { backbone = RL::PPO::Backbone::ConvDense; }
+    else if (!g_backbone.empty() && g_backbone != "tb") {
+        std::fprintf(stderr, "未知骨干: %s (可选 tb/mlp/conv)\n", g_backbone.c_str());
+        return 2;
+    }
+    PPOMCTSAgent ppo(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true, backbone);
     ppo.replayBatchSize = 0;
+    if (!g_loadPrefix.empty()) {
+        const bool ok = ppo.loadModel(g_loadPrefix);
+        std::printf("载入     : %s -> %s (actor 与 critic 都以它为起点)\n",
+                    g_loadPrefix.c_str(), ok ? "成功" : "**失败**");
+        if (!ok) { return 2; }
+    }
     /* 蒸馏不学策略: actor 保持构造时的状态, 这样"只换价值头"的效果才可归因 */
 
     Chess envAb;

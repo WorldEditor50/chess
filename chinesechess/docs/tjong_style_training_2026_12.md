@@ -1453,7 +1453,7 @@ TbExperts，既有调用方逐位不变）之后，这支探针 1 分钟就能�
 **还差什么才能让训练真的变强（下一轮的三件事）**：
 
 * **value 侧是空的**：`b=0`（纯 critic）对 ab-4 只有 2.1%（§11.3）⇒ 先把 critic 蒸馏好
-  （`bench_ppo_distill --backbone=mlp --load=… --depth=4` 已可用，见 §11.5）是前置条件；
+  （`bench_ppo_distill --backbone=mlp --load=… --depth=4` 已可用，见 §11.7）是前置条件；
 * **目标必须强于当前策略**：AWR/PPO 的标签都是自己 400 模拟搜索的访问分布，
   而比 SFT 先验更弱 ⇒ 训练等于"把自己蒸馏得更弱"。要么提高训练侧搜索（sims / 手工评估），
   要么用更强的老师（ab-4）当标签，但要注意 §7.11 的"老师越强越难拟合"；
@@ -1501,7 +1501,7 @@ TbExperts，既有调用方逐位不变）之后，这支探针 1 分钟就能�
 1.4 min/400 局面），下一步就是它：**把 critic 蒸馏到能在叶子上赢过 `evaluatePositional`**，
 然后用 `--hand-blend-ppo-a` 扫 `b`，看能不能越过 16.7%（对 ab-4）/ 84.2%（对 MCTS-800）。
 
-### 11.5 顺手落地的两个工具扩展（供下一轮 value 侧实验用）
+### 11.7 顺手落地的两个工具扩展（供下一轮 value 侧实验用）
 
 * `bench_ppo_distill --backbone=mlp|conv --load=PREFIX`（默认仍 TbExperts、不载入 ⇒
   既有读数逐位不变）：之前它只能建默认骨干且**从随机初始化开始** ⇒ `--save` 出来的权重

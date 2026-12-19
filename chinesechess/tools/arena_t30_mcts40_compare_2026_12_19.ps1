@@ -38,6 +38,7 @@ switch ($Arm) {
     's20b2' { $w = 'weights/_t29_s20b2' }
     's60'   { $w = 'weights/_t29_s60' }
     'p30'   { $w = 'weights/_t27_p30' }
+    'p90'   { $w = 'weights/_t27_p90' }
     'd4all' { $w = 'weights/_t11_d4_all' }
     default { Write-Host "unknown arm $Arm"; exit 2 }
 }
