@@ -1848,7 +1848,15 @@ int main(int argc, char **argv)
                                                 ? "evaluatePositional() (材质+PST+局面项)"
                                                 : "evaluate() (材质+PST)");
     }
-    if (g_cfg.handBlendA >= 0.0f || g_cfg.handBlendB >= 0.0f) {
+    /*
+       [2026-12-20 R4] **不管有没有传 `--hand-blend-*`，只要有一侧是 PPO 就印这一行。**
+       为什么: `leafHandBlend` 的**类默认是 0**（critic 叶子），而界面/生产是 **1.0**
+       （纯手工评估）⇒ 台架"不传参数"跑出来的比分属于**另一套口径**。
+       §11.9 就栽在这里：一批 40 局读数一直在 b=0 下测，却被当成了界面口径。
+       类默认**不动**（默认路径逐位不变，规则 9 的纪律），改的是"沉默": 口径必须看得见，
+       而且 b<1.0 时直接明说"这一场不是界面口径"。
+    */
+    if (A.ppo != nullptr || B.ppo != nullptr) {
         /*
            ⚠ K 的默认值**从 agent 对象里读**，不在打印里写常数：这段原先写死 400.0f，
            而真默认后来被修正成 2.0（量纲差约 200 倍，见 ppomcts_agent.h 的 [2026-12 修正]）
@@ -1859,23 +1867,28 @@ int main(int argc, char **argv)
         char sb[96];
         if (A.ppo) {
             std::snprintf(sa, sizeof(sa), "b=%.3f K=%.2f%s",
-                          (double)((g_cfg.handBlendA >= 0.0f) ? g_cfg.handBlendA : A.ppo->leafHandBlend),
-                          (double)A.ppo->leafHandK,
+                          (double)A.ppo->leafHandBlend, (double)A.ppo->leafHandK,
                           A.ppo->leafHandKAuto ? " [自动 K]" : "");
         } else {
             std::snprintf(sa, sizeof(sa), "(非 PPO 侧, 不适用)");
         }
         if (B.ppo) {
             std::snprintf(sb, sizeof(sb), "b=%.3f K=%.2f%s",
-                          (double)((g_cfg.handBlendB >= 0.0f) ? g_cfg.handBlendB : B.ppo->leafHandBlend),
-                          (double)B.ppo->leafHandK,
+                          (double)B.ppo->leafHandBlend, (double)B.ppo->leafHandK,
                           B.ppo->leafHandKAuto ? " [自动 K]" : "");
         } else {
             std::snprintf(sb, sizeof(sb), "(非 PPO 侧, 不适用)");
         }
         std::printf("  [手工评估混入] A: %s | B: %s"
-                    "  (v = (1-b)·V_nn + b·tanh(v_hand/K); b=0 = 原行为;"
+                    "  (v = (1-b)·V_nn + b·tanh(v_hand/K); b=0 = 类默认/critic 叶子;"
                     " K 的单位 = evaluate() 的子力单位, 默认 2.0)\n", sa, sb);
+        const bool aOff = (A.ppo != nullptr && A.ppo->leafHandBlend < 1.0f);
+        const bool bOff = (B.ppo != nullptr && B.ppo->leafHandBlend < 1.0f);
+        if (aOff || bOff) {
+            std::printf("  ⚠ 至少一侧 b < 1.0 ⇒ 这一场**不是界面口径**（界面/生产是 b=1.0 纯手工评估，"
+                        "见 docs/agent_strength_fixes_2026_12.md §0 第 14 条）。"
+                        "要界面口径就显式给 --hand-blend-ppo-a/b=1.0\n");
+        }
     }
     /*
        [2026-12] 逐侧 PUCT 常数（必须放在 `--budget` 之前 —— 它改变每步成本结构，
@@ -2509,7 +2522,16 @@ int main(int argc, char **argv)
     if (gamesCsv != nullptr) {
         std::fclose(gamesCsv);
         gamesCsv = nullptr;
-        if (!g_cfg.quiet) { std::printf("  逐局 CSV  : %s\n", g_cfg.gamesCsvPath.c_str()); }
+        if (!g_cfg.quiet) {
+            /*
+               [2026-12-20] 把 `a_score` 的取值约定**印在报告里**。
+               实测的坑: 自己写脚本汇总这个 CSV 时按 "1/0.5/0" 去读，于是把和棋算成了负
+               ⇒ 一次 300 局的中途汇总读成 15.6%（真实是 39.1%）。列的含义必须与数据一起出现。
+            */
+            std::printf("  逐局 CSV  : %s  (列: game,opening,a_color,a_score,plies,end_reason,"
+                        "broken,mat_diff,truncated; **a_score = +1/0/-1 = A 胜/和/负**)\n",
+                        g_cfg.gamesCsvPath.c_str());
+        }
     }
 
     double lo = 0.0, hi = 1.0;
