@@ -166,6 +166,28 @@ public:
      */
     double positionalScore();
     /*
+     * ---- [2026-12-19 §T35] 手工评估的**特征向量**（黑方视角，14 维）----
+     *
+     * 为什么要它：`evaluatePositional()` 是对这 14 个特征的**线性**组合
+     *   （材质 6 项 + PST + 被将 + 攻将 + 悬子 + 士象 + 车炮机动 + 马机动 + 空间），
+     * 但那些系数全是**手写常数**。而叶子用的就是它（`leafHandBlend=1.0`），
+     * 是**目前唯一通道畅通**的可学对象（critic 那条路被 §11.8 否掉：ρ(V,Q)=0.18~0.22）。
+     * 有了特征向量就能把权重用最小二乘拟合到 ab-4 的搜索分
+     * （见 `test/bench_eval_fit_main.cpp`），再用 `setEvalWeightOverride` 做 A/B。
+     *
+     * 契约：
+     *   * **默认路径逐位不变**：不设覆盖时 `evaluatePositional()` 走的还是原来那两行；
+     *   * 默认权重下 `Σ w_i·f_i` 必须与 `evaluatePositional()` 相等（`test_reward_diag`
+     *     有一条断言钉住它 —— 否则"拟合出来的权重"与"实际用的权重"就会悄悄错位）。
+     */
+    static constexpr int kEvalFeatureCount = 14;
+    static const char *evalFeatureName(int i);
+    void evalFeatureVector(double *out);
+    /* 权重覆盖：nullptr = 用代码里的常数（默认，逐位不变）；n 必须 == kEvalFeatureCount */
+    static bool setEvalWeightOverride(const double *w, int n);
+    static void clearEvalWeightOverride();
+    static const double *evalWeightOverride();
+    /*
      * 空间 / 机动性 (Phase 5, 黑方视角): 逐子几何地数"可达格数"与"伸进对方半场的
      * 格数" —— 它的意义是让**不吃子的着法也能改变局面价值** (材质要等吃子才动,
      * 而调子/占位/争空间的价值在未来的选择权里)。不用 isAttacked, 因为这里是 AB

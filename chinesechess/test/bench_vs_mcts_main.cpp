@@ -72,6 +72,14 @@ struct Cfg {
     int   trainMoves = 60;    /* 训练局手数上限 (与界面训练同档) */
     unsigned seed = 20241123u;
     bool  dense = true;       /* 是否套用界面的"贪婪/稠密"口径 (读 ChessBoard 元数据) */
+    /*
+       [2026-12-19 §T35] `--hand-blend=<b>`：叶子手工评估的权重（**类默认 0 = 纯 critic**）。
+       ⚠ 本工具以前**没有**这个开关 ⇒ 它一直用类默认 b=0（critic 叶子）在测，而**界面**
+       那一支是 b=1.0（手工评估叶子）。所以"本工具量的就是界面上那一支"那句注释只在
+       贪婪/稠密那一层成立，**叶子估值这一层不成立**（2026-12-19 才发现，见 docs §11.9）。
+       默认 0 ⇒ 既有读数逐位不变。
+    */
+    float handBlend = 0.0f;
     bool  verbose = false;
 };
 
@@ -243,6 +251,9 @@ int main(int argc, char **argv)
         else if (std::strncmp(s, "--train-moves=", 14) == 0) { g_cfg.trainMoves = std::atoi(s + 14); }
         else if (std::strncmp(s, "--seed=", 7) == 0)   { g_cfg.seed = (unsigned)std::strtoul(s + 7, nullptr, 10); }
         else if (std::strcmp(s, "--no-dense") == 0)    { g_cfg.dense = false; }
+        else if (std::strncmp(s, "--hand-blend=", 13) == 0) {
+            g_cfg.handBlend = (float)std::atof(s + 13);
+        }
         else if (std::strcmp(s, "--verbose") == 0)     { g_cfg.verbose = true; }
         else {
             std::printf("[错误] 未知参数 %s\n"
@@ -303,6 +314,11 @@ int main(int argc, char **argv)
     } else {
         std::printf("口径: 默认 (未套用贪婪/稠密)\n");
     }
+    /* [2026-12-19 §T35] 叶子估值口径：--hand-blend (默认 0 = 类默认 = 纯 critic) */
+    ag.leafHandBlend = g_cfg.handBlend;
+    std::printf("叶子估值: leafHandBlend=%.2f (%s)\n", (double)ag.leafHandBlend,
+                (ag.leafHandBlend >= 1.0f) ? "纯手工评估 evaluatePositional()"
+                : (ag.leafHandBlend <= 0.0f ? "纯 critic (类默认)" : "手工/critic 混合"));
     /*
        [2026-12-18 §T2/§T3] 训练口径的环境变量旋钮（AWR β / 和棋稠密化 / fan backward）。
        本工具也是**直接** `PPOMCTSAgent ag(...)` 构造（不走界面工厂），所以必须自己调；

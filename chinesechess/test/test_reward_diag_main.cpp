@@ -433,6 +433,55 @@ void section6(Chess &env)
               "不吃子的着法也改变局面价值 (空间/机动性/将安全被计入)");
     }
 
+    /* ---- (a2) [2026-12-19 §T35] 手工评估的特征向量与权重覆盖 ----
+       为什么有这一段: `evalFeatureVector()` 的几何是**照抄** positionalScore()/activityScore()
+       的（重构会改浮点求和顺序、破坏默认路径逐位不变）⇒ 两处必须保持同步。
+       这条断言就是同步闸门: 只改一处就会红。顺带把"权重覆盖"这条路验通
+       （拟合出来的权重就是靠它进 A/B 的）。 */
+    {
+        static const double kDefaultW[Chess::kEvalFeatureCount] = {
+            Stone::value_che, Stone::value_ma, Stone::value_pao, Stone::value_bing,
+            Stone::value_shi, Stone::value_xiang,
+            1.0, 0.50, 0.09, 0.25, 0.04, 0.004, 0.002, 0.006
+        };
+        env.reset();
+        env.sideToMove = Stone::COLOR_RED;
+        double worst = 0.0;
+        int positions = 0;
+        for (int p = 0; p < 6; p++) {
+            std::vector<Step *> legal;
+            env.sample(env.sideToMove, legal);
+            if (legal.empty()) { break; }
+            const Step chosen(*legal[(std::size_t)(p * 5 + 1) % legal.size()]);
+            Steps::instance().put(legal);
+            double dummy = 0.0;
+            env.moveForward(&chosen, dummy);
+            double f[Chess::kEvalFeatureCount];
+            env.evalFeatureVector(f);
+            double s = 0.0;
+            for (int i = 0; i < Chess::kEvalFeatureCount; i++) { s += kDefaultW[i] * f[i]; }
+            const double direct = env.evaluatePositional();
+            const double d = std::fabs(s - direct);
+            if (d > worst) { worst = d; }
+            positions++;
+        }
+        std::printf("  特征向量 vs evaluatePositional(): %d 个局面, 最坏 |Δ| = %.3e\n",
+                    positions, worst);
+        check(positions >= 3, "特征向量比对了至少 3 个局面");
+        check(worst < 1e-9, "默认权重下 Σ w·f 与 evaluatePositional() 等价 (两处几何同步)");
+        /* 权重覆盖: 全 0 ⇒ 必须恰好 0; 清掉 ⇒ 必须回到原值 */
+        const double base = env.evaluatePositional();
+        double zeros[Chess::kEvalFeatureCount] = { 0 };
+        check(Chess::setEvalWeightOverride(zeros, Chess::kEvalFeatureCount), "权重覆盖可设置");
+        const double zeroed = env.evaluatePositional();
+        Chess::clearEvalWeightOverride();
+        const double restored = env.evaluatePositional();
+        std::printf("  权重覆盖: 默认 %.6f -> 全 0 权重 %.6f -> 清除后 %.6f\n",
+                    base, zeroed, restored);
+        check(zeroed == 0.0, "全 0 权重 ⇒ evaluatePositional() 恰好 0 (覆盖真的生效)");
+        check(restored == base, "清除覆盖 ⇒ 回到默认口径 (逐位相同)");
+    }
+
     /* ---- (b) 局面价值项(含空间/机动性)的贡献 ----
        注意必须用**非对称**局面: 开局局面左右/上下都对称, 局面项之和恰好为 0, 拿它做
        A/B 会得出"局面项没起作用"的错误结论 (第一版就是这么错的)。 */

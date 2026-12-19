@@ -2267,6 +2267,35 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(train_awr)
 
+    # ------------------------------------------- 手工评估权重拟合（最小二乘 -> ab-4 搜索分）
+    # **不进 ctest**: 分钟级, 且它输出的是候选权重而不是通过/失败。
+    #
+    # 为什么需要它 (2026-12-19, docs/tjong_style_training_2026_12.md §11.8):
+    #   叶子用的就是 `evaluatePositional()` (`leafHandBlend=1.0`) ⇒ 通道是通的;
+    #   而 critic 那条路已被否掉 (蒸馏 R^2 0.78, 但 rho(V, Q)=0.18~0.22, 叶子用 b<1 就灾难)。
+    #   手工评估是 14 个特征的线性组合, 但系数是手写的 ⇒ 用最小二乘换成拟合值。
+    #   cmake --build <build> --target bench_eval_fit
+    #   <build>/bench_eval_fit --positions=2000 --depth=4 --opening=8 --holdout=5
+    add_executable(bench_eval_fit
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_eval_fit_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(bench_eval_fit PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_eval_fit PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_eval_fit PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_eval_fit PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(bench_eval_fit)
+
     # ------------------------------------------- P0.3: 固定锚点评测
     # **不进 ctest**: 跑真实对局, 分钟级起。它给出"棋力有没有涨"的可证伪尺子:
     # 固定开局集 (确定性生成 + FNV 指纹) + 换先手成对计分 + 得分率/Elo 的 95% 区间。

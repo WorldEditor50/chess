@@ -108,6 +108,17 @@ const double Chess::xiangPST[10][9] = {
 /* 局面价值项开关 (Phase 5): 定义在这里, 默认开 */
 bool Chess::g_positionalEvalEnabled = true;
 
+/*
+   [2026-12-19 §T35] 手工评估的**权重覆盖**（默认关 ⇒ evaluatePositional() 逐位不变）。
+   放在这里是因为 `evaluatePositional()` 要用到它们；定义见文件靠后的
+   `evalFeatureVector` 那一段。
+*/
+namespace {
+constexpr int kEvalFeat = Chess::kEvalFeatureCount;
+double g_evalWeightOverrideArr[kEvalFeat];
+bool g_evalWeightOverrideOn = false;
+} // namespace
+
 /* 位置价值函数 */
 static double getPositionValue(int type, int color, int x, int y, const double pst[10][9])
 {
@@ -170,7 +181,246 @@ double Chess::evaluate()
  * ------------------------------------------------------------------ */
 double Chess::evaluatePositional()
 {
+    /*
+       [2026-12-19 §T35] 权重覆盖（默认 **不设** ⇒ 走下面原来的两行，逐位不变）。
+       设了覆盖就按 `Σ w_i·f_i` 算 —— 那是把手工评估的常数换成"拟合到 ab-4 搜索分"
+       的权重用的（见 `evalFeatureVector` 与 `bench_eval_fit`）。
+       ⚠ 覆盖生效时**不看** `g_positionalEvalEnabled`（权重里已经含局面项）——
+          这一点必须写明，否则"我关了局面项却没生效"会变成又一个哑旋钮。
+    */
+    const double *ov = evalWeightOverride();
+    if (ov != nullptr) {
+        double f[kEvalFeatureCount];
+        evalFeatureVector(f);
+        double s = 0.0;
+        for (int i = 0; i < kEvalFeatureCount; i++) {
+            s += ov[i] * f[i];
+        }
+        return s;
+    }
     return evaluate() + (g_positionalEvalEnabled ? positionalScore() : 0.0);
+}
+
+/* ------------------------------------------------------------------
+ *  [2026-12-19 §T35] 手工评估的特征向量 / 权重覆盖
+ *
+ *  特征下标（全部**黑方视角**，与 evaluate()/positionalScore() 同一口径）：
+ *    0..5  材质计数差 (黑−红): 车 / 马 / 炮 / 兵 / 士 / 象   (权 = Stone::value_*)
+ *    6     PST 和 (黑−红, 含将的 PST)                        (权 = 1.0)
+ *    7     被将: (红被将 ? 1 : 0) − (黑被将 ? 1 : 0)         (权 = 0.50)
+ *    8     攻将子数: 攻红将 − 攻黑将                          (权 = 0.09)
+ *    9     悬子价值: 红悬子 − 黑悬子 (按 Stone::value 计)     (权 = 0.25)
+ *    10    士象完整度: 黑士象数 − 红士象数                    (权 = 0.04)
+ *    11    车/炮可达格数差 (黑−红)                            (权 = 0.004)
+ *    12    马可走数差 (黑−红)                                 (权 = 0.002)
+ *    13    车/炮"在对方半场"可达格数差 (黑−红)                (权 = 0.006)
+ *
+ *  几何部分刻意**照抄** positionalScore()/activityScore()（而不是重构它们）：
+ *  那两条是 AB 叶子热路径，改成"先计数再乘"会改浮点求和顺序 ⇒ 默认路径不再逐位相同。
+ *  代价是两处几何要同步 —— `test_reward_diag` 用
+ *  `|Σ w_default·f − evaluatePositional()| < 1e-9` 把这条一致性钉住（不同步就会红）。
+ * ------------------------------------------------------------------ */
+namespace {
+/*
+   [2026-12-19 §T35] 环境变量 `CHESS_EVAL_WEIGHTS`（14 个逗号分隔的数字）⇒ 权重覆盖。
+   为什么走环境变量：拟合出来的权重需要**不改代码**就能做 A/B（40 局配对 vs MCTS-800）。
+   不设 / 数量不对 ⇒ **不启用**（默认路径逐位不变），并且**响亮报错**而不是静默半开 ——
+   本仓库最贵的一类错就是"设了却没生效"。
+   函数内 static ⇒ C++11 保证只初始化一次（evaluatePositional 会在搜索里被高频调用）。
+*/
+void initEvalWeightOverrideFromEnvOnce()
+{
+    static const bool once = []() -> bool {
+        const char *s = std::getenv("CHESS_EVAL_WEIGHTS");
+        if (s == nullptr || *s == '\0') { return false; }
+        double w[kEvalFeat];
+        int n = 0;
+        const char *p = s;
+        while (n < kEvalFeat) {
+            char *end = nullptr;
+            const double v = std::strtod(p, &end);
+            if (end == p) { break; }
+            w[n++] = v;
+            p = end;
+            if (*p == ',') { ++p; }
+        }
+        if (n != kEvalFeat) {
+            std::fprintf(stderr,
+                         "[Chess] ⚠ CHESS_EVAL_WEIGHTS 解出 %d 个数（需要 %d 个）⇒ "
+                         "**不启用**覆盖，仍用手写权重\n", n, kEvalFeat);
+            return false;
+        }
+        const bool ok = Chess::setEvalWeightOverride(w, kEvalFeat);
+        if (ok) {
+            std::fprintf(stderr, "[Chess] 手工评估权重覆盖: 已启用 CHESS_EVAL_WEIGHTS (%d 维)\n",
+                         kEvalFeat);
+        }
+        return ok;
+    }();
+    (void)once;
+}
+} // namespace
+
+const double *Chess::evalWeightOverride()
+{
+    initEvalWeightOverrideFromEnvOnce();
+    return g_evalWeightOverrideOn ? g_evalWeightOverrideArr : nullptr;
+}
+
+bool Chess::setEvalWeightOverride(const double *w, int n)
+{
+    if (w == nullptr || n != kEvalFeat) { return false; }
+    for (int i = 0; i < kEvalFeat; i++) { g_evalWeightOverrideArr[i] = w[i]; }
+    g_evalWeightOverrideOn = true;
+    return true;
+}
+
+void Chess::clearEvalWeightOverride()
+{
+    g_evalWeightOverrideOn = false;
+}
+
+const char *Chess::evalFeatureName(int i)
+{
+    static const char *kNames[kEvalFeat] = {
+        "mat_che", "mat_ma", "mat_pao", "mat_bing", "mat_shi", "mat_xiang",
+        "pst", "in_check", "attackers_on_king", "hanging_value", "guards",
+        "mob_che_pao", "mob_ma", "space_che_pao"
+    };
+    if (i < 0 || i >= kEvalFeat) { return "?"; }
+    return kNames[i];
+}
+
+void Chess::evalFeatureVector(double *out)
+{
+    for (int i = 0; i < kEvalFeat; i++) { out[i] = 0.0; }
+
+    /* ---- 材质计数差 + PST —— 与 evaluate() 同一套取值 ---- */
+    for (int i = 0; i < 32; i++) {
+        Stone *s = m_children[i];
+        if (s == nullptr || s->alive == false) { continue; }
+        const double sign = (s->color == Stone::COLOR_BLACK) ? 1.0 : -1.0;
+        int idx = -1;
+        double pst = 0.0;
+        switch (s->type) {
+        case Stone::TYPE_CHE:   idx = 0; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, chePST);   break;
+        case Stone::TYPE_MA:    idx = 1; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, maPST);    break;
+        case Stone::TYPE_PAO:   idx = 2; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, paoPST);   break;
+        case Stone::TYPE_BING:  idx = 3; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, bingPST);  break;
+        case Stone::TYPE_SHI:   idx = 4; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, shiPST);   break;
+        case Stone::TYPE_XIANG: idx = 5; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, xiangPST); break;
+        case Stone::TYPE_JIANG: idx = -1; pst = getPositionValue(s->type, s->color, s->pos.x, s->pos.y, jiangPST); break;
+        default: break;
+        }
+        if (idx >= 0) { out[idx] += sign; }
+        out[6] += sign * pst;
+    }
+
+    /* ---- 被将 / 攻将 / 悬子 / 士象 —— 与 positionalScore() 同一套判定 ---- */
+    const Pos blackJiangPos = blackJiang.pos;
+    const Pos redJiangPos   = redJiang.pos;
+    const bool blackInCheck = (blackJiang.alive && isAttacked(blackJiangPos, Stone::COLOR_RED));
+    const bool redInCheck   = (redJiang.alive && isAttacked(redJiangPos, Stone::COLOR_BLACK));
+    if (redInCheck)  { out[7] += 1.0; }
+    if (blackInCheck) { out[7] -= 1.0; }
+    int attOnBlack = 0, attOnRed = 0;
+    for (int i = Stone::ID_RED; i < Stone::ID_RED_END; i++) {
+        Stone *st = m_children[i];
+        if (st != nullptr && st->alive && blackJiang.alive && isAttackedOne(blackJiangPos, st)) {
+            attOnBlack++;
+        }
+    }
+    for (int i = Stone::ID_BLACK; i < Stone::ID_BLACK_END; i++) {
+        Stone *st = m_children[i];
+        if (st != nullptr && st->alive && redJiang.alive && isAttackedOne(redJiangPos, st)) {
+            attOnRed++;
+        }
+    }
+    out[8] += (double)attOnRed - (double)attOnBlack;
+    for (int i = 0; i < 32; i++) {
+        Stone *st = m_children[i];
+        if (st == nullptr || st->alive == false) { continue; }
+        const int enemy = (st->color == Stone::COLOR_BLACK) ? Stone::COLOR_RED
+                                                            : Stone::COLOR_BLACK;
+        if (st->type != Stone::TYPE_JIANG && isAttacked(st->pos, enemy)
+                && !isAttacked(st->pos, st->color)) {
+            const double hv = st->value;
+            if (st->color == Stone::COLOR_BLACK) { out[9] -= hv; }
+            else                                 { out[9] += hv; }
+        }
+        if (st->type == Stone::TYPE_SHI || st->type == Stone::TYPE_XIANG) {
+            if (st->color == Stone::COLOR_BLACK) { out[10] += 1.0; }
+            else                                 { out[10] -= 1.0; }
+        }
+    }
+
+    /* ---- 机动性 / 空间 —— 与 activityScore() 同一套几何（车炮 / 马分开计数）---- */
+    for (int i = 0; i < 32; i++) {
+        Stone *st = m_children[i];
+        if (st == nullptr || st->alive == false) { continue; }
+        const int me = st->color;
+        const bool isRed = (me == Stone::COLOR_RED);
+        const double sign = isRed ? -1.0 : 1.0;
+        auto inEnemyHalf = [isRed](const Pos &p) {
+            return isRed ? (p.x <= 4) : (p.x >= 5);
+        };
+        if (st->type == Stone::TYPE_CHE || st->type == Stone::TYPE_PAO) {
+            const bool isPao = (st->type == Stone::TYPE_PAO);
+            static const int dirs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+            for (int d = 0; d < 4; d++) {
+                int x = st->pos.x, y = st->pos.y;
+                bool jumped = false;
+                while (true) {
+                    x += dirs[d][0];
+                    y += dirs[d][1];
+                    if (x < 0 || x > 9 || y < 0 || y > 8) break;
+                    Stone *occ = m_map[Pos(x, y)];
+                    if (!isPao) {
+                        if (occ == nullptr) {
+                            out[11] += sign;
+                            if (inEnemyHalf(Pos(x, y))) { out[13] += sign; }
+                            continue;
+                        }
+                        if (occ->color != me) {
+                            out[11] += sign;
+                            if (inEnemyHalf(Pos(x, y))) { out[13] += sign; }
+                        }
+                        break;
+                    }
+                    if (!jumped) {
+                        if (occ == nullptr) {
+                            out[11] += sign;
+                            if (inEnemyHalf(Pos(x, y))) { out[13] += sign; }
+                            continue;
+                        }
+                        jumped = true;
+                        continue;
+                    }
+                    if (occ != nullptr) {
+                        if (occ->color != me) {
+                            out[11] += sign;
+                            if (inEnemyHalf(Pos(x, y))) { out[13] += sign; }
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if (st->type == Stone::TYPE_MA) {
+            static const int off[8][2] = {{2,1},{2,-1},{-2,1},{-2,-1},
+                                          {1,2},{1,-2},{-1,2},{-1,-2}};
+            for (int k = 0; k < 8; k++) {
+                const int x = st->pos.x + off[k][0];
+                const int y = st->pos.y + off[k][1];
+                if (x < 0 || x > 9 || y < 0 || y > 8) continue;
+                Pos leg = st->pos;
+                if (std::abs(off[k][0]) == 2) leg.x += (off[k][0] > 0) ? 1 : -1;
+                else                          leg.y += (off[k][1] > 0) ? 1 : -1;
+                if (m_map[leg] != nullptr) continue;   /* 蹩腿 */
+                Stone *occ = m_map[Pos(x, y)];
+                if (occ == nullptr || occ->color != me) { out[12] += sign; }
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------
