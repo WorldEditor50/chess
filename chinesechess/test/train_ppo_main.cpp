@@ -1012,25 +1012,13 @@ int main(int argc, char **argv)
         } else {
             std::printf("  PFSP   : 关 (均匀分布采样, 与既有口径逐位相同)\n");
         }
-        if (g_cfg.filterTop1 > 0.0f || g_cfg.filterValueAbs > 0.0f) {
-            ag.setSampleFilter(g_cfg.filterTop1, g_cfg.filterValueAbs);
-            std::printf("  样本过滤: π top-1 份额 > %.3f 或 |回报| > %.3f 的样本不入池\n",
-                        (double)g_cfg.filterTop1, (double)g_cfg.filterValueAbs);
-        } else {
-            std::printf("  样本过滤: 关 (0/0)\n");
-        }
-        if (g_cfg.valueMixSearch > 0.0f) {
-            ag.setValueMixSearch(g_cfg.valueMixSearch);
-            std::printf("  价值目标: 终局 %.2f + 搜索根 Q %.2f (β=%.2f)\n",
-                        (double)(1.0f - g_cfg.valueMixSearch), (double)g_cfg.valueMixSearch,
-                        (double)g_cfg.valueMixSearch);
-        } else {
-            std::printf("  价值目标: 纯终局 (β=0, 与改动前逐位相同)\n");
-        }
         /*
-           [2026-12-20 R7] 这里印的是**开局时**的权重（PFSP 已经按"统计全 0"重排过一次
-           ⇒ 它可能已经不等于命令行配的那组份额，例如 mctsShare=0.4 + PFSP 地板 0.5
-           会立刻变成 0.500）。两列一起印，"我配的"与"现在真要用的"当场分得开。
+           [2026-12-20 R2 修] **样本过滤 / 价值混合不依赖对手池** —— 它们原来写在这个
+           `if (g_cfg.mixedOpponents)` 块里面 ⇒ 纯自对弈那一档（**默认口径**）
+           `--filter-top1` / `--filter-value-abs` / `--value-mix-search` 是**静默失效**的
+           （既不生效也不打印）。实测证据：`train_ppo … --value-mix-search=1.0` 与
+           不带该参数跑出来的 `_actor` 文件 **MD5 完全相同**（A0EAFE46…），日志里也没有
+           "价值目标"那一行。现在挪到块外、两种口径都接上并**无条件打印**。
         */
         const std::vector<PPOMCTSAgent::OpponentUse> pool = ag.trainOpponentUsage();
         for (std::size_t i = 0; i < pool.size(); i++) {
@@ -1040,6 +1028,26 @@ int main(int argc, char **argv)
         }
         std::printf("           ⚠ 对手的着法**不进学习方的样本** (只推进局面), 见 "
                     "ppomcts_agent.h 的'训练对手池'一节\n");
+    }
+    /*
+       [2026-12-20 R2] **样本过滤 / 价值混合**（两个都不需要对手池 ⇒ 放在块外，
+       纯自对弈也生效）。`valueMixSearch > 0` = 价值目标里掺进**搜索根 Q**
+       —— 这正是 R2 想试的"critic 的监督目标换成搜索 Q"。
+    */
+    if (g_cfg.filterTop1 > 0.0f || g_cfg.filterValueAbs > 0.0f) {
+        ag.setSampleFilter(g_cfg.filterTop1, g_cfg.filterValueAbs);
+        std::printf("  样本过滤: π top-1 份额 > %.3f 或 |回报| > %.3f 的样本不入池\n",
+                    (double)g_cfg.filterTop1, (double)g_cfg.filterValueAbs);
+    } else {
+        std::printf("  样本过滤: 关 (0/0)\n");
+    }
+    if (g_cfg.valueMixSearch > 0.0f) {
+        ag.setValueMixSearch(g_cfg.valueMixSearch);
+        std::printf("  价值目标: 终局 %.2f + 搜索根 Q %.2f (β=%.2f)\n",
+                    (double)(1.0f - g_cfg.valueMixSearch), (double)g_cfg.valueMixSearch,
+                    (double)g_cfg.valueMixSearch);
+    } else {
+        std::printf("  价值目标: 纯终局 (β=0, 与改动前逐位相同)\n");
     }
 
     /*
