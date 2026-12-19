@@ -248,12 +248,21 @@ b=0（叶子值全靠 critic）、c_puct=1.414、叶子只走 `evaluate()`。
 - **对 `ABAgent`（depth 2）仍 0–2.5%**（修好量纲后重测：sims=64 → 0.0%、sims=400 → 2.5%，
   材料 −1.5/−2.1）。AB 用的是**同一份 `evaluate()`** ⇒ 差距在**搜索结构**
   （浅层 alpha-beta + 剪枝 vs AZ 式模拟），不在叶子估值。
-- **四支没有检查点**：`AGENT_PPOMCTS_MLP`（`weights/ppomcts_mlp_agent.dat` 盘上不存在）、
-  `AGENT_PPOMCTS_TOKMOE_SHARED`、`AGENT_PPOMCTS_SEQLOOP`、`AGENT_PPOMCTS_CONV`
-  ⇒ 无棋力读数；要补得先训权重（BC 或 RL）。
-- `b=0.5`（critic 与手工评估混合）在修好量纲后**没重测**。
-- **critic 还有没有意义**（`docs/heads_policy_value_regret_2026_12.md` 的 T3）：
-  现在这一档推理时叶子值不来自 critic ⇒ T3 的前提要重新回答。
+- **三支没有检查点**：`AGENT_PPOMCTS_MLP`（`weights/ppomcts_mlp_agent.dat` 盘上不存在）、
+  `AGENT_PPOMCTS_TOKMOE_SHARED`、`AGENT_PPOMCTS_SEQLOOP` ⇒ 无棋力读数
+  （`AGENT_PPOMCTS_CONV` **2026-12-19 已补**：`_t41_conv_noattn/attn/warm`，见 conv 文档 §11）。
+- **~~`b=0.5`（critic 与手工评估混合）在修好量纲后没重测~~** ⇒ **已测**（tjong 文档 §11.3）：
+  对 ab-4 的 24 局里 **b=1.0 → 16.7% / b=0.5 → 6.2% / b=0.0 → 2.1%** ⇒ "掺一半 critic"
+  直接掉一半，**临界只能取 b=1.0**。
+- **~~critic 还有没有意义~~** ⇒ **已回答（否）**：把 critic 蒸馏到 ab-4 静态分 R²=0.78 之后，
+  叶子 b<1 仍然全 ≤6.2%；`bench_value_rank` 的 ρ(V, 搜索 Q) 只有 **0.176 → 0.224**
+  ⇒ 瓶颈是**监督目标**（静态分 ≠ 搜索 Q），不是"critic 没训"。见 tjong 文档 §11.8。
+- **2026-12-19 新增的未解决项**（详见 tjong 文档 §12 的 R14–R17）：
+  - **R14** 空间注意力只有**进程级**环境变量 ⇒ 同一进程里两臂不能一开一关，
+    **conv+注意力 vs conv 的配对头对头做不了**（要先做 per-agent 开关）；
+  - **R15** `ppomcts_conv_dense_agent.dat` **载不进**（`--backbone=conv-dense` 时 actor/critic 都被拒）；
+  - **R16** conv 支只有一档 120 局读数（37.9/40.0/41.2/37.9%），CI ±9pp 全部重叠 ⇒ 要 ≥300 局；
+  - **R17** 8 个 bench 工具各自手写 `--backbone` 字符串判断（仓库已有 `parseBackbone()`）。
 
 ---
 

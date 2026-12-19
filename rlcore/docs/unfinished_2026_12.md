@@ -224,3 +224,29 @@
 > 另：`leafHandBlend >= 1.0` 时叶子估值**不再跑 critic 前向**（`leafHandOnly()`，返回值与
 > 原来逐位相同，只是省掉那次被 ×0 丢掉的前向）。同轮 A/B 每步 154.2 → **34.5 ms**（4.47×）。
 > `b < 1`（含默认 0）路径未变。
+
+---
+
+## 七、2026-12-19 迁移现状复核 → 剩余项（实测；详细数字见
+`rlcore/docs/migration_from_srcrl_2026_12.md` §7）
+
+**已完成 / 已确认（不再是待办）**
+
+| 项 | 实测证据 |
+|---|---|
+| P1-gpu / P1-simd / T4（v1 张量删除） | 代码里 `\bTensor_\b` **0 处**（18 处命中全在注释）；`tensor_v1.hpp` 两棵树都不存在 |
+| **P2 的"象棋侧张量统一"** | `chinesechess/src/rl/tensor.hpp` 只剩 **136 行**（转发到 `data/tensor.h` + `linalg/elementwise.h`） |
+| 分层纪律 | `rlcore` 引游戏头 **0** 处；`src/rl` 的 `#include "../"` **0** 处；那 3 处引游戏头的正是"象棋适配层"（`action_space.h`/`context_encode.h`） |
+
+**剩余项（按可推进顺序）**
+
+| # | 项 | 现状 / 依据 | 代价 |
+|---|---|---|---|
+| M1 | **P3 的"接线"没做**：`rlcore/src/optim` 已有类版（`optimizer.h` 194 / `sgd.h` 119 / `rmsprop.h` 111 / `adam.h` 97 / `clamp.h` 67 = 588 行），但 `chinesechess` **0 处 include**，仍在用本地 `optimize.h` 的 6 个自由函数 | 上一轮说"P3 未做"不准确 —— 是**写好了没接** | 1 轮（改接线 + 回归） |
+| M2 | **命名空间统一仍未落地**：`RL::` 594（src/rl）/ 486（rlcore），`rlcore::` 只有 1/9 且全是别名 `namespace rlcore = RL;` | 决策已拍板（§5）但没动 | 1~2 轮（纯改名 + ctest） |
+| M3 | **两套张量实现并存**：`data/tensor.{h,cpp}`（象棋侧 + 38 个 rlcore 测试在用）与 `nn/nn_tensor.{h,cpp}`（164+501 行，**独立实现**）。**`intlchess` 整条链只架在 `nn_*` 上**（`nn_tensor` 1 处、`nn_net|nn_layers|nn_simd` 9 处、`data/tensor` **0** 处），另有 2 个 rlcore 测试引 `nn_tensor` | P2 的验收句"`rlcore` 内 `nn_*` 仅剩封装壳"**不成立** | 2 轮（先把 intlchess 迁到 `data/tensor`） |
+| M4 | **C12 待拍板**：`rlcore/src/alg/selfplay.{h,cpp}` = 772 行就是 PPO/AZ 算法本体（`Trainer::AlphaZero`、`ppoPolicyGrad`、PPO clip），`intlchess` 引用 4 处 | "RL 算法只留游戏"这条判据是否成立 | 需拍板 |
+| M5 | **P5 的前提还差得远**：`rlcore/src/actions` 只有 **1 文件 93 行**；耦合实测 `legalIdx|legalMoves` **124 处非注释**（ppo.cpp 55 / ppo.h 28 / shared_trunk.hpp 27…）、`8100` **25 处非注释**（ppo.h 13 / ppo.cpp 6 / ilayer.h 2…） | 上一轮引用的"44 处 / 136 处"是含注释的数 | 3~5 轮 |
+| M6 | **20 个 hybrid 文件（15,586 行）**仍是本地实现：`ppo.h` 2,523 / `seq_transformer.hpp` 2,182 / `attention.hpp` 1,307 / `concat.hpp` 1,294 / `layer.h` 1,130 / `token_moe.hpp` 1,059 / `shared_trunk.hpp` 1,004 / `conv_resnet.hpp` 837 …（另有 46 文件 / 14,588 行完全不引 rlcore） | "30 个文件已在引用 rlcore"这句话**只有 10 个是纯 shim（68 行）** | 随 M1–M5 逐项 |
+
+**必须一起改的旧数**（避免继续引用错的口径）：ctest 规模是 **chinesechess 40 / rlcore 46**（文档里"42 项"是旧数）。
