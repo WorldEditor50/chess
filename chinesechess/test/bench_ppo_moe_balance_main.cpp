@@ -393,14 +393,34 @@ void parseArgs(int argc, char **argv)
         else if (k == "--bias-rate") { g_cfg.biasRate = (float)std::atof(v.c_str()); }
         else if (k == "--gate")    { g_cfg.gateHidden = std::atoi(v.c_str()); }
         else if (k == "--backbone") {
+            /*
+               [2026-12-20 R17] 骨干名统一用 `RL::PPO::parseBackbone()`（含 "tb"/"mlp" 的
+               大小写不敏感与别名），另外保留本工具历史就有的 `1` = tb / `0` = mlp 两个数字简写。
+               本工具只有"TB 专家 vs MLP 专家"两臂，别的骨干**响亮失败**（不静默按 mlp 处理
+               —— 那样会跑出"名字没生效"的读数）。
+            */
             const std::string b = v;
-            if (b == "tb" || b == "TB" || b == "1") {
-                g_cfg.tbExperts = true;
-            } else if (b == "mlp" || b == "MLP" || b == "0") {
-                g_cfg.tbExperts = false;
+            RL::PPO::Backbone parsed = RL::PPO::Backbone::MlpExperts;
+            const bool isTbDigit = (b == "1");
+            const bool isMlpDigit = (b == "0");
+            if (isTbDigit || isMlpDigit ||
+                RL::PPO::parseBackbone(b.c_str(), parsed)) {
+                if (isTbDigit) {
+                    g_cfg.tbExperts = true;
+                } else if (isMlpDigit) {
+                    g_cfg.tbExperts = false;
+                } else if (parsed == RL::PPO::Backbone::TbExperts) {
+                    g_cfg.tbExperts = true;
+                } else if (parsed == RL::PPO::Backbone::MlpExperts) {
+                    g_cfg.tbExperts = false;
+                } else {
+                    std::printf("[错误] --backbone=%s 在本工具里只支持 tb / mlp (当前解析为 %s)\n",
+                                v.c_str(), RL::PPO::backboneName(parsed));
+                    std::exit(2);
+                }
             } else {
-                std::printf("[警告] --backbone=%s 不认识 (可用 mlp / tb), 按 mlp 处理\n",
-                            v.c_str());
+                std::printf("[错误] --backbone=%s 不认识 (可用 mlp / tb / 0 / 1)\n", v.c_str());
+                std::exit(2);
             }
         }
         else if (k == "--only") {

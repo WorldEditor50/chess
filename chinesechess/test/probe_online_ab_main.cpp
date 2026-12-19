@@ -155,19 +155,21 @@ void openingFor(int gameIndex, Chess &c)
 
 RL::PPO::Backbone parseBackbone()
 {
-    /* 各界面 PPO 变体对应的骨干 (与 chessboard_agentprofile.cpp 的 kPpoVariants 同源) */
-    if (g_cfg.backbone == "mlp")            { return RL::PPO::Backbone::MlpExperts; }
-    if (g_cfg.backbone == "tb")             { return RL::PPO::Backbone::TbExperts; }
-    if (g_cfg.backbone == "seq")            { return RL::PPO::Backbone::SeqExperts; }
-    if (g_cfg.backbone == "seq-plain")      { return RL::PPO::Backbone::SeqPlain; }
-    if (g_cfg.backbone == "seq-mlp")        { return RL::PPO::Backbone::SeqThenMlpExperts; }
-    if (g_cfg.backbone == "tok-moe")        { return RL::PPO::Backbone::SeqTokenMoe; }
-    if (g_cfg.backbone == "tok-moe-shared") { return RL::PPO::Backbone::SeqTokenMoeShared; }
-    if (g_cfg.backbone == "seq-loop")       { return RL::PPO::Backbone::SeqLoop; }
-    std::fprintf(stderr,
-                 "未知骨干: %s (mlp|tb|seq|seq-plain|seq-mlp|tok-moe|tok-moe-shared|seq-loop)\n",
-                 g_cfg.backbone.c_str());
-    std::exit(2);
+    /*
+       [2026-12-20 R17] 各界面 PPO 变体的骨干名统一走 `RL::PPO::parseBackbone()`
+       （与 `backboneKey()` 互逆、大小写不敏感、含别名）。原来这张表和另外 7 个
+       bench 工具各自手写一份 ⇒ `conv`/`conv-dense` 这种名字就各写各的。
+       不认识的仍然**响亮退出** (不静默退回某个默认骨干)。
+    */
+    RL::PPO::Backbone bb = RL::PPO::Backbone::SeqExperts;
+    if (!RL::PPO::parseBackbone(g_cfg.backbone.c_str(), bb)) {
+        std::fprintf(stderr,
+                     "未知骨干: %s (可用名见 RL::PPO::backboneKey: "
+                     "tb|mlp|seq|seq-plain|seq-mlp|tok-moe|tok-moe-shared|seq-loop|conv|...)\n",
+                     g_cfg.backbone.c_str());
+        std::exit(2);
+    }
+    return bb;
 }
 
 /*

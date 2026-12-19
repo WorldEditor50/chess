@@ -150,12 +150,20 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     parseArgs(argc, argv);
 
+    /*
+       [2026-12-20 R17] 骨干名统一走 `RL::PPO::parseBackbone()`（与 `backboneKey()` 互逆，
+       大小写不敏感、含别名）—— 原来这里手写 `== "mlp"` / `== "tb"`，于是 8 个 bench
+       工具各自维护了一份名字表，`conv` 到底是 ConvExperts 还是 ConvDense 就各写各的
+       （`train_awr` 至今把 `conv` 映成 ConvDense，见那一处的说明）。
+       本工具的历史默认仍是 SeqExperts（`--backbone` 不传时），只换解析口。
+    */
     RL::PPO::Backbone bb = RL::PPO::Backbone::SeqExperts;
-    if (g_cfg.backbone == "mlp") { bb = RL::PPO::Backbone::MlpExperts; }
-    else if (g_cfg.backbone == "tb") { bb = RL::PPO::Backbone::TbExperts; }
-    else if (g_cfg.backbone != "seq") {
-        std::fprintf(stderr, "未知骨干: %s (seq|mlp|tb)\n", g_cfg.backbone.c_str());
-        return 2;
+    if (!g_cfg.backbone.empty()) {
+        if (!RL::PPO::parseBackbone(g_cfg.backbone.c_str(), bb)) {
+            std::fprintf(stderr, "未知骨干: %s (可用名见 RL::PPO::backboneKey: "
+                                 "seq|mlp|tb|conv|conv-dense|...)\n", g_cfg.backbone.c_str());
+            return 2;
+        }
     }
 
     Chess c;

@@ -270,12 +270,15 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     parseArgs(argc, argv);
 
+    /* [2026-12-20 R17] 骨干名统一走 `RL::PPO::parseBackbone()`（原来手写 mlp/tb/seq 三档，
+       8 个 bench 工具各维护一份名字表 —— `conv` 到底是 ConvExperts 还是 ConvDense 就各写各的）。*/
     RL::PPO::Backbone bb = RL::PPO::Backbone::SeqExperts;
-    if (g_cfg.backbone == "mlp") { bb = RL::PPO::Backbone::MlpExperts; }
-    else if (g_cfg.backbone == "tb") { bb = RL::PPO::Backbone::TbExperts; }
-    else if (g_cfg.backbone != "seq") {
-        std::fprintf(stderr, "未知骨干: %s (seq|mlp|tb)\n", g_cfg.backbone.c_str());
-        return 2;
+    if (!g_cfg.backbone.empty()) {
+        if (!RL::PPO::parseBackbone(g_cfg.backbone.c_str(), bb)) {
+            std::fprintf(stderr, "未知骨干: %s (可用名见 RL::PPO::backboneKey: "
+                                 "seq|mlp|tb|conv|conv-dense|...)\n", g_cfg.backbone.c_str());
+            return 2;
+        }
     }
 
     Chess c;

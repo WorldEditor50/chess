@@ -209,14 +209,15 @@ int main(int argc, char *argv[])
        补 `--load` 之后: actor 原样保留 (可用 bench_policy_agreement 复核"没动"),
        只蒸馏 critic。默认 (不传 --backbone/--load) 与改动前逐位相同。
     */
+    /* [2026-12-20 R17] 统一走 `RL::PPO::parseBackbone()`（`conv` = ConvExperts、
+       `conv-dense` = ConvDense，口径以 `RL::PPO::backboneKey()` 为准） */
     RL::PPO::Backbone backbone = RL::PPO::Backbone::TbExperts;
-    if (g_backbone == "mlp") { backbone = RL::PPO::Backbone::MlpExperts; }
-    /* [2026-12-19 修] `conv` = ConvExperts / `conv-dense` = ConvDense（同 backboneName） */
-    else if (g_backbone == "conv") { backbone = RL::PPO::Backbone::ConvExperts; }
-    else if (g_backbone == "conv-dense") { backbone = RL::PPO::Backbone::ConvDense; }
-    else if (!g_backbone.empty() && g_backbone != "tb") {
-        std::fprintf(stderr, "未知骨干: %s (可选 tb/mlp/conv)\n", g_backbone.c_str());
-        return 2;
+    if (!g_backbone.empty()) {
+        if (!RL::PPO::parseBackbone(g_backbone.c_str(), backbone)) {
+            std::fprintf(stderr, "未知骨干: %s (可用名见 RL::PPO::backboneKey: "
+                                 "tb|mlp|conv|conv-dense|seq|tok-moe|...)\n", g_backbone.c_str());
+            return 2;
+        }
     }
     PPOMCTSAgent ppo(env, 64, 0.99f, 0.001f, 1.414f, 64, 0.1f, true, backbone);
     ppo.replayBatchSize = 0;

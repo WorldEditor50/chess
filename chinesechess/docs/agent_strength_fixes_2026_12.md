@@ -271,7 +271,11 @@ b=0（叶子值全靠 critic）、c_puct=1.414、叶子只走 `evaluate()`。
     `train_bc --agent=ppo-convd` 同步（文档写 32、实现是 64 的那个错位）；`test_gui_seq_wiring`
     新增 3 条断言（110/0）；
   - **R16** conv 支只有一档 120 局读数（37.9/40.0/41.2/37.9%），CI ±9pp 全部重叠 ⇒ 要 ≥300 局；
-  - **R17** 8 个 bench 工具各自手写 `--backbone` 字符串判断（仓库已有 `parseBackbone()`）。
+  - ~~**R17** 8 个 bench 工具各自手写 `--backbone` 字符串判断（仓库已有 `parseBackbone()`）~~
+    ⇒ **已做（2026-12-20）**：7 个工具统一改走 `parseBackbone()`，并抓到一处
+    **真错映射**（`train_awr` 把 `--backbone=conv` 映成 ConvDense ⇒ 载 ConvExperts
+    检查点必失败却看着像"权重不兼容"）；`bench_ppo_moe_balance` 的不认识名字从
+    "警告后按 mlp 处理"改成**响亮退出**。
 
 ---
 

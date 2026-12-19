@@ -33,7 +33,7 @@
  *             [--sims=400] [--moves=60] [--opening=6] [--seed=20261218]
  *             [--beta=0.5] [--clip=5.0] [--batch=64] [--epochs=2] [--lr=0.001]
  *             [--opponents=mixed] [--mcts-share=0] [--ab-max-depth=4] [--ab-min-depth=1]
- *             [--backbone=mlp|tb|conv] [--critic-train=0|1] [--quiet]
+ *             [--backbone=<RL::PPO::backboneKey 的短名>] [--critic-train=0|1] [--quiet]
  */
 #include <algorithm>
 #include <chrono>
@@ -86,7 +86,8 @@ void usage()
         "  --sims=N --moves=M --opening=P --seed=S\n"
         "  --beta=f --clip=f --batch=N --epochs=N --lr=f\n"
         "  --opponents=mixed --mcts-share=f --ab-max-depth=D --ab-min-depth=D\n"
-        "  --backbone=mlp|tb|conv   --critic-train=0|1   --quiet\n");
+        "  --backbone=mlp|tb|conv|conv-dense|seq|... (RL::PPO::backboneKey 的短名)\n"
+        "  --critic-train=0|1   --quiet\n");
 }
 
 bool parseArgs(int argc, char **argv)
@@ -133,13 +134,25 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
+    /*
+       [2026-12-20 R17] 这里原来把 `--backbone=conv` 映成了 **ConvDense** —— 错的。
+       全仓口径 (`RL::PPO::backboneKey()` / `parseBackbone()`) 是：
+         `conv`       = ConvExperts（MoE 专家，`weights/ppomcts_conv_agent.dat`）；
+         `conv-dense` = ConvDense  （无 MoE 深卷积，`ppomcts_conv_dense_agent.dat`）。
+       这正是上一轮"把 conv 映成 ConvDense、于是把 '载入失败' 误判成 '权重不兼容'"
+       那个坑。现在统一走 `parseBackbone()`：既修掉错映射，也不再各维护一份名字表。
+    */
     RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
-    if (g.backbone == "tb") { bb = RL::PPO::Backbone::TbExperts; }
-    else if (g.backbone == "conv") { bb = RL::PPO::Backbone::ConvDense; }
-    else if (g.backbone != "mlp") {
-        std::printf("[错误] 未知骨干: %s (可选 mlp/tb/conv)\n", g.backbone.c_str());
-        return 2;
+    {
+        RL::PPO::Backbone parsed = RL::PPO::Backbone::MlpExperts;
+        if (!RL::PPO::parseBackbone(g.backbone.c_str(), parsed)) {
+            std::printf("[错误] 未知骨干: %s (可用名见 RL::PPO::backboneKey: "
+                        "mlp|tb|conv|conv-dense|seq|tok-moe|...)\n", g.backbone.c_str());
+            return 2;
+        }
+        bb = parsed;
     }
+    std::printf("骨干   : %s (%s)\n", g.backbone.c_str(), RL::PPO::backboneKey(bb));
     /* 随机流必须整体钉住（否则"同一命令两次不同"—— docs §10.7 的教训） */
     RL::Random::setSeed(g.seed);
     RL::Random::setLegacySeed(g.seed);

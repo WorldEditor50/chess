@@ -139,18 +139,18 @@ int main(int argc, char *argv[])
     envPpo.reset();
     envAb.reset();
 
-    /* [2026-12-19 §T8] 骨干由 --backbone 决定 (默认 TbExperts = 改动前) */
+    /* [2026-12-19 §T8] 骨干由 --backbone 决定 (默认 TbExperts = 改动前)
+       [2026-12-20 R17] 统一走 `RL::PPO::parseBackbone()` —— `conv` = ConvExperts
+       (`weights/ppomcts_conv_agent.dat`)、`conv-dense` = ConvDense
+       (`ppomcts_conv_dense_agent.dat`)，口径以 `RL::PPO::backboneKey()` 为准；
+       第一版这里把 `conv` 映成 ConvDense，于是"载入失败"被误当成"权重不兼容"。 */
     RL::PPO::Backbone backbone = RL::PPO::Backbone::TbExperts;
-    if (g_backbone == "mlp") { backbone = RL::PPO::Backbone::MlpExperts; }
-    /* [2026-12-19 修] `conv` = ConvExperts（MoE 专家，`weights/ppomcts_conv_agent.dat`），
-       `conv-dense` = ConvDense（无 MoE 深卷积，`ppomcts_conv_dense_agent.dat`）——
-       第一版把 `conv` 映成了 ConvDense，于是"载入失败"被误当成"权重不兼容"。
-       口径以 `RL::PPO::backboneName()` 为准。 */
-    else if (g_backbone == "conv") { backbone = RL::PPO::Backbone::ConvExperts; }
-    else if (g_backbone == "conv-dense") { backbone = RL::PPO::Backbone::ConvDense; }
-    else if (!g_backbone.empty() && g_backbone != "tb") {
-        std::fprintf(stderr, "未知骨干: %s (可选 tb/mlp/conv/conv-dense)\n", g_backbone.c_str());
-        return 2;
+    if (!g_backbone.empty()) {
+        if (!RL::PPO::parseBackbone(g_backbone.c_str(), backbone)) {
+            std::fprintf(stderr, "未知骨干: %s (可用名见 RL::PPO::backboneKey: "
+                                 "tb|mlp|conv|conv-dense|seq|tok-moe|...)\n", g_backbone.c_str());
+            return 2;
+        }
     }
     PPOMCTSAgent ppo(envPpo, 64, 0.99f, 0.001f, g_cpuct, 64, 0.1f, true, backbone);
     ppo.replayBatchSize = 0;   /* 只做决策, 不学习 */
