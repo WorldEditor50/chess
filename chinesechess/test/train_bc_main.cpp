@@ -382,7 +382,8 @@ int main(int argc, char *argv[])
         || g_cfg.agent == "ppo-seq" || g_cfg.agent == "ppo-conv"
         || g_cfg.agent == "ppo-convd" || g_cfg.agent == "ppo-convseq"
         || g_cfg.agent == "ppo-seqmlp" || g_cfg.agent == "ppo-tokmoe"
-        || g_cfg.agent == "ppo-seqplain" || g_cfg.agent == "ppo-seqloop") {
+        || g_cfg.agent == "ppo-seqplain" || g_cfg.agent == "ppo-seqloop"
+        || g_cfg.agent == "ppo-tokmoe-shared") {
         RL::PPO::Backbone bb = RL::PPO::Backbone::MlpExperts;
         const char *label = "PPO+MCTS (MLP 专家)";
         if (g_cfg.agent == "ppo") {
@@ -460,6 +461,17 @@ int main(int argc, char *argv[])
             */
             bb = RL::PPO::Backbone::SeqLoop;
             label = "PPO+MCTS (序列Transformer,1块循环xK)";
+        } else if (g_cfg.agent == "ppo-tokmoe-shared") {
+            /*
+               [2026-12-20 R8 尾项] **token-MoE + 共享 trunk**（O17）—— 界面的
+               `AGENT_PPOMCTS_TOKMOE_SHARED`。与 `ppo-tokmoe` 的差别是 actor/critic
+               **共用一份 trunk**（权重仍是两个文件，`_critic` 里只有价值头），
+               另外这一支带 `hierPolicy`/`thinkingHead` 两个小头（见下面的构造参数）。
+               此前没有任何工具能训这一支 ⇒ 盘上没有检查点（R8 剩下的 1/3）。
+               ⚠ 位置编码它是 **2d**（界面那一行 spec 的 posMode2d=true）⇒ 跑 BC 要加 `--pos=2d`。
+            */
+            bb = RL::PPO::Backbone::SeqTokenMoeShared;
+            label = "PPO+MCTS (tok-moe + 共享trunk)";
         }
         /*
            [2026-12-20 R15] conv-dense 的通道数默认 = 库默认 32（与界面 `PPOMCTSConvAgent`
@@ -470,12 +482,30 @@ int main(int argc, char *argv[])
             std::printf("[conv-dense] 通道数 = %d (RL::PPO_CONV_CHANNELS, 与界面同一档; "
                         "要别的宽度用 --expert=N)\n", g_cfg.expert);
         }
+        /*
+           [2026-12-20 R8 尾项] **共享 trunk 口径**（`--agent=ppo-tokmoe-shared`）：
+           界面的 `AGENT_PPOMCTS_TOKMOE_SHARED` 那一支是
+           `Backbone::SeqTokenMoeShared` + `hierPolicy=thinkingHead=true`（两个小头改**权重布局**）
+           + 2d 位置编码 + E=4/K=1/lastOnly —— 见 chessboard_agentprofile.cpp 的 kPpoVariants 那一行。
+           这里必须**同一组构造参数**，否则存出来的检查点与界面那一支互不通用（会报告参数量
+           指纹不匹配）。没有这一支 ⇒ 该变体在盘上一直没有检查点（R8 剩下的 1/3）。
+           ⚠ 这两个头是**建网时**决定的层 ⇒ 只能是构造参数，不能事后设。
+        */
+        const bool sharedTrunkVariant = (g_cfg.agent == "ppo-tokmoe-shared");
         PPOMCTSAgent agent(env, g_cfg.hidden, 0.99f, 0.001f, 1.414f,
                            g_cfg.expert, 0.1f, true, bb,
                            g_cfg.convBlocks, g_cfg.convCoordPlanes,
                            g_cfg.seqTok, g_cfg.seqAdapt,
                            g_cfg.tokenE, g_cfg.tokenK, g_cfg.tokenLastOnly,
-                           g_cfg.tokenAux, false, false, false, g_cfg.loopK);
+                           g_cfg.tokenAux,
+                           /*hierPolicy=*/sharedTrunkVariant,
+                           /*thinkingHead=*/sharedTrunkVariant,
+                           /*boundedCriticHead=*/false, g_cfg.loopK);
+        if (sharedTrunkVariant) {
+            std::printf("[tok-moe-shared] 共享 trunk: hierPolicy=1 thinkingHead=1 "
+                        "(= 界面 AGENT_PPOMCTS_TOKMOE_SHARED 的形态) | 参数量 %lld\n",
+                        (long long)agent.ppo.paramCount());
+        }
         agent.ppo.maskedTrainHead = g_cfg.masked;
         /* 梯度裁剪口径 (默认 legacy = 老行为; 解析失败直接退出, 不静默降级) */
         {
@@ -506,7 +536,8 @@ int main(int argc, char *argv[])
             return 2;
         }
         /* [2026-10 第五轮] 同一纪律: token-MoE 的旋钮只对 --agent=ppo-tokmoe 生效 */
-        if (g_cfg.agent != "ppo-tokmoe" && g_cfg.tokenGiven) {
+        if (g_cfg.agent != "ppo-tokmoe" && g_cfg.agent != "ppo-tokmoe-shared" &&
+            g_cfg.tokenGiven) {
             std::fprintf(stderr,
                          "[--token-e/--token-k/--token-blocks/--token-aux] 只对 "
                          "--agent=ppo-tokmoe 生效 (当前 --agent=%s)\n", g_cfg.agent.c_str());

@@ -1109,6 +1109,35 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
                 delete ag;
             }
         }
+        /*
+           [2026-12-20 R8 尾项] tok-moe-shared 那一支的形态：`SeqTokenMoeShared` +
+           **hierPolicy/thinkingHead 两个小头** + **2d 位置编码**（三者都改权重布局/参数量）。
+           实测三个数（免得下一个人再"载不进"）：
+             * 界面这一支（hier+think+2d）= **803,992**（下面断言的值）；
+             * 台架不带 `--hier/--think` 建出来 = 797,947（形状指纹与盘上检查点不符 ⇒ 拒载，
+               所以它必须带 `--hier-ppo-a=1 --think-ppo-a=1` 才载得进）；
+             * `train_bc` 构造那一刻（**还没**套 2d）= 808,536 —— 2d 比 1d 每处少 4,544
+               (= (90−19)×64)，`--pos=2d` 一加就落到 803,992，与界面同一形态。
+           盘上 `weights/ppomcts_tokmoe_shared_agent.dat` 是 2026-12-20 用
+           `train_bc --agent=ppo-tokmoe-shared --pos=2d --positions=2000 --depth=3 --epochs=8`
+           训出来的（BC 留出 CE 3.7938 → 2.6123、top-1 39.75%）。
+        */
+        {
+            PPOMCTSAgent *ag = makePpomctsVariant(env12, ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED);
+            if (ag == nullptr) {
+                check(false, "makePpomctsVariant(AGENT_PPOMCTS_TOKMOE_SHARED) 返回 nullptr");
+            } else {
+                std::printf("     tok-moe-shared 形态: 骨干=%s paramCount=%lld actor=%lld\n",
+                            RL::PPO::backboneKey(ag->getBackbone()),
+                            (long long)ag->ppo.paramCount(),
+                            (long long)ag->ppo.actorParamCount());
+                check(ag->getBackbone() == RL::PPO::Backbone::SeqTokenMoeShared,
+                      "AGENT_PPOMCTS_TOKMOE_SHARED 是 SeqTokenMoeShared");
+                check(ag->ppo.paramCount() == 803992LL,
+                      "tok-moe-shared paramCount == 803,992 (hier+think+2d = 盘上检查点的形态)");
+                delete ag;
+            }
+        }
     }
 
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
