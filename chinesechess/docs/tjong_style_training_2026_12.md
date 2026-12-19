@@ -1223,4 +1223,17 @@ PBRS 的"不改变最优策略"保证这件事在数学上是干净的（Φ 是�
 * 顺带守住的口：`bench_agent_arena --a=mcts` / `--b=mcts` 那种臂以前也是不可复现的，
   现在也钉住了。
 
+#### (f) 本轮（T10–T12 + 延伸项）的构建与回归
+
+* `tools/build_targets.bat` 逐个 **exit 0**：`bench_vs_mcts` / `bench_agent_arena` /
+  `train_ppo` / `test_seed_determinism` / `test_bc` / `test_reward_diag` /
+  `test_mixed_opponents` / `test_gui_seq_wiring` / `test_ppo_backbone` /
+  `test_conv_resnet` / `test_ppomcts`；
+* `test_seed_determinism` **9 断言 / 0 失败**（阴性对照 `SEED_DET_NEGATIVE=1` **3 失败**）；
+  `test_bc` **266 / 0**；`test_reward_diag` **35 / 0**；`test_mixed_opponents` **78 / 0**；
+  `test_gui_seq_wiring` **107 / 0**；`test_ppo_backbone` **79 / 0**；`test_conv_resnet` **47 / 0**；
+* `train_ppo` 复现性：修种子后同一条 `--games=3 --sims=64` 两次运行逐位相同
+  （探针 V −0.095033 → −0.141544、入池 62 条、AB-L4 得分率 0.400）；
+* 编码门禁：**866** 个文本文件全绿。
+
 
