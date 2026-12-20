@@ -174,6 +174,7 @@ type ..\..\src\agentbudget.h
 | 循环深度（`AGENT_PPOMCTS_SEQLOOP`） | `loop_transformer_agent_2026_12.md` |
 | **SACAZ_MOE_MLP**（独立类） | **`agent_sacaz_moe_mlp_design.md`** |
 | **CoT / 贪婪杀敌**四支档位型 agent | **`agent_cot_kill_profiles.md`** |
+| **还没落地**的 agent 设计稿（不在 29 个枚举里，`src/` 里搜不到实现） | `agent_piecemoe_design.md`（`PieceMoEAgent`，备忘：稿里写的 GUI 名 `Piece-MoE + MCTS (AZ)` 是**计划值**，下拉框里没有这一项）、`jepa_agent_feasibility_2026_12.md`（可行性评估） |
 | rlcore 侧的分层/迁移/遗留 | `rlcore/docs/architecture.md`、`rlcore/docs/unfinished_2026_12.md` |
 
 ---
