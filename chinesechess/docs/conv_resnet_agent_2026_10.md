@@ -197,6 +197,21 @@ Wilson 下界 > 50%"的新骨干**（另三支 seq 的同预算读数都还 inco
 
 ## 6. chess 程序接线：新 agent `AGENT_PPOMCTS_CONV`
 
+> ⚠⚠ **口径更正（2026-10-17 之后）**：本节写的是 **2026-10-15** 的分布 —— 那时
+> `AGENT_PPOMCTS_CONV` 跑的是**本节这一支 MoE 版（`Backbone::ConvExperts`）**。
+> **现在这个枚举指的是 ConvDense（无 MoE / 6 块 / 独立类 `PPOMCTSConvAgent`）**，
+> 权重前缀也换成了 `weights/ppomcts_conv_dense_agent.dat`；
+> 本节这一支 MoE 版改由 **`AGENT_PPOMCTS_CONV_MOE_COT`** 承载（前缀仍是 `ppomcts_conv_agent.dat`）。
+>
+> 三处去哪看：
+> * ConvDense（现 `AGENT_PPOMCTS_CONV`）的设计文档 ⇒ [`agent_conv_dense_design.md`](agent_conv_dense_design.md)
+> * MoE 版（现 `AGENT_PPOMCTS_CONV_MOE_COT`）+ 思维链 ⇒ [`agent_cot_kill_profiles.md`](agent_cot_kill_profiles.md)
+>   与 `agent_strength_eval_2026_12.md` §14
+> * 全 agent 的"枚举 → 实现类 → 权重 → 文档"总表 ⇒ [`agents_index.md`](agents_index.md)
+>
+> 下文 §6 的**接线清单与验证方法仍然有效**（枚举追加在末尾、7 个构造点走同一个工厂、
+> 不要给 conv 骨干调 `setExpertPosMode` 等），只是"枚举名/前缀/下拉框名"要按上面的更正读。
+
 | 项 | 值 / 位置 |
 |---|---|
 | 枚举值 | **`AGENT_PPOMCTS_CONV = 18`**（**追加在末尾** —— 这些值经下拉框 `userData` 传出去，插在中间会静默改掉既有 agent 的编号） |

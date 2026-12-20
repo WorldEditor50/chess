@@ -1,8 +1,32 @@
 # 中国象棋 AI Agent 设计文档
 
+> ⚠ **本文是编年体**（从 2026-09 写到 2026-12 的第 23 节），"概述"这一段描述的是**最初那五支**；
+> 现在 `ChessBoard::AgentType` 有 **29 个值**、界面下拉框有 **16 项**。
+>
+> 👉 **要回答"某一支 agent 的设计文档在哪 / 实现类 / 权重前缀 / 每步预算"请先看
+> [`agents_index.md`](agents_index.md)** —— 它按枚举一条一条列出，并指出本文覆盖到哪一节、
+> 以及哪些较新的 agent 有自己的独立文档：
+>
+> | agent | 独立文档 |
+> |---|---|
+> | `AGENT_PPOMCTS_CONV`（ConvDense，无 MoE，独立类） | [`agent_conv_dense_design.md`](agent_conv_dense_design.md) |
+> | `AGENT_PPOMCTS_TOKMOE_SHARED`（共享 trunk） | [`agent_tokmoe_shared_design.md`](agent_tokmoe_shared_design.md) |
+> | `AGENT_SACAZ_MOE_MLP`（独立类） | [`agent_sacaz_moe_mlp_design.md`](agent_sacaz_moe_mlp_design.md) |
+> | CoT / 贪婪杀敌 六支档位型 agent | [`agent_cot_kill_profiles.md`](agent_cot_kill_profiles.md) |
+> | `AGENT_EVAB` | [`agent_evab_design.md`](agent_evab_design.md) |
+> | `AGENT_DQNAB` | [`agent_dqnab_design.md`](agent_dqnab_design.md) |
+> | conv（MoE 版 `ConvExperts`） | [`conv_resnet_agent_2026_10.md`](conv_resnet_agent_2026_10.md) |
+> | seq-mlp / tok-moe / seq-plain | [`seqmlp_agent_2026_10.md`](seqmlp_agent_2026_10.md)、[`token_moe_agent_2026_10.md`](token_moe_agent_2026_10.md) |
+> | seq-loop | [`loop_transformer_agent_2026_12.md`](loop_transformer_agent_2026_12.md) |
+> | 混合对手池（伪 agent） | [`mixed_opponent_training_2026_10.md`](mixed_opponent_training_2026_10.md) |
+>
+> 本文覆盖到的 agent：**§1 ABAgent / §2 MCTS / §3 PGEagent / §4 DQNAgent / §5 PPOMCTSAgent /
+> §11 SACAZAgent / §14 EVAB / §19 DQNABAgent / §21 DQNMCTSAgent (+ §21.6 PPOMCTS-MLP)**。
+
 ## 概述
 
-本项目实现了五种 AI 象棋 Agent，均继承自统一的 `AgentBase` 接口。
+本项目实现了五种 AI 象棋 Agent，均继承自统一的 `AgentBase` 接口（**2026-09 时的状态**；
+后续新增的索引见上方那一段与 [`agents_index.md`](agents_index.md)）。
 
 ```
 AgentBase (抽象基类)
