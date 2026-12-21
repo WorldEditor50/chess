@@ -1099,6 +1099,21 @@ public:
        ⚠ 顺带作废 §2.6.1 的"tanh 饱和"解释：K=400/2000/auto 三格的 tanh 值都在 1e-3
        量级 ⇒ 三格之间的差别只是**平局打破的次序**不同，不是剂量反应。
     */
+    /*
+       [2026-12 B1] **目标分布的温度** (`visitDistribution*` 那一侧, 默认 1.0)。
+
+       借自 AlphaXiang: 他们的策略目标是 `pi_target ∝ (visits + 1e-12)^(1/target_T)`,
+       `target_T` 默认 1.0、`<= 1e-6` 退化成 one-hot; 而**选点用另一个温度**
+       (`temperature_move`) ⇒ **标签的锐度与行为的锐度彻底分开**
+       (`xqcpp_ext_hist8_115.cpp:1796-1844`)。
+       本仓库此前这两件事是绑死的: `visitDistribution` 就是 `visit/total` (T≡1),
+       "标签有多尖"**没有旋钮** —— 而这正是训练侧最该能调的一格
+       (AlphaXiang 的同源读数: 训练模拟数 256→800 之所以有用, 就是因为它把标签变尖了)。
+
+       ⚠ `1.0` = **走原来的循环, 逐位不变** (不是"算完再归一") —— 历史标签与读数
+         因此一位不动。`< 1` 更尖 (集中到访问最多的那些), `> 1` 更平。
+    */
+    float targetTemperature = 1.0f;
     float leafHandBlend = 0.0f;
     float leafHandK = 2.0f;
     /*

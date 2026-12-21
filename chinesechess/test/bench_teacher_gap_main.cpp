@@ -84,6 +84,26 @@ float    g_cpuct = 0.7f;
 float    g_handBlend = 1.0f;   /* 界面口径 (2026-12 起 leafHandBlend=1.0) */
 int      g_topK = 3;           /* filter 的 K (AlphaXiang 用 3) */
 bool     g_verbose = false;
+/*
+   [2026-12 A6] **老师强度的自证**: `--depth2=D2` (默认 0 = 关) 再跑一个更深的老师,
+   量两件事 ——
+     (a) **老师之间一致吗**: d4 与 d5 的首选着法相同率 = "这批标签有多确定"的直接读数;
+     (b) 两档各自的知识缺口率 (老师越强缺口率一般越高 —— 那正是"d4 找不到的着法")。
+   为什么必须有: AlphaXiang 把 `root_depth >= 20 and child_depth >= 20` **写死进 runner
+   且不可用环境变量下调** (`V128_FULLBLOOD_D20_DATA_SCALING.md:71-77`), 并用
+   depth4 → depth10 验证过"老师不够强 ⇒ 读数失真" (37.5% → 50.0%,
+   `V14V_TOPK_VERIFIER.md:224-230`); 还有一条"depth-7 判出的 blunder 在 depth-12 下
+   缩到 102cp / 40cp" (`v13_failure_analysis.md:95-103`)。
+   代价: d5 ≈ 1065 ms/局面 (d4 ≈ 200 ms) ⇒ 只在"给老师打分"时开。
+*/
+int      g_depth2 = 0;
+/*
+   [2026-12 B1] 训练标签的亮度旋钮 (= `PPOMCTSAgent::targetTemperature`):
+   1.0 = 原口径 (逐位不变); <1 更尖 (集中到访问最多的着法), >1 更平。
+   本工具的访问份额那一栏可以直接看它的效果 (锐化 ⇒ 老师着法上的平均份额上升,
+   而**名次类读数不变** —— 那是预期的: 单调变换不改次序)。
+*/
+float    g_targetTemp = 1.0f;
 
 double nowMs()
 {
@@ -154,6 +174,8 @@ int main(int argc, char *argv[])
         else if (k == "--cpuct")    { g_cpuct = (float)atof(v.c_str()); }
         else if (k == "--hand-blend") { g_handBlend = (float)atof(v.c_str()); }
         else if (k == "--topk")     { g_topK = std::atoi(v.c_str()); }
+        else if (k == "--depth2")   { g_depth2 = std::atoi(v.c_str()); }
+        else if (k == "--target-temp") { g_targetTemp = (float)atof(v.c_str()); }
         else if (k == "--verbose")  { g_verbose = (std::atoi(v.c_str()) != 0); }
         else { std::fprintf(stderr, "未知参数: %s\n", a.c_str()); return 2; }
     }
@@ -163,9 +185,13 @@ int main(int argc, char *argv[])
                 g_topK);
     std::printf("局面     : %d 个 (随机开局 %d 手, seed=%u; 局面集与权重无关)\n",
                 g_positions, g_opening, g_seed);
-    std::printf("学生     : 每步 %d 模拟, c_puct=%.3f, 叶子手工混入 b=%.2f (v_net 那一侧仍按类默认)\n",
-                g_sims, g_cpuct, g_handBlend);
+    std::printf("学生     : 每步 %d 模拟, c_puct=%.3f, 标签温度 T=%.3f, 叶子手工混入 b=%.2f\n",
+                g_sims, g_cpuct, g_targetTemp, g_handBlend);
     std::printf("老师     : ABAgent 深度 %d (根分值 = 黑方视角下界估计, 见 abagent.h)\n", g_depth);
+    if (g_depth2 > 0) {
+        std::printf("老师自证 : 另有 AB 深度 %d 作对照 (量「两位老师一致率」+ 各自的缺口率)\n",
+                    g_depth2);
+    }
 
     /* 先播种再构造 agent: 未 --load 时权重是随机的, RL::Random 线程本地, 不播种不可复现 */
     RL::Random::setSeed(g_seed);
@@ -186,6 +212,7 @@ int main(int argc, char *argv[])
     PPOMCTSAgent ppo(envPpo, 64, 0.99f, 0.001f, g_cpuct, 64, 0.1f, true, backbone);
     ppo.replayBatchSize = 0;          /* 只做决策, 不学习 */
     ppo.leafHandBlend = g_handBlend;  /* 与界面/台架同口径的叶子估值 */
+    ppo.targetTemperature = g_targetTemp;   /* [2026-12 B1] 标签亮度 (默认 1.0 = 逐位不变) */
     if (!g_loadPrefix.empty()) {
         const bool ok = ppo.loadModel(g_loadPrefix);
         std::printf("权重     : %s -> %s\n", g_loadPrefix.c_str(),
@@ -197,6 +224,10 @@ int main(int argc, char *argv[])
                 ppo.leafHandBlend,
                 ppo.leafHandPositional ? "evaluatePositional()" : "evaluate()");
     ABAgent ab(envAb, g_depth);
+    /* [2026-12 A6] 第二个(更深的)老师: 只用来给老师打分, 独立棋盘免得互相干扰 */
+    Chess envAb2;
+    envAb2.reset();
+    ABAgent *ab2 = (g_depth2 > 0) ? new ABAgent(envAb2, g_depth2) : nullptr;
 
     long long n = 0;                 /* 有效局面数 (四个读数共用同一个分母) */
     long long priorHit1 = 0, priorHitK = 0, priorHit5 = 0;
@@ -206,6 +237,9 @@ int main(int argc, char *argv[])
     long long cellHitHit = 0, cellHitMiss = 0, cellMissHit = 0, cellMissMiss = 0;
     double priorProbSum = 0.0, visitProbSum = 0.0;   /* 老师着法上的平均份额 */
     double priorMs = 0.0, searchMs = 0.0, abMs = 0.0;
+    /* [2026-12 A6] 老师自证的累计: 两位老师的首选是否相同 / 深老师的缺口 */
+    long long tea2N = 0, tea2Same = 0, tea2MissK = 0;
+    double ab2Ms = 0.0;
 
     for (int i = 0; i < g_positions; i++) {
         Chess pos;
@@ -237,6 +271,26 @@ int main(int argc, char *argv[])
         }
         if (!aTLegal) { teacherMissing++; continue; }
 
+        /*
+           [2026-12 A6] 第二位(更深)老师的首选 —— 只用来看"这批标签有多确定":
+           `tea2Same` = 两位老师选同一手; `tea2MissK` = 学生先验里没有深老师的着法
+           (即"深老师找出的缺口", 与主读数的缺口率对照)。
+        */
+        int aT2 = -1;
+        if (ab2 != nullptr) {
+            envAb2 = pos;
+            const double tab2 = nowMs();
+            const Step abMove2 = ab2->getBestMove(color, g_depth2);
+            ab2Ms += nowMs() - tab2;
+            if (abMove2.valid) {
+                aT2 = ppo.stepToActionIdx(abMove2, color);
+                for (std::size_t k = 0; k < legalIdx.size(); k++) {
+                    if (legalIdx[k] == aT2) { tea2N++; break; }
+                }
+                if (aT2 == aT) { tea2Same++; }
+            }
+        }
+
         /* ---- 2) 学生的先验 (只在合法集上排名; 稀疏口径 = 合法集上归一) ---- */
         envPpo = pos;
         std::vector<float> priorOnLegal(legalIdx.size(), 0.0f);
@@ -267,6 +321,15 @@ int main(int argc, char *argv[])
         const int pRank = rankIn(priorOnLegal, atLegal);
         const float pT = priorOnLegal[atLegal];
         priorProbSum += (double)pT;
+        /* [2026-12 A6] 深老师的着法在先验里有没有 (同一份先验, 同一条判据) */
+        if (aT2 >= 0) {
+            for (std::size_t k = 0; k < legalIdx.size(); k++) {
+                if (legalIdx[k] == aT2) {
+                    if (rankIn(priorOnLegal, k) > g_topK) { tea2MissK++; }
+                    break;
+                }
+            }
+        }
 
         /* ---- 3) 学生的搜索: 访问分布 (与训练标签同一口径) ---- */
         envPpo = pos;                       /* 老师那一轮用了 envAb, 不干扰 envPpo */
@@ -335,6 +398,30 @@ int main(int argc, char *argv[])
     std::printf("  top-%d 命中 : %5.1f%%  (SE %.1f)   [%lld/%lld]\n",
                 g_topK, pct(searchTopK, n), pctSe(searchTopK, n), searchTopK, n);
     std::printf("  老师着法上的平均访问份额 : %.4f\n", visitProbSum / (double)n);
+
+    /*
+       [2026-12 A6] **老师强度的自证**。判读:
+         * 一致率高 ⇒ 这批标签对"老师深度"不敏感, 用便宜的那个老师是可以的;
+         * 一致率低 ⇒ 有一大块读数只是"两个深度各有各的看法", 那些位置当标签是噪声;
+         * 深老师的缺口率更高是**正常**的 (它找到了浅老师找不到的着法) —— 所以
+           主读数 (浅老师) 的缺口率是**下界**, 不是上界。
+    */
+    if (ab2 != nullptr && tea2N > 0) {
+        std::printf("\n--- 老师自证 (AB 深度 %d vs 深度 %d) ---\n", g_depth, g_depth2);
+        std::printf("  两位老师首选一致率 : %5.1f%%  (SE %.1f)  [%lld/%lld]\n",
+                    pct(tea2Same, tea2N), pctSe(tea2Same, tea2N), tea2Same, tea2N);
+        std::printf("  深老师的真缺口率   : %5.1f%%  (SE %.1f)  [%lld/%lld]"
+                    "   (主读数是浅老师的 %.1f%%)\n",
+                    pct(tea2MissK, tea2N), pctSe(tea2MissK, tea2N), tea2MissK, tea2N,
+                    pct(cellMissMiss, n));
+        if (pct(tea2Same, tea2N) < 70.0) {
+            std::printf("  判读 : 一致率 < 70%% ⇒ 不少「缺口」只是两位老师的分歧 ⇒"
+                        " 给它们打标签之前先用更深的老师复核\n");
+        } else {
+            std::printf("  判读 : 一致率 >= 70%% ⇒ 标签对老师深度不敏感, 可以先用便宜的那个\n");
+        }
+        std::printf("  耗时 : AB 深度 %d %.1f ms/局面\n", g_depth2, ab2Ms / (double)tea2N);
+    }
 
     std::printf("\n--- 交叉表 (行 = 先验 top-%d, 列 = 搜索 top-1) ---\n", g_topK);
     std::printf("              搜索命中      搜索未中\n");

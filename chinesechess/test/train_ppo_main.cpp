@@ -55,6 +55,24 @@ struct Cfg {
     int games = 4;
     int sims = 400;              /* 与 GUI 的 BG_TRAIN_SIMS 一致 (须远大于中局分支数) */
     int moves = 60;              /* 与 GUI 的 BG_TRAIN_MAX_MOVES 一致 (60 ply = 30 回合) */
+    /*
+       [2026-12 A3] **自对弈数据质量闸门** (借自 AlphaXiang 的 `selfplay_run_quality_gate`:
+       `rep_draw_rate <= 60%` / `decisive >= 25%`, bootstrap 模式降级为软告警 —— 见
+       `AlphaXiang/xiangqi_train.py:52-55` 与 `xiangqi_selfplay.py:106-111`)。
+       为什么本仓库必须有: 和棋的终局目标恒为 0 ⇒ 那一整批样本的价值信号是常数; 截断局
+       更是"没有终局"。这条不是新假设: 60 手截断下 **70% 是截断和棋**, critic 的
+       ρ(V, 搜索 Q) 从 0.511 塌到 **0.097**; 把 `--moves` 抬到 200 之后 70% → **9%**、
+       ρ → **0.584** (提交 `6a17d83`)。那道修法一直只是"改了个默认值", 没有闸门看着。
+       阈值口径与 AlphaXiang 一致 (单位 %):
+         `maxDrawRate`       —— 和棋率超过它就告警 (默认 60)
+         `minDecisiveRate`   —— 分胜负率低于它就告警 (默认 25; 本仓库 = endMateRate)
+       默认 = **只打印告警**, 不改训练、不改退出码 (`qualityGateStrict=0`) —— 历史读数
+       与既有脚本因此不受影响; 要让闸门有牙齿就显式加 `--quality-gate-strict=1`。
+    */
+    int  qualityGate = 1;        /* 1 = 打印闸门报告; 0 = 关 */
+    int  maxDrawRate = 60;
+    int  minDecisiveRate = 25;
+    int  qualityGateStrict = 0;  /* 1 = 判不过就非零退出 (脚本级硬闸门) */
     int opening = 0;             /* 每局先随机走几手 (0 = 标准开局; >0 = 打破"每局同一盘棋") */
     unsigned seed = 20240901u;
     std::string loadPrefix;
@@ -332,6 +350,10 @@ bool parseArgs(int argc, char **argv)
         if (k == "--games")  { g_cfg.games  = std::atoi(v.c_str()); }
         else if (k == "--sims")  { g_cfg.sims  = std::atoi(v.c_str()); }
         else if (k == "--moves") { g_cfg.moves = std::atoi(v.c_str()); }
+        else if (k == "--quality-gate") { g_cfg.qualityGate = std::atoi(v.c_str()); }
+        else if (k == "--max-draw-rate") { g_cfg.maxDrawRate = std::atoi(v.c_str()); }
+        else if (k == "--min-decisive-rate") { g_cfg.minDecisiveRate = std::atoi(v.c_str()); }
+        else if (k == "--quality-gate-strict") { g_cfg.qualityGateStrict = std::atoi(v.c_str()); }
         else if (k == "--opening") { g_cfg.opening = std::atoi(v.c_str()); }
         else if (k == "--seed")  { g_cfg.seed = (unsigned)std::strtoul(v.c_str(), nullptr, 10); }
         else if (k == "--load")  { g_cfg.loadPrefix = v; }
@@ -1387,6 +1409,38 @@ int main(int argc, char **argv)
 
     agg.print("train_ppo");
 
+    /*
+       [2026-12 A3] **自对弈数据质量闸门** (口径见 Cfg 里那一段注释: 借自 AlphaXiang 的
+       `selfplay_run_quality_gate`, 阈值同口径 60% / 25%)。
+       位置紧跟 `agg.print` —— 它判的就是那一块已经打出来的数。
+       默认**只告警**: 不改训练、不改退出码 (`--quality-gate-strict=1` 才会非零退出)。
+    */
+    bool qualityGateFailed = false;
+    if (g_cfg.qualityGate != 0) {
+        const double drawPct = 100.0 * agg.drawRate();
+        const double decPct = 100.0 * agg.endMateRate();
+        const double truncPct = 100.0 * agg.truncatedRate();
+        const bool drawBad = (drawPct > (double)g_cfg.maxDrawRate);
+        const bool decBad = (decPct < (double)g_cfg.minDecisiveRate);
+        qualityGateFailed = drawBad || decBad;
+        std::printf("\n=== 自对弈数据质量闸门 (A3) ===\n");
+        std::printf("  和棋率   : %5.1f%%  (要求 <= %d%%)   -> %s\n",
+                    drawPct, g_cfg.maxDrawRate, drawBad ? "**超阈**" : "ok");
+        std::printf("  分胜负率 : %5.1f%%  (要求 >= %d%%)   -> %s\n",
+                    decPct, g_cfg.minDecisiveRate, decBad ? "**不足**" : "ok");
+        std::printf("  截断率   : %5.1f%%  (截断局占和棋的 %.0f%%)\n",
+                    truncPct, 100.0 * agg.truncationShareOfDraws());
+        if (qualityGateFailed) {
+            std::printf("  **WARN: 这批自对弈数据不适合当标签** —— 和棋的终局目标恒为 0,\n"
+                        "         截断局更是没有终局。先抬高 --moves / 降低 --sims 让对局分得出胜负\n"
+                        "         (既有读数: --moves=60 时 70%% 是截断和棋、critic 的 ρ(V,搜索Q)\n"
+                        "          0.511 -> 0.097; --moves=200 时 70%% -> 9%%、ρ -> 0.584)。\n"
+                        "         本次不中止训练 (闸门默认只告警); 脚本级硬拦请加 --quality-gate-strict=1\n");
+        } else {
+            std::printf("  判读: 通过 (数据质量足以当标签)\n");
+        }
+    }
+
     /* MoE 路由 (只在骨干含稀疏 MoE 时非空) */
     {
         std::vector<long long> usage;
@@ -1614,6 +1668,11 @@ int main(int argc, char **argv)
             std::printf("  [错误] 权重保存失败: %s\n", g_cfg.savePrefix.c_str());
             return 1;
         }
+    }
+    /* [2026-12 A3] 闸门有牙齿的唯一方式: 显式要求 `--quality-gate-strict=1` */
+    if (qualityGateFailed && g_cfg.qualityGateStrict != 0) {
+        std::printf("  [闸门] 严格模式: 数据质量闸门判不过 -> 退出码 2\n");
+        return 2;
     }
     return 0;
 }

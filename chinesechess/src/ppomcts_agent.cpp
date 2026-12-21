@@ -868,11 +868,33 @@ bool PPOMCTSAgent::visitDistributionSparse(int rootID,
     }
 
     const float inv = 1.0f / (float)total;
+    /*
+       [2026-12 B1] 目标温度: `targetTemperature == 1.0` (默认) 时**走上面那段原样的
+       归一化** —— 不是"算完 pow 再归一" (那会引入一次额外的浮点运算, 历史标签就不
+       逐位相同了)。只有显式给了别的温度才走 `visits^(1/T)` 归一 (AlphaXiang 的口径)。
+    */
+    const bool useTemp = !(targetTemperature == 1.0f) && (targetTemperature > 1e-6f);
+    double sumT = 0.0;
+    if (useTemp) {
+        const double invT = 1.0 / (double)targetTemperature;
+        for (std::size_t k = 0; k < root.childIDs.size(); k++) {
+            const AZNode &c = nodes[(std::size_t)root.childIDs[k]];
+            if (c.parentAction >= 0 && c.parentAction < ACTION_DIM && c.visitCount > 0) {
+                sumT += std::pow((double)c.visitCount, invT);
+            }
+        }
+        if (!(sumT > 1e-12) || !std::isfinite(sumT)) { sumT = 0.0; }
+    }
     for (std::size_t k = 0; k < root.childIDs.size(); k++) {
         const AZNode &c = nodes[(std::size_t)root.childIDs[k]];
         if (c.parentAction >= 0 && c.parentAction < ACTION_DIM && c.visitCount > 0) {
             actionIdx.push_back(c.parentAction);
-            actionProb.push_back((float)c.visitCount * inv);
+            if (useTemp && sumT > 0.0) {
+                actionProb.push_back((float)(std::pow((double)c.visitCount,
+                                                      1.0 / (double)targetTemperature) / sumT));
+            } else {
+                actionProb.push_back((float)c.visitCount * inv);
+            }
         }
     }
     return !actionIdx.empty();

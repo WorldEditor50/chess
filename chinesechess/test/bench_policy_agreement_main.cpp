@@ -52,6 +52,24 @@ bool   g_verbose = false;
 bool   g_ab = false;
 /* B-5: 同权重、同局面序列、只改"子树复用开/关"的配对 A/B (见 main 里的说明) */
 bool   g_reuseAb = false;
+/*
+   [2026-12 B3] **策略漂移监控**: 相对一个**冻结的参考检查点**量
+   `KL(π_ref ‖ π_cur)` 与 `top-1 变化率` (同一批固定局面, 合法集上归一)。
+
+   为什么必须有 (借自 AlphaXiang 的 `tools/policy_repair_drift_diagnostic.py`):
+   他们量到的伴随关系是 —— **KL 0.35 → 1.21、top-1 变化 15.5% → 47.7%, 而"已知坏着"
+   的名次仍然 1.0 → 1.0 没动** (`v13_bottleneck_last_try.md:51-131`)。
+   也就是说: 一个"把指标修好了"的改动很容易同时把模型整体推走, 而 `bench_policy_agreement`
+   只给"与 AB 的一致率"这一个绝对量, **看不出走了多远**。
+   本仓库已经被咬过一次: ab-5 软目标 SFT 让对 ab-2 的读数从 62.5% 掉到 0%
+   (`agent_training_flow_2026_12.md` §5.1) —— 那次如果有一栏漂移读数, 会当场看见。
+
+   ⚠ 口径: KL 是**先验分布** (策略头, 合法集上归一) 之间的, 不含搜索;
+      所以它量的是"权重变了多少", 不是"棋变了多少"。
+      `--reference` 与 `--load` 指向**同一份**权重时, KL 必须**逐位为 0**,
+      这是一条可以当场跑的自检 (见 main 的打印)。
+*/
+std::string g_refPrefix;
 /* R2: c_puct 重扫 (PUCT 的探索常数; 先验口径改成"合法集上归一"之后它的含义变了) */
 float  g_cpuct = 1.414f;
 /*
@@ -114,6 +132,7 @@ int main(int argc, char *argv[])
         else if (k == "--reuse-ab") { g_reuseAb = (std::atoi(v.c_str()) != 0); }
         else if (k == "--cpuct")    { g_cpuct = (float)atof(v.c_str()); }
         else if (k == "--backbone") { g_backbone = v; }
+        else if (k == "--reference") { g_refPrefix = v; }
         else { std::fprintf(stderr, "未知参数: %s\n", a.c_str()); return 2; }
     }
 
@@ -162,6 +181,22 @@ int main(int argc, char *argv[])
         std::printf("权重     : 未载入 (随机初始化)\n");
     }
     ABAgent ab(envAb, g_depth);
+
+    /*
+       [2026-12 B3] 参考检查点 (只用来算漂移: 只需要**先验**, 不做搜索 ⇒ 每局面 ~0.6 ms)。
+       构造与 `ppo` 同一个骨干 (漂移必须同构才有意义: 两份权重形状不同就载不进)。
+    */
+    Chess envRef;
+    envRef.reset();
+    PPOMCTSAgent ppoRef(envRef, 64, 0.99f, 0.001f, g_cpuct, 64, 0.1f, true, backbone);
+    ppoRef.replayBatchSize = 0;
+    bool refLoaded = false;
+    if (!g_refPrefix.empty()) {
+        refLoaded = ppoRef.loadModel(g_refPrefix);
+        std::printf("参考权重 : %s -> %s (漂移读数 basline = 这份)\n", g_refPrefix.c_str(),
+                    refLoaded ? "载入成功" : "**载入失败** ⇒ 漂移读数无意义");
+        if (!refLoaded) { g_refPrefix.clear(); }
+    }
 
     /*
        R1 配对 A/B (--ab=1): 第二个 agent 用**改动前**的先验口径
@@ -311,6 +346,10 @@ int main(int argc, char *argv[])
     */
     double zMin = 1e9, zMax = -1e9, zSum = 0.0;
     int zCount = 0;
+    /* [2026-12 B3] 漂移累计: KL 之和 / top-1 变化次数 / 有效局面数 */
+    double driftKlSum = 0.0;
+    long long driftTop1Changed = 0;
+    long long driftN = 0;
 
     for (int i = 0; i < g_positions; i++) {
         Chess pos;
@@ -339,6 +378,55 @@ int main(int argc, char *argv[])
             zMax = std::max(zMax, z);
             zSum += z;
             zCount++;
+            /*
+               [2026-12 B3] 漂移读数: 与参考检查点在同一批局面上的**先验**做 KL。
+               口径与搜索用的先验一致 (合法集上归一, Z ≡ 1) —— 两边同一归一化,
+               KL 才对得上; 用全量 8100 口径的话, 非法槽位那部分会随 Z 漂移,
+               把"权重变了"和"归一化变了"混成一件事。
+               `legal[]` 在这一块之后会被 Steps::put 回收, 所以先算完再 put。
+            */
+            if (!g_refPrefix.empty()) {
+                std::vector<double> pCur(nLegal, 0.0), pRef(nLegal, 0.0);
+                double zc = 0.0, zr = 0.0;
+                for (std::size_t k = 0; k < nLegal; k++) {
+                    const int a = ppo.stepToActionIdx(*legal[k], color);
+                    if (a >= 0 && a < PPOMCTSAgent::ACTION_DIM) {
+                        pCur[k] = (double)zPolicy[(std::size_t)a];
+                        zc += pCur[k];
+                    }
+                }
+                envRef = pos;
+                RL::Tensor rState(PPOMCTSAgent::STATE_DIM, 1);
+                rState.fill(0.0f);
+                ppoRef.encodeState(rState);
+                const RL::Tensor rPolicy = ppoRef.ppo.action(rState);
+                for (std::size_t k = 0; k < nLegal; k++) {
+                    const int a = ppoRef.stepToActionIdx(*legal[k], color);
+                    if (a >= 0 && a < PPOMCTSAgent::ACTION_DIM) {
+                        pRef[k] = (double)rPolicy[(std::size_t)a];
+                        zr += pRef[k];
+                    }
+                }
+                if (zc > 1e-12 && zr > 1e-12) {
+                    for (std::size_t k = 0; k < nLegal; k++) {
+                        pCur[k] /= zc;
+                        pRef[k] /= zr;
+                    }
+                    double kl = 0.0;
+                    int argCur = 0, argRef = 0;
+                    for (std::size_t k = 0; k < nLegal; k++) {
+                        const double pr = pRef[k];
+                        if (pr > 1e-12) {
+                            kl += pr * std::log(pr / (pCur[k] > 1e-12 ? pCur[k] : 1e-12));
+                        }
+                        if (pCur[k] > pCur[(std::size_t)argCur]) { argCur = (int)k; }
+                        if (pRef[k] > pRef[(std::size_t)argRef]) { argRef = (int)k; }
+                    }
+                    driftKlSum += kl;
+                    if (argCur != argRef) { driftTop1Changed++; }
+                    driftN++;
+                }
+            }
         }
 
         Steps::instance().put(legal);
@@ -458,6 +546,32 @@ int main(int argc, char *argv[])
                     100.0 * (double)denseSameAb / (double)modeCounted);
         std::printf("    每步耗时     : 稀疏(新) %.1f ms  vs  全量(旧) %.1f ms  ->  %.2fx\n",
                     sparseMs, denseAvgMs, (sparseMs > 0.0) ? denseAvgMs / sparseMs : 0.0);
+    }
+    /*
+       [2026-12 B3] 漂移读数。读法 (摘自 AlphaXiang 的伴随关系):
+         * `KL` = "权重走了多远" (先验之间的, 不含搜索);
+           **`--reference` 与 `--load` 是同一份权重时它必须是 0.000000** —— 这是自检;
+         * `top-1 变化率` = 同一批局面上"首选着法换人了"的比例;
+         * 判读: 一个改动可以同时"把某个指标修好"并"把模型整体推走" ——
+           他们的伴随读数是 KL 0.35→1.21 / top1 15.5%→47.7%, 而"已知坏着"的名次
+           仍然 1.0→1.0 没动。所以这一栏要**与一致率一起读**, 不单独当结论。
+    */
+    if (!g_refPrefix.empty() && driftN > 0) {
+        const double klMean = driftKlSum / (double)driftN;
+        const double chRate = 100.0 * (double)driftTop1Changed / (double)driftN;
+        const double chSe = std::sqrt(chRate * (100.0 - chRate) / (double)driftN);
+        std::printf("  漂移 (相对参考 %s):\n", g_refPrefix.c_str());
+        std::printf("    KL(π_ref ‖ π_cur) 均值 : %.6f   (先验之间, 合法集上归一; %lld 个局面)\n",
+                    klMean, driftN);
+        std::printf("    先验 top-1 变化率      : %5.1f%%  (标准误 %.1f%%)  [%lld/%lld]\n",
+                    chRate, chSe, driftTop1Changed, driftN);
+        if (klMean == 0.0 && driftTop1Changed == 0) {
+            std::printf("    自检                   : KL 逐位为 0、top-1 无一变化 "
+                        "⇒ 两份权重同一份 (这条读数本身是可复现的)\n");
+        } else {
+            std::printf("    判读                   : 这是「改了多少」, 不是「变强了没有」——\n"
+                        "                             与一致率一起读; KL 大而一致率不涨 = 白走\n");
+        }
     }
     std::printf("\n说明: 这是**代理指标**(策略是否朝更强玩家靠), 不是棋力; 结论仍要对局来定。\n"
                 "      配对比较的用法: 同一命令只换 --load, 比较两行\"完整着法一致率\"。\n");

@@ -145,6 +145,18 @@ struct Cfg {
     int maxPlies = 120;                 /* 每局手数上限 (到上限判和) */
     int openingPlies = 4;               /* 随机开局步数 */
     int abDepth = 2;                    /* --b=ab 时的搜索深度 */
+    /*
+       [2026-12 借自 AlphaXiang] **闸门必须同时要求"分胜负的局数"够多**。
+       出处: `AlphaXiang/xiangqi_arena.py:794-795` 的晋级判据是
+       `winrate >= 0.55` **且** `non_draw >= 10` (`min_non_draw_games`)。
+       为什么本仓库更需要它: 我们的对局和棋率高达 87% ⇒ 得分率本身几乎**没有分辨力**
+       —— "6 胜 4 负 90 和" 的得分率是 55%, 但分胜负只有 10 局; 这说明不了任何事,
+       而旧口径会把它与"30 胜 20 负 50 和"打印成同一个形状的读数。
+       AlphaXiang 那边还有一条同源读数: 12 局的标准误 ≈ **14pp**
+       (`V14S_PHASE1_SEARCH_TUNING.md:253-257`), 10 局筛出 80% 而 50 局只有 62.0%。
+       0 = 关 (回到改动前的口径: 只在 `--min-decisive=0` 下才不打印那一段)。
+    */
+    int minDecisive = 10;
     std::string backboneSac = "mlp";    /* mlp | moe-mlp | tb | dense-tb */
     /*
        [2026-10] PPO 的骨干 (tb | mlp | layer), **A 与 B 各一份**。
@@ -1563,6 +1575,7 @@ static void parseArgs(int argc, char **argv)
     /* [2026-10 第五轮 · 下一步实验] 出招温度 (双方同参数; 见 G_cfg::temp 的注释) */
     else if (const char *v = val("--temp"))   { g_cfg.temp = (float)std::atof(v); }
         else if (const char *v = val("--plies"))  { g_cfg.maxPlies = std::atoi(v); }
+        else if (const char *v = val("--min-decisive")) { g_cfg.minDecisive = std::atoi(v); }
         else if (const char *v = val("--opening")){ g_cfg.openingPlies = std::atoi(v); }
         else if (const char *v = val("--depth"))  { g_cfg.abDepth = std::atoi(v); }
         else if (const char *v = val("--backbone-sac")) { g_cfg.backboneSac = v; }
@@ -2367,6 +2380,16 @@ int main(int argc, char **argv)
     /* [2026-10 第五轮 · 下一步实验] 材料差的二阶矩与样本数 (用来给 95% CI) */
     double aMatDiffSqAcc = 0.0;
     long long aMatDiffN = 0;
+    /*
+       [2026-12 借自 AlphaXiang] **按颜色分列的胜负** ("aggregate score hides the
+       bottleneck": `v132_black_defense_followup.md:10-24` —— d5 20 局里
+       红 8-0-2 / 90% 而 黑 0-6-4 / 20%, 合计只有 55%: 汇总把瓶颈那一侧盖住了,
+       于是之后他们把"红黑分列"做成强制)。
+       这里记 A 视角: `aRed` = A 执红那几局, `aBlack` 同理。
+       数据本来就在逐局 CSV 的 `a_color` 列里, 只是**汇总不拆** —— 本项只补汇总打印,
+       不参与任何既有统计 (st 的计数一个都不动)。
+    */
+    ScoreStat aRed, aBlack;
     bool anyBroken = false;
     /*
        ================================================================
@@ -2461,6 +2484,13 @@ int main(int argc, char **argv)
         else if (g.score > 0) { st.wins++; }
         else if (g.score < 0) { st.losses++; }
         else                { st.draws++; }
+        /* [2026-12 B2] 按颜色累加 A 视角的胜负 (bad 局不计, 与 st 同一口径) */
+        if (!bad) {
+            ScoreStat &cs = aIsRed ? aRed : aBlack;
+            if (g.score > 0)      { cs.wins++; }
+            else if (g.score < 0) { cs.losses++; }
+            else                  { cs.draws++; }
+        }
 
         /* [2026-11 R2] 结束方式分桶 + "排除截断局"的平行统计 */
         {
@@ -2596,6 +2626,20 @@ int main(int argc, char **argv)
     const double aMs = (aMoveAcc > 0) ? aMsAcc / (double)aMoveAcc : 0.0;
     const double bMs = (bMoveAcc > 0) ? bMsAcc / (double)bMoveAcc : 0.0;
     const double rate = st.rate();
+    /*
+       [2026-12 A5] **闸门: 分胜负的局数够不够** (借自 AlphaXiang 的
+       `winrate >= 0.55 且 non_draw >= 10`, `xiangqi_arena.py:794-795`)。
+       为什么本仓库必须先过这一关: 和棋率 87% ⇒ 得分率几乎不含"谁更强"的信息。
+       "6 胜 4 负 90 和" 的得分率是 55%, 分胜负只有 10 局; 它跟"30 胜 20 负 50 和"
+       在旧的打印里长得一模一样。
+       ⚠ 这一段**只加打印与 CSV 列**, 不改任何既有统计, 也不改退出码 (退出码仍然只看
+         机制违规) —— 历史读数因此仍可比。
+    */
+    const int decisiveCount = st.wins + st.losses;
+    const bool gateOk = (g_cfg.minDecisive <= 0) || (decisiveCount >= g_cfg.minDecisive);
+    const char *gateText = (g_cfg.minDecisive <= 0)
+                               ? "off"
+                               : (gateOk ? "ok" : "INCONCLUSIVE(non_draw<N)");
 
     if (!g_cfg.quiet) {
         std::printf("\n=== 结果 (%s 视角) ===\n", A.label.c_str());
@@ -2604,6 +2648,19 @@ int main(int argc, char **argv)
         std::printf("\n");
         std::printf("  得分率    : %.1f%%   95%% Wilson 区间 [%.1f%%, %.1f%%]  -> %s\n",
                     100.0 * rate, 100.0 * lo, 100.0 * hi, st.verdict().c_str());
+        /*
+           [2026-12 A5] 闸门行。位置紧跟得分率 (而不是并进 VERDICT 行): 读的人第一眼
+           要看到的就是"这个得分率有没有分辨力"。
+        */
+        if (g_cfg.minDecisive > 0) {
+            std::printf("  闸门      : 分胜负 %d 局 (要求 >= %d)  -> %s\n", decisiveCount,
+                        g_cfg.minDecisive,
+                        gateOk ? "通过" : "**INCONCLUSIVE: 分胜负局数不足, 得分率无分辨力**");
+            if (!gateOk) {
+                std::printf("              判读: 提高 --plies 让对局分出胜负, 或加 --temp 打散重复和棋; "
+                            " 和棋多时改用「终局材料差」(下面那一行)\n");
+            }
+        }
         /*
            [2026-11 R2] 结束方式与"排除截断局"的得分率 —— 分辨力的第一道改造。
            判读: 截断率越高, 上面那行"全量得分率"就越接近 50% (与棋力无关); 真正该看的是
@@ -2811,6 +2868,32 @@ int main(int argc, char **argv)
                         : (mean + ci < 0.0) ? "**A 在材料上净亏**"
                                             : "材料上分不出差别");
         }
+        /*
+           [2026-12 B2] **按颜色分列**。数据就在逐局 CSV 的 `a_color` 列里, 缺的只是汇总。
+           判读: 两侧差得远 ⇒ 瓶颈只在一侧 (例如"执红能赢、执黑保不住"), 而"合计得分率"
+           是把两件不同的事平均掉的数 —— AlphaXiang 的原话是 "aggregate score hides the
+           bottleneck", 他们据此把红黑分列做成强制。
+        */
+        {
+            const char *who[2] = {"执红", "执黑"};
+            const ScoreStat *cs[2] = {&aRed, &aBlack};
+            for (int k = 0; k < 2; k++) {
+                const ScoreStat &c = *cs[k];
+                if (c.n() == 0) {
+                    std::printf("  按颜色 %s: **没有这一侧的可用局**\n", who[k]);
+                    continue;
+                }
+                double clo = 0.0, chi = 1.0;
+                c.interval(clo, chi);
+                std::printf("  按颜色 %s: A %d 胜 / %d 和 / %d 负   得分率 %5.1f%%"
+                            "   95%% Wilson [%.1f%%, %.1f%%]  -> %s\n",
+                            who[k], c.wins, c.draws, c.losses, 100.0 * c.rate(),
+                            100.0 * clo, 100.0 * chi, c.verdict().c_str());
+            }
+            std::printf("           分胜负局数: 执红 %d / 执黑 %d "
+                        "(这一对数比得分率更能说明「这一半对局有没有信息量」)\n",
+                        aRed.wins + aRed.losses, aBlack.wins + aBlack.losses);
+        }
         std::printf("  损失上报  : A %d 次, B %d 次 (每次 = 一步优化器更新)\n",
                     aReportedTotal, bReportedTotal);
         std::printf("  总耗时    : %.1f s (%.2f s/局)\n", elapsedSec,
@@ -2830,10 +2913,12 @@ int main(int argc, char **argv)
                             "a_pos,b_pos,a_token_dim,b_token_dim,a_dropout,b_dropout,"
                             /* [2026-10 超参搜索] 再追加两列 (同样加在**末尾**) */
                             "a_head_dim,b_head_dim,"
-                            "a_material_diff_avg\n");
+                            "a_material_diff_avg,"
+                            /* [2026-12 B2/A5] 再追加四列 (同样加在**末尾**, 序号不变) */
+                            "decisive,gates_ok,a_red_wdl,a_black_wdl\n");
             std::fprintf(f, "match,%s,%s,%d,%d,%d,%d,%u,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.2f,%s,"
                             "%.3f,%.3f,%d,%d,%lld,%lld,%lld,%lld,%s,%s,%.1f,"
-                            "%s,%s,%d,%d,%.3f,%.3f,%d,%d,%.3f\n",
+                            "%s,%s,%d,%d,%.3f,%.3f,%d,%d,%.3f,%d,%d,%d/%d/%d,%d/%d/%d\n",
                          g_cfg.aName.c_str(), g_cfg.bName.c_str(),
                          st.n(), g_cfg.sims, g_cfg.maxPlies, g_cfg.openingPlies, g_cfg.seed,
                          st.wins, st.losses, st.draws, st.broken, rate, lo, hi,
@@ -2848,7 +2933,10 @@ int main(int argc, char **argv)
                          A.tokenDimUsed, B.tokenDimUsed,
                          (double)A.expertDropoutUsed, (double)B.expertDropoutUsed,
                          A.headDimUsed, B.headDimUsed,
-                         st.n() > 0 ? aMatDiffAcc / (double)st.n() : 0.0);
+                         st.n() > 0 ? aMatDiffAcc / (double)st.n() : 0.0,
+                         decisiveCount, gateOk ? 1 : 0,
+                         aRed.wins, aRed.draws, aRed.losses,
+                         aBlack.wins, aBlack.draws, aBlack.losses);
             std::fclose(f);
             if (!g_cfg.quiet) { std::printf("  CSV       : %s\n", g_cfg.csvPath.c_str()); }
         } else if (!g_cfg.quiet) {
@@ -2856,12 +2944,19 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 退出码只看机制: 非法走法 => 非 0; 比分与统计不影响 */
+    /*
+       退出码只看机制: 非法走法 => 非 0; 比分与统计不影响。
+       ⚠ 闸门 (A5) **只加在行尾**, 不插到中间: `run_ladder.ps1:76` 与
+         `run_round_robin.ps1:84` 都用 `(\d+)/(\d+)/(\d+)` 抓**第一个**三段式,
+         `run_ladder.ps1:77` 用 `=(\d+(\.\d+)?)%` 抓**第一个**百分比 ——
+         新 token 里既没有斜杠也没有 `=数字%`, 所以两个解析器都不受影响。
+    */
     std::printf("VERDICT: %s | %s vs %s | 局数=%d 比分=%d/%d/%d 得分率=%.1f%% "
-                "区间[%.1f,%.1f] Elo%+.0f %s\n",
+                "区间[%.1f,%.1f] Elo%+.0f %s | 闸门:%s(分胜负%d,阈值%d)\n",
                 anyBroken ? "FAIL" : "PASS",
                 g_cfg.aName.c_str(), g_cfg.bName.c_str(), st.n(),
                 st.wins, st.losses, st.draws, 100.0 * rate,
-                100.0 * lo, 100.0 * hi, st.eloDiff(), st.verdict().c_str());
+                100.0 * lo, 100.0 * hi, st.eloDiff(), st.verdict().c_str(),
+                gateText, decisiveCount, g_cfg.minDecisive);
     return anyBroken ? 1 : 0;
 }
