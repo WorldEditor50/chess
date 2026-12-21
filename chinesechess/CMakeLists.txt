@@ -2171,6 +2171,36 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(bench_policy_agreement)
 
+    # ------------------------------------------- 老师-学生差距探针 (失败挖掘 filter)
+    # **不进 ctest**: 读数随权重变化, 是诊断尺子不是断言。手动跑:
+    #   cmake --build <build> --target bench_teacher_gap
+    #   <build>/bench_teacher_gap --positions=200 --sims=80 --depth=4 ^
+    #       --load=weights/ppomcts_mlp_agent.dat --backbone=mlp --cpuct=0.7
+    # 它补的是"老师的首选着法在**先验 top-K 之外**还是在里面被搜索推掉"这个口径 ——
+    # 前者 = 知识缺口 (换更强老师打标签, 即 AlphaXiang 的 closed loop),
+    # 后者 = 搜索/估值问题 (标签补不了)。见
+    # chinesechess/docs/selfplay_stall_2026_12.md。
+    add_executable(bench_teacher_gap
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/bench_teacher_gap_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(bench_teacher_gap PRIVATE ${SRC_DIR})
+    target_link_libraries(bench_teacher_gap PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(bench_teacher_gap PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(bench_teacher_gap PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(bench_teacher_gap)
+
     # ------------------------------------------- 价值头蒸馏 (Step 2)
     # **不进 ctest**: 它跑 AB 搜索打分 + 训练 critic, 分钟级。手动跑:
     #   cmake --build <build> --target bench_ppo_distill
