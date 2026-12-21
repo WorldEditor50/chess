@@ -2311,6 +2311,17 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
             /* 没有"实际走过的那一手" / 没有 p_old ⇒ 这一条在新口径下没有 ρ 可算 */
             ppoMissingAction_++;
             dlogit.assign(n, 0.0f);
+        } else if (advantage < ppoAdvDropBelow) {
+            /*
+               [2026-12-23] **AWR 式"挑更好的数值来训练"**: A 低于门槛的样本直接不学
+               （`ppoAdvDropBelow` 默认 −1e30 ⇒ 这一支永远不会走 ⇒ 逐位不变）。
+               为什么要它: 优势是我们唯一"哪一步更好"的信号; AWR 的做法是只放大
+               `A > 0` 那些步 (w = exp(A/β))。这里把它拆成两个可分别开关的件,
+               这是"**丢**"的那一件 (另一件是下面的权重)。
+               ⚠ 与裁剪分工不同: 裁剪管"这一样本能走多远", 这件管"要不要学它"。
+            */
+            ppoAdvDropped_++;
+            dlogit.assign(n, 0.0f);
         } else {
             const bool ok = RL::ppoPolicyGradSparse(probs, oldProb, legalIdx, sampledAction,
                                                     advantage, clipEps, 1.0f, dlogit);
@@ -2328,6 +2339,21 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
                         dlogit[i] += (float)((double)entropyCoef * (double)probs[i]
                                              * (hTilde - std::log((double)probs[i] + 1e-8) - 1.0));
                     }
+                }
+                /*
+                   [2026-12-23] AWR 式的**权重**那一件: `w = exp(clamp(A/β, ±20))`。
+                   A 已做局内标准化 (均值 0 / 标准差 1) ⇒ β 的单位是"几个标准差":
+                   β=1 ⇒ A=+1σ 的步被放大 e 倍, A=−1σ 的步被缩到 1/e。
+                   默认 β=0 ⇒ 不做任何缩放 (逐位不变)。
+                */
+                if (ppoAdvBeta > 0.0f) {
+                    double x = (double)advantage / (double)ppoAdvBeta;
+                    if (x > 20.0) { x = 20.0; }
+                    if (x < -20.0) { x = -20.0; }
+                    const float w = (float)std::exp(x);
+                    for (std::size_t i = 0; i < n; i++) { dlogit[i] *= w; }
+                    ppoWeightSum_ += (double)w;
+                    ppoWeightCount_++;
                 }
             } else {
                 /*
@@ -2410,6 +2436,18 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
     sparsePolicyBackward(state, legalIdx, dlogit);
 
     /* ---- Critic: 与全量路径完全一致 (只多一条值域约束, 见 ppo.h 的 clampValue) ---- */
+    /*
+       [2026-12-23] **加长 critic 更新周期**: 这一批不更 critic (见 learnFromReplay 里
+       `criticUpdateThisBatch_` 的说明与 ppo.h 的 `ppoCriticEvery`)。
+       ⚠ 整段跳过 = 连 `critic.forward` 都不跑 ⇒ 诊断累加也不计 (否则 critic 的读数会
+         假装"学了 100 次"而其实只学了 100/K 次)。actor 那一支在上面已经做完。
+    */
+    if (!criticUpdateThisBatch_) {
+        batchLossSum += 0.0;          /* critic 的 MSE 这一批没有读数 (不掺一个假的进去) */
+        batchActorLossSum += ce;
+        batchLossCount++;
+        return;
+    }
     const double vt = (clampValue > 0.0f)
                           ? (double)std::min(std::max(valueTarget, -clampValue), clampValue)
                           : (double)valueTarget;
@@ -3418,6 +3456,22 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
     Tensor target((std::size_t)actionDim, 1);
     /* 有放回采样, 与 rl/dqn.cpp 的 learn() 同一做法 */
     std::uniform_int_distribution<std::size_t> pick(0, replay.size() - 1);
+
+    /*
+       [2026-12-23] **加长 critic 更新周期**: `ppoCriticEvery = K > 1` 时, critic 每 K 个
+       优化器步才更一次 (本批的 critic 前向/反向整段跳过 ⇒ 不累积梯度 ⇒ applyGradients
+       对它等于空转; actor 那一支照旧每步都更)。
+       为什么是"按批"决定而不是"按样本": critic 的梯度是这一批所有样本的和, 只在批级别
+       才存在"这一步更不更它"这个选择; 按样本切会让同一批里一半样本的方向没有 V 的影子。
+       ⚠ 默认 `ppoCriticEvery = 1` ⇒ 这个开关一字节都不改 (逐位不变)。
+    */
+    if (ppoCriticEvery > 1) {
+        criticUpdateThisBatch_ = ((criticBatchSerial_ % (long long)ppoCriticEvery) == 0);
+    } else {
+        criticUpdateThisBatch_ = true;
+    }
+    criticBatchSerial_++;
+    if (criticUpdateThisBatch_) { ppoCriticTaken_++; } else { ppoCriticSkipped_++; }
 
     resetMoeBatchStats();
     /*

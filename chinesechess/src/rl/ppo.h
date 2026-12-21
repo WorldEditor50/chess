@@ -992,6 +992,59 @@ public:
     float ppoGaeLambda = 0.95f;
     bool  ppoAdvNormalize = true;
     /*
+       ================================================================
+       [2026-12-23] **两个真 PPO 的优化旋钮**（默认值 = 不改行为 ⇒ 逐位不变）
+
+       1. `ppoCriticEvery`（**加长 critic 更新周期**）
+          阶段 2 的节拍是"每局 1 次优化器步"，而 RMSProp 逐坐标归一 + `clipGrad`
+          逐张量单位化 ⇒ **每一步每个参数位移恒 ≈ lr**。于是 actor 与 critic 同频
+          被推: actor 每局都动, critic 也每局都动 ⇒ 下一局的 GAE 优势是拿"一个自己
+          也在漂移的 V"算出来的（本仓库既有读数: critic 与**搜索 Q** 的秩相关只有
+          0.176~0.224, 而 value MSE 每局都在 0.06~0.39 之间振荡）。
+          把 critic 改成**每 K 个优化器步才更一次**（K>1）:
+            * 好处: 一个更稳的 V 会给出更稳的优势方向; critic 的更新量也减少 K 倍
+              （"每步恒定位移"的噪声累积因此少 K 倍）；
+            * 代价: critic 追目标更慢（滞后 K 步）。
+          这是**该量的旋钮**（也是用户口径"加长 critic 更新周期"）。默认 1 = 每步都更
+          = 与改动前逐位相同。读数: `ppoCriticTaken_` / `ppoCriticSkipped_`。
+
+       2. `ppoAdvDropBelow` / `ppoAdvBeta`（**AWR 式"挑更好的数值来训练"**）
+          AWR 的做法是 `w = exp(clamp(A/β))` 给样本加权（把"比基线好"的步放大）。
+          本实现在**真 PPO 的策略梯度**上做同一件事, 两个可分别开关的件:
+            * `ppoAdvDropBelow > -inf` ⇒ **A < 门槛的样本直接不学**（并计数）；
+            * `ppoAdvBeta > 0`          ⇒ 策略梯度乘 `w = exp(clamp(A/β, ±20))`
+              （AWR 的权重; 注意 A 已做**局内标准化**, 所以 β 的含义是"几个标准差"）。
+          默认: `-inf` / `0` ⇒ **一个字节都不改**（逐位不变）。
+          读数: `ppoAdvDropped_` / `ppoAdvWeightMean_`。
+          ⚠ 与 PPO 的裁剪是两回事: 裁剪管"这一样本能走多远", 这两个件管"要不要学它"。
+       ================================================================
+    */
+    int   ppoCriticEvery = 1;          /* 1 = 每步都更 critic (现状) */
+    float ppoAdvDropBelow = -1.0e30f;  /* A 低于它就丢弃该样本 (默认关) */
+    float ppoAdvBeta = 0.0f;           /* >0 ⇒ AWR 式权重 exp(clamp(A/β)) (默认关) */
+    long long ppoCriticTaken() const { return ppoCriticTaken_; }
+    long long ppoCriticSkipped() const { return ppoCriticSkipped_; }
+    long long ppoAdvDropped() const { return ppoAdvDropped_; }
+    double ppoAdvWeightMean() const
+    {
+        return (ppoWeightCount_ > 0) ? (ppoWeightSum_ / (double)ppoWeightCount_) : 0.0;
+    }
+    void resetPpoAdvanceCounters()
+    {
+        ppoCriticTaken_ = 0;
+        ppoCriticSkipped_ = 0;
+        ppoAdvDropped_ = 0;
+        ppoWeightSum_ = 0.0;
+        ppoWeightCount_ = 0;
+    }
+    long long ppoCriticTaken_ = 0;
+    long long ppoCriticSkipped_ = 0;
+    long long ppoAdvDropped_ = 0;
+    double ppoWeightSum_ = 0.0;
+    long long ppoWeightCount_ = 0;
+    /* 本批要不要更新 critic (由 learnFromReplay 按 ppoCriticEvery 决定; 默认恒 true) */
+    bool criticUpdateThisBatch_ = true;
+    long long criticBatchSerial_ = 0;    /*
        GAE 优势 (口径与 discountReturns/lambdaReturns **同一套符号约定**: 视角逐手翻转,
        所以"下一步"那两项都取负号):
 

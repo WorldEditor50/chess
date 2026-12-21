@@ -313,6 +313,15 @@ struct Cfg {
     /* [2026-12] 策略目标: distill (默认 = 监督蒸馏) | ppo (真 PPO: 裁剪代理 + GAE) */
     std::string objective = "distill";
     float gaeLambda = -1.0f;     /* <0 = 不改 (用 RL::PPO 的默认 0.95) */
+    /*
+       [2026-12-23] 真 PPO 的两个优化旋钮 (默认值 = 不改行为):
+         --critic-every=K     critic 每 K 个优化器步才更一次 (1 = 每步都更 = 现状);
+         --adv-drop-below=X   A < X 的样本直接不学 (AWR 式"只学更好的数值");
+         --adv-beta=B         AWR 式权重 w = exp(clamp(A/β)) 乘在策略梯度上 (B>0 才开).
+    */
+    int   criticEvery = 1;
+    float advDropBelow = -1.0e30f;   /* −1e30 = 没设 (否则任何真实门槛都可能与它撞号) */
+    float advBeta = 0.0f;
     float overrideHandBlend = -1.0f;
     float overrideCpuct = -1.0f;
     /*
@@ -381,6 +390,9 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--leaf-protocol") { g_cfg.leafProtocol = v; }
         else if (k == "--objective") { g_cfg.objective = v; }
         else if (k == "--gae-lambda") { g_cfg.gaeLambda = (float)std::atof(v.c_str()); }
+        else if (k == "--critic-every") { g_cfg.criticEvery = std::atoi(v.c_str()); }
+        else if (k == "--adv-drop-below") { g_cfg.advDropBelow = (float)std::atof(v.c_str()); }
+        else if (k == "--adv-beta") { g_cfg.advBeta = (float)std::atof(v.c_str()); }
         else if (k == "--hand-blend") { g_cfg.overrideHandBlend = (float)std::atof(v.c_str()); }
         else if (k == "--cpuct") { g_cfg.overrideCpuct = (float)std::atof(v.c_str()); }
         else if (k == "--learn-per-episode") { g_cfg.learnPerEpisode = std::atoi(v.c_str()); }
@@ -731,6 +743,19 @@ int main(int argc, char **argv)
                                      ? RL::PPO::PolicyObjective::ClippedPpo
                                      : RL::PPO::PolicyObjective::Distill;
         if (g_cfg.gaeLambda >= 0.0f) { ag.ppo.ppoGaeLambda = g_cfg.gaeLambda; }
+        if (g_cfg.criticEvery > 1) { ag.ppo.ppoCriticEvery = g_cfg.criticEvery; }
+        if (g_cfg.advDropBelow > -1.0e29f) { ag.ppo.ppoAdvDropBelow = g_cfg.advDropBelow; }
+        if (g_cfg.advBeta > 0.0f) { ag.ppo.ppoAdvBeta = g_cfg.advBeta; }
+        if (ag.ppo.ppoCriticEvery > 1 || ag.ppo.ppoAdvBeta > 0.0f ||
+            ag.ppo.ppoAdvDropBelow > -1.0e29f) {
+            std::printf("  优化旋钮 : critic 每 %d 步更一次 | A 丢弃门槛 %s | AWR 权重 β=%.3f\n",
+                        ag.ppo.ppoCriticEvery,
+                        (ag.ppo.ppoAdvDropBelow > -1.0e29f)
+                            ? (std::to_string((double)ag.ppo.ppoAdvDropBelow)
+                                   + " (A < 它就不学)").c_str()
+                            : "关",
+                        (double)ag.ppo.ppoAdvBeta);
+        }
         std::printf("策略目标: %s%s\n", ag.ppo.policyObjectiveName(),
                     (ag.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo)
                         ? "  (adv = GAE, 见下面的优势行)"
@@ -1461,6 +1486,20 @@ int main(int argc, char **argv)
             std::printf("             优势 |A| 均值 %.4f (GAE lambda=%.2f, 局内标准化=%d)\n",
                         ag.ppo.ppoAdvAbsMean(), (double)ag.ppo.ppoGaeLambda,
                         (int)ag.ppo.ppoAdvNormalize);
+            /*
+               [2026-12-23] 两个优化旋钮的读数 —— 没有它们就分不出"这条优化生效了"
+               与"旋钮没接上" (本仓库一贯的纪律)。
+            */
+            if (ag.ppo.ppoCriticEvery > 1) {
+                std::printf("             critic 周期: 更了 %lld 次 / 跳过 %lld 次 (每 %d 步 1 次)\n",
+                            ag.ppo.ppoCriticTaken(), ag.ppo.ppoCriticSkipped(),
+                            ag.ppo.ppoCriticEvery);
+            }
+            if (ag.ppo.ppoAdvBeta > 0.0f || ag.ppo.ppoAdvDropBelow > -1.0e29f) {
+                std::printf("             AWR 挑选: 丢弃(A<门槛) %lld 条 | 权重均值 %.4f (β=%.3f, 参与 %lld 条)\n",
+                            ag.ppo.ppoAdvDropped(), ag.ppo.ppoAdvWeightMean(),
+                            (double)ag.ppo.ppoAdvBeta, ag.ppo.ppoWeightCount_);
+            }
             if (steps == 0 && clipped == 0) {
                 std::printf("             ⚠ 0 步 ⇒ 新口径**一步都没走** (池里样本缺 sampledAction? "
                             "稀疏头不可用?) —— 别把这次当成 PPO 的读数\n");
