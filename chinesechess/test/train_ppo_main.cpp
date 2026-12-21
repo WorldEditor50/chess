@@ -322,6 +322,8 @@ struct Cfg {
     int   criticEvery = 1;
     float advDropBelow = -1.0e30f;   /* −1e30 = 没设 (否则任何真实门槛都可能与它撞号) */
     float advBeta = 0.0f;
+    /* [2026-12-23 N1] 优势的基线: "critic" (默认, = GAE(V_critic)) | "searchq" (搜索根 Q) */
+    std::string advSource = "critic";
     float overrideHandBlend = -1.0f;
     float overrideCpuct = -1.0f;
     /*
@@ -393,6 +395,7 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--critic-every") { g_cfg.criticEvery = std::atoi(v.c_str()); }
         else if (k == "--adv-drop-below") { g_cfg.advDropBelow = (float)std::atof(v.c_str()); }
         else if (k == "--adv-beta") { g_cfg.advBeta = (float)std::atof(v.c_str()); }
+        else if (k == "--adv-source") { g_cfg.advSource = v; }
         else if (k == "--hand-blend") { g_cfg.overrideHandBlend = (float)std::atof(v.c_str()); }
         else if (k == "--cpuct") { g_cfg.overrideCpuct = (float)std::atof(v.c_str()); }
         else if (k == "--learn-per-episode") { g_cfg.learnPerEpisode = std::atoi(v.c_str()); }
@@ -746,6 +749,12 @@ int main(int argc, char **argv)
         if (g_cfg.criticEvery > 1) { ag.ppo.ppoCriticEvery = g_cfg.criticEvery; }
         if (g_cfg.advDropBelow > -1.0e29f) { ag.ppo.ppoAdvDropBelow = g_cfg.advDropBelow; }
         if (g_cfg.advBeta > 0.0f) { ag.ppo.ppoAdvBeta = g_cfg.advBeta; }
+        if (g_cfg.advSource == "searchq") { ag.ppo.ppoAdvSource = 1; }
+        else if (g_cfg.advSource != "critic") {
+            std::printf("[错误] --adv-source=%s 不认识 (可选 critic | searchq)\n",
+                        g_cfg.advSource.c_str());
+            return 2;
+        }
         if (ag.ppo.ppoCriticEvery > 1 || ag.ppo.ppoAdvBeta > 0.0f ||
             ag.ppo.ppoAdvDropBelow > -1.0e29f) {
             std::printf("  优化旋钮 : critic 每 %d 步更一次 | A 丢弃门槛 %s | AWR 权重 β=%.3f\n",
@@ -1499,6 +1508,11 @@ int main(int argc, char **argv)
                 std::printf("             AWR 挑选: 丢弃(A<门槛) %lld 条 | 权重均值 %.4f (β=%.3f, 参与 %lld 条)\n",
                             ag.ppo.ppoAdvDropped(), ag.ppo.ppoAdvWeightMean(),
                             (double)ag.ppo.ppoAdvBeta, ag.ppo.ppoWeightCount_);
+            }
+            /* [2026-12-23 N1] 优势基线的口径 + "有多少步其实退回了 critic 的 V" */
+            if (ag.ppo.ppoAdvSource == 1) {
+                std::printf("             优势基线: **搜索根 Q** (缺读数退回 critic 的步数 = %lld)\n",
+                            ag.ppo.ppoSearchQMiss());
             }
             if (steps == 0 && clipped == 0) {
                 std::printf("             ⚠ 0 步 ⇒ 新口径**一步都没走** (池里样本缺 sampledAction? "

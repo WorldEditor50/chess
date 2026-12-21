@@ -68,11 +68,23 @@ public:
        默认 -1 ⇒ 老口径 (`policyObjective == Distill`) 完全不读它 ⇒ 逐位不变。
     */
     int sampledAction;
+    /*
+       [2026-12-23 N1] **搜索根 Q**（这一手搜索完、走子方视角的根 Q）与"有没有这个读数"。
+
+       为什么需要: 真 PPO 的优势目前是 `GAE(V_critic)`, 而 critic 与**搜索 Q** 的秩相关
+       只有 0.176~0.224（本仓库既有读数）⇒ 优势里的 V 很可能是噪声。
+       "**用搜索 Q 当基线**"这条路需要**每一步**的根 Q, 而以前只存了最后一步那个标量
+       (`searchValueRoot`), 且只在 `valueMixSearch > 0` 时才去取 `getQ()`。
+       默认 `hasSearchQ = false` ⇒ 老口径完全不读这两个字段 ⇒ 逐位不变。
+    */
+    float searchQ;
+    bool  hasSearchQ;
 public:
-    Step() : reward(0.0f), potential(0.0f), sampledAction(-1) {}
+    Step() : reward(0.0f), potential(0.0f), sampledAction(-1), searchQ(0.0f),
+             hasSearchQ(false) {}
     Step(const Tensor& s, const Tensor& a, float r)
         :state(s.clone()), action(a.clone()), reward(r), potential(0.0f),
-         sampledAction(-1) {}
+         sampledAction(-1), searchQ(0.0f), hasSearchQ(false) {}
 };
 
 }

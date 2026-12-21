@@ -3356,9 +3356,20 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     */
     std::vector<float> advantages;
     if (ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo && !trajectory.empty()) {
+        /*
+           [2026-12-23 N1] **优势的基线**: `ppoAdvSource == 1` ⇒ 用这一手的**搜索根 Q**
+           当 V (它比 critic 的输出更会排搜索 Q —— critic 与搜索 Q 的秩相关只有
+           0.176~0.224)。缺那一步的读数就退回 critic 的 V 并计数 (静默混两种基线更糟)。
+           默认 0 ⇒ 与改动前逐位相同 (只调 ppo.value, 一次 `getQ()` 都不多调)。
+        */
         std::vector<float> gaeValues(trajectory.size(), 0.0f);
         for (std::size_t t = 0; t < trajectory.size(); t++) {
-            gaeValues[t] = (float)ppo.value(trajectory[t].state);
+            if (ppo.ppoAdvSource == 1 && trajectory[t].hasSearchQ) {
+                gaeValues[t] = trajectory[t].searchQ;
+            } else {
+                if (ppo.ppoAdvSource == 1) { ppo.ppoSearchQMiss_++; }
+                gaeValues[t] = (float)ppo.value(trajectory[t].state);
+            }
         }
         std::vector<float> stepRewards(trajectory.size(), 0.0f);
         for (std::size_t t = 0; t < trajectory.size(); t++) {
@@ -5475,10 +5486,16 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                           ep, moveNum, nodes.size());
             /*
                [2026-10 第六轮] 记下这一手搜索根的 Q（塑形后的值、根走棋方视角）。
-               只在 `valueMixSearch > 0` 时读 —— 关着时连 `getQ()` 都不调,
-               保证默认路径与改动前逐位相同。
+               [2026-12-23 N1] 取它的条件放宽到"真 PPO 用搜索 Q 当优势基线"这条新口径:
+                 `valueMixSearch > 0` (老的"价值目标混搜索 Q") **或**
+                 `policyObjective == ClippedPpo && ppoAdvSource == 1` (新的优势基线)。
+               两个条件都不成立时**连 getQ() 都不调** ⇒ 默认路径与改动前逐位相同。
             */
-            if (valueMixSearch > 0.0f) {
+            const bool needRootQ =
+                (valueMixSearch > 0.0f) ||
+                (ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo
+                 && ppo.ppoAdvSource == 1);
+            if (needRootQ) {
                 const AZNode &rootNode = nodes[(std::size_t)rootID];
                 lastRootQ = (float)rootNode.getQ();
                 lastRootQValid = (rootNode.visitCount > 0);
@@ -5551,6 +5568,13 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                     trajectory.back().potential = potentialOf(chess.sideToMove);
                     /* [2026-12] 真 PPO 要用: 这一手**实际走了哪个动作** (绝对下标) */
                     trajectory.back().sampledAction = chosenAction;
+                    /*
+                       [2026-12-23 N1] 这一手的**搜索根 Q** (走子方视角) —— 只在
+                       `ppoAdvSource == 1` (用搜索 Q 当优势基线) 或 valueMixSearch>0 时有值;
+                       否则 `hasSearchQ=false` ⇒ 新口径会退回 critic 的 V 并计数。
+                    */
+                    trajectory.back().searchQ = lastRootQ;
+                    trajectory.back().hasSearchQ = lastRootQValid && lastRootMover == currentColor;
 
                     /* Train PPO on complete trajectory */
                     if (!trajectory.empty()) {
@@ -5603,6 +5627,9 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                 trajectory.back().potential = potentialOf(chess.sideToMove);
                 /* [2026-12] 真 PPO 要用: 这一手**实际走了哪个动作** (绝对下标) */
                 trajectory.back().sampledAction = chosenAction;
+                /* [2026-12-23 N1] 这一手的搜索根 Q (走子方视角; 没取到 ⇒ hasSearchQ=false) */
+                trajectory.back().searchQ = lastRootQ;
+                trajectory.back().hasSearchQ = lastRootQValid && lastRootMover == currentColor;
 
                 /* Switch side */
                 currentColor = (currentColor == Stone::COLOR_RED)

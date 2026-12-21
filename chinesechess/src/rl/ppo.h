@@ -1022,6 +1022,18 @@ public:
     int   ppoCriticEvery = 1;          /* 1 = 每步都更 critic (现状) */
     float ppoAdvDropBelow = -1.0e30f;  /* A 低于它就丢弃该样本 (默认关) */
     float ppoAdvBeta = 0.0f;           /* >0 ⇒ AWR 式权重 exp(clamp(A/β)) (默认关) */
+    /*
+       [2026-12-23 N1] **优势的基线从哪来**:
+         0 = `GAE(V_critic)` —— critic 的输出 (现状)。⚠ 它与**搜索 Q** 的秩相关只有
+             0.176~0.224 ⇒ 优势里的 V 很可能是噪声。
+         1 = `GAE(搜索根 Q)` —— 用每一步**搜索根 Q** 当基线 (`trajectory[t].searchQ`)。
+             取不到那一步 (hasSearchQ == false) 就退回 critic 的 V 并计数
+             (`ppoSearchQMiss_`) —— 静默混两种基线比缺一个更糟。
+       默认 0 ⇒ 逐位不变。
+    */
+    int ppoAdvSource = 0;
+    long long ppoSearchQMiss() const { return ppoSearchQMiss_; }
+    long long ppoSearchQMiss_ = 0;
     long long ppoCriticTaken() const { return ppoCriticTaken_; }
     long long ppoCriticSkipped() const { return ppoCriticSkipped_; }
     long long ppoAdvDropped() const { return ppoAdvDropped_; }
