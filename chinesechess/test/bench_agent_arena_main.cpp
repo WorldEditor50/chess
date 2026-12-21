@@ -2334,6 +2334,32 @@ int main(int argc, char **argv)
         std::printf("  存盘    : A -> %s %s | B -> %s %s\n",
                     pA.empty() ? "(none)" : pA.c_str(), rA.c_str(),
                     pB.empty() ? "(none)" : pB.c_str(), rB.c_str());
+        /*
+           [2026-12-23] **真 PPO 路径的读数** (只在 `--objective-ppo-*=ppo` 下非零)。
+           这一节必须印: 统一训练流程的 stage 2 走的就是 arena 的 train 模式,
+           没有这三行的话"这一轮到底跑的是哪个策略目标"在日志里查不出来
+           (本仓库在"旋钮静默没接上"上栽过多次 —— 见 selfplay_stall_2026_12.md §2.4)。
+        */
+        for (int side = 0; side < 2; side++) {
+            RL::PPO *pp = (side == 0) ? (A.ppo ? &A.ppo->ppo : nullptr)
+                                      : (B.ppo ? &B.ppo->ppo : nullptr);
+            if (pp == nullptr) { continue; }
+            std::printf("  %s 策略目标: %s\n", side == 0 ? "A" : "B", pp->policyObjectiveName());
+            if (pp->policyObjective != RL::PPO::PolicyObjective::ClippedPpo) { continue; }
+            const long long steps = pp->ppoObjectiveSteps();
+            const long long clipped = pp->ppoClippedActions();
+            const double share = (steps + clipped > 0)
+                                     ? (100.0 * (double)clipped / (double)(steps + clipped))
+                                     : 0.0;
+            std::printf("  %s 真PPO: 走了梯度 %lld 步 | 被裁/无信号 %lld 步 (%.1f%%) | "
+                        "缺 sampledAction %lld | 分层拒绝 %lld | 优势 |A| 均值 %.4f\n",
+                        side == 0 ? "A" : "B", steps, clipped, share,
+                        pp->ppoMissingAction(), pp->ppoRefusedHier(), pp->ppoAdvAbsMean());
+            if (steps == 0 && clipped == 0) {
+                std::printf("    ⚠ 0 步 ⇒ 新口径**一步都没走** (缺 sampledAction? 稀疏头不可用?) "
+                            "—— 别把这一轮当成 PPO 的读数\n");
+            }
+        }
         std::printf("VERDICT: PASS (train) games=%d sims=%d seed=%u\n",
                     half, g_cfg.sims, g_cfg.seed);
         return 0;

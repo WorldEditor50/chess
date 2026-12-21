@@ -182,3 +182,39 @@ sims / moves / 开局集）全同 —— 否则又成了"两个变量一起动"�
 * **在线路径（`learnSelfPlay`，每手一次更新）没接新口径**：它是 one-hot 目标 + 回报加权
   （`advantagePolicy`），与自对弈那条路是两回事。
 
+### 6.6 统一训练流程（SFT → RL 自对弈 → 评估）的开关 —— 本轮接上
+
+用户口径："**在监督蒸馏训练之后就使用 RL 算法进行自我对弈**"。
+仓库里那条统一流程脚本本来就有（`chinesechess/tools/train_pipeline_tjong_2026_12_18.ps1`：
+`stage 0 seed → stage 1 SFT(train_bc 软目标) → stage 1b AWR(可选) → stage 2 RL 自对弈
+(bench_agent_arena --mode=train --a=ppo --b=ppo) → stage 3 评估`），本轮只加**一个开关**：
+
+```powershell
+# 默认 distill = 老口径（逐位不变）；要真 PPO 就把 stage 2 的策略目标换成 ppo
+powershell -NoProfile -File chinesechess\tools\train_pipeline_tjong_2026_12_18.ps1 `
+    -Base weights/ppomcts_mlp_agent.dat -Out weights/_my_rlppo `
+    -SftRounds 20 -RlRounds 4 -RlGames 10 -RlSims 800 -RlPlies 200 `
+    -Objective ppo -GaeLambda 0.95
+```
+
+* 新增参数 `-Objective distill|ppo` 与 `-GaeLambda`（默认 `distill` / 0.95）⇒ 传给
+  stage 2 的 `--objective-ppo-a/b` 与 `--gae-lambda-a/b`（两侧同值，自对弈对称）。
+* stage 1（SFT）**不受影响**：BC 没有奖励与优势，`policyObjective` 只在 `commitEpisode`
+  → `learnFromReplay` 那条路上被读。
+* **`bench_agent_arena --mode=train` 也补上了真 PPO 读数**（否则"这一轮跑的是哪个目标"
+  在日志里查不出来）。本机实跑（`--objective-ppo-a/b=ppo --games=4 --sims=200 --plies=60
+  --load-a/b=weights/ppomcts_mlp_agent.dat --seed=20261223`）：
+
+  | 侧 | 走了梯度 | 被裁/无信号 | 缺 sampledAction | 分层拒绝 | 优势 \|A\| 均值 |
+  |---|---|---|---|---|---|
+  | A | **400 步** | 112 步（**21.9%**） | 0 | 0 | 0.7513 |
+  | B | **439 步** | 73 步（**14.3%**） | 0 | 0 | 0.8056 |
+
+  `VERDICT: PASS (train)`，两侧权重都存盘（`_a_/_b_` 前缀）。
+  ⚠ 裁剪份额 14~22% —— 与 PPO 论文里 `clip_frac ≈ 0.1–0.3` 的常见区间同档，
+  说明信任域**在真的起作用**（而不是"ρ 恒为 1 的假裁剪"，那是本仓库 2026-09 之前的形状）。
+
+⚠ 本条读数只是"机制通了"：4 局 × 200 模拟、权重来自蒸馏检查点，**不宣称棋力**。
+棋力级 A/B 仍是 §3 的 S4（`-Objective ppo` vs 默认，≥100 局 × 3 seeds，靶 47.5%）。
+
+

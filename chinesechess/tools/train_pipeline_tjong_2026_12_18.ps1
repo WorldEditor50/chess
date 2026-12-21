@@ -3,6 +3,9 @@
 #   stage 0  seed    : copy the base checkpoint into the working prefix (resumable)
 #   stage 1  SFT     : train_bc.exe, SOFT targets (multi-depth vote, depths 1..N)
 #   stage 2  RL      : bench_agent_arena --mode=train --a=ppo --b=ppo  (self-play, loads+saves)
+#                      [2026-12-23] -Objective ppo switches THIS stage from supervised
+#                      distillation to the real PPO (clipped surrogate on the sampled action
+#                      + GAE advantages). Default `distill` = the old behaviour, bit-identical.
 #                      --> this stage is where the Tjong knobs live:
 #                          CHESS_PPO_AWR_BETA / CHESS_PPO_DRAW_DENSE / CHESS_PPO_FAN_BACK /
 #                          CHESS_PPO_AUX_OPP   (all default 0 = the old mouth)
@@ -48,7 +51,16 @@ param(
     [double]$AuxDanger = 0.0,
     [int]$EvalGames   = 8,
     [int]$EvalSimsPpo = 1600,
-    [int]$EvalSimsMcts = 800
+    [int]$EvalSimsMcts = 800,
+    # [2026-12-23] Stage 2 (RL self-play) policy objective.
+    #   distill = supervised distillation (dL/dz = p - t on the search visit distribution).
+    #             This is what the old "PPO" mouth actually did => default, bit-identical.
+    #   ppo     = the REAL PPO: ratio only on the SAMPLED action (rho = p(a)/p_old(a)),
+    #             advantage = GAE(V_critic), clipped surrogate min(rho*A, clip(rho)*A).
+    # Stage 1 (SFT) is unchanged -- this switch only affects stage 2.
+    # See chinesechess/docs/ppo_vs_distill_split_2026_12.md.
+    [string]$Objective = 'distill',
+    [double]$GaeLambda = 0.95
 )
 $ErrorActionPreference = 'Continue'
 $bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release'
@@ -188,9 +200,16 @@ for ($r = 1; $r -le $RlRounds; $r++) {
     # --a=ppo --b=ppo: each side runs its OWN self-play half; the A side's weights are kept.
     # (same kind on both sides now gets an `_a_` / `_b_` prefix -- before this commit the two
     #  sides wrote the SAME file and A's work was silently overwritten by B's.)
+    # [2026-12-23] --objective-ppo-a/b picks the POLICY OBJECTIVE for this self-play round:
+    #   distill (default) = supervised distillation;  ppo = the real PPO (clipped surrogate
+    #   + GAE). Both sides get the same value so the self-play round is symmetric.
+    # The run prints a "real PPO" counter block (steps / clipped share / |A| mean) when ppo
+    # is active -- grep the log for it before believing a PPO round did anything.
     $toolOut = & .\bench_agent_arena.exe --mode=train --a=ppo --b=ppo `
         "--games=$RlGames" "--sims=$RlSims" "--plies=$RlPlies" '--seed=20261218' `
         '--backbone-ppo-a=mlp' '--backbone-ppo-b=mlp' `
+        "--objective-ppo-a=$Objective" "--objective-ppo-b=$Objective" `
+        "--gae-lambda-a=$GaeLambda" "--gae-lambda-b=$GaeLambda" `
         "--load-a=$Out" "--load-b=$Out" "--save-prefix=$sp" 2>&1
     Say ("rl round {0} wall={1:N1}s exit={2}" -f $r, $sw.Elapsed.TotalSeconds, $LASTEXITCODE)
     $toolOut | Out-File -FilePath $log -Append -Encoding utf8
