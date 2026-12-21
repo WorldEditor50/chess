@@ -217,4 +217,117 @@ powershell -NoProfile -File chinesechess\tools\train_pipeline_tjong_2026_12_18.p
 ⚠ 本条读数只是"机制通了"：4 局 × 200 模拟、权重来自蒸馏检查点，**不宣称棋力**。
 棋力级 A/B 仍是 §3 的 S4（`-Objective ppo` vs 默认，≥100 局 × 3 seeds，靶 47.5%）。
 
+---
+
+## 7. 胜率验证：监督蒸馏 → 真 PPO 自对弈 → 对 ab-3（2026-12-23，本轮）
+
+用户口径："**验证 ppo 算法胜率，先监督蒸馏再执行 RL 自我对弈**"。
+本文件就是那次的第一发：**3 条臂、同协议、同开局集**，靶是对 ab-3。
+
+### 7.1 三个阶段的实际命令与读数
+
+**① 监督蒸馏（SFT）**：`train_bc`（软目标，老师 = AB 深度 3）
+
+```
+train_bc --agent=ppo-mlp --positions=96 --depth=3 --epochs=3 --batch=16 --lr=0.001 ^
+         --opening=8 --seed=20261223 --holdout=24 --soft=1 --soft-depths=3 ^
+         --load=weights/ppomcts_mlp_agent.dat --save=build/_ppo_sft
+```
+读数：标注 92 训练 / 4 留出（1.6 s）；**CE 训练 4.4331 → 2.6926（1.65×）**、
+留出 4.1284 → 3.4429（1.20×）；prior top-1 训练 1.09% → **27.17%**；18 次更新；
+`train/留出 CE 差 = 0.750`（< 1 ⇒ 还没过拟合）。
+
+**② 真 PPO 自对弈**：`train_ppo --objective=ppo --leaf-protocol=prod`
+
+```
+train_ppo --objective=ppo --leaf-protocol=prod --backbone=mlp --load=build/_ppo_sft ^
+          --games=100 --sims=400 --moves=200 --opening=4 --seed=20261223 --save=build/_ppo_rl
+```
+读数（这一行是"新口径真的在算"的证据）：
+
+| 项 | 读数 |
+|---|---|
+| 走了梯度 / 被裁 | **9249 步** / **3551 步（27.7%）** |
+| 缺 `sampledAction` / 分层拒绝 | **0** / **0** |
+| 优势 \|A\| 均值 | **0.7457**（GAE λ=0.95、局内标准化） |
+| 优化器步数 | 100 步（每局 1 次批学习，100 局） |
+| 自对弈数据质量闸门（A3） | 和棋率 **12.0%** / 分胜负率 **88.0%** ⇒ **通过** |
+| critic | value MSE 0.3941；\|target\| 0.8086 vs \|V\| 0.5215（critic 还没长到目标的量级） |
+
+**③ 评估（3 条臂，逐字相同的协议）**：ab-3、1600 模拟、60 个配对开局（换先）、seed=20261220
+
+```
+bench_agent_arena --mode=match --a=ppo --b=ab --depth=3 --backbone-ppo-a=mlp ^
+    --load-a=<臂> --sims-a=1600 --sims-b=1 --hand-blend-ppo-a=1.0 --cot-ppo-a=2 ^
+    --games=120 --plies=200 --opening=4 --seed=20261220 --paired-openings
+```
+
+### 7.2 三条臂的胜率（同一轮、同协议）
+
+| 臂 | 得分率 | Wilson 95% | 局分（胜/负/和） | 配对 t（对 50%） | 终局材料差 | 闸门 |
+|---|---|---|---|---|---|---|
+| 记录基线 `weights/ppomcts_mlp_agent.dat`（2026-12-20） | 34.2% | [26.3, 43.0] | 17 / 55 / 48 | −5.13 | −0.7 | ok（分胜负 72） |
+| **① SFT 起点** `build/_ppo_sft` | **38.3%** | [30.1, 47.3] | 21 / 49 / 50 | −3.68 | −0.6 | ok（70） |
+| **② 真 PPO RL** `build/_ppo_rl` | **35.0%** | [27.1, 43.9] | 18 / 54 / 48 | −4.84 | −0.8 | ok（72） |
+
+**② 对 ① 的配对检验**（按开局配对，n=60 个开局 × 每开局 2 局，从两臂的逐局 CSV 重算）：
+
+> **RL − SFT = −3.3 个百分点｜标准误 3.9pp｜配对 t = −0.85｜95% CI [−11.0, +4.3]pp**
+
+**RL 把策略推了多远**（`bench_policy_agreement --load=RL --reference=SFT`，64 局面）：
+
+> **KL(π_SFT‖π_RL) = 0.170240｜先验 top-1 变化率 57.8%（37/64，SE 6.2）**
+
+### 7.3 读法（三条，别只报一个数）
+
+1. **RL 阶段没有可测的提升**：点估计 **−3.3pp**、**t = −0.85**（远不到显著）。
+   三条臂与 ab-3 都是**决定性负**（t = −3.68 … −5.13），没有一条接近 50%。
+2. **但 RL 确实在动**：走了 9249 步梯度、27.7% 被裁（信任域在工作）、优势 |A| 均值 0.75，
+   并且把**先验 top-1 换掉了 57.8%**（KL 0.17）—— 这正是
+   "**KL 大而一致率不涨 = 白走**"的形状（AlphaXiang 的伴生读数，本文件 §3 的
+   `v13_bottleneck_last_try` 同源；本仓库"价值侧到不了策略"的诊断也指向同一处）。
+3. **SFT 那一格反而涨了 4.1pp**（34.2% → 38.3%）—— 但它与 RL 的 −3.3pp 都落在噪声里：
+   同一条轴上**换种子的点估计差 6.7pp**（既有读数 47.5% vs 40.8%），本轮只有 **1 个种子**。
+
+### 7.4 这次没做到的部分（决定下一发）
+
+* **只有 1 个种子**。要写结论得 ≥3 seeds（本轮 3 臂的 CI 都跨过 0 附近，单臂分辨率 ±7pp）。
+* **剂量明显低于既有最好配置**：本文件 §6.3 的靶 47.5% 用的是 **300 局 × 1600 模拟标签**；
+  本轮 RL 只有 **100 局 × 400 模拟**（约 1/12 的模拟量）。"没提升"里有多少是
+  "剂量不够"、有多少是"优势方向不对"，这一发**分不开**。
+* **优势来源是最大嫌疑**：`A = GAE(V_critic)`，而 critic 与**搜索 Q** 的秩相关只有
+  **0.176–0.224**（本文件 §4 的 D1）；本轮 critic 的目标 0.81 / 输出 0.52，还没到量级。
+  ⇒ 下一发最该做的是把基线换成**搜索根 Q**（`--value-mix-search` 那条通路已经有数据），
+  或先做 `returns[t] − V_t`（λ=0 极限）与 GAE 的对照。
+* **SFT 只有 96 个局面**（92 训练）—— 这一格的 4.1pp 涨落不该被读成"SFT 更强"。
+* 对照臂是"另一套权重 + 同一批开局"，不是**同一批对局**；本文件的配对检验是
+  **按开局配对**（与仓库既有口径一致），比各自打锚点的点估计可靠，但仍不是同场配对。
+
+### 7.5 复跑（本轮的命令逐条可复制）
+
+```bat
+train_bc --agent=ppo-mlp --positions=96 --depth=3 --epochs=3 --batch=16 --lr=0.001 ^
+         --opening=8 --seed=20261223 --holdout=24 --soft=1 --soft-depths=3 ^
+         --load=weights/ppomcts_mlp_agent.dat --save=build/_ppo_sft
+train_ppo --objective=ppo --leaf-protocol=prod --backbone=mlp --load=build/_ppo_sft ^
+          --games=100 --sims=400 --moves=200 --opening=4 --seed=20261223 --save=build/_ppo_rl
+bench_agent_arena --mode=match --a=ppo --b=ab --depth=3 --backbone-ppo-a=mlp ^
+    --load-a=build/_ppo_rl --sims-a=1600 --sims-b=1 --hand-blend-ppo-a=1.0 --cot-ppo-a=2 ^
+    --games=120 --plies=200 --opening=4 --seed=20261220 --paired-openings ^
+    --games-csv=build/_ab3_rl_120.csv --csv=build/_ab3_rl_sum.csv
+:: 对照臂把 --load-a 换成 build/_ppo_sft（或记录基线 weights/ppomcts_mlp_agent.dat）
+bench_policy_agreement --positions=64 --sims=8 --depth=2 --backbone=mlp --cpuct=0.7 ^
+    --load=build/_ppo_rl --reference=build/_ppo_sft        :: 漂移 (KL / top-1 变化率)
+```
+
+### 7.6 一句话
+
+**"先监督蒸馏、再真 PPO 自对弈"这条流程这轮**跑通了、每一步都有读数**：
+SFT（CE 4.43→2.69，prior top-1 1.1%→27.2%）→ 真 PPO 自对弈（9249 步梯度、27.7% 被裁、
+\|A\| 0.75、A3 闸门通过）→ 对 ab-3 **35.0%（SFT 起点 38.3%、记录基线 34.2%）**，
+RL 相对 SFT **−3.3pp、t=−0.85（噪声内）**；而 RL 把先验 top-1 换掉了 **57.8%**
+（KL 0.17）—— **动了，但没变强**。下一发要动的是**优势的来源**（critic 排不动搜索 Q），
+不是继续加开关。
+
+
 
