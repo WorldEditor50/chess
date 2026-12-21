@@ -110,7 +110,7 @@ void ChessBoard::startupLoad()
     /*
        ---- 这一段的教训 (2026-09): "写出来的文件名"必须只有**一个来源** ----
        启动扫描的表、defaultWeightPath()、各 agent 的 saveModel(prefix) 原来是三份
-       各自维护的名字。PPO+MCTS 就栽在这里: saveModel(prefix) 写的是
+       各自维护的名字。监督蒸馏+MCTS 就栽在这里: saveModel(prefix) 写的是
        `weights/ppomcts_agent.dat_actor` / `_critic`, 而扫描表里探测的是裸的
        `weights/ppomcts_agent.dat` —— 于是它的权重**从来没在启动时被载入过**
        (磁盘上确实有那 279 MB 的两个文件), 界面上却看不出任何异常。
@@ -185,12 +185,12 @@ void ChessBoard::startupLoad()
         logLoad(label);
     };
     if (s_weightPaths.count(AGENT_PPOMCTS)) {
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS 权重…"));
         loadInto(m_sfPPOMCTS, nullptr, [&]() {
             m_sfPPOMCTS = makePpomctsAgent(env);   /* 骨干 + 位置编码一处给全, 见 makePpomctsAgent */
             /* MoE 均衡 + 门控接线 (必须在任何前向之前; 见 applyPpoBalance) */
             applyPpoBalance(*m_sfPPOMCTS);
-        }, s_weightPaths[AGENT_PPOMCTS], "PPO+MCTS");
+        }, s_weightPaths[AGENT_PPOMCTS], "监督蒸馏+MCTS");
     }
     if (s_weightPaths.count(AGENT_EVAB)) {
         emit busyMessage(QStringLiteral("正在载入 EVAB 权重…"));
@@ -248,11 +248,11 @@ void ChessBoard::startupLoad()
     */
     if (s_weightPaths.count(AGENT_PPOMCTS_MLP)) {
         /*
-           PPO+MCTS 的 MLP 专家变体 (2026-09)。它排在 TB 那一支**前面**: MLP 专家
+           监督蒸馏+MCTS 的 MLP 专家变体 (2026-09)。它排在 TB 那一支**前面**: MLP 专家
            的权重小得多 (约 3.6 M 参数, 几 MB), 读起来是毫秒级, 放在大的那组之前
            能让启动日志的顺序更好读。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (MLP专家) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (MLP专家) 权重…"));
         loadInto(m_sfPPOMCTSMLP, nullptr, [&]() {
             /*
                前 5 个参数与 TB 那一支的构造**逐字一致** (hidden 64 / gamma 0.99 /
@@ -263,16 +263,16 @@ void ChessBoard::startupLoad()
             */
             m_sfPPOMCTSMLP = makePpomctsVariant(env, AGENT_PPOMCTS_MLP);
             applyPpoBalance(*m_sfPPOMCTSMLP);
-        }, s_weightPaths[AGENT_PPOMCTS_MLP], "PPO+MCTS (MLP专家)");
+        }, s_weightPaths[AGENT_PPOMCTS_MLP], "监督蒸馏+MCTS (MLP专家)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_TOKMOE_KILL)) {
         /* [2026-11] token-MoE + 贪婪杀敌 的预加载: 与上面那块对称, 只换实例/前缀。
            构造必须走 makePpomctsTokMoeKillAgent —— 口径只有它给全。 */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (token级MoE+贪婪杀敌) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (token级MoE+贪婪杀敌) 权重…"));
         loadInto(m_sfPPOMCTSTokMoeKill, nullptr, [&]() {
             m_sfPPOMCTSTokMoeKill = makePpomctsTokMoeKillAgent(env);
             applyPpoBalance(*m_sfPPOMCTSTokMoeKill);
-        }, s_weightPaths[AGENT_PPOMCTS_TOKMOE_KILL], "PPO+MCTS (token级MoE+贪婪杀敌)");
+        }, s_weightPaths[AGENT_PPOMCTS_TOKMOE_KILL], "监督蒸馏+MCTS (token级MoE+贪婪杀敌)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_MLP_COT)) {
         /*
@@ -282,11 +282,11 @@ void ChessBoard::startupLoad()
            没开"的实例, 而档位不进权重文件: 载入成功、对弈照跑, 只是读数安静地少一节 ——
            这正是本工程反复栽的那种静默失效。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (MLP专家+思维链) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (MLP专家+思维链) 权重…"));
         loadInto(m_sfPPOMCTSMLPCot, nullptr, [&]() {
             m_sfPPOMCTSMLPCot = makePpomctsMlpCotAgent(env);
             applyPpoBalance(*m_sfPPOMCTSMLPCot);
-        }, s_weightPaths[AGENT_PPOMCTS_MLP_COT], "PPO+MCTS (MLP专家+思维链)");
+        }, s_weightPaths[AGENT_PPOMCTS_MLP_COT], "监督蒸馏+MCTS (MLP专家+思维链)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_MLP_KILL)) {
         /*
@@ -295,11 +295,11 @@ void ChessBoard::startupLoad()
            手抄一遍参数的后果**尤其隐蔽**: 结构完全一样, 载入成功、对弈照跑, 只是这一支
            安静地在用 mlp 的老奖励 —— 正是本工程反复栽的那种静默失效。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (MLP专家+贪婪杀敌) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (MLP专家+贪婪杀敌) 权重…"));
         loadInto(m_sfPPOMCTSMLPKill, nullptr, [&]() {
             m_sfPPOMCTSMLPKill = makePpomctsMlpKillAgent(env);
             applyPpoBalance(*m_sfPPOMCTSMLPKill);
-        }, s_weightPaths[AGENT_PPOMCTS_MLP_KILL], "PPO+MCTS (MLP专家+贪婪杀敌)");
+        }, s_weightPaths[AGENT_PPOMCTS_MLP_KILL], "监督蒸馏+MCTS (MLP专家+贪婪杀敌)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_CONV)) {
         /*
@@ -308,11 +308,11 @@ void ChessBoard::startupLoad()
            ⚠ 构造必须走 makePpomctsConvAgent: 第 6 个参数在 conv 专家里是**通道数**,
            手抄成 64 会让结构指纹对不上 (表现是每一轮载入都失败)。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (深卷积残差,无MoE) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (深卷积残差,无MoE) 权重…"));
         loadInto(m_sfPPOMCTSConv, nullptr, [&]() {
             m_sfPPOMCTSConv = makePpomctsConvAgent(env);
             applyPpoBalance(*m_sfPPOMCTSConv);
-        }, s_weightPaths[AGENT_PPOMCTS_CONV], "PPO+MCTS (深卷积残差,无MoE)");
+        }, s_weightPaths[AGENT_PPOMCTS_CONV], "监督蒸馏+MCTS (深卷积残差,无MoE)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_SEQMLP)) {
         /*
@@ -320,11 +320,11 @@ void ChessBoard::startupLoad()
            构造必须走 makePpomctsSeqMlpAgent (含 2d 位置编码 + 唯一构造点) —— 手抄一遍
            参数会让结构指纹对不上 (表现是每一轮载入都失败)。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (seq提特征+摘要适配+MLP专家) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家) 权重…"));
         loadInto(m_sfPPOMCTSSeqMlp, nullptr, [&]() {
             m_sfPPOMCTSSeqMlp = makePpomctsSeqMlpAgent(env);
             applyPpoBalance(*m_sfPPOMCTSSeqMlp);
-        }, s_weightPaths[AGENT_PPOMCTS_SEQMLP], "PPO+MCTS (seq提特征+摘要适配+MLP专家)");
+        }, s_weightPaths[AGENT_PPOMCTS_SEQMLP], "监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_TOKMOE)) {
         /*
@@ -332,11 +332,11 @@ void ChessBoard::startupLoad()
            构造必须走 makePpomctsTokMoeAgent (含 2d 位置编码 + E/K 配置) ——
            手抄一遍会让"权重里的 #TOKMOE 标记 / 参数量"与网对不上, 每次载入都失败。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (seq+token级MoE) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (seq+token级MoE) 权重…"));
         loadInto(m_sfPPOMCTSTokMoe, nullptr, [&]() {
             m_sfPPOMCTSTokMoe = makePpomctsTokMoeAgent(env);
             applyPpoBalance(*m_sfPPOMCTSTokMoe);
-        }, s_weightPaths[AGENT_PPOMCTS_TOKMOE], "PPO+MCTS (seq+token级MoE)");
+        }, s_weightPaths[AGENT_PPOMCTS_TOKMOE], "监督蒸馏+MCTS (seq+token级MoE)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_TOKMOE_SHARED)) {
         /*
@@ -345,11 +345,11 @@ void ChessBoard::startupLoad()
            + 叶子融合开关; 手抄一遍会让"权重布局 (骨干只有一份 / `_critic` 只有价值头)"
            与网对不上, 每次载入都失败。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (token级MoE/共享trunk) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (token级MoE/共享trunk) 权重…"));
         loadInto(m_sfPPOMCTSTokMoeShared, nullptr, [&]() {
             m_sfPPOMCTSTokMoeShared = makePpomctsTokMoeSharedAgent(env);
             applyPpoBalance(*m_sfPPOMCTSTokMoeShared);
-        }, s_weightPaths[AGENT_PPOMCTS_TOKMOE_SHARED], "PPO+MCTS (token级MoE/共享trunk)");
+        }, s_weightPaths[AGENT_PPOMCTS_TOKMOE_SHARED], "监督蒸馏+MCTS (token级MoE/共享trunk)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_SEQLOOP)) {
         /*
@@ -357,11 +357,11 @@ void ChessBoard::startupLoad()
            构造必须走 makePpomctsSeqLoopAgent (含 loopK=2 + 2d 位置编码) —— 手抄一遍会让
            权重里的 `#LOOP:2` 标记 / 参数量与网对不上, 每次载入都失败。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (seq主干/循环深度) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (seq主干/循环深度) 权重…"));
         loadInto(m_sfPPOMCTSSeqLoop, nullptr, [&]() {
             m_sfPPOMCTSSeqLoop = makePpomctsSeqLoopAgent(env);
             applyPpoBalance(*m_sfPPOMCTSSeqLoop);
-        }, s_weightPaths[AGENT_PPOMCTS_SEQLOOP], "PPO+MCTS (seq主干/循环深度)");
+        }, s_weightPaths[AGENT_PPOMCTS_SEQLOOP], "监督蒸馏+MCTS (seq主干/循环深度)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_SEQPLAIN)) {
         /*
@@ -369,11 +369,11 @@ void ChessBoard::startupLoad()
            构造必须走 makePpomctsSeqPlainAgent (含 **2d 位置编码**) —— 手抄一遍会让
            "权重里的 POS2D 标记 / 参数量" 与网对不上, 每次载入都失败。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (seq主干/无路由) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (seq主干/无路由) 权重…"));
         loadInto(m_sfPPOMCTSSeqPlain, nullptr, [&]() {
             m_sfPPOMCTSSeqPlain = makePpomctsSeqPlainAgent(env);
             applyPpoBalance(*m_sfPPOMCTSSeqPlain);
-        }, s_weightPaths[AGENT_PPOMCTS_SEQPLAIN], "PPO+MCTS (seq主干/无路由)");
+        }, s_weightPaths[AGENT_PPOMCTS_SEQPLAIN], "监督蒸馏+MCTS (seq主干/无路由)");
     }
     if (s_weightPaths.count(AGENT_PPOMCTS_CONV_MOE_COT)) {
         /*
@@ -382,11 +382,11 @@ void ChessBoard::startupLoad()
            手抄一遍会让"参数量 / 档位"与权重对不上。前缀沿用
            `weights/ppomcts_conv_agent.dat`（MoE 版 conv 的既有检查点, 1,291,884 参数）。
         */
-        emit busyMessage(QStringLiteral("正在载入 PPO+MCTS (MoE卷积残差+思维链) 权重…"));
+        emit busyMessage(QStringLiteral("正在载入 监督蒸馏+MCTS (MoE卷积残差+思维链) 权重…"));
         loadInto(m_sfPPOMCTSConvMoeCot, nullptr, [&]() {
             m_sfPPOMCTSConvMoeCot = makePpomctsConvMoeCotAgent(env);
             applyPpoBalance(*m_sfPPOMCTSConvMoeCot);
-        }, s_weightPaths[AGENT_PPOMCTS_CONV_MOE_COT], "PPO+MCTS (MoE卷积残差+思维链)");
+        }, s_weightPaths[AGENT_PPOMCTS_CONV_MOE_COT], "监督蒸馏+MCTS (MoE卷积残差+思维链)");
     }
     if (s_weightPaths.count(AGENT_DQNAB)) {
         emit busyMessage(QStringLiteral("正在载入 DQN+AB 权重… (主干 146 MB + 两个头)"));

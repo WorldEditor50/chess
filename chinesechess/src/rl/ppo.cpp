@@ -2,6 +2,13 @@
 #include "bc.h"          /* 行为克隆的口径层: targetCoveredByLegal (BC 的"目标落空"闸门) */
 #include "layer.h"
 #include "loss.h"
+/*
+   [2026-12] 真 PPO 的裁剪代理梯度 (稀疏合法列口径)。与 rlcore 的稠密版
+   `RL::ppoPolicyGrad` (alg/selfplay.h) 同语义、不同布局 —— 两者由
+   `test_policy_objective` 逐位比钉住 (防"两份实现漂移")。
+   分家评估: chinesechess/docs/ppo_vs_distill_split_2026_12.md
+*/
+#include "loss/policy_objective.h"
 #include <cstdio>
 
 #include "sparse_moe.hpp"
@@ -1384,7 +1391,9 @@ void RL::PPO::addReplay(const Tensor &state,
                         bool hasTactics,
                         int tacticsClass,
                         bool hasEnd,
-                        int endClass)
+                        int endClass,
+                        int sampledAction,
+                        float advantage)
 {
     if (actionIdx.empty()) {
         return;
@@ -1429,6 +1438,9 @@ void RL::PPO::addReplay(const Tensor &state,
         s.oldProb = oldProb;
     }
     s.valueTarget = valueTarget;
+    /* [2026-12] 真 PPO 的两个字段 (默认 -1 / 0 ⇒ 老口径下不被读) */
+    s.sampledAction = sampledAction;
+    s.advantage = advantage;
     /* [2026-11 D0.1] 单调发号: 池年龄读数的唯一依据 (见 ReplaySample::addSerial) */
     s.addSerial = ++replayAdds_;
     /*
@@ -2125,7 +2137,9 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
                                    const std::vector<int> &targetIdx,
                                    const std::vector<float> &targetProb,
                                    float valueTarget,
-                                   const std::vector<float> &oldProb)
+                                   const std::vector<float> &oldProb,
+                                   int sampledAction,
+                                   float advantage)
 {
     const std::size_t headIndex = actorP.size() - 1;
     RL::iFcLayer *head = (actorP.size() >= 2)
@@ -2272,11 +2286,60 @@ void RL::PPO::accumulateGradSparse(const Tensor &state,
     const std::size_t n = probs.size();
 
     /*
-       ---- 3) 策略项: 纯交叉熵 (旧口径) 或 PPO 裁剪代理目标 (给了 oldProb 时) ----
-       dL/dlogit 的算法抽在 `policyDlogit` 里 (共享 trunk 那一支要用同一份, 见 ppo.h)。
+       ---- 3) 策略项 ----
+       [2026-12] **策略目标分家** (评估见 chinesechess/docs/ppo_vs_distill_split_2026_12.md):
+
+         * `policyObjective == Distill` (默认) ⇒ 走 `policyDlogit` (**监督蒸馏**:
+           `dL/dz = p − t`, 外加老式陈旧度闸门与熵项) —— **一行没改, 逐位不变**。
+         * `policyObjective == ClippedPpo` ⇒ 走真 PPO: 只对 `sampledAction` 定义
+           `rho = p(a)/p_old(a)`, 用 `advantage` 套裁剪代理。三条边界都是
+           "拒绝 > 静默退化": 缺 sampledAction / 分层口径 / 稀疏头不可用 ⇒ 不产生
+           策略梯度并计数。
     */
     std::vector<float> dlogit;
-    policyDlogit(probs, tgt, oldProb, degenerate, dlogit);
+    if (policyObjective == PolicyObjective::ClippedPpo) {
+        if (sharedTrunk_) {
+            /*
+               分层/共享口径拒绝: `hierEnabled()` 那一路的策略是"from 头 × to 头"的两级
+               softmax, `rho` 定义在哪一级还没有定义 —— 宁可拒绝也不猜 (规则 8 的
+               "静默语义变化"是这个仓库最贵的一类缺陷)。
+            */
+            ppoRefusedHier_++;
+            ppoMissingAction_++;
+            dlogit.assign(n, 0.0f);
+        } else if (sampledAction < 0 || oldProb.size() != n) {
+            /* 没有"实际走过的那一手" / 没有 p_old ⇒ 这一条在新口径下没有 ρ 可算 */
+            ppoMissingAction_++;
+            dlogit.assign(n, 0.0f);
+        } else {
+            const bool ok = RL::ppoPolicyGradSparse(probs, oldProb, legalIdx, sampledAction,
+                                                    advantage, clipEps, 1.0f, dlogit);
+            if (ok) {
+                ppoObjectiveSteps_++;
+                ppoAdvAbsSum_ += std::fabs((double)advantage);
+                ppoAdvCount_++;
+                /* 熵项: 与新口径不冲突, 沿用同一个系数与同一个中心化公式 */
+                if (entropyCoef > 0.0f && !degenerate) {
+                    double hTilde = 0.0;
+                    for (std::size_t i = 0; i < n; i++) {
+                        hTilde += (double)probs[i] * (std::log((double)probs[i] + 1e-8) + 1.0);
+                    }
+                    for (std::size_t i = 0; i < n; i++) {
+                        dlogit[i] += (float)((double)entropyCoef * (double)probs[i]
+                                             * (hTilde - std::log((double)probs[i] + 1e-8) - 1.0));
+                    }
+                }
+            } else {
+                /*
+                   false = 该样本不产生策略梯度 (被裁剪 / A≡0 / a 不在合法列里)。
+                   裁剪份额是这个口径下唯一能看出"信任域在不在工作"的读数。
+                */
+                ppoClippedActions_++;
+            }
+        }
+    } else {
+        policyDlogit(probs, tgt, oldProb, degenerate, dlogit);
+    }
 
     /*
        诊断钩子 (2026-09, 默认关闭): `test_grad` 的 E 节要确认"解析梯度是否等于
@@ -3400,7 +3463,8 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
             */
             if (maskedTrainHead && !s.legalIdx.empty()) {
                 accumulateGradSparse(state, s.legalIdx, s.actionIdx, s.actionProb,
-                                     s.valueTarget, s.oldProb);
+                                     s.valueTarget, s.oldProb,
+                                     s.sampledAction, s.advantage);
                 continue;
             }
             /* 稀疏目标 -> 稠密: 只填非零项, 其余清零 */
@@ -3590,6 +3654,72 @@ std::vector<float> RL::PPO::lambdaReturns(const std::vector<Step> &trajectory,
         returns[(std::size_t)i] = g;
     }
     return returns;
+}
+
+/* ------------------------------------------------------------------
+ *  [2026-12] GAE 优势 (真 PPO 那一支的 A_t) —— 与 discountedReturns / lambdaReturns
+ *  **同一套符号约定**: 状态编码是走子方视角, 相邻两步的走子方互为对手, 所以"下一步"
+ *  那一项要取负号 (推导见 learnSelfPlay 上方那段长注释)。
+ *
+ *      delta_t     = r_t − γ·V(s_{t+1}) − V(s_t)          (t < N−1)
+ *      delta_{N−1} = r_{N−1} + γ·finalOutcome − V(s_{N−1})
+ *      A_t         = delta_t − γ·λ·A_{t+1}                (A_N = 0)
+ *
+ *  为什么末步是 `+ γ·finalOutcome` 而不是 `+ γ·V(bootstrap)`:
+ *  与 `discountedReturnsFromRewards` 的末步完全一致 —— 那一支初始 `r = -finalOutcome`,
+ *  于是 G_{N−1} = r_{N−1} − γ·(−finalOutcome) = r_{N−1} + γ·finalOutcome。
+ *  (截断局的自举值由调用方放进 `finalOutcome`, 与 valueTarget 同一口径。)
+ *
+ *  两条可查的极限 (都进 test_policy_objective):
+ *    * λ = 0                 ⇒ A_t 就是一步 TD 误差 delta_t;
+ *    * V ≡ 0 且 λ = 1        ⇒ A_t 退化成 discountedReturns (= MC 回报)。
+ * ------------------------------------------------------------------ */
+std::vector<float> RL::PPO::gaeAdvantages(const std::vector<float> &rewards,
+                                          const std::vector<float> &valuesAtStep,
+                                          float finalOutcome,
+                                          float gamma, float lambda,
+                                          bool normalize) const
+{
+    const std::size_t n = rewards.size();
+    std::vector<float> adv(n, 0.0f);
+    if (n == 0 || valuesAtStep.size() != n) {
+        return adv;                     /* 长度不符 ⇒ 全 0 (调用方会数出"无效样本") */
+    }
+    const float lam = (lambda < 0.0f) ? 0.0f : ((lambda > 1.0f) ? 1.0f : lambda);
+    float nextAdv = 0.0f;
+    for (int i = (int)n - 1; i >= 0; i--) {
+        const float vCur = valuesAtStep[(std::size_t)i];
+        float vNext = 0.0f;
+        if ((std::size_t)i + 1 < n) {
+            vNext = -valuesAtStep[(std::size_t)i + 1];      /* 对手视角 ⇒ 取负 */
+        } else {
+            vNext = finalOutcome;                          /* 末步: 终局值 (同一视角) */
+        }
+        const float delta = rewards[(std::size_t)i] + gamma * vNext - vCur;
+        nextAdv = delta - gamma * lam * nextAdv;            /* 下一步的优势是"对手视角" */
+        adv[(std::size_t)i] = nextAdv;
+    }
+    if (!normalize) {
+        return adv;
+    }
+    /* 局内标准化 (mean 0 / std 1): 样本来自跨局回放池, 全池标准化会让尺度随池龄漂 */
+    double mean = 0.0;
+    for (std::size_t i = 0; i < n; i++) { mean += (double)adv[i]; }
+    mean /= (double)n;
+    double var = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        const double d = (double)adv[i] - mean;
+        var += d * d;
+    }
+    var /= (double)n;
+    const double sd = std::sqrt(var);
+    if (!(sd > 1e-12)) {
+        return adv;                     /* 常数优势: 不缩放 (缩成 0 就把信号抹了) */
+    }
+    for (std::size_t i = 0; i < n; i++) {
+        adv[i] = (float)(((double)adv[i] - mean) / sd);
+    }
+    return adv;
 }
 
 bool RL::PPO::save(const std::string &actorPara, const std::string &criticPara)

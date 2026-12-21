@@ -268,6 +268,16 @@ struct Cfg {
     std::string backbonePpoA = "mlp";
     std::string backbonePpoB = "mlp";
     /*
+       [2026-12] **策略目标**: "distill" (默认 = 监督蒸馏, 逐位不变) | "ppo" (真 PPO)。
+       逐侧独立 (与 `--backbone-ppo-a/b` 同一条纪律): 这样才能在同一批开局上
+       让"真 PPO"与"监督蒸馏"直接对弈, 或只改这一个旋钮做对照。
+       `gaeLambda` 只在 "ppo" 下被读 (GAE 的 λ)。
+    */
+    std::string objectivePpoA = "distill";
+    std::string objectivePpoB = "distill";
+    float gaeLambdaA = 0.95f;
+    float gaeLambdaB = 0.95f;
+    /*
        [2026-10] **每侧**的序列专家旋钮 (只对 `--backbone-ppo-*=seq` 有效)。
        为什么必须每侧一份: "哪种序列编码(位置编码)棋力更好"这个问题只有让 A/B
        **一边一种编码、其余全同**才能回答 —— 与 `--backbone-ppo-a/-b` 同一个理由。
@@ -1294,7 +1304,17 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                        /* [2026-12-20 R14] conv 骨干的**空间注意力**（per-agent）:
                           -1 = 沿用进程级 CHESS_CONV_SPATIAL_ATTN（旧行为）; 0/1 = 强制关/开。
                           必须**构造时**给（它决定每个 conv 专家建不建注意力层 = 参数量指纹）。 */
-                       int spatialAttn = -1)
+                       int spatialAttn = -1,
+                       /*
+                          [2026-12] **策略目标分家** (评估: chinesechess/docs/ppo_vs_distill_split_2026_12.md):
+                            "distill" (默认) = 监督蒸馏 `dL/dz = p − t` ⇒ 与改动前逐位相同;
+                            "ppo"             = **真 PPO**: 只对实际走过的那一手定义
+                                                `rho = p(a)/p_old(a)`, 优势 = GAE, 套裁剪代理。
+                          ⚠ 必须与 `--backbone-ppo-a/b` 同一条纪律: 逐侧独立传进来 (不读全局),
+                            否则 A/B 两侧会共用同一份目标 (那正是"旋钮静默"的形状)。
+                       */
+                       const std::string &objectivePpo = std::string("distill"),
+                       float gaeLambda = 0.95f)
 {
     ag.kind = kind;
     /* [2026-10 第五轮 · 下一步实验] 出招温度 (两边同参数; 见 Agent::temp 的注释) */
@@ -1437,6 +1457,21 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
                                       /*boundedCriticHead=*/false,
                                       /*loopK=*/loopEff,
                                       /*spatialAttn=*/spatialAttn));
+        /*
+           [2026-12] **策略目标分家** (评估见 chinesechess/docs/ppo_vs_distill_split_2026_12.md):
+             * 默认 = `Distill` (监督蒸馏 `dL/dz = p − t`) ⇒ **与改动前逐位相同**;
+             * `--objective-ppo-a=ppo` (或 -b) ⇒ 换成**真 PPO**: 只对实际走过的那一手
+               定义 `rho = p(a)/p_old(a)`, 用 GAE 的优势套裁剪代理。
+           ⚠ `label` 跟着变, 否则比分表上分不出"这批对局用的是哪个策略目标"。
+        */
+        if (objectivePpo == "ppo") {
+            ag.ppo->ppo.policyObjective = RL::PPO::PolicyObjective::ClippedPpo;
+            ag.ppo->ppo.ppoGaeLambda = gaeLambda;
+        } else if (objectivePpo != "distill") {
+            std::printf("[错误] 未知 --objective-ppo: %s (可选 distill | ppo)\n",
+                        objectivePpo.c_str());
+            std::exit(1);
+        }
         ag.ppo->fuseLeafEval = (isSharedBb && fetchFuse);
         ag.headDimUsed = headDim;
         /*
@@ -1471,6 +1506,10 @@ static void buildAgent(Agent &ag, Kind kind, Chess &c, const std::string &backbo
         }
         ag.backboneName = RL::PPO::backboneName(bb);
         ag.label = std::string("PPO+MCTS/") + ag.backboneName;
+        /* [2026-12] 标签跟着策略目标走 —— 否则比分表上分不出"这批对局用的是哪个", */
+        if (objectivePpo == "ppo") {
+            ag.label += "/真PPO(裁剪代理+GAE)";
+        }
         /* [2026-12-20 R14] conv 系骨干的标签里写清**空间注意力开没开**（从网里读回来）：
            它是 +19 参数/专家的结构性差别，两臂的标签不带它就会在汇总里混成一条线。 */
         if (bb == RL::PPO::Backbone::ConvExperts || bb == RL::PPO::Backbone::ConvDense ||
@@ -1633,6 +1672,11 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--think-ppo-b")) { g_cfg.thinkB = (std::atoi(v) != 0); }
     else if (const char *v = val("--backbone-ppo-a")) { g_cfg.backbonePpoA = v; }
         else if (const char *v = val("--backbone-ppo-b")) { g_cfg.backbonePpoB = v; }
+    /* [2026-12] 策略目标逐侧独立: distill (默认) | ppo (真 PPO) + GAE 的 λ */
+    else if (const char *v = val("--objective-ppo-a")) { g_cfg.objectivePpoA = v; }
+    else if (const char *v = val("--objective-ppo-b")) { g_cfg.objectivePpoB = v; }
+    else if (const char *v = val("--gae-lambda-a")) { g_cfg.gaeLambdaA = (float)std::atof(v); }
+    else if (const char *v = val("--gae-lambda-b")) { g_cfg.gaeLambdaB = (float)std::atof(v); }
         /*
            [2026-10 第五轮] 每侧的 seq-mlp "摘要适配层"开关 (默认 1 = 设计形态;
            0 = 纯 seq -> MoE 对照臂)。
@@ -1789,11 +1833,13 @@ int main(int argc, char **argv)
     buildAgent(A, ka, board, g_cfg.backbonePpoA,
                g_cfg.posPpoA, g_cfg.dropoutPpoA, g_cfg.expertPpoA, g_cfg.hiddenPpoA,
                g_cfg.seqAdaptPpoA, tokA, g_cfg.fuseA, g_cfg.hierA, g_cfg.thinkA,
-               g_cfg.loopKPpoA, g_cfg.loopGivenA, g_cfg.spatialAttnA);
+               g_cfg.loopKPpoA, g_cfg.loopGivenA, g_cfg.spatialAttnA,
+               g_cfg.objectivePpoA, g_cfg.gaeLambdaA);
     buildAgent(B, kb, board, g_cfg.backbonePpoB,
                g_cfg.posPpoB, g_cfg.dropoutPpoB, g_cfg.expertPpoB, g_cfg.hiddenPpoB,
                g_cfg.seqAdaptPpoB, tokB, g_cfg.fuseB, g_cfg.hierB, g_cfg.thinkB,
-               g_cfg.loopKPpoB, g_cfg.loopGivenB, g_cfg.spatialAttnB);
+               g_cfg.loopKPpoB, g_cfg.loopGivenB, g_cfg.spatialAttnB,
+               g_cfg.objectivePpoB, g_cfg.gaeLambdaB);
     /*
        [2026-11] 逐侧应用"第一档思维链档位"与逐侧模拟预算。
        档位只改决策路径 (复核 + 候选带宽), 不动权重 => 两侧共用一份权重时,

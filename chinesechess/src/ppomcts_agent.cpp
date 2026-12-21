@@ -304,24 +304,24 @@ Step PPOMCTSAgent::getBestMove(int color)
 std::string PPOMCTSAgent::getName() const
 {
     if (backbone == Backbone::MlpExperts) {
-        return "PPO+MCTS (AlphaZero, MLP专家)";
+        return "监督蒸馏+MCTS (AlphaZero, MLP专家)";
     }
     if (backbone == Backbone::LayerExperts) {
-        return "PPO+MCTS (AlphaZero, 廉价专家/无MHA)";
+        return "监督蒸馏+MCTS (AlphaZero, 廉价专家/无MHA)";
     }
     if (backbone == Backbone::SeqExperts) {
-        return "PPO+MCTS (AlphaZero, 序列Transformer专家)";
+        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer专家)";
     }
     if (backbone == Backbone::SeqThenMlpExperts) {
-        return "PPO+MCTS (AlphaZero, 序列Transformer提特征+MoE MLP专家)";
+        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer提特征+MoE MLP专家)";
     }
     if (backbone == Backbone::SeqTokenMoe) {
-        return "PPO+MCTS (AlphaZero, 序列Transformer+token级MoE)";
+        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer+token级MoE)";
     }
     if (backbone == Backbone::SeqPlain) {
-        return "PPO+MCTS (AlphaZero, 序列Transformer主干/无路由)";
+        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer主干/无路由)";
     }
-    return "PPO+MCTS (AlphaZero)";
+    return "监督蒸馏+MCTS (AlphaZero)";
 }
 
 /* ------------------------------------------------------------------
@@ -1927,9 +1927,19 @@ std::string PPOMCTSAgent::selfCheckReport() const
        ⚠ 这里原来是 `if (MlpExperts) ... else ...` 两分支 —— 加第三/第四种骨干之后它会把
        新骨干错报成 TB 专家 (读数张冠李戴是本工程记过很多次的事), 所以按枚举逐个写清, 不留兜底。
     */
+    /*
+       [2026-12] **策略目标** (本工程一次名实之辩): 长期被叫作 PPO 的那条路径, 在自对弈上
+       其实是**对搜索访问分布的监督蒸馏** (`dL/dz = p − t`, 无 GAE / 无优势, 回报从不进
+       actor 的梯度 —— 审计见 selfplay_stall_2026_12.md §1)。界面这 14 支全部是蒸馏。
+       这一行**必须印**: 否则"面板上那条 PPO 曲线是谁的曲线"没人说得清。
+       两个实现与冻结边界见 chinesechess/docs/ppo_vs_distill_split_2026_12.md。
+    */
+    out += "  策略目标: ";
+    out += ppo.policyObjectiveName();
+    out += "\n";
     switch (backbone) {
     case Backbone::MlpExperts:
-        out += "  界面 agent 类型 PPO+MCTS-MLP (AGENT_PPOMCTS_MLP): MlpExpert "
+        out += "  界面 agent 类型 监督蒸馏+MCTS-MLP (AGENT_PPOMCTS_MLP): MlpExpert "
                "(2 层 tanh MLP, 隐层 64) 便宜 ~25x, 容量小 ~21x (2.45 M vs 52.4 M 参数)\n";
         break;
     case Backbone::LayerExperts:
@@ -1964,7 +1974,7 @@ std::string PPOMCTSAgent::selfCheckReport() const
         break;
     }
     case Backbone::TbExperts:
-        out += "  界面 agent 类型 PPO+MCTS (AGENT_PPOMCTS): TransformerBlock 专家"
+        out += "  界面 agent 类型 监督蒸馏+MCTS (AGENT_PPOMCTS): TransformerBlock 专家"
                " (E=4 top-1), 现役骨干\n";
         break;
     case Backbone::ConvExperts:
@@ -3332,6 +3342,34 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
     }
 
     /*
+       ================================================================
+       [2026-12] **真 PPO 的优势** (只在 `policyObjective == ClippedPpo` 时算)
+
+       为什么必须在这里算而不在回放池里算: GAE 要**整条轨迹**的 V(s_t) 与即时奖励,
+       回放池里的样本是逐条打散的, 到那一步已经看不出"下一步是谁"了。
+       代价: 每局多 T 次前向 (与 lambdaReturn 那一支同一份代价, 而且**共用同一次取值**:
+       两边都要 valuesAtStep, 所以下面只在需要时各取一次)。
+       `valueTarget` (塑形/终局/自举之后的) 就是 GAE 的末步 continuation ——
+       与 discountedReturns / lambdaReturns 的末步口径**完全相同**。
+       `advantages[t]` 会被写进回放样本, 供 `accumulateGradSparse` 的新口径读。
+       ================================================================
+    */
+    std::vector<float> advantages;
+    if (ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo && !trajectory.empty()) {
+        std::vector<float> gaeValues(trajectory.size(), 0.0f);
+        for (std::size_t t = 0; t < trajectory.size(); t++) {
+            gaeValues[t] = (float)ppo.value(trajectory[t].state);
+        }
+        std::vector<float> stepRewards(trajectory.size(), 0.0f);
+        for (std::size_t t = 0; t < trajectory.size(); t++) {
+            stepRewards[t] = trajectory[t].reward;
+        }
+        advantages = ppo.gaeAdvantages(stepRewards, gaeValues, valueTarget, ppo.gamma,
+                                       ppo.ppoGaeLambda, ppo.ppoAdvNormalize);
+        if (advantages.size() != trajectory.size()) { advantages.clear(); }
+    }
+
+    /*
        [2026-12-18 §T5] 辅助任务 ("站在对方位置思考决策") 的**目标**先摊开一份:
        第 t 步的辅助目标是**对手在第 t+1 步的决策分布** (`trajectory[t+1].action`),
        它的合法集是 `legalPerStep[t+1]`。做法与主任务**同一个提取口径** (同一个循环:
@@ -3713,7 +3751,13 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                       auxTacticsCoef != 0.0f && t < hasTacticsAll.size() && hasTacticsAll[t] != 0,
                       (t < tacticsAll.size()) ? tacticsAll[t] : 0,
                       auxEndCoef != 0.0f && t < hasEndAll.size() && hasEndAll[t] != 0,
-                      (t < endAll.size()) ? endAll[t] : 0);
+                      (t < endAll.size()) ? endAll[t] : 0,
+                      /*
+                         [2026-12] 真 PPO 的两个字段: 实际走过的那一手 + 该步优势。
+                         `policyObjective == Distill` (默认) 时**不被读** ⇒ 逐位不变。
+                      */
+                      trajectory[t].sampledAction,
+                      (t < advantages.size()) ? advantages[t] : 0.0f);
 
         if (mirrorAugment) {
             mirrorIdx.resize(idx.size());
@@ -3737,7 +3781,16 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
                     mirrorOld.clear();
                 }
             }
-            ppo.addReplay(mirrorState, mirrorIdx, prob, returns[t], mirrorLegal, mirrorOld);
+            ppo.addReplay(mirrorState, mirrorIdx, prob, returns[t], mirrorLegal, mirrorOld,
+                          /* [2026-12] 镜像样本的新口径字段: 动作下标必须**镜像后**的那个
+                             (与 mirrorIdx/mirrorLegal 同一处理), 优势照抄 (镜像不改变 A).
+                             默认 Distill 口径下这两个参数不被读。 */
+                          std::vector<int>(), std::vector<int>(), std::vector<float>(),
+                          false, 0.0f, false, std::vector<int>(), std::vector<int>(), -1,
+                          false, 0.0f, false, 0, false, 0,
+                          (trajectory[t].sampledAction >= 0)
+                              ? mirrorActionIdx(trajectory[t].sampledAction) : -1,
+                          (t < advantages.size()) ? advantages[t] : 0.0f);
         }
     }
 
@@ -4240,7 +4293,7 @@ bool PPOMCTSAgent::lastDecisionSample(float &reward, bool &done) const
 }
 
 /* ------------------------------------------------------------------
- *  selectMove:  PPO+MCTS for a single move decision
+ *  selectMove:  监督蒸馏+MCTS for a single move decision
  *
  *  1. Encode the current board state
  *  2. Run MCTS simulations:
@@ -5034,7 +5087,7 @@ void fillGameStat(RL::Diag::GameStat &g, long long index, int plies, int result,
 }  // namespace
 
 /* ------------------------------------------------------------------
- *  trainSelfPlay:  PPO+MCTS self-play training loop
+ *  trainSelfPlay:  监督蒸馏+MCTS self-play training loop
  *
  *  For each episode:
  *    1. Run MCTS from the current position
@@ -5496,6 +5549,8 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                     m_learnerPlies++;   /* [2026-10 第四轮] 学习方真的进轨迹的手 (对手走的不计, 见 m_learnerPlies) */
                     /* 势能塑形 (Phase 2): 记下落子**之后**局面的势能 Φ(s_{i+1}) */
                     trajectory.back().potential = potentialOf(chess.sideToMove);
+                    /* [2026-12] 真 PPO 要用: 这一手**实际走了哪个动作** (绝对下标) */
+                    trajectory.back().sampledAction = chosenAction;
 
                     /* Train PPO on complete trajectory */
                     if (!trajectory.empty()) {
@@ -5546,6 +5601,8 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                 /* 同上: 只有学习方自己的手进轨迹 */ m_learnerPlies++;
                 /* 势能塑形 (Phase 2): 落子后局面的势能 Φ(s_{i+1}) */
                 trajectory.back().potential = potentialOf(chess.sideToMove);
+                /* [2026-12] 真 PPO 要用: 这一手**实际走了哪个动作** (绝对下标) */
+                trajectory.back().sampledAction = chosenAction;
 
                 /* Switch side */
                 currentColor = (currentColor == Stone::COLOR_RED)
@@ -5858,6 +5915,8 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                                             computeReward(chosenStep, currentColor));
                     /* 势能塑形 (Phase 2): 记下落子**之后**局面的势能 Φ(s_{i+1}) */
                     trajectory.back().potential = potentialOf(chess.sideToMove);
+                    /* [2026-12] 真 PPO 要用: 这一手**实际走了哪个动作** (绝对下标) */
+                    trajectory.back().sampledAction = chosenAction;
                     if (!trajectory.empty()) {
                         commitEpisode(trajectory, outcomeForLastMover, &legalPerStep,
                                       /*searchValueRoot=*/0.0f, /*searchValueValid=*/false,
@@ -5883,6 +5942,8 @@ void PPOMCTSAgent::warmupFromCurrent(int episodes, int simulations,
                 trajectory.emplace_back(state, policyTarget, reward);
                 /* 势能塑形 (Phase 2): 落子后局面的势能 Φ(s_{i+1}) */
                 trajectory.back().potential = potentialOf(chess.sideToMove);
+                /* [2026-12] 真 PPO 要用: 这一手**实际走了哪个动作** (绝对下标) */
+                trajectory.back().sampledAction = chosenAction;
 
                 currentColor = (currentColor == Stone::COLOR_RED)
                                    ? Stone::COLOR_BLACK : Stone::COLOR_RED;

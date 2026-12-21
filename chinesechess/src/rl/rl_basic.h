@@ -59,10 +59,20 @@ public:
        详见 stone.h 的 potentialReward() 与 chinesechess/docs/agents_design.md 的 Phase 2 一节。
     */
     float potential;
+    /*
+       [2026-12] **这一手实际走了哪个动作** (绝对下标; -1 = 没记)。
+
+       为什么必须新增一个字段: 真 PPO 的比率 `rho = p(a)/p_old(a)` **只对实际走过的
+       那一手有定义**, 而 `action` 那个张量是**目标分布** (访问分布 / one-hot), 不是
+       "走了哪一手"。拿它的 argmax 顶替是**换语义**(而且静默)。
+       默认 -1 ⇒ 老口径 (`policyObjective == Distill`) 完全不读它 ⇒ 逐位不变。
+    */
+    int sampledAction;
 public:
-    Step() : reward(0.0f), potential(0.0f) {}
+    Step() : reward(0.0f), potential(0.0f), sampledAction(-1) {}
     Step(const Tensor& s, const Tensor& a, float r)
-        :state(s.clone()), action(a.clone()), reward(r), potential(0.0f) {}
+        :state(s.clone()), action(a.clone()), reward(r), potential(0.0f),
+         sampledAction(-1) {}
 };
 
 }

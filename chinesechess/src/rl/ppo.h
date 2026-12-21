@@ -960,6 +960,83 @@ public:
 
     /*
        ================================================================
+       [2026-12] **策略目标分家** (评估见 chinesechess/docs/ppo_vs_distill_split_2026_12.md)
+
+       这一条是本仓库最大的一次"名实之辩": 长期被叫作 PPO 的策略项其实是
+       **对搜索访问分布的监督交叉熵** (`dL/dz = p − t`, 无 GAE / 无优势, 回报从来
+       没进过 actor 的梯度 —— 审计见 selfplay_stall_2026_12.md §1)。
+       现在两个实现各有名字:
+
+         * `Distill`    (默认) = 监督蒸馏。`policyDlogit`: `dL/dz = p − t`;
+                        外加老式的"陈旧度闸门" (A = t − p_old 的 ρ 裁剪) 与熵项。
+                        **代码一行没改 ⇒ 默认逐位不变。**
+         * `ClippedPpo`        = 真 PPO。只对 `sampledAction` 定义 `rho = p(a)/p_old(a)`,
+                        用 `advantage`(A_t) 套裁剪代理 `min(rho·A, clip(rho)·A)`,
+                        梯度由 `RL::ppoPolicyGradSparse` 算 (rlcore, 与稠密版同语义)。
+
+       ⚠ 新口径的三条边界 (都是"拒绝 > 静默退化"):
+         1. 样本没有 `sampledAction` ⇒ 不产生策略梯度并计数 (`ppoMissingAction_`);
+         2. 分层口径 (`sharedTrunk_->hierEnabled()`) ⇒ **拒绝**并打印 (ρ 定义在
+            from 头还是 to 头那一级还没定义);
+         3. 稀疏头不可用 (要回退到稠密口径) ⇒ 同样**拒绝**并计数。
+       ================================================================
+    */
+    enum class PolicyObjective { Distill = 0, ClippedPpo = 1 };
+    PolicyObjective policyObjective = PolicyObjective::Distill;
+    const char *policyObjectiveName() const
+    {
+        return (policyObjective == PolicyObjective::ClippedPpo)
+                   ? "ppo(裁剪代理+优势)" : "distill(监督蒸馏 CE on π_visit)";
+    }
+    /* GAE 的 λ 与"局内标准化"开关 (只用在新口径; 默认值对老口径无影响) */
+    float ppoGaeLambda = 0.95f;
+    bool  ppoAdvNormalize = true;
+    /*
+       GAE 优势 (口径与 discountReturns/lambdaReturns **同一套符号约定**: 视角逐手翻转,
+       所以"下一步"那两项都取负号):
+
+           delta_t = r_t − γ·V(s_{t+1}) − V(s_t)        (t < N−1)
+           delta_{N−1} = r_{N−1} + γ·finalOutcome − V(s_{N−1})
+           A_t = delta_t − γ·λ·A_{t+1}                  (A_N = 0)
+
+       λ=0 ⇒ 一步 TD 误差; V≡0 且 λ=1 ⇒ 退化成 discountedReturns (两条都进测试)。
+       `finalOutcome` 按**最后一步走子方**的视角给 (与 discountedReturns 相同)。
+       `normalize=true` 时做**局内**标准化 (均值 0 / 标准差 1), 因为样本来自一个跨局
+       回放池, 全池标准化会让尺度随池龄漂。
+    */
+    std::vector<float> gaeAdvantages(const std::vector<float> &rewards,
+                                     const std::vector<float> &valuesAtStep,
+                                     float finalOutcome,
+                                     float gamma, float lambda,
+                                     bool normalize) const;
+
+    /* ---- 新口径的读数 (老口径下恒为 0) ---- */
+    long long ppoObjectiveSteps() const { return ppoObjectiveSteps_; }
+    long long ppoClippedActions() const { return ppoClippedActions_; }
+    long long ppoMissingAction() const { return ppoMissingAction_; }
+    long long ppoRefusedHier() const { return ppoRefusedHier_; }
+    double ppoAdvAbsMean() const
+    {
+        return (ppoAdvCount_ > 0) ? (ppoAdvAbsSum_ / (double)ppoAdvCount_) : 0.0;
+    }
+    void resetPpoObjectiveCounters()
+    {
+        ppoObjectiveSteps_ = 0;
+        ppoClippedActions_ = 0;
+        ppoMissingAction_ = 0;
+        ppoRefusedHier_ = 0;
+        ppoAdvAbsSum_ = 0.0;
+        ppoAdvCount_ = 0;
+    }
+    long long ppoObjectiveSteps_ = 0;
+    long long ppoClippedActions_ = 0;
+    long long ppoMissingAction_ = 0;
+    long long ppoRefusedHier_ = 0;
+    double ppoAdvAbsSum_ = 0.0;
+    long long ppoAdvCount_ = 0;
+
+    /*
+       ================================================================
        [2026-11 M2b] 价值输出的读侧上界 `V = L·tanh(raw/L)` (0 = 关 = 逐位不变)
        ================================================================
        动机见 `ppo.cpp` 里 `boundValue` 的注释: 默认口径下 `|V|` 是 `|target|` 的 **2.5 倍**,
@@ -1076,6 +1153,21 @@ public:
         */
         std::vector<float> oldProb;
         float valueTarget;
+        /*
+           ================================================================
+           [2026-12] **真 PPO 的两个字段** (`policyObjective == ClippedPpo` 时才读)
+
+           为什么必须新增而不是"从现有字段推":
+             PPO 的比率 `rho = p(a)/p_old(a)` **只对实际走过的那一手 a 有定义**。
+             本仓库回放池里存的是**访问分布** (`actionIdx/actionProb`) —— 那不是
+             "走了哪一手", 拿它的 argmax 顶替等于换了一个语义 (而且是静默的)。
+           `sampledAction` = -1 ⇒ 这条样本在新口径下**不产生策略梯度**, 并被计数
+             (`ppoMissingAction_`); 这样"用了多少样本"才是个读数而不是猜。
+           `advantage` = 该步的优势 A_t; 语义由调用方定 (GAE / MC−V / 搜索 Q − V)。
+           ================================================================
+        */
+        int sampledAction = -1;
+        float advantage = 0.0f;
         /*
            [2026-10] "这一手是**真实对弈里的决策**样本" (不是 rollout / 自对弈轨迹样本)
            —— 由 PPOMCTSAgent::learnFromSearchStep 入池时置位。notifyGameResult 只认
@@ -1619,7 +1711,21 @@ public:
                                 再加上熵奖励项 (entropyCoef)。
                                 省略时行为与改版前逐位相同 (纯交叉熵)。
                               */
-                              const std::vector<float> &oldProb = std::vector<float>());
+                              const std::vector<float> &oldProb = std::vector<float>(),
+                              /*
+                                 ============================================================
+                                 [2026-12] **策略目标分家**: 这两个参数只在
+                                 `policyObjective == PolicyObjective::ClippedPpo` 时被读。
+
+                                   `sampledAction` : 这一手**实际走了哪个动作**(绝对下标);
+                                                     缺(-1) ⇒ 该样本不产生策略梯度并计数,
+                                                     绝不拿访问分布的 argmax 顶替。
+                                   `advantage`     : 该步的优势 A_t (GAE / MC−V / 搜索Q−V 都行,
+                                                     语义由调用方定)。
+                                 ============================================================
+                              */
+                              int sampledAction = -1,
+                              float advantage = 0.0f);
 
     /*
        R2 总开关 (默认开)。关掉就退回"全量 8100 维 softmax + 全量目标"的旧学习问题 ——
@@ -2022,7 +2128,10 @@ public:
                    bool hasTactics = false,
                    int tacticsClass = 0,
                    bool hasEnd = false,
-                   int endClass = 0);
+                   int endClass = 0,
+                   /* [2026-12] 真 PPO 要用的两个字段 (只在 policyObjective==ClippedPpo 时读) */
+                   int sampledAction = -1,
+                   float advantage = 0.0f);
     /*
        从回放池随机采样 batchSize 条、过 epochs 遍, 累积梯度后做**一次**优化器更新。
        返回 false 表示池子不够大或 epochs<=0 (什么都没做)。

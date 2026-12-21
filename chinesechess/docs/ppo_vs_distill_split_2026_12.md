@@ -1,0 +1,184 @@
+# 把"真 PPO"与"监督蒸馏"分开实现（2026-12）
+
+> 用户口径：**"将真正的 ppo 实现与当前监督蒸馏实现分开实现，可以增加一个监督蒸馏 agent"**。
+>
+> 依据是 `chinesechess/docs/selfplay_stall_2026_12.md` §1 的机制审计：现在被叫作 PPO 的东西，
+> 在自对弈路径上**策略项是对搜索访问分布的监督交叉熵**（`dL/dz = p − t`，无 GAE / 无优势 /
+> 回报从不进 actor 梯度），裁剪用的"优势"是 `A_a = t_a − p_old,a` 这个监督残差。
+> 本文按 AGENTS.md **规则 10** 写：测绘 → 落点与契约 → 分阶段计划与验收 → 风险与待决策点。
+
+---
+
+## 1. 现状测绘（实测，不写印象）
+
+| 项 | 读数 |
+|---|---|
+| `src/rl/ppo.cpp` / `ppo.h` | **3965** / **2545** 行 |
+| 算 `dL/dlogit` 的地方 | **2 处**：`policyDlogit`（扁平口径，`ppo.cpp:2038`）、`sharedTrunk_->hierGradients`（分层口径，`shared_trunk.hpp`） |
+| 策略梯度入口 | `accumulateGradSparse`（`ppo.cpp:2123`，R2 合法列口径）+ `accumulateGrad`（稠密对照臂） |
+| `RL::Step`（自对弈轨迹元素，`rl_basic.h:45`） | 4 个字段：`state` / `action`(8100 维**目标分布**) / `reward` / `potential` —— **没有"实际走了哪一手"** |
+| `ReplaySample`（回放池元素，`ppo.h:1055`） | 有 `actionIdx/actionProb`（访问分布）、`legalIdx`、`oldProb`、`valueTarget`… —— **没有 `sampledAction`、没有 `advantage`** |
+| 轨迹写入点 | **4 处**自对弈（`ppomcts_agent.cpp:5494 / 5545 / 5857 / 5883`）+ 1 处在线 `learnSelfPlay`（`6038`，one-hot 目标） |
+| 已存在的正确公式（可复用） | `rlcore/src/alg/selfplay.cpp:76-102` `ppoPolicyGrad`（**稠密**口径，被 `test_rlcore_alg` 用数值差分钉住）+ `:107-124` `computeAdvantagesGae` |
+| 界面 agent 数 | `AgentType` 里 PPO 系 **14** 支（全部经 `PPOMCTSAgent` → `RL::PPO`）⇒ 它们**全都是监督蒸馏** |
+| 新增一个**界面** agent 的成本 | `agent_strength_eval_2026_12.md` §14.2 的接线清单 **18 处**（枚举 / 工厂 / 元信息 / profile / 权重表 / 自检 / GUI 菜单 / 回归断言…） |
+
+**结论（测绘的直接后果）**：
+
+1. **"真 PPO"现在根本算不出来** —— 不是"没接上"，是**数据不在**：PPO 的比率 ρ 只对
+   "**实际走过的那一手** a" 有定义（`rho = p(a)/p_old(a)`），而轨迹与回放池里都**没有记 a**。
+   所以第一件事是**补数据**（`sampledAction`），而不是改损失。
+2. **监督蒸馏那部分不该被删** —— 它是当前唯一"训练 = 变强"的配置（`--leaf-protocol=prod`，
+   +8.7pp），而且**棋力读数全都挂在它上面**。它要有自己的名字与开关。
+3. **不要为了命名去动界面**：界面那 14 支的读数是要用来对照的，改它们的名字/类型会让历史
+   读数失去引用。**先把"策略目标"这一层分开**（算法层的两个实现 + 训练器一个开关），
+   界面 agent 的改名/新增留成待决策点（§4 D2）。
+
+---
+
+## 2. 落点与契约
+
+### 2.1 两个实现 = 两个类/函数，一个语义一份代码（规则 9）
+
+| 实现 | 位置 | 语义 |
+|---|---|---|
+| **`DistillObjective`**（监督蒸馏，现役） | 就是今天的 `RL::PPO::policyDlogit`（**一行不改**，只是被显式命名） | `dL/dz = p − t`（`t` = 搜索访问分布）；可选的老式"信任域闸门"（`A = t − p_old` 的 ρ 裁剪）保持原样 |
+| **`ClippedPPOObjective`**（真 PPO） | **新增**：`rlcore/src/loss/policy_objective.h` 的 `RL::ppoPolicyGradSparse`（**稀疏**合法列口径），语义 = `rlcore` 既有的稠密版 `ppoPolicyGrad` | `rho = p(a)/p_old(a)`；`A_t = GAE`；`dL/dz_i = −ρ·A·(δ_{i,a} − p_i)`，裁剪生效时**该样本梯度为 0** |
+
+* **只有一份语义**：稀疏版与稠密版**同语义、不同布局**（我们的合法列 ~40 项 vs rlcore/国际象棋
+  的 4096 稠密）。防漂移的方式是**测试**：在合成样本上把稀疏版展开成稠密，与
+  `RL::ppoPolicyGrad` 的输出**逐位比**（`test_policy_objective`）。
+* **GAE 也在 `RL::PPO` 里新增一个公共纯函数** `gaeAdvantages(...)`，口径与既有的
+  `discountedReturns` / `lambdaReturns` **同一套符号约定**（视角逐手翻转 ⇒ 下一步取负）：
+  ```
+  δ_t = r_t − γ·V(s_{t+1}) − V(s_t)          (t < N−1；末步用 r_{N−1} + γ·finalOutcome)
+  A_t = δ_t − γ·λ·A_{t+1}                    (A_N = 0)
+  ```
+  （λ=0 ⇒ 一步 TD 误差；V≡0 且 λ=1 ⇒ 退化成 `discountedReturns`，这两条都进测试。）
+
+### 2.2 数据契约（新增字段，默认值 = 老口径）
+
+| 结构 | 新字段 | 默认 | 作用 |
+|---|---|---|---|
+| `RL::Step`（`rl_basic.h`） | `int sampledAction = -1` | −1 | 这一手**实际走了哪个动作**（PPO 的 ρ 要用） |
+| `ReplaySample`（`ppo.h`） | `int sampledAction = -1`、`float advantage = 0.0f` | −1 / 0 | 同上 + 该步的优势 A_t |
+| `RL::PPO` | `enum class PolicyObjective { Distill, ClippedPpo }`、`policyObjective`（默认 `Distill`） | Distill | **默认逐位不变** |
+| `RL::PPO` | `ppoGaeLambda = 0.95f`、`ppoAdvNormalize = true` | 只用在新口径 | GAE 的 λ；局内标准化（scale-free） |
+| 读数 | `ppoObjectiveSteps() / ppoClippedActions() / ppoAdvAbsMean()` | 0 | "PPO 路径真的走了多少步、多少步被裁、|A| 多大" |
+
+### 2.3 冻结的边界（以防静默退化）
+
+* `policyObjective == ClippedPpo` 且**样本没有 `sampledAction`** ⇒ **不计梯度并计数**
+  （`ppoMissingAction_`）—— 不能拿访问分布的 argmax 顶替（那是另一件事，会静默改变语义）。
+* `policyObjective == ClippedPpo` 且**分层口径**（`sharedTrunk_->hierEnabled()`）⇒ **拒绝并打印**
+  （分层是"from头 × to头"的两级 softmax，ρ 定义在哪一级还没定义 —— 拒绝比猜好）。
+* `policyObjective == ClippedPpo` 且**稀疏头不可用**（回退到稠密口径）⇒ 同样拒绝并计数。
+
+---
+
+## 3. 分阶段计划与验收
+
+| 阶段 | 内容 | 验收（可复跑的读数） |
+|---|---|---|
+| **S1（本轮）** | rlcore 加 `ppoPolicyGradSparse`；`RL::PPO` 加 `PolicyObjective` + `gaeAdvantages` + 新字段；`accumulateGradSparse` 两个分支；轨迹/回放池补 `sampledAction` / `advantage`；`train_ppo --objective=distill\|ppo` + 横幅；新测试 `test_policy_objective` | ① 新测试全绿（含**有限差分**：解析 dlogit vs 数值差分 J，按规则 4 打印最坏点的自变量与两侧值）；② 稀疏版与 `RL::ppoPolicyGrad`（稠密）**逐位相同**；③ 裁剪生效时梯度恰为 0；④ **默认 `Distill` 下既有回归套件逐位不变**（`test_grad` / `test_bc` / `test_ppo_backbone` / `test_decision_channel`） |
+| **S2** | 真实自对弈跑一小批 `--objective=ppo`，只读"路径真的走了"这一类读数（`ppoObjectiveSteps` / 裁剪份额 / \|A\| 均值 / 与 distill 同批的损失量纲） | 这些读数非零且量纲合理；**不宣称棋力** |
+| **S3（待决策）** | 界面 agent：给"监督蒸馏"一个显式 agent 类型（或把现役 14 支的显示名改成"监督蒸馏"），并按 §14.2 的 18 处接线清单落地 | 待用户拍板后另开一轮 |
+| **S4（待决策）** | 棋力级 A/B：`--objective=ppo` vs `--objective=distill`（同起点、同 seed、同 sims），靶是 **47.5%**（`67ada65`） | 需要 ≥100 局 × 3 seeds —— 成本最高的一档，放到 S1/S2 读数之后再谈 |
+
+---
+
+## 4. 风险与待决策点
+
+| # | 待决策 | 说明 / 建议 |
+|---|---|---|
+| D1 | **`advantage` 的来源** | 现在只做 **GAE(V_critic)**。但本仓库 critic 与搜索 Q 的秩相关只有 **0.176–0.224**（`tjong_style_training_2026_12.md` §11.8）⇒ 优势里的 V 很可能是噪声。替代来源：① 用 `returns[t]`(MC) − V_t（λ=0 的极限）；② 用搜索根 Q 当 V（`--value-mix-search` 那条通路已经有数据）。**建议**：先按 §3 的 S2 把三种来源的 \|A\| 与符号一致性量出来，再决定要不要把默认改成"搜索 Q 当基线"。 |
+| D2 | **界面要不要新增/改名 agent** | 18 处接线 + 112 条回归断言（`test_gui_seq_wiring`）。**建议**：S1 不动界面；等 S2 的读数说话，再决定"新增一个 `AGENT_PPOMCTS_DISTILL`"还是"把现役那支的显示名改成 监督蒸馏"。 |
+| D3 | **裁剪 ε 与熵项** | `clipEps` 沿用 0.2（与现役同名旋钮）；熵项在新路径里沿用 `entropyCoef`（默认 0）。 |
+| D4 | **要不要把蒸馏路径的老式信任域闸门也保留** | 保留（它是现役默认的一部分，删了历史读数就断了）。它在新文档里被明确写成"**监督蒸馏**的陈旧度闸门"，不是 PPO 的信任域。 |
+| D5 | **PPO 路径的 k=1（单样本）还是批量标准化** | 建议**局内标准化**（`ppoAdvNormalize=true`，mean/std 在一条轨迹内算），因为这里的样本来自一个跨局回放池，全池标准化会让尺度随池龄漂。 |
+
+---
+
+## 5. 一句话
+
+**现在的"PPO"里，`dL/dz = p − t` 那一支要正名为"监督蒸馏"，真 PPO 要另起一支（ρ 只对走过的
+那一手定义 ⇒ 先补 `sampledAction`，再用 GAE 给 A，再套裁剪代理）。两者都在 `RL::PPO` 里以
+`PolicyObjective` 分开，默认仍是蒸馏（逐位不变），新口径由 `--objective=ppo` 打开；
+界面 agent 的改名/新增留成待决策点，因为那要动 18 处接线。**
+
+---
+
+## 6. S1 / S2 落地与读数（2026-12-23）
+
+### 6.1 用户口径（本轮）
+
+> **"将真正的 ppo 实现与当前监督蒸馏实现分开实现……减少改动就将当前 ppo 所有 agent 重命名为
+> 监督蒸馏 agent，ppo 算法另外实现……实现真正的 ppo agent……在监督蒸馏训练之后就使用 RL
+> 算法进行自我对弈。"**
+
+⇒ 落成三件事：**改名**（界面 14 支）、**真 PPO 算法**、**真 PPO agent**，
+并给出"监督蒸馏 → 真 PPO 自对弈 → 评估"的管道（§6.3）。
+
+### 6.2 改了什么（按用户"减少改动"的指令）
+
+| 文件 | 改动 | 默认 |
+|---|---|---|
+| `rlcore/src/loss/policy_objective.h` | **新增** `RL::ppoPolicyGradSparse`（稀疏合法列口径的裁剪代理梯度）；与 rlcore 既有稠密版 `RL::ppoPolicyGrad` 同语义 | — |
+| `chinesechess/src/rl/ppo.h` / `.cpp` | `PolicyObjective{Distill, ClippedPpo}` + `policyObjectiveName()`；`gaeAdvantages()`；`ppoGaeLambda` / `ppoAdvNormalize`；`ReplaySample.sampledAction/advantage`；`accumulateGradSparse(..., sampledAction, advantage)` 两条分支；新读数 `ppoObjectiveSteps/ppoClippedActions/ppoMissingAction/ppoRefusedHier/ppoAdvAbsMean` | **Distill（一行没改 ⇒ 逐位不变）** |
+| `chinesechess/src/rl/rl_basic.h` | `RL::Step.sampledAction`（**实际走过的那一手**） | −1 |
+| `chinesechess/src/ppomcts_agent.h` / `.cpp` | 轨迹 4 处埋 `sampledAction`；`commitEpisode` 在 ClippedPpo 下算 GAE 并写进样本；镜像样本的 sampledAction 也镜像；自检多印一行「策略目标」 | 默认不读新字段 |
+| `chinesechess/src/ppomcts_ppo_agent.h` | **新增 `PPOMCTSPPOAgent : public PPOMCTSAgent`**（构造时切 `ClippedPpo`，其余全同；`getName()` =「真PPO(裁剪代理+GAE)+MCTS」） | — |
+| `chinesechess/test/train_ppo_main.cpp` | `--objective=distill|ppo`、`--gae-lambda=`、横幅 + **真 PPO 路径读数三行** | distill |
+| `chinesechess/test/bench_agent_arena_main.cpp` | `--objective-ppo-a/b`（逐侧独立）、`--gae-lambda-a/b`、label 追加 `/真PPO(裁剪代理+GAE)` | distill |
+| `chinesechess/test/test_policy_objective_main.cpp` | **新增数值闸门**（进 ctest） | — |
+| **改名（界面可见名）**：`chessboard_agentmeta.cpp`、`chessboard_lifecycle.cpp`、`mainwindow.cpp`、`ppomcts_agent.cpp`、`test_match_main.cpp`、`probe_hvai_flow_main.cpp` | `PPO+MCTS…` → **`监督蒸馏+MCTS…`**（14 支界面 agent 的显示名 + 载入提示 + 自检名） | 代码标识符 `AGENT_PPOMCTS*` / `PPOMCTSAgent` / `weights/ppomcts_*` / `RL::PPO` **一律未动**（那会动上百处） |
+
+### 6.3 管道：监督蒸馏 → 真 PPO 自对弈 → 评估
+
+```bat
+:: ① 监督蒸馏（SFT / BC / DAgger —— 现役权重就是这么来的）
+train_bc     --agent=ppo-mlp --load=weights/_sft_mlp --save=build/_my_sft
+bench_policy_agreement --positions=200 --sims=80 --depth=4 --backbone=mlp ^
+    --load=build/_my_sft --reference=weights/ppomcts_mlp_agent.dat   :: 漂移/一致率
+
+:: ② **真 PPO 自对弈**（从 SFT 检查点起步；--leaf-protocol=prod 必须带，否则标签来自旧口径）
+train_ppo --objective=ppo --leaf-protocol=prod --backbone=mlp ^
+          --load=build/_my_sft --games=300 --sims=1600 --moves=200 ^
+          --seed=20261223 --save=build/_my_rlppo
+:: 主要读数（没有这几行就等于"不知道 PPO 那一项有没有生效"）：
+::   真PPO : 走了梯度 N 步 | 被裁/无信号 M 步 (x%) | 缺 sampledAction 0 | 分层拒绝 0
+::           优势 |A| 均值 …      + 「自对弈数据质量闸门」的和棋率/分胜负率
+
+:: ③ 评估（闸门必须过关：分胜负 >= 10，否则得分率无分辨力）
+bench_agent_arena --mode=match --a=ppo --b=ab --depth=3 ^
+    --backbone-ppo-a=mlp --objective-ppo-a=ppo --load-a=build/_my_rlppo ^
+    --sims-a=1600 --hand-blend-ppo-a=1.0 --cot-ppo-a=2 ^
+    --games=120 --plies=200 --opening=4 --seed=20261220 --paired-openings
+```
+
+⚠ **A/B 必须同起点**：`--objective=ppo` vs `--objective=distill`，其余（SFT 起点 / seed /
+sims / moves / 开局集）全同 —— 否则又成了"两个变量一起动"。靶子是 **47.5%**（对 ab-3，
+1600 模拟标签 + `--leaf-protocol=prod`，提交 `67ada65`）。
+
+### 6.4 验收读数（本机实跑）
+
+| 验收 | 读数 | 结论 |
+|---|---|---|
+| **新数值闸门** `test_policy_objective` | **61 项断言 / 0 失败**。① 稀疏版与稠密版 `RL::ppoPolicyGrad` **逐位相同**（7 个动作位上容差 1e-7）；② **有限差分**：最坏点 `logit_i = −0.2300`、解析 **+0.0873631** vs 差分 **+0.0873935**、相对误差 **3.48e-4**；③ 裁剪生效 ⇒ 梯度恰为 0 且返回 false（A<0 时不裁）；④ A↔−A 梯度取反；⑤ GAE 手算逐项对上（λ=0: [1.07, −0.15, −1.14]；λ=1: [0.2816, 0.876, −1.14]；V≡0&λ=1: [0.4816, 0.576, −0.64]）；⑥ 默认口径 = Distill | ✅ |
+| **真 PPO 自对弈真的走了** `train_ppo --objective=ppo --leaf-protocol=prod --backbone=mlp --load=weights/ppomcts_mlp_agent.dat --games=4 --sims=64 --moves=200 --seed=20261223` | **走了梯度 411 步｜被裁/无信号 101 步（19.7%）｜缺 sampledAction 0｜分层拒绝 0**；**优势 \|A\| 均值 0.7879**（GAE λ=0.95、局内标准化）；4 局 = 2 胜 2 和（和棋率 50% ⇒ A3 闸门 **通过**）；权重已保存 | ✅ 新口径**真的在算**，不是"接了个空开关" |
+| **真 PPO agent 能对弈** `bench_agent_arena --a=ppo --b=ab --depth=2 --objective-ppo-a=ppo --load-a=build/_rlppo_smoke2 --games=8` | 权重载入成功；结果表标题 = `PPO+MCTS/稀疏MoE(MLP专家)/**真PPO(裁剪代理+GAE)**`；1 胜 6 负 1 和（18.8%）；**A5 闸门：分胜负 7 < 10 → INCONCLUSIVE**（8 局本来就没有分辨力，闸门如实拦下） | ✅ 接线通；**不宣称棋力**（4 局 RL 冒烟后的权重） |
+| **默认路径未被动过** | `test_grad` / `test_bc` / `test_ppo_backbone` / `test_decision_channel` / `test_gui_seq_wiring`（改名后名字断言同步更新） | 见提交信息 |
+
+### 6.5 仍然开着的
+
+* **棋力级 A/B 没做**（§3 的 S4）：`--objective=ppo` vs `--objective=distill`，≥100 局 × 3 seeds。
+  本轮的 411 步只是"机制通了"的证据。
+* **优势的来源**（§4 的 D1）：现在只有 `GAE(V_critic)`，而 critic 与搜索 Q 的秩相关只有
+  0.176–0.224 ⇒ 优势里的 V 很可能是噪声。可选替代：`returns[t] − V_t`（λ=0 极限）、
+  或**搜索根 Q 当基线**（`--value-mix-search` 那条通路已经有数据）。
+* **界面还没新增"真 PPO"的 agent 类型**：本轮只把现役 14 支**改名**为监督蒸馏（用户口径
+  "减少改动"），真 PPO 走 `PPOMCTSPPOAgent` 类 + `--objective-ppo-a` 台架开关 +
+  `train_ppo --objective=ppo`。要进 GUI 下拉框仍要动 §14.2 的 18 处接线（D2）。
+* **在线路径（`learnSelfPlay`，每手一次更新）没接新口径**：它是 one-hot 目标 + 回报加权
+  （`advantagePolicy`），与自对弈那条路是两回事。
+

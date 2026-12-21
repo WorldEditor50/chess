@@ -503,11 +503,11 @@ int main(int argc, char **argv)
         ind.resetToIdle();      /* 按"开局" */
         check(ind.displayedAgent() == QStringLiteral("Alpha-Beta Pruning (深度=4)"),
               "按\"开局\"之后仍然显示它 —— 报障的\"agent 未加载\"就是这条被清空过");
-        ind.start(QStringLiteral("PPO+MCTS"), QStringLiteral("① 搜索 / 决策"));
-        check(ind.displayedAgent() == QStringLiteral("PPO+MCTS"),
+        ind.start(QStringLiteral("监督蒸馏+MCTS"), QStringLiteral("① 搜索 / 决策"));
+        check(ind.displayedAgent() == QStringLiteral("监督蒸馏+MCTS"),
               "思考期间显示的是**正在想的那个** agent");
         ind.stop();
-        check(ind.displayedAgent() == QStringLiteral("PPO+MCTS"),
+        check(ind.displayedAgent() == QStringLiteral("监督蒸馏+MCTS"),
               "思考结束后保留那一次的名字");
         ind.resetToIdle();
         check(ind.displayedAgent() == QStringLiteral("Alpha-Beta Pruning (深度=4)"),

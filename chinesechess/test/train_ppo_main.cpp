@@ -310,6 +310,9 @@ struct Cfg {
        ⚠ 只影响**训练时的自对弈搜索**（= 标签与轨迹的来源）；不改网络结构、不改权重布局。
     */
     std::string leafProtocol = "legacy";
+    /* [2026-12] 策略目标: distill (默认 = 监督蒸馏) | ppo (真 PPO: 裁剪代理 + GAE) */
+    std::string objective = "distill";
+    float gaeLambda = -1.0f;     /* <0 = 不改 (用 RL::PPO 的默认 0.95) */
     float overrideHandBlend = -1.0f;
     float overrideCpuct = -1.0f;
     /*
@@ -376,6 +379,8 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--no-root-noise") { g_cfg.rootNoise = false; }
         /* [2026-12-20 R1] 训练侧叶子口径: legacy(默认) / prod(= 界面口径 b=1.0 + c_puct=0.7) */
         else if (k == "--leaf-protocol") { g_cfg.leafProtocol = v; }
+        else if (k == "--objective") { g_cfg.objective = v; }
+        else if (k == "--gae-lambda") { g_cfg.gaeLambda = (float)std::atof(v.c_str()); }
         else if (k == "--hand-blend") { g_cfg.overrideHandBlend = (float)std::atof(v.c_str()); }
         else if (k == "--cpuct") { g_cfg.overrideCpuct = (float)std::atof(v.c_str()); }
         else if (k == "--learn-per-episode") { g_cfg.learnPerEpisode = std::atoi(v.c_str()); }
@@ -706,6 +711,37 @@ int main(int argc, char **argv)
         if (g_cfg.leafProtocol == "legacy") {
             std::printf("  ⚠ 训练标签来自**旧口径**的搜索 (b=0 用 critic 当叶子) ⇒ 不是生产/评测口径；"
                         "要生产口径请加 --leaf-protocol=prod\n");
+        }
+    }
+    /*
+       [2026-12] **策略目标分家** (评估: chinesechess/docs/ppo_vs_distill_split_2026_12.md):
+
+         distill (默认) = 监督蒸馏: `dL/dz = p − t` (t = 搜索访问分布), 无优势项。
+                          这就是过去几年被叫作 "PPO" 的那条路径 —— **默认逐位不变**。
+         ppo            = 真 PPO: 只对**实际走过的那一手**定义 `rho = p(a)/p_old(a)`, 用
+                          `gaeAdvantages` 算优势, 套裁剪代理 `min(rho·A, clip(rho)·A)`。
+    */
+    {
+        if (g_cfg.objective != "distill" && g_cfg.objective != "ppo") {
+            std::printf("[错误] --objective=%s 不认识 (可选 distill | ppo)\n",
+                        g_cfg.objective.c_str());
+            return 2;
+        }
+        ag.ppo.policyObjective = (g_cfg.objective == "ppo")
+                                     ? RL::PPO::PolicyObjective::ClippedPpo
+                                     : RL::PPO::PolicyObjective::Distill;
+        if (g_cfg.gaeLambda >= 0.0f) { ag.ppo.ppoGaeLambda = g_cfg.gaeLambda; }
+        std::printf("策略目标: %s%s\n", ag.ppo.policyObjectiveName(),
+                    (ag.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo)
+                        ? "  (adv = GAE, 见下面的优势行)"
+                        : "  (默认口径 ⇒ 与改动前逐位相同)");
+        if (ag.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo) {
+            std::printf("  优势     : GAE lambda=%.2f 局内标准化=%d | 裁剪 eps=%.2f\n",
+                        (double)ag.ppo.ppoGaeLambda, (int)ag.ppo.ppoAdvNormalize,
+                        (double)ag.ppo.clipEps);
+            std::printf("  ⚠ 新口径**不宣称棋力**: critic 与搜索 Q 的秩相关只有 0.18~0.22\n"
+                        "     (tjong_style_training_2026_12.md §11.8) ⇒ 优势里的 V 可能是噪声;\n"
+                        "     先看 读数 (ppoObjectiveSteps / 被裁样本 / |A| 均值) 再谈对局。\n");
         }
     }
     if (g_cfg.boundedHead >= 0) {
@@ -1405,6 +1441,31 @@ int main(int argc, char **argv)
         std::printf("  信任域   : clip 坐标 %.1f%% | 全裁样本 %.1f%% (参与 ratio %lld 条)\n",
                     ag.ppo.clipFraction() * 100.0, ag.ppo.fullyClippedShare() * 100.0,
                     ag.ppo.ratioSamples());
+        /*
+           [2026-12] **真 PPO 路径的读数** (只在 `--objective=ppo` 下非零)。
+           这三行就是"新口径到底走了没有 / 有多少步被裁 / 优势多大" ——
+           没有它们的话,"训练跑起来了"和"策略梯度那一项根本没生效"看起来一模一样
+           (本仓库在"旋钮静默"上栽过多次)。
+        */
+        if (ag.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo) {
+            const long long steps = ag.ppo.ppoObjectiveSteps();
+            const long long clipped = ag.ppo.ppoClippedActions();
+            const long long miss = ag.ppo.ppoMissingAction();
+            const long long refused = ag.ppo.ppoRefusedHier();
+            const double share = (steps + clipped > 0)
+                                     ? (100.0 * (double)clipped / (double)(steps + clipped))
+                                     : 0.0;
+            std::printf("  真PPO    : 走了梯度 %lld 步 | 被裁/无信号 %lld 步 (%.1f%%) | "
+                        "缺 sampledAction %lld | 分层拒绝 %lld\n",
+                        steps, clipped, share, miss, refused);
+            std::printf("             优势 |A| 均值 %.4f (GAE lambda=%.2f, 局内标准化=%d)\n",
+                        ag.ppo.ppoAdvAbsMean(), (double)ag.ppo.ppoGaeLambda,
+                        (int)ag.ppo.ppoAdvNormalize);
+            if (steps == 0 && clipped == 0) {
+                std::printf("             ⚠ 0 步 ⇒ 新口径**一步都没走** (池里样本缺 sampledAction? "
+                            "稀疏头不可用?) —— 别把这次当成 PPO 的读数\n");
+            }
+        }
     }
 
     agg.print("train_ppo");

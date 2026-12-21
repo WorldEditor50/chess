@@ -98,23 +98,23 @@ const AgentChoice kAgents[] = {
     /*
        ---- "同一算法, 两种骨干" 的两组, 刻意**成对排列** ----
        界面上把它们挨着放, 就是为了能直接选中互相对弈比较:
-         PPO+MCTS    (稀疏MoE + TB 专家, E=4 top-1, 现役)
-         PPO+MCTS    (稀疏MoE + MLP 专家, E=8 top-2, 便宜 ~25x / 容量小 ~18x)
+         监督蒸馏+MCTS    (稀疏MoE + TB 专家, E=4 top-1, 现役)
+         监督蒸馏+MCTS    (稀疏MoE + MLP 专家, E=8 top-2, 便宜 ~25x / 容量小 ~18x)
          SAC+MCTS+AZ (MLP 骨干, 最大熵搜索)
          SAC+MCTS+AZ (稀疏MoE + TB 专家)
        两组各自是"同一份实现 + 不同 Backbone" (见 chessboard.h 的枚举注释与 rl/ppo.h)。
     */
-    { "PPO+MCTS (AlphaZero)",        ChessBoard::AGENT_PPOMCTS },
+    { "监督蒸馏+MCTS (AlphaZero)",        ChessBoard::AGENT_PPOMCTS },
     /*
-       PPO+MCTS 的另一个骨干: 稀疏 MoE + **MLP 专家** (E=8 top-2) —— 也就是 2026-09
+       监督蒸馏+MCTS 的另一个骨干: 稀疏 MoE + **MLP 专家** (E=8 top-2) —— 也就是 2026-09
        那次改版之前 PPO 用的配置 (见 rl/ppo.h 顶部那张实测表)。
        与上面那一项**算法/搜索/训练完全是同一份代码**, 差别只有骨干:
          MlpExpert 便宜 ~25x (前向 0.139 ms vs TB 3.59 ms)、容量小 ~18x
          (2.15 M vs 38.0 M 参数), 所以同一时间预算下它能跑更多模拟 (PPO_MLP_SIMS=1600)。
     */
-    { "PPO+MCTS (AlphaZero, 稀疏MoE+MLP专家)", ChessBoard::AGENT_PPOMCTS_MLP },
+    { "监督蒸馏+MCTS (AlphaZero, 稀疏MoE+MLP专家)", ChessBoard::AGENT_PPOMCTS_MLP },
     /*
-       [2026-10-17 用户口径] PPO+MCTS 的**第三个骨干**: **无 MoE 的深 ConvResNet**
+       [2026-10-17 用户口径] 监督蒸馏+MCTS 的**第三个骨干**: **无 MoE 的深 ConvResNet**
        (`Backbone::ConvDense`, 独立类 `PPOMCTSConvAgent`)。
        它替代了 2026-10-15 那一版"稀疏 MoE + conv2d+ResNet 专家 (E=4 top-1)":
          * 用户口径: "使用单独类实现 PPO + MCTS + ConvResNet agent, 不使用 MOE,
@@ -129,7 +129,7 @@ const AgentChoice kAgents[] = {
        ⚠ MoE 版**没有删**: `Backbone::ConvExperts` 仍在, bench/train 工具与
          `chinesechess/docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
     */
-    { "PPO+MCTS (深卷积残差,无MoE)",  ChessBoard::AGENT_PPOMCTS_CONV },
+    { "监督蒸馏+MCTS (深卷积残差,无MoE)",  ChessBoard::AGENT_PPOMCTS_CONV },
     /*
        [2026-12-18 用户口径] **MoE 卷积残差 + 思维链** —— 用户:
        "增加 ppo + mcts + alphazero + moe + convres + cot agent 到 gui 程序"。
@@ -140,18 +140,18 @@ const AgentChoice kAgents[] = {
            actor 1,291,884 参数, 与本支骨干逐位相同）⇒ 装上界面就有真权重;
          * 模拟预算跟档位走（`cotMainSims()`, 与 MLP+思维链 同一口径）。
     */
-    { "PPO+MCTS (MoE卷积残差+思维链)", ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT },
+    { "监督蒸馏+MCTS (MoE卷积残差+思维链)", ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT },
     /*
-       [2026-10 第五轮 用户口径] PPO+MCTS 的**第四个骨干** —— 用户:
+       [2026-10 第五轮 用户口径] 监督蒸馏+MCTS 的**第四个骨干** —— 用户:
        "整理以上方法实现新的 agent, 实现全新的 Transformer 适配方案, MLP 专家也同样适配优化"。
        它 = 序列 Transformer **提特征** -> 全局摘要适配 (逐平面均值/最大值 -> 逐平面偏置)
        -> 稀疏 MoE(MLP 专家, E=8 top-2)。与前三支 PPO **算法/搜索/训练是同一份代码**,
        差别只有骨干; 权重前缀独立: weights/ppomcts_seqmlp_agent.dat_actor / _critic。
        代价: 每模拟与 seq 那一支同档 (~3.7-4.0 ms), 所以模拟预算同为 PPO_SIMS = 1600。
     */
-    { "PPO+MCTS (seq提特征+摘要适配+MLP专家)", ChessBoard::AGENT_PPOMCTS_SEQMLP },
+    { "监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家)", ChessBoard::AGENT_PPOMCTS_SEQMLP },
     /*
-       [2026-10 第五轮 用户口径] PPO+MCTS 的**第五个骨干 / token 级 MoE** —— 用户:
+       [2026-10 第五轮 用户口径] 监督蒸馏+MCTS 的**第五个骨干 / token 级 MoE** —— 用户:
        "按设计实现新的 agent" (设计文档 chinesechess/docs/token_moe_design.md)。
        它 = 序列 Transformer, 但每个 block 里的共享 FFN 被换成**每格各自 top-k 路由**的
        E 个小 FFN (默认 E=4 / K=1 / 只换最后一层)。与上面那一支的差别**只有路由粒度**:
@@ -159,9 +159,9 @@ const AgentChoice kAgents[] = {
        算法/搜索/训练与其余几支 PPO 是同一份代码; 权重前缀独立:
        weights/ppomcts_tokmoe_agent.dat_actor / _critic (权重里带 #TOKMOE 标记)。
     */
-    { "PPO+MCTS (seq+token级MoE)",   ChessBoard::AGENT_PPOMCTS_TOKMOE },
+    { "监督蒸馏+MCTS (seq+token级MoE)",   ChessBoard::AGENT_PPOMCTS_TOKMOE },
     /*
-       [2026-10 第五轮 · 下一步实验] PPO+MCTS 的**第六个骨干 / 无路由对照臂** ——
+       [2026-10 第五轮 · 下一步实验] 监督蒸馏+MCTS 的**第六个骨干 / 无路由对照臂** ——
        单 trunk 序列 Transformer + **共享 FFN** (没有棋盘级、也没有每格路由)。
        它进下拉框不是为了"更强", 而是让"路由 vs 不路由"能在**同一套搜索/训练/评估**下
        对打 (读数见 chinesechess/docs/token_moe_agent_2026_10.md §6.5: 与 tok-moe 的留出 CE 只差
@@ -169,7 +169,7 @@ const AgentChoice kAgents[] = {
        FFN 参数)。权重前缀独立: weights/ppomcts_seqplain_agent.dat_actor / _critic。
        代价与 seq 同档 (~2.1 ms/模拟), 所以模拟预算同为 PPO_SIMS = 1600。
     */
-    { "PPO+MCTS (seq主干/无路由)", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
+    { "监督蒸馏+MCTS (seq主干/无路由)", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
     /*
        [2026-12 用户口径] **循环深度 (1 块 × loopK, 权重共享)**: 与"seq主干/无路由"同一个
        seq token 化, 差别是每个 block 应用 2 次 (权重共享) —— A2 臂。
@@ -179,7 +179,7 @@ const AgentChoice kAgents[] = {
        用户口径的显式要求, 不是"更可能赢"的结论。
        权重前缀独立: weights/ppomcts_seqloop_agent.dat_actor / _critic (带 #LOOP:2 标记)。
     */
-    { "PPO+MCTS (seq主干/循环深度)",  ChessBoard::AGENT_PPOMCTS_SEQLOOP },
+    { "监督蒸馏+MCTS (seq主干/循环深度)",  ChessBoard::AGENT_PPOMCTS_SEQLOOP },
     /*
        [2026-11 用户口径] **MLP 专家 + 第一档思维链**: 骨干与上面那个 "稀疏MoE+MLP专家"
        完全相同, 差别只有"默认开着 C1 PV / C2 复核 / C3 候选带宽 / C6 决策说明"。
@@ -187,7 +187,7 @@ const AgentChoice kAgents[] = {
        模拟预算按**总模拟数**与其它 PPO 骨干对齐 (1160 -> 总 1595≈1600), 见
        chessboard.cpp 的 PPO_MLP_COT_SIMS。权重前缀独立: weights/ppomcts_mlp_cot_agent.dat_*
      */
-    { "PPO+MCTS (MLP专家+思维链)",    ChessBoard::AGENT_PPOMCTS_MLP_COT },
+    { "监督蒸馏+MCTS (MLP专家+思维链)",    ChessBoard::AGENT_PPOMCTS_MLP_COT },
     /*
        [2026-11 用户口径] **MLP 专家 + 贪婪杀敌**: 骨干与上面那个 "稀疏MoE+MLP专家"
        完全相同, 差别只有**奖励口径** —— 材质 x0.2 + 每吃一个子再 +0.03 / 终局 ±1 缩到 ±0.15 /
@@ -204,14 +204,14 @@ const AgentChoice kAgents[] = {
        模拟预算与 mlp 同档 (PPO_SIMS = 1600)。权重前缀独立:
        weights/ppomcts_mlp_kill_agent.dat_actor / _critic
     */
-    { "PPO+MCTS (MLP专家+贪婪杀敌)",  ChessBoard::AGENT_PPOMCTS_MLP_KILL },
+    { "监督蒸馏+MCTS (MLP专家+贪婪杀敌)",  ChessBoard::AGENT_PPOMCTS_MLP_KILL },
     /*
        [2026-11 用户口径] **token级MoE + 贪婪杀敌**: 骨干与上面 "seq+token级MoE" 完全相同,
        差别只有**奖励口径** (同一套稠密口径, 见 ChessBoard 的 kDenseRewardRegs 注册表)。
        它在这里的理由与 MLP 那一对相同: 同一骨干、同一搜索、同一预算, 只换奖励 ⇒ 可归因。
        预算与基座同档 (1400)。权重前缀独立: weights/ppomcts_tokmoe_kill_agent.dat_actor/_critic
     */
-    { "PPO+MCTS (token级MoE+贪婪杀敌)", ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL },
+    { "监督蒸馏+MCTS (token级MoE+贪婪杀敌)", ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL },
     { "DQN+MCTS (AlphaZero)",        ChessBoard::AGENT_DQNMCTS },
     /*
        [2026-09 dev-dqnmcts-moetb] **同一个算法, 另一个骨干** —— 与上面那一项成对排列
@@ -294,7 +294,7 @@ const AgentChoice kAgents[] = {
 /*
    ---- 下拉框: 整份列表都要**看得见** (2026-09) ----
    Qt 的 QComboBox 默认 maxVisibleItems = **10**, 而列表比这多 (加
-   "PPO+MCTS (...MLP专家)" 那次是 11 项, 加 Alpha-Beta 三档弱等级之后一度到 18 项,
+   "监督蒸馏+MCTS (...MLP专家)" 那次是 11 项, 加 Alpha-Beta 三档弱等级之后一度到 18 项,
    2026-10 移除 PG/DQN/SAC 还原版两支之后是 **14 项**) —— 第 11 项及以后会被折叠在
    滚动区里, 打开下拉框只看到 10 行。
    表现就是"明明加进列表了, 界面上却找不到" (UIA 实测: 展开后只有 10 行可见).
@@ -311,7 +311,7 @@ void fillAgentCombo(QComboBox *combo, ChessBoard::AgentType defaultType)
     combo->setMaxVisibleItems((int)(sizeof(kAgents) / sizeof(kAgents[0])) + 2);
     /*
        默认项按**类型**选, 而不是按下标: 这个列表是会被插入/重排的
-       (上面就把新 agent 插进了 PPO+MCTS 后面), 而写死的下标会**静默**指到别的 agent
+       (上面就把新 agent 插进了 监督蒸馏+MCTS 后面), 而写死的下标会**静默**指到别的 agent
        —— 原来 matchB 用的是 `fillAgentCombo(..., 6)`, 插入一项之后就会变成 DQN+MCTS。
     */
     const int idx = combo->findData(static_cast<int>(defaultType));
@@ -997,7 +997,7 @@ MainWindow::~MainWindow()
        再保存 —— 否则退出保存会与后台训练那一轮的收尾同步抢同一张网 (2026-09 用户报的
        那个 0xC0000374 堆损坏就是这么来的), 而且保存还要排队等它写 558 MB。
        这里用**同步**保存 (不是后台线程): 退出路径上本来就要等, 而且必须保证
-       "写完再 delete ui"。代价是关窗会等几秒到十几秒 (PPO+MCTS 两份 266/264 MB,
+       "写完再 delete ui"。代价是关窗会等几秒到十几秒 (监督蒸馏+MCTS 两份 266/264 MB,
        稀疏 MoE 三支各 3 x 146 MB), 这是用户明确要的行为。
        (原来这里还接着调了一次 shutdownSave() —— 它内部就是同一个动作, 会**存两遍**;
         已经合并成这一处。shutdownSave 现在只是它的一个转发, 保留给外部调用点。)
@@ -1663,7 +1663,7 @@ void MainWindow::updateBcMatchControlsEnabled()
         m_bcTeacherCombo->setToolTip(QStringLiteral(
             "这一场没有能做行为克隆的**学生**。\n"
             "老师由本下拉框选 (与对手无关), 但**场上至少要有一支**有策略头的 agent:\n"
-            "PPO+MCTS / PPO+MCTS(MLP专家) / SAC+AZ / SAC+AZ-MoE / SAC+AZ-MoE-MLP 这五支。\n"
+            "监督蒸馏+MCTS / 监督蒸馏+MCTS(MLP专家) / SAC+AZ / SAC+AZ-MoE / SAC+AZ-MoE-MLP 这五支。\n"
             "现在 A/B 与\"对战AI\"选的都是纯搜索 agent (Alpha-Beta 各档 / MCTS), 它们没有\n"
             "可克隆的策略头 —— 把其中一处换成那五支里的一支即可。"));
     } else if (running) {
@@ -1944,7 +1944,7 @@ void MainWindow::onStartMatch()
                ---- 对局结束**不再保存权重** (2026-09 用户口径) ----
                用户要求: "只有程序退出时再保存模型"。
                原来这里会调 saveWeightsAfterMatch(...) —— 而保存要么把 530 MB 的权重
-               (PPO+MCTS: 266 MB actor + 264 MB critic) 在 `m_agentMutex` 锁内序列化写盘,
+               (监督蒸馏+MCTS: 266 MB actor + 264 MB critic) 在 `m_agentMutex` 锁内序列化写盘,
                要么排队等这把锁; 而 AI 决策/自检也拿同一把锁。实测: 保存 2.4 s 期间一次
                决策从 6140 ms 被挡到 8411 ms; 长成一局的保存会直接把"黑方该走棋"卡住。
                现在唯一落盘点是**程序退出**(ChessBoard::shutdownSave), 于是对局路径上
@@ -2553,7 +2553,7 @@ void MainWindow::selfCheckWorkerLoop()
                面板顶端几行是**权重文件状态** (启动时有没有扫到、文件在不在、多大),
                下面才是 agent 自己的结构/口径读数。
                为什么把前者也放进来: "权重没载进来"的默认表现是**静默**地从随机初始化
-               开始跑 —— PPO+MCTS 就曾经因为"启动扫描的名字与实际写出的名字不一致"而
+               开始跑 —— 监督蒸馏+MCTS 就曾经因为"启动扫描的名字与实际写出的名字不一致"而
                从来没被载入过 (那 279 MB x 2 的文件一直躺在盘上), 界面上一点异常都没有。
             */
             const std::string weightStatus = ui->gameWidget->getAgentWeightStatus(type);
@@ -3076,7 +3076,7 @@ void MainWindow::saveWeightsAfterMatch(const QVector<ChessBoard::AgentType> &typ
  *   1. **口径变了**: 用户要求"只有程序退出时再保存模型" —— 唯一落盘点改为
  *      ChessBoard::saveAllInstantiatedAgentsOnExit() (由本窗口析构调用)。
  *   2. **它是卡顿的嫌疑人**: 保存要在 `m_agentMutex` 锁内序列化 530 MB 级权重
- *      (PPO+MCTS 266 + 264 MB), 而 AI 决策也拿这把锁 —— 实测 2.4 s 的保存让一次决策
+ *      (监督蒸馏+MCTS 266 + 264 MB), 而 AI 决策也拿这把锁 —— 实测 2.4 s 的保存让一次决策
  *      从 6140 ms 涨到 8411 ms。终局恰好是"玩家马上要再走一步"的时刻, 所以它最容易
  *      表现为"黑方无限等待"。
  *

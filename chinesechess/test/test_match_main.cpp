@@ -357,7 +357,7 @@ int main(int argc, char *argv[])
        ChessBoard::trainLossSample, 而它由 preTrainThenDecide() 在**每次在线训练之后**
        发出 —— 所以这里逐个 agent 跑一小局, 直接数信号, 不依赖界面。
        预期:
-         上报: SAC+AZ / SAC+AZ-MoE / DQN / DQN+MCTS / PPO+MCTS / PG / EVAB
+         上报: SAC+AZ / SAC+AZ-MoE / DQN / DQN+MCTS / 监督蒸馏+MCTS / PG / EVAB
          不上报 (没有可训练参数, AgentBase::getLastTrainLoss 默认 NaN): Alpha-Beta / MCTS
     */
     std::printf("\n[2.7] 训练损失上报 (每个 agent 一小局, 数 trainLossSample 信号)\n");
@@ -372,7 +372,7 @@ int main(int argc, char *argv[])
             { ChessBoard::AGENT_MCTS,      "MCTS",         false },
             { ChessBoard::AGENT_PG,        "Policy Gradient", true },
             { ChessBoard::AGENT_DQN,       "DQN",          true },
-            { ChessBoard::AGENT_PPOMCTS,   "PPO+MCTS",     true },
+            { ChessBoard::AGENT_PPOMCTS,   "监督蒸馏+MCTS",     true },
             { ChessBoard::AGENT_DQNMCTS,   "DQN+MCTS",     true },
             { ChessBoard::AGENT_EVAB,      "EVAB",         true },
             { ChessBoard::AGENT_SACAZ,     "SAC+AZ",       true },
@@ -385,40 +385,40 @@ int main(int argc, char *argv[])
             { ChessBoard::AGENT_SACAZ_MOE_MLP, "SAC+AZ-MoE-MLP", true },
             /* 59e5233 行为还原版 (**独立类** SACAZLegacyAgent): 显示名与"上报损失"都要接上 */
             { ChessBoard::AGENT_SACAZ_OLD, "SAC+AZ-59e5233", true },
-            { ChessBoard::AGENT_PPOMCTS_MLP, "PPO+MCTS-MLP", true },
+            { ChessBoard::AGENT_PPOMCTS_MLP, "监督蒸馏+MCTS-MLP", true },
             /*
-               [2026-10 第三轮] PPO+MCTS 的**第三个骨干** (conv2d + ResNet 专家,
+               [2026-10 第三轮] 监督蒸馏+MCTS 的**第三个骨干** (conv2d + ResNet 专家,
                AGENT_PPOMCTS_CONV)。加它的理由与上面 MLP 那一支逐字相同: 它是新增的
                界面 agent 类型, 这一条覆盖"下拉框里选得到它 + 显示名对得上 + 对弈时
                真的上报训练损失"。⚠ 它**必须有这一行**: 漏掉的话这一节会静默跳过它,
                而"新 agent 的名字没接上曲线"是**不报错**的那一类缺陷。
             */
-            { ChessBoard::AGENT_PPOMCTS_CONV, "PPO+MCTS (卷积残差)", true },
+            { ChessBoard::AGENT_PPOMCTS_CONV, "监督蒸馏+MCTS (卷积残差)", true },
             /*
-               [2026-10 第五轮] PPO+MCTS 的**第四个骨干** (AGENT_PPOMCTS_SEQMLP:
+               [2026-10 第五轮] 监督蒸馏+MCTS 的**第四个骨干** (AGENT_PPOMCTS_SEQMLP:
                seq 提特征 + 全局摘要适配 -> 稀疏 MoE(MLP 专家))。加它的理由与上面 conv
                那一支逐字相同: 新增的界面 agent 类型必须覆盖"选得到 + 显示名对得上 +
                对弈时真的上报训练损失" —— 漏掉这一行这一节会**静默跳过它**。
             */
             { ChessBoard::AGENT_PPOMCTS_SEQMLP,
-              "PPO+MCTS (seq提特征+摘要适配+MLP专家)", true },
+              "监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家)", true },
             /*
-               [2026-10 第五轮 · 下一步实验] PPO+MCTS 的**第六个骨干 / 无路由对照臂**
+               [2026-10 第五轮 · 下一步实验] 监督蒸馏+MCTS 的**第六个骨干 / 无路由对照臂**
                (AGENT_PPOMCTS_SEQPLAIN: 单 trunk + 共享 FFN)。理由与上面几支逐字相同 ——
                它是**新增的界面 agent 类型**, 必须覆盖"下拉框里选得到 + 显示名对得上 +
                对弈时真的上报训练损失"; 漏掉这一行会**静默跳过它**。
                代价与 seq 那一支同档 (~2.1 ms/模拟), 10 手一局在预算内。
             */
             { ChessBoard::AGENT_PPOMCTS_SEQPLAIN,
-              "PPO+MCTS (seq主干/无路由)", true },
+              "监督蒸馏+MCTS (seq主干/无路由)", true },
             /*
-               [2026-12-18] PPO+MCTS 的 **MoE 卷积残差 + 思维链** (AGENT_PPOMCTS_CONV_MOE_COT)。
+               [2026-12-18] 监督蒸馏+MCTS 的 **MoE 卷积残差 + 思维链** (AGENT_PPOMCTS_CONV_MOE_COT)。
                理由与上面几支逐字相同: 新增的界面 agent 类型必须覆盖"下拉框里选得到 +
                显示名对得上 + 对弈时真的上报训练损失"; 漏掉这一行会**静默跳过它**。
                代价: ConvExperts (1,291,884 参数) 与 conv 那一支同档, 10 手一局在预算内。
             */
             { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT,
-              "PPO+MCTS (MoE卷积残差+思维链)", true },
+              "监督蒸馏+MCTS (MoE卷积残差+思维链)", true },
             /*
                [2026-09 dev-dqnmcts-moetb] DQN+MCTS 的 **MoE+TB 专家骨干**那一支
                (独立类 DQNMCTSMOETbAgent)。它与上面 DQN+MCTS 那一支**不是同一个类**,
@@ -688,7 +688,7 @@ int main(int argc, char *argv[])
      *       "棋力结论只能来自'预训练 = 0'的对照")。
      *   (3) `AgentBase::exploreAndTrain(int color, int rolloutSteps)` **没有对手参数**
      *       (src/aiagent.h): 共用实现 agentrollout.hpp 从当前局面用**本 agent 自己的**
-     *       探索策略滚 N 步。PPO+MCTS 的 trainSelfPlay 同样是 chess.reset() 起手、
+     *       探索策略滚 N 步。监督蒸馏+MCTS 的 trainSelfPlay 同样是 chess.reset() 起手、
      *       自己把双方都下完 (src/ppomcts_agent.cpp)。⇒ **对手的棋不进训练数据**。
      *
      * ⚠ 这是**行为刻画**测试 (characterization test), 不是"现状正确"的背书。
@@ -697,7 +697,7 @@ int main(int argc, char *argv[])
      *       注释一起改成新口径, 而不是把断言删掉;
      *     * 谁误删了"每手都在学"这件事 (1), 也会红。
      *
-     * ⚠ 手数上限必须 **> 32** (这里 40): PPO+MCTS / SAC+AZ / DQN+AB 的 learnBatch 在
+     * ⚠ 手数上限必须 **> 32** (这里 40): 监督蒸馏+MCTS / SAC+AZ / DQN+AB 的 learnBatch 在
      *   "回放池 < batchSize(32)" 时**一次更新都不做**, 而探索每局重新开始 ——
      *   给 12 手会得到"0 次更新"的假读数 (同一个坑见 [2.7] 与 BG_TRAIN_MAX_MOVES)。
      */
@@ -760,7 +760,7 @@ int main(int argc, char *argv[])
         /* ---- 实验 2: 关掉"探索+预训练"之后, 谁还在学? ---- */
         /*
             这一条原来是**假设**"关掉它就不学了", 实测**被推翻**, 而且推翻得有价值:
-              * PPO+MCTS: 0 次更新 —— 它的唯一学习入口就是 preTrainThenDecide;
+              * 监督蒸馏+MCTS: 0 次更新 —— 它的唯一学习入口就是 preTrainThenDecide;
               * SAC+AZ  : **仍然有更新** —— 它在 selectMove 里还有第二条路径
                 `learnFromSearch`(src/sacazagent.cpp 的 "从自己的搜索学一次"),
                 **完全不经过那个勾选框**(界面也没有任何开关能关掉它)。
@@ -775,7 +775,7 @@ int main(int argc, char *argv[])
             std::printf("    实验2a (探索关闭, PPO vs PPO): 两侧各 %d / %d 次更新\n",
                         c.ppo, c.other);
             CHECK(c.ppo == 0 && c.other == 0,
-                  "关掉探索步数后, **PPO+MCTS 侧一次更新都不做** (它的唯一入口是"
+                  "关掉探索步数后, **监督蒸馏+MCTS 侧一次更新都不做** (它的唯一入口是"
                   " preTrainThenDecide) ⇒ 对 PPO 而言这个旋钮确实等价于'训练/评估'开关");
 
             const Counts c2 = countLosses(ChessBoard::AGENT_SACAZ,
@@ -1997,7 +1997,7 @@ int main(int argc, char *argv[])
             */
             ChessBoard::AGENT_DQNMCTS_MOE,
             /*
-               [2026-10 第三轮] PPO+MCTS 的第三个骨干 (conv2d + ResNet 专家)。
+               [2026-10 第三轮] 监督蒸馏+MCTS 的第三个骨干 (conv2d + ResNet 专家)。
                与上面各支同一个口径: 走**轻量**接口 (没有实例时自检返回空串、权重状态
                只列文件名) ⇒ 加它不会为这一节引入建网开销; 有实例时报告必须满足下面
                那三条通判据 (非空 / 可重复 / 写明"不是棋力")。
@@ -2056,7 +2056,7 @@ int main(int argc, char *argv[])
         /*
            ---- 用户口径: **新旧 SAC 的权重文件必须用不同名字** (2026-09) ----
            判据取"真正会被写出的文件名" (getAgentWeightStatus 列的就是 weightFilesOf 的
-           结果), 而不是前缀字符串 —— 名字漂移在本仓库真的发生过: PPO+MCTS 的扫描表探测
+           结果), 而不是前缀字符串 —— 名字漂移在本仓库真的发生过: 监督蒸馏+MCTS 的扫描表探测
            裸文件名、而它写出的是 _actor/_critic, 于是那 279 MB x 2 的权重**从来没被载入
            过** (见 chessboard.cpp 的 weightFilesOf 注释)。
            这一条同时也是"两个 SAC 是分离的两支"在**权重层面**的证据: 它们的参数结构
@@ -2117,7 +2117,7 @@ int main(int argc, char *argv[])
        用户报障的第二条:
          [train] 种子权重写入失败, 跳过本轮训练: agent "EVAB" 路径 weights/_temp_train.dat
        根因不是"写盘失败", 而是 `backgroundTrainLoop()` 里三个 switch (建实例 / 写种子 /
-       训 clone / 同步回主 agent) **只有 PG、DQN、PPO+MCTS、DQN+MCTS 四个 case** —— 选
+       训 clone / 同步回主 agent) **只有 PG、DQN、监督蒸馏+MCTS、DQN+MCTS 四个 case** —— 选
        EVAB 时 `seeded` 恒为 false, 于是那条为"写盘失败"写的消息被用来描述"这一支没写",
        用户看到的排查方向完全是错的, 而且 EVAB 的后台训练一直是空转。
 
@@ -2213,10 +2213,10 @@ int main(int argc, char *argv[])
             { ChessBoard::AGENT_SACAZ_OLD, "SAC+AZ-59e5233" },
             { ChessBoard::AGENT_DQNAB,     "DQN+AB" },
             /*
-               PPO+MCTS-MLP 也在这一组: 它的 learnFromReplay 同样有"池 ≥ replayBatchSize(64)
+               监督蒸馏+MCTS-MLP 也在这一组: 它的 learnFromReplay 同样有"池 ≥ replayBatchSize(64)
                才学"的门控, 而镜像是 2 倍增广 ⇒ 40 手的轮次给 80 条样本, 刚好过门槛。
             */
-            { ChessBoard::AGENT_PPOMCTS_MLP, "PPO+MCTS-MLP" },
+            { ChessBoard::AGENT_PPOMCTS_MLP, "监督蒸馏+MCTS-MLP" },
             /*
                [2026-10 第五轮] 新骨干 (seq 提特征 + 摘要适配 + MLP 专家) **不在这张表里**。
                理由与 conv 那一支相同 (它也不在): 这一节的判据是"等一条损失, 窗口只有
@@ -2281,9 +2281,9 @@ int main(int argc, char *argv[])
         board.setAgentType(ChessBoard::AGENT_ALPHABETA);
     }
 
-    /* ------------------------------------------------- 2.14 新 agent: PPO+MCTS (MLP 专家) */
+    /* ------------------------------------------------- 2.14 新 agent: 监督蒸馏+MCTS (MLP 专家) */
     /*
-       2026-09 新增: **同一套 PPO+MCTS+AlphaZero 实现**, 骨干换成稀疏 MoE + **MLP 专家**
+       2026-09 新增: **同一套 监督蒸馏+MCTS+AlphaZero 实现**, 骨干换成稀疏 MoE + **MLP 专家**
        (E=8 top-2) —— 也就是 TB 专家那次改版之前的配置 (见 rl/ppo.h 顶部那张实测表:
        MlpExpert 前向 0.139 ms / 2.15 M 参数 vs TB<16,360> 3.59 ms / 38.0 M 参数)。
 
@@ -2297,7 +2297,7 @@ int main(int argc, char *argv[])
              静默串权重, 或者反过来把 MLP 的权重当 TB 用。
        最后跑一小局, 顺便量出这个 agent 的实际每手耗时 (PPO_MLP_SIMS=1600 的依据)。
     */
-    std::printf("\n[2.14] 新 agent: PPO+MCTS (AlphaZero, 稀疏MoE+MLP专家)\n");
+    std::printf("\n[2.14] 新 agent: 监督蒸馏+MCTS (AlphaZero, 稀疏MoE+MLP专家)\n");
     {
         Chess c;
         c.reset();
@@ -2377,7 +2377,7 @@ int main(int argc, char *argv[])
                TB 骨干在同样 400 次模拟下约 3.2 s/手, 而 MLP 骨干在**4 倍模拟次数**下
                仍然快一个数量级 —— 所以"便宜 25x"换成了"更准的访问分布", 而不是省时间。
             */
-            std::printf("    PPO+MCTS-MLP 每手平均耗时: %.0f ms (预算 1600 次模拟, "
+            std::printf("    监督蒸馏+MCTS-MLP 每手平均耗时: %.0f ms (预算 1600 次模拟, "
                         "见 chessboard.cpp 的 PPO_MLP_SIMS)\n",
                         (double)st2.totalThinkMs / (double)st2.plies);
         }
@@ -2399,7 +2399,7 @@ int main(int argc, char *argv[])
        于是"对局结束 → 静默保存"正好撞上"后台训练正在把新权重写进同一个网络":
        一个在遍历层逐个张量编码, 另一个在往那些张量里写 —— 数据竞争, 表现就是保存途中崩。
 
-       这一节把那个场景**原样**跑起来: 后台训练开着 (PPO+MCTS-MLP, 一轮 40 手),
+       这一节把那个场景**原样**跑起来: 后台训练开着 (监督蒸馏+MCTS-MLP, 一轮 40 手),
        同时另一个线程反复 `saveCurrentAgentModel()`、主线程反复 `getAgentSelfCheck()`。
        修复前这是崩溃/损坏的现场, 修复后三条路径在同一把锁上排队。
        (说明白它能证明什么: 竞态类 bug 没有"必定触发"的断言 —— 这一节是**应力测试**
@@ -2814,9 +2814,9 @@ int main(int argc, char *argv[])
     /*
        ---- [2026-10] 先钉"分类", 再钉"接线" ----
        为什么单独钉分类: 用户实测日志里出现过
-         "[human] 终局 红胜 (人赢了): PPO+MCTS 没有终局通道 (纯搜索 / 终局值随 rollout
+         "[human] 终局 红胜 (人赢了): 监督蒸馏+MCTS 没有终局通道 (纯搜索 / 终局值随 rollout
           进池的那几支), 无需反馈"
-       —— 把 PPO+MCTS 与**纯搜索**并列, 而它每一手都在学。那句话只影响日志, 但它会让人
+       —— 把 监督蒸馏+MCTS 与**纯搜索**并列, 而它每一手都在学。那句话只影响日志, 但它会让人
        得出"人机对弈这一局对 PPO 白下了"的错误结论 (而真相是"真实胜负不回填到最后一手,
        只经自举 -V(s') 与后续 rollout 间接进入")。分类做成纯函数之后, 这里能逐支断言。
     */
@@ -2862,7 +2862,7 @@ int main(int argc, char *argv[])
         /* 这一条就是那次日志里的错: PPO**不是**纯搜索 */
         CHECK(catRoll, "DQN+AB / EVAB / 还原版两支 等归 HUMAN_END_ROLLOUT (在学, 但无可挂样本)");
         CHECK(CB::humanEndChannel(CB::AGENT_PPOMCTS) != CB::HUMAN_END_PURE_SEARCH,
-              "PPO+MCTS 不是纯搜索 (它每一手都在学)");
+              "监督蒸馏+MCTS 不是纯搜索 (它每一手都在学)");
     }
     {
         const bool savedPreTrain = board.isPreTrainEnabled();
@@ -2917,7 +2917,7 @@ int main(int argc, char *argv[])
 
         /* (4) 别的 agent: 没有这条通道 -> 不交 */
         /*
-           [2026-10 第三轮] 这里原来用 PPO+MCTS 当反例, 而 PPO 现在**有**通道了
+           [2026-10 第三轮] 这里原来用 监督蒸馏+MCTS 当反例, 而 PPO 现在**有**通道了
            (learnFromSearchStep 会存真实决策样本) —— 反例改用 DQN (它没有
            notifyGameResult, 也没有实例, 落到"还没有实例"那一档)。
         */

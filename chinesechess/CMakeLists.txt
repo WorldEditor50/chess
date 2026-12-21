@@ -2565,6 +2565,23 @@ if(CHESS_BUILD_TESTS)
     #       合法列口径下合法集的概率和 == 1 (Z ≡ 1), 全量口径下 Z < 1
     #   [8] SAC-MoE-MLP 冒烟 (同一套胶水在稀疏 MoE 骨干上也要能跑)
     # 用小网络 (hidden=16 / expert=16) 与 AB 深度 1~2, 秒级完成。
+    # ------------------------------------------- 策略目标分家 (监督蒸馏 vs 真 PPO)
+    # **进 ctest**: 它只有纯数学 (梯度差分 / 稀疏=稠密 / GAE 手算), 秒级可跑,
+    # 而且是"两种布局同一语义"的唯一防漂移钉子 (见 docs/ppo_vs_distill_split_2026_12.md)。
+    add_executable(test_policy_objective
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_policy_objective_main.cpp)
+    target_include_directories(test_policy_objective PRIVATE ${SRC_DIR})
+    target_link_libraries(test_policy_objective PRIVATE
+        RL_CORE)
+    target_compile_options(test_policy_objective PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_policy_objective PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_policy_objective)
+    add_test(NAME test_policy_objective COMMAND test_policy_objective)
+    set_tests_properties(test_policy_objective PROPERTIES TIMEOUT 120)
+
     add_executable(test_bc
         ${CMAKE_CURRENT_SOURCE_DIR}/test/test_bc_main.cpp)
     target_include_directories(test_bc PRIVATE ${SRC_DIR})
