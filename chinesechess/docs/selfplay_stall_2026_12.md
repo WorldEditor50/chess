@@ -329,3 +329,53 @@ ctest -R "ppo_backbone|grad|bc|reward_diag"
 —— 也就是 AlphaXiang 那条闭环的 filter 判据有**一半以上**的存活率。
 下一刀应当是**过滤式老师蒸馏（只留真缺口、只动策略头、带锚、按难度阶梯配对过闸门）**，
 配套一票几乎免费的搜索侧改动（叶子 mate-1 扩展），**而不是**继续调 PPO 的开关。
+---
+
+## 7. 两仓库**还能**借的优化（按性价比；本轮只登记，未执行）
+
+> 口径说明：下面每条都标了出处（`E:\home\github\AlphaXiang` / `E:\home\github\ChessRL` 的
+> 文件与行号，来自本轮对两个仓库的通读；本文作者逐字读过的是 AlphaXiang 的
+> `PROJECT_BRIEF_selfplay_d20_failure_loop.md` 与 ChessRL 的 `selfplay.py` / `agent.py` /
+> `dataset.py` / `netencoder.py` / `model.py` + `git log`）。**那是"对方的口径与读数"，不等于
+> 在本仓库成立** —— 所以每条都写了"本仓库现状"（有/没有，有没有被量过）与最小落点；
+> 真要做之前按规则 10 再补一段评估。
+
+### A 档 · 直接对着本仓库已经量到的病灶，成本低（建议排进下一轮）
+
+| # | 优化 | 参考仓库的读数（出处） | 本仓库现状 | 落点 / 成本 |
+|---|---|---|---|---|
+| A1 | **锚式防退化三件套**：anchor-KL + 退火；batch 里留 **20–25% 的锚定数据地板**；新数据目录的采样比例封顶 | 窄切片只训策略头被证 **"poisonous"**（d6 掉到 p=0.006，`v15_207m_geo.md:11`）；anchor-KL 权重在他们不同 run 里 0.07–4.0 并退火到 0（`xiangqi_train.py:2959-2996`）；`_compute_mix_ratios` 的 `human_floor` 0.20 / 0.25（`xiangqi_train.py:964-969`）；`--selfplay-dir-sampling-ratios` —— 不加它时"一个很小的新目录会被当成唯一 shard 抽中，把整个 batch 灌满"（`v128IJK_balanced_refutation_results.md:22-26`） | **没有**。策略 KL / 锚 0 处（本仓库里 `anchor` 的命中全是"锚点对局"与 DQN 系的手工评估锚）；回放池是 FIFO deque，只有 `recentShare` / `infoWeight` / `reuseCap` 三个**抽样侧**旋钮（`ppo.h:1386-1444`），**没有"数据来源份额"这个概念**；`mixed_opponents.hpp:148` 的 `mctsFloor` 是**对手池**的地板，不是**混批**的地板 | 先做最简版：`learnFromReplayDispatch` 按来源（本批新样本 / 锚定切片）分配抽批份额，锚向"训练前的自己"用混入 α·π_自身（复用 `bcGradSparse` 的加权 dlogit）。1–2 天 |
+| A2 | **按"师生分歧"挖硬样本**（而不是按目标绝对值） | v11 的硬样本挖掘（top-10% 老师与模型之差，重权 **3×**）是他们 +123 Elo 的一腿（`FOR_DISCUSSION.md:74-79`） | `infoWeight` 是**按 valueTarget 绝对值**拒绝采样（`ppo.h:1432`）；`sampleFilterTop1Share` / `sampleFilterValueAbs` 滤掉的是"没有选择余地 / 一边倒"的局面（`ppomcts_agent.cpp:3624-3647`）—— 都**不是**师生分歧 | 把 P0 的师生命次差接成抽样权重（与 P1 的 filter 正交、可叠加）。成本低 |
+| A3 | **自对弈数据质量闸门 + 主动避开立即和棋** | `selfplay_run_quality_gate`：`rep_draw_rate ≤ 60%`、`decisive ≥ 25%`（bootstrap 模式降级成软告警）（`xiangqi_train.py:52-55`）；`avoid_immediate_draw_moves` 带五个扫描阈值（`xiangqi_selfplay.py:112-117`） | **只有报告没有闸门**：`rl/diag.h:537` 已经把和棋分三类、`bench_draw_stat` 可量，但训练/自对弈流程**不读它**；和棋 87%（`--moves=60` 时 70% 是截断和棋，已用 `--moves=200` 压到 9%，但那只是默认值，不是闸门） | `train_ppo` 加"本批和棋/截断超阈值即告警或拒收"；自对弈加"一眼三次重复 / 自然限着的着法回避"。成本中低 |
+| A4 | **失败轨迹只取"第一次明显掉分"** | "44 次损失下降里 23 次发生在局面已经很差之后"；只留 first clear drops（≥−250cp 之前、单次掉幅 ≥250cp），排除尾巴（<−700cp）与 deep-12 复核后缩水的假失误（`v13_failure_analysis.md:70-76, 124-146`） | P1 的第 ② 步目前写的是"取输家一侧的局面" —— **粒度太粗**，会大量收进"早就输定"的局面 | 改成"只取老师视角单次掉分 ≥ X 的第一手"。零新架构（复用 P1 的挖掘循环） |
+| A5 | **闸门必须同时要求"分胜负的局数 ≥ N"** | 晋级判据 = `winrate ≥ 0.55` **且** `non_draw ≥ 10`（`xiangqi_arena.py:794-795`）；同源读数：12 局的标准误 ≈ **14pp**、10 局筛出 80% 而 50 局只有 62.0% | `bench_agent_arena` 只报胜/和/负与得分率。我们和棋 87% ⇒ **得分率这个指标本身几乎没有分辨力**，这正是 16 局/臂读数一直 inconclusive 的根源 | 给闸门加一条"non-draw < 10 ⇒ 判 inconclusive"。只改判据，~10 行 |
+| A6 | **老师强度的自证** | `root_depth ≥ 20 and child_depth ≥ 20` 写死进 runner，且**不可用环境变量下调**（`V128_FULLBLOOD_D20_DATA_SCALING.md:71-77`）；V14V 用 depth4→depth10 验证"老师不够强就读数失真"（37.5% → 50.0%，`V14V_TOPK_VERIFIER.md:224-230`）；depth-7 判出来的"blunder"在 depth-12 下缩到 102cp / 40cp | `bench_teacher_gap --depth` 是自由参数（默认 4），**没有"老师够不够强"的自证** | 同一批局面 d4 / d5 各算一次缺口率（d5 ≈ 1065 ms/标签，100 局面 ≈ 100 s），两栏差别大 ⇒ 那批标签不可用。现有工具直接支持 `--depth=5` |
+
+### B 档 · 便宜的口径 / 旋钮（低风险，顺手可加）
+
+| # | 优化 | 参考仓库的读数 / 做法 | 本仓库现状 | 落点 |
+|---|---|---|---|---|
+| B1 | **目标温度与行为温度解耦** | `pi_target ∝ (visits + 1e-12)^(1/target_T)`，`target_T` 默认 1.0、≤1e-6 退化成 one-hot；**选点用另一个温度** ⇒ 标签锐度与行为锐度分开调（`xqcpp_ext_hist8_115.cpp:1796-1844`） | `visitDistributionSparse` 是原始访问数归一（固定 T=1），**"标签有多尖"这个旋钮不存在** | 加 `targetTemperature`（默认 1.0 ⇒ 逐位不变） |
+| B2 | **Arena 汇总按红黑分列** | "aggregate score hides the bottleneck"：d5 20 局 **红 8-0-2 / 90% vs 黑 0-6-4 / 20%，合计 55%** ⇒ 之后把红黑分列做成强制（`v132_black_defense_followup.md:10-24`） | 逐局 CSV **已经有 `a_color` 列**，但汇总不拆 | 只改打印，~10 行 |
+| B3 | **策略漂移监控（相对冻结参考）** | `policy_repair_drift_diagnostic.py` 盯 **KL(anchor‖current) / top-1 变化率 / value drift**：KL 0.35→1.21、top1 变化 15.5%→47.7% 的同时"已知坏着名次仍是 1.0→1.0"（`v13_bottleneck_last_try.md:51-131`） | 有 `bench_policy_agreement`（与 AB 的一致率，绝对量）与面板里一处 `priorKl`，但**没有"相对冻结起点"的 KL / top1 变化率** —— 而"修好了指标、弄坏了模型"我们已经被咬过一次（ab-5 SFT 把 ab-2 从 62.5% 打到 0%） | 给 `bench_policy_agreement` 加参考检查点 + 两列 |
+| B4 | **"训练侧 sims / 叶子口径 / filter 开关"进回归断言** | ChessRL 两次事故都是"修别的 bug 时顺手砍了搜索预算"（`6e9aa0d` 900→100、`0434a0e` 10→900）；我们自己的问题 16 / 18 也是"旋钮静默没接上" | `train_ppo` / `bench_agent_arena` 启动横幅已经印叶子口径；sims 各自散落 | 照 `test_gui_seq_wiring` 那样加一条断言 |
+| B5 | **自对弈数据落盘 + 进度记录** | ChessRL 把"每局写 `gameplays.json`"的实现删了，于是**连回归都没法发现**（README 描述了、代码里 0 处命中） | 我们有 `chess_games.db` + `RL::Diag::GameStat` 逐局记录 ✅（已避开） | 无需动作，只提醒别再丢 |
+
+### C 档 · 记下来但**不建议现在做**
+
+| # | 项 | 为什么不 |
+|---|---|---|
+| C1 | **DPO 式成对损失 + 坏着抑制** | AlphaXiang 给的是**否决读数**：regret 从 23cp → 0cp，但坏着名次 **1.0→1.0 没动**；一旦强到能改动坏着，KL 0.35→1.21、top1 变化 15.5%→47.7%，arena 反而更差（`v13_bottleneck_last_try.md:155-159`）。他们的结论是"anchor 不够，必须显式压低已知坏着"，而那需要先有 A1 / B3 的护栏 |
+| C2 | **chimera 头对头竞技场**（A 的策略 + B 的价值 打 B） | 我们价值侧已经冻结成手写评估（b=1.0），"哪个头退化了"这个问题暂时不存在；等真上 critic 再说 |
+| C3 | **换更大容量 / 更多数据（V15 207M）** | 与"自我对弈训不动"不是同一个问题，且我们在 CPU 侧 |
+| C4 | **把 ChessRL 的缺陷清单当"别退回去"的防御表** | 它 7 条致命缺陷（one-hot 策略目标 / 白方视角价值不复号 / 每局一个梯度步 / 无回放池 / 随机翻转不改标签 / 三条重复不裁决 / benchmark 只测原始策略）逐条对照：我们**除"在线路径是 one-hot 目标"外都已避开**。那份清单本身就是这两个仓库里最值钱的借鉴 |
+
+### 已经吃到手的（不用再借一遍）
+
+* **"自对弈标签值不值得学"的自检**（他们的 `tools/aprime_mcts_vs_rawpolicy.py`）⇒ 本轮 P0 已回答：
+  搜索 46.2% vs 先验 2.5%，**值得学**。
+* **训练侧 sims 要跟上评测**（他们 256 → 800 提策略锐度）⇒ 我们已经量过（400/800/1600 → 43.3/42.1/47.5%）。
+* **开局集 + 配对 + 变化源**（他们修 100% 重复和棋）⇒ `bench_agent_arena --paired-openings` + 开局集 FNV 指纹已有。
+* **合法着法掩码 / 老师标签的坐标系一致性**（他们踩过 52/100 的灾难）⇒ 我们的稀疏合法列口径 R2 已修。
+* **离线指标与棋力反相关** ⇒ 已写进我们的方法学（`agent_strength_fixes_2026_12.md` §8.0-bis 第 6 条）。
+
