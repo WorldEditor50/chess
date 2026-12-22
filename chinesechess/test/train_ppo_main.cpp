@@ -773,6 +773,21 @@ int main(int argc, char **argv)
             std::printf("  优势     : GAE lambda=%.2f 局内标准化=%d | 裁剪 eps=%.2f\n",
                         (double)ag.ppo.ppoGaeLambda, (int)ag.ppo.ppoAdvNormalize,
                         (double)ag.ppo.clipEps);
+            /*
+               [2026-12-24] **推荐配置的提示** (不改默认 —— 改默认会让本文档里所有已有臂
+               无法复现). 依据 docs/ppo_vs_distill_split_2026_12.md:
+                 * `--adv-source=searchq` (优势基线用**搜索根 Q**) + `--adv-beta=1.0`
+                   对控制臂 +5.7pp (4+4 粒, t=3.97, p<0.01) / +6.8pp (3 粒, t=3.19);
+                   训练后的权重**头对头 56.2%** 胜出 SFT 起点 (配对 t=+2.04, p=0.04).
+                 * `--adv-drop-below` (丢弃 A<0) **无贡献** (+0.8pp, t=0.17) —— 别开.
+                 * `--critic-every=4` 不显著 (+3.8pp, t=0.89).
+               ⚠ 三个旋钮现在都是**非默认**的; 要跑"已验证的那一配"就显式给前两个开关.
+            */
+            if (ag.ppo.ppoAdvSource == 0 || ag.ppo.ppoAdvBeta <= 0.0f) {
+                std::printf("  ⚠ 提示   : 本轮测到的**有效配置**是 --adv-source=searchq --adv-beta=1.0\n"
+                            "             (对控制臂 +5.7pp / t=3.97; 头对头 56.2% 胜 SFT 起点).\n"
+                            "             当前用的是默认 critic 基线 / 无权重 ⇒ 读数不会复现那一配.\n");
+            }
             std::printf("  ⚠ 新口径**不宣称棋力**: critic 与搜索 Q 的秩相关只有 0.18~0.22\n"
                         "     (tjong_style_training_2026_12.md §11.8) ⇒ 优势里的 V 可能是噪声;\n"
                         "     先看 读数 (ppoObjectiveSteps / 被裁样本 / |A| 均值) 再谈对局。\n");
