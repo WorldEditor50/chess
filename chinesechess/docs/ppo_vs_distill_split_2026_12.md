@@ -590,6 +590,81 @@ ctl 自己三粒是 +1.3 / +1.7 / +1.3（t=0.27/0.37/0.37，贴 0 —— 这正�
 # 7 条臂（4 粒 searchQ + 3 粒控制 + 2x2 缺格），约 2 小时
 powershell -NoProfile -File chinesechess\tools\ppo_searchq_seeds_2026_12_23.ps1
 # 分层分析（per-arm / 按种子并账 + 两样本 t / 2x2 配对）
+
+---
+
+## 11. 能否在 SFT 阶段训练 critic？—— **能，但这一版的配置把 critic 训塌了**（2026-12-24）
+
+用户口径："**另外能否在 SFT 阶段训练 critic**"。
+
+### 11.1 之前为什么不能
+
+`train_bc`（= SFT 阶段）**整段不碰 critic**——`BC::update` 只调 `bcGradSparse`
+（只写策略头）。它的报告里甚至有一行自证：`critic 是否被 BC 动过: 否`。
+于是走完 SFT 的策略必然带着一个**从没被训过的** critic，而真 PPO 的优势正是
+`GAE(V_critic)`。
+
+### 11.2 现在能了（实现，默认关 ⇒ 逐位不变）
+
+| 位置 | 改动 |
+|---|---|
+| `src/rl/bc.h` | `BCSample` 加 `valueTarget` / `hasValue`（默认不填） |
+| `src/bcrun.hpp` | `Config` 加 `valueSupervision`（**默认 false**）/ `valueScale` / `valueLr` / `valueEpochs` / `valueBatch`；打标签时顺手取 AB 根分值（**零额外搜索**：`softTargetFromAB(..., &rootScore)` 与 `ab.getLastScore()` 本来就给）；跑完策略 epoch 之后多一段 critic 监督：`valueGrad` + `valueApplyGradients`（**只动 critic**，与 BC 只动策略头对称） |
+| `src/bcrun.hpp` | 新增 `HasPpoMember<AgentT>`（SFINAE）⇒ 这段只在 `PPOMCTSAgent` 上编译，其它 agent 走 BC 时逐位不变 |
+| `test/train_bc_main.cpp` | `--value=0\|1 --value-scale= --value-lr= --value-epochs= --value-batch=` |
+
+价值目标的口径与 `train_dagger --value=1` / `bench_ppo_distill` **同一套**：
+`t = clamp(±rootScore / valueScale, −1, +1)`，其中 `±` 是**黑方视角 → 走子方视角**的换算
+（不换算会让一半样本反号，而且不报错）。
+
+### 11.3 读数：机制通了，但 critic 塌了
+
+命令（96 个局面、AB 深度 3、3 epoch、软目标；从 `build/_ppo_sft` 起步）：
+
+```bat
+train_bc --agent=ppo-mlp --positions=96 --depth=3 --epochs=3 --batch=16 --lr=0.001 ^
+         --opening=8 --seed=20261223 --holdout=24 --soft=1 --soft-depths=3 ^
+         --value=1 --value-scale=2.0 --value-lr=0.002 --value-batch=16 ^
+         --load=build/_ppo_sft --save=build/_ppo_sft_v
+```
+
+| 配置 | critic 监督读数 | 训后 `ρ(V, 搜索 Q)` | V(s) 标准差 |
+|---|---|---|---|
+| **起点 `build/_ppo_sft`**（critic 未被训过） | — | **+0.518** | 0.2110 |
+| 已发布权重 `weights/ppomcts_mlp_agent.dat` | — | +0.510 | 0.2110 |
+| **`--value-scale=2.0`** `build/_ppo_sft_v` | `\|t\|` 均值 0.0995；MSE 训练 **0.0631 → 0.0130**（5×↓）/ 留出 0.0633 → 0.0119；18 次更新 | **+0.009** | **0.0337（塌平）** |
+| **`--value-scale=0.5`** `build/_ppo_sft_v05` | `\|t\|` 均值 0.3838；MSE 训练 0.1703 → 0.1410（几乎没降）/ 留出 0.0338 → **0.0561（变差）**；18 次更新 | **+0.135** | **0.0476（塌平）** |
+
+`bench_value_rank --positions=60 --backbone=mlp --seed=20261220`（三份权重同一批局面）。
+
+### 11.4 判读
+
+1. **机制是对的**：`--value=1` 真的在训 critic（MSE 降到 1/5），**actor 一个字节没动**
+   （`train_bc` 报告里那两行「critic 是否被 BC 动过: 否」在 `--value=1` 下仍然成立，
+   因为 critic 那一支走的是另一组函数）。
+2. **但这一版把 critic 训塌了**：`ρ(V, 搜索 Q)` 从 **0.518 → 0.009**（scale=2.0）
+   / **0.135**（scale=0.5），V 标准差从 0.211 → 0.034 / 0.048。
+   ⇒ **绝不能默认打开**（默认仍是关）。
+3. **为什么塌**（三个候选，本轮分不开，但可判读）：
+   * **数据太少**：只有 **92 条训练样本 / 18 次更新**（一个 SFT 阶段的最小配置）；
+   * **目标量纲窄**：AB 根分值在 `evaluate()` 单位里 `|score| ≈ 0.2` ⇒ 归一化后
+     `|t| ≈ 0.1~0.4`，网络最省力的解就是"输出 ≈ 0"（塌平）；
+     scale=0.5 把 `|t|` 抬到 0.38 仍没救，且留出 MSE 反而变差 ⇒ **不全是尺度问题**；
+   * **目标本身错配**：AB 的根分值是"1 步搜索的值"，而 `ρ(V, 搜索 Q)` 量的是
+     "**给搜索 Q 排序**"的能力 —— 这跟仓库既有的"critic 与搜索 Q 的秩相关只有
+     0.176~0.224"是同一条：**换监督目标才是瓶颈**，不是"有没有训 critic"。
+4. **对 PPO 的影响**：我们赢的那一臂（`--adv-source=searchq`，§10）**恰恰绕开了 critic**
+   （优势基线直接用搜索根 Q）。所以"critic 塌了"这件事对 searchQ 那条路**没有伤害**；
+   它伤害的是 `GAE(V_critic)` 的默认那条路。
+
+### 11.5 下一发（如果要继续这条路）
+
+* **换目标**：用**搜索 Q**（或 `--value-mix-search` 那条通路）当监督目标，而不是 AB 根分值
+  —— 与 §4 D1 的结论一致；
+* **加数据**：92 条太少（`bench_ppo_distill` 一次用 1500 局面）；
+* **加闸门**：SFT 阶段训完 critic **必须**量一次 `ρ(V, 搜索 Q)`（本文件 §11.3 的表就是），
+  **不达标就不许存盘/不许默认打开** —— 这是"有没有把 critic 训坏"唯一便宜的判据。
+
 powershell -NoProfile -File chinesechess\tools\ppo_searchq_analyze_2026_12_24.ps1
 ```
 

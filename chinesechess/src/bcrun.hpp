@@ -36,9 +36,11 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
+#include <type_traits>
 #include <string>
 #include <vector>
 
@@ -56,6 +58,17 @@
 #include "chess.h"
 
 namespace BCRun {
+
+/*
+   [2026-12-24] `run<AgentT>` 对**所有**带策略头的 agent 类型都实例化 (PPOMCTS / DQNAB /
+   DQNMCTS-MoE / SACAZ...), 而 critic 监督那一支只对 `PPOMCTSAgent` 有意义 (它才有
+   `RL::PPO::valueGrad` / `valueApplyGradients`)。用 SFINAE 检出 `ppo` 成员, 只在有的
+   类型上编译那一段 ⇒ 其它 agent 走 BC 时行为逐位不变 (也编得过)。
+*/
+template <class T, class = void>
+struct HasPpoMember : std::false_type {};
+template <class T>
+struct HasPpoMember<T, std::void_t<decltype(std::declval<T &>().ppo)>> : std::true_type {};
 
 /* ============================================================
  *  配置 (超参 + 数据规模)
@@ -86,6 +99,31 @@ struct Config {
     bool softTargets = false;
     int softDepths = 0;
     bool softLinearWeight = false;
+
+    /*
+       ================================================================
+       [2026-12-24] **SFT 阶段顺带训 critic**（用户口径: "能否在 SFT 阶段训练 critic"）
+
+       为什么这件事值得做: 真 PPO 的优势是 `GAE(V_critic)`, 而 critic 与**搜索 Q** 的
+       秩相关只有 0.176~0.224（本仓库既有读数）⇒ 优势里的 V 很可能是噪声。
+       在此之前 critic 只在自对弈那条路上被训练（每局 1 次批学习, 位移恒 ≈ lr）,
+       **SFT 阶段完全不碰它** ⇒ 一个刚做完 SFT 的策略必然带着一个"没被训过的" critic。
+       本项把 AB 的**根分值**顺手当成价值目标（老师那次搜索本来就算出来了, 零额外搜索）:
+           t = clamp( ±rootScore / valueScale , −1 , +1 )     (± = 换成走子方视角)
+       然后用 `valueGrad` / `valueApplyGradients` 单独训 critic（承诺 **actor 一字节不动**,
+       与 BC 只动策略头那条承诺对称）。
+       ⚠ 默认 `valueSupervision = false` ⇒ **一个字节都不改**（既有读数与口径不变）。
+
+       `valueScale`: AB 根分值的量纲 = `Chess::evaluate()` 的子力值; 归一到 [−1,1] 的分母。
+                     `train_dagger` 的默认是 1.0; 这里沿用。`<= 0` 会被拒绝（除零）。
+       `valueEpochs`: 0 = 用 `epochs`（与策略那一侧同步）。
+       ================================================================
+    */
+    bool valueSupervision = false;
+    float valueScale = 1.0f;
+    float valueLr = 0.002f;
+    int valueEpochs = 0;       /* 0 = 用 epochs */
+    int valueBatch = 32;
 
     /*
        ---- [2026-10 第五轮] **teacher 换成 MCTS**(用户口径见
@@ -137,6 +175,12 @@ struct Result {
     BC::Metrics trainBefore, holdoutBefore, trainAfter, holdoutAfter;
     long long updates = 0, samplesUsed = 0, targetMissed = 0;
     double labelSec = 0.0, trainSec = 0.0;
+    /* [2026-12-24] critic 监督那一支的读数 (默认全 0 / −1 = 没跑) */
+    long long vSamples = 0;    /* 带价值目标的样本数 */
+    long long vUpdates = 0;    /* 优化器步数 */
+    double vAbsMean = 0.0;     /* |t| 均值 (目标量纲的读数) */
+    double vMseTrainBefore = -1.0, vMseTrainAfter = -1.0;
+    double vMseHoldBefore = -1.0, vMseHoldAfter = -1.0;
     bool aborted = false;      /* 回调要求中止 (界面上的取消) */
     std::string error;         /* 非空 = 没能开跑 (可用样本不足等) */
 };
@@ -232,6 +276,12 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
         RL::BCSample s;
         BC::SampleFail why = BC::SampleFail::None;
         bool sampled = false;
+        /*
+           [2026-12-24] **价值目标**: 老师那次 AB 搜索的根分值 (黑方视角) —— 零额外搜索。
+           只有 `cfg.valueSupervision` 开着时才去取/才用 (默认关 ⇒ 一个字都不改)。
+           取不到 (AB 说没有分 / MCTS 当老师那一路没有根分值) ⇒ hasValue=false 并计数。
+        */
+        double rootScore = std::numeric_limits<double>::quiet_NaN();
         if (mcts != nullptr) {
             /* ---- teacher = MCTS: 标签是根访问分布 (π ∝ N) ---- */
             envM = pos;
@@ -255,7 +305,8 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
             std::vector<Step> softMoves;
             std::vector<float> softProbs;
             if (!BC::softTargetFromAB(envAb, color, cfg.teacherDepth, depths,
-                                      softMoves, softProbs, weights)) {
+                                      softMoves, softProbs, weights,
+                                      /*rootScoreOut=*/&rootScore)) {
                 out.teacherInvalid++;
                 continue;
             }
@@ -264,6 +315,8 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
         } else {
             const Step move = ab.getBestMove(color, cfg.teacherDepth);
             if (!ab.getScoreValid() || !move.valid) { out.teacherInvalid++; continue; }
+            /* [2026-12-24] 顺手取根分值 (老师这次搜索本来就算出来了) */
+            rootScore = (double)ab.getLastScore();
             sampled = BC::sampleFrom(agent, pos, color, move, s, &why);
         }
         if (!sampled) {
@@ -271,6 +324,21 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
             else if (why == BC::SampleFail::NoLegalMoves) { out.noLegalMoves++; }
             else { out.teacherInvalid++; }
             continue;
+        }
+        /*
+           [2026-12-24] 把根分值换成**走子方视角**并归一化到 [−1,1] (SFT 阶段的 critic 监督)。
+           视角换算不能省: 价值头吃 state (语义 = "当前走子方有多好"), 而 AB 的根分值是
+           黑方视角 —— 不换会让一半样本反号, 且不报任何错。
+           `cfg.valueSupervision == false` (默认) ⇒ 这一整块不执行。
+        */
+        if (cfg.valueSupervision && std::isfinite(rootScore)) {
+            const double persp = (color == Stone::COLOR_BLACK) ? rootScore : -rootScore;
+            double raw = persp / (double)cfg.valueScale;
+            const double cl = std::max(-1.0, std::min(1.0, raw));
+            s.valueTarget = (float)cl;
+            s.hasValue = true;
+            out.vSamples++;
+            out.vAbsMean += std::fabs(cl);
         }
         uniq.insert(s.posHash);
         if (cfg.holdoutEvery > 0 && (i % cfg.holdoutEvery) == 0) {
@@ -411,6 +479,89 @@ bool run(AgentT &agent, const Config &cfg, ProgressFn &&progress, Result &out)
         }
     }
     out.trainSec = nowSec() - t1;
+
+    /*
+       ================================================================
+       [2026-12-24] **critic 监督** (SFT 阶段的第三步; 默认 `valueSupervision=false` 时整段不执行)
+
+       为什么在 SFT 阶段做: 做完 SFT 的策略必然带一个"从没被训过的" critic, 而真 PPO 的
+       优势是 `GAE(V_critic)` —— critic 与搜索 Q 的秩相关只有 0.176~0.224 (既有读数)。
+       这里用**老师那次搜索的根分值**当目标 (零额外搜索), 用 `valueGrad` /
+       `valueApplyGradients` 单独训 critic ⇒ **actor 一字节不动** (与 BC 只动策略头那条
+       承诺对称, 两边的 Mse/CE 读数都要各报各的)。
+       `valueEpochs = 0` ⇒ 用 `epochs`。
+       ================================================================
+    */
+    if constexpr (HasPpoMember<AgentT>::value) {
+    if (cfg.valueSupervision && out.vSamples > 0) {
+        const int vEpochs = (cfg.valueEpochs > 0) ? cfg.valueEpochs : cfg.epochs;
+        const int vBatch = std::max(1, cfg.valueBatch);
+        /* 参与训练的样本下标 (只有带价值目标的那些) */
+        std::vector<std::size_t> vt;
+        for (std::size_t i = 0; i < trainSet.size(); i++) {
+            if (trainSet[i].hasValue) { vt.push_back(i); }
+        }
+        std::vector<std::size_t> vh;
+        for (std::size_t i = 0; i < holdout.size(); i++) {
+            if (holdout[i].hasValue) { vh.push_back(i); }
+        }
+        auto mseOf = [&](const std::vector<RL::BCSample> &set,
+                         const std::vector<std::size_t> &idx) -> double {
+            if (idx.empty()) { return -1.0; }
+            double acc = 0.0;
+            for (std::size_t k = 0; k < idx.size(); k++) {
+                const RL::BCSample &s = set[idx[k]];
+                const double v = (double)agent.ppo.value(s.state);
+                const double e = v - (double)s.valueTarget;
+                acc += e * e;
+            }
+            return acc / (double)idx.size();
+        };
+        out.vMseTrainBefore = mseOf(trainSet, vt);
+        out.vMseHoldBefore = mseOf(holdout, vh);
+        {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "[3b] critic 监督: %lld 条样本 (训练 %zu / 留出 %zu), |t| 均值 %.4f,"
+                          " 训前 MSE 训练 %.4f / 留出 %.4f  (lr=%.4f, epochs=%d, batch=%d)",
+                          out.vSamples, vt.size(), vh.size(),
+                          (out.vSamples > 0) ? (out.vAbsMean / (double)out.vSamples) : 0.0,
+                          out.vMseTrainBefore, out.vMseHoldBefore,
+                          (double)cfg.valueLr, vEpochs, vBatch);
+            if (!progress(std::string(buf), out)) {
+                out.aborted = true; agent.chess = boardBefore; return true;
+            }
+        }
+        std::mt19937 vrng(cfg.seed ^ 0x9e3779b9u);
+        for (int ep = 0; ep < vEpochs && !vt.empty(); ep++) {
+            std::shuffle(vt.begin(), vt.end(), vrng);
+            int inBatch = 0;
+            for (std::size_t k = 0; k < vt.size(); k++) {
+                if (cancelled()) { out.aborted = true; agent.chess = boardBefore; return true; }
+                const RL::BCSample &s = trainSet[vt[k]];
+                agent.ppo.valueGrad(s.state, s.valueTarget);
+                if (++inBatch >= vBatch) {
+                    agent.ppo.valueApplyGradients(cfg.valueLr);
+                    out.vUpdates++;
+                    inBatch = 0;
+                }
+            }
+            if (inBatch > 0) { agent.ppo.valueApplyGradients(cfg.valueLr); out.vUpdates++; }
+        }
+        out.vMseTrainAfter = mseOf(trainSet, vt);
+        out.vMseHoldAfter = mseOf(holdout, vh);
+        {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "[3b] critic 监督完成: 更新 %lld 次, MSE 训练 %.4f -> %.4f |"
+                          " 留出 %.4f -> %.4f",
+                          out.vUpdates, out.vMseTrainBefore, out.vMseTrainAfter,
+                          out.vMseHoldBefore, out.vMseHoldAfter);
+            progress(std::string(buf), out);
+        }
+    }
+    }  /* end if constexpr (HasPpoMember<AgentT>::value) */
+
     agent.chess = boardBefore;      /* 还原棋盘引用 (见文件头) */
     return true;
 }

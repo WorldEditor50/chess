@@ -57,6 +57,21 @@ struct BCSample {
        互不相同的局面"这类读数用 (回放池去重率那种诊断)。
     */
     unsigned long long posHash = 0;
+    /*
+       [2026-12-24] **SFT 阶段顺带训 critic 用的价值目标** (默认不填 ⇒ 逐位不变)。
+
+       来源: 老师那次 AB 搜索的**根分值** (`ABAgent::getLastScore()`, 黑方视角),
+       换成**走子方视角**再归一化到 [−1, +1]:
+           t = clamp( ±rootScore / valueScale , −1 , +1 )
+       视角必须换算: 价值头吃的是 `state` (语义 = "**当前走子方**有多好"), 而 AB 的
+       根分值是**黑方视角** —— 直接喂进去会让一半样本整体反号, 且不报任何错
+       (`train_dagger` 的 V1 记过这条)。
+       ⚠ 口径边界: AB 的根循环是"保持当前最好"的窗口写法 ⇒ 它是 MAX 节点的**下界** /
+         MIN 节点的**上界** (偏向 0, 不是无偏估计); 同一口径下方向一致, 可以当回归
+         目标, **不能**当概率解释。
+    */
+    float valueTarget = 0.0f;
+    bool  hasValue = false;
 
     void clear()
     {
@@ -65,6 +80,8 @@ struct BCSample {
         targetIdx.clear();
         targetProb.clear();
         posHash = 0;
+        valueTarget = 0.0f;
+        hasValue = false;
     }
 
     /* 结构自检: 缺任何一部分这条样本都用不了 (调用方应当当场丢弃并计数) */

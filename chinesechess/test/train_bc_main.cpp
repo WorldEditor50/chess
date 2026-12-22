@@ -237,6 +237,17 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--soft-depths") { g_cfg.bc.softDepths = std::atoi(v.c_str()); }
         else if (k == "--soft-linear") { g_cfg.bc.softLinearWeight = (std::atoi(v.c_str()) != 0); }
         else if (k == "--shared")  { g_cfg.sharedTrunk = (std::atoi(v.c_str()) != 0); }
+        /*
+           [2026-12-24] **SFT 阶段顺带训 critic** (用户口径: "能否在 SFT 阶段训练 critic")。
+           价值目标 = 老师那次 AB 搜索的根分值 (黑方视角 -> 走子方视角, 归一到 [-1,1]),
+           用 `valueGrad`/`valueApplyGradients` 单独训 ⇒ **actor 一字节不动**。
+           默认 0 = 关 (既有读数与口径逐位不变)。
+        */
+        else if (k == "--value")        { g_cfg.bc.valueSupervision = (std::atoi(v.c_str()) != 0); }
+        else if (k == "--value-scale")  { g_cfg.bc.valueScale = (float)atof(v.c_str()); }
+        else if (k == "--value-lr")     { g_cfg.bc.valueLr = (float)atof(v.c_str()); }
+        else if (k == "--value-epochs") { g_cfg.bc.valueEpochs = std::atoi(v.c_str()); }
+        else if (k == "--value-batch")  { g_cfg.bc.valueBatch = std::atoi(v.c_str()); }
         /* [2026-10-17] 无 MoE 深卷积主干的两个旋钮 (只对 --agent=ppo-convd 生效) */
         else if (k == "--conv-blocks")   { g_cfg.convBlocks = std::atoi(v.c_str()); }
         else if (k == "--coord-planes")  { g_cfg.convCoordPlanes = (std::atoi(v.c_str()) != 0); }
