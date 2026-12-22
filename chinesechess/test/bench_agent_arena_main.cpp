@@ -197,6 +197,15 @@ struct Cfg {
          COT_BAND_WARMUP 保持一致 —— 改一处要改两处 (这里刻意不做成运行时读。)
     */
     int cotA = 0, cotB = 0;            /* 0=关 1=全开 2=只复核 3=只候选带 */
+    /*
+       [2026-12-24 P2] **"搜索看不到吃子序列" 的两个护栏** (逐侧独立, 默认全关):
+         leafMate1      : 叶子处判定"这一步有杀"(一步杀扩展)
+         rootMate1Guard : 根上定招后, 若"走完对手有一步杀"就按访问数换一手
+       依据: docs/ppo_vs_distill_split_2026_12.md §13 (负局 76% 净亏 ≥1 子; 材料差随
+       sims 单调改善) + AlphaXiang 的 mate-1 叶子扩展/根护栏 (零训练 16.7%→47.5%)。
+    */
+    int leafMate1A = 0, leafMate1B = 0;
+    int rootGuardA = 0, rootGuardB = 0;
     int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
     /* [2026-12 棋力评估] 逐侧**时间**预算 (ms/步; 0 = 用 sims)。给了就从标定的
        ms/模拟 反推"这一步能做多少次模拟" —— 见 calibrateMsPerSim 的说明。 */
@@ -1629,6 +1638,10 @@ static void parseArgs(int argc, char **argv)
        现在改成原样接收并在 0..3 之外**响亮失败**。
     */
     else if (const char *v = val("--cot-ppo-a"))   { g_cfg.cotA = std::atoi(v); }
+    else if (const char *v = val("--leaf-mate1-ppo-a")) { g_cfg.leafMate1A = std::atoi(v); }
+    else if (const char *v = val("--leaf-mate1-ppo-b")) { g_cfg.leafMate1B = std::atoi(v); }
+    else if (const char *v = val("--root-guard-ppo-a")) { g_cfg.rootGuardA = std::atoi(v); }
+    else if (const char *v = val("--root-guard-ppo-b")) { g_cfg.rootGuardB = std::atoi(v); }
     else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB = std::atoi(v); }
     else if (const char *v = val("--budget-a"))    { g_cfg.budgetA = std::atof(v); }
     else if (const char *v = val("--budget-b"))    { g_cfg.budgetB = std::atof(v); }
@@ -1851,6 +1864,13 @@ int main(int argc, char **argv)
         A.ppo->verifyPass     = (g_cfg.cotA == 1 || g_cfg.cotA == 2) && kCotVerify;
         A.ppo->candidateBand  = (g_cfg.cotA == 1 || g_cfg.cotA == 3) ? kCotBand : 0;
         A.ppo->bandWarmupSims = 0;       /* = COT_BAND_WARMUP (自动档) */
+        /* [2026-12-24 P2] 两个"看不到吃子序列"的护栏 (默认关 ⇒ 逐位不变) */
+        A.ppo->leafMate1       = (g_cfg.leafMate1A != 0);
+        A.ppo->rootMate1Guard  = (g_cfg.rootGuardA != 0);
+    }
+    if (B.ppo) {
+        B.ppo->leafMate1       = (g_cfg.leafMate1B != 0);
+        B.ppo->rootMate1Guard  = (g_cfg.rootGuardB != 0);
     }
     if (B.ppo) {
         B.ppo->verifyPass     = (g_cfg.cotB == 1 || g_cfg.cotB == 2) && kCotVerify;
@@ -2965,6 +2985,19 @@ int main(int argc, char **argv)
             std::printf("           分胜负局数: 执红 %d / 执黑 %d "
                         "(这一对数比得分率更能说明「这一半对局有没有信息量」)\n",
                         aRed.wins + aRed.losses, aBlack.wins + aBlack.losses);
+        }
+        /*
+           [2026-12-24 P2] 两个护栏的读数 —— 只在开着的时候印。
+           "它到底触发了几次"必须是个数: 第一版 mate-1 判定写错了函数, base 与 leaf
+           两臂逐局相同、连 ms/步都一样, 没有这行读数就只能读到"像是没效果"。
+        */
+        if (A.ppo && (A.ppo->leafMate1 || A.ppo->rootMate1Guard)) {
+            std::printf("  A 战术护栏: leafMate1=%d (探测 %lld / 命中 %lld) | "
+                        "rootGuard=%d (检查 %lld / 换手 %lld / 全送杀保持 %lld)\n",
+                        (int)A.ppo->leafMate1,
+                        A.ppo->mate1Probes, A.ppo->mate1LeafHits,
+                        (int)A.ppo->rootMate1Guard,
+                        A.ppo->guardChecks, A.ppo->guardSwaps, A.ppo->guardKept);
         }
         std::printf("  损失上报  : A %d 次, B %d 次 (每次 = 一步优化器更新)\n",
                     aReportedTotal, bReportedTotal);

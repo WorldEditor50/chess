@@ -1084,6 +1084,22 @@ double PPOMCTSAgent::evaluateLeafAtNode(int nodeID, RL::Tensor &leafStateScratch
             return -1.0;
         }
     }
+    /*
+       [2026-12-24 P2] **叶子一步杀扩展**（`leafMate1`，默认关）。
+       ⚠ 位置必须是这里 —— 搜索走的是 `evaluateLeafAtNode`（见 runOneSimulation 的
+         调用点）, 不是 `evaluateLeaf`; 第一版把判定写进 `evaluateLeaf`, 结果 base 与
+         leaf 两臂**逐局相同**（连 ms/步都一样）: 那个函数根本没被调用（本仓库"旋钮
+         静默没接上"的又一条现场记录）。
+       口径: 叶子走棋方有一步杀 ⇒ 直接给 +0.95（叶子走棋方视角, 与上面终局那几行同约定）,
+       并跳过网络前向。
+    */
+    if (leafMate1) {
+        mate1Probes++;
+        if (hasMateInOneFor(leafColor)) {
+            mate1LeafHits++;
+            return 0.95;
+        }
+    }
     encodeState(leafStateScratch);
     /*
        ================================================================
@@ -1338,6 +1354,53 @@ double PPOMCTSAgent::blendHandEval(double vNet) const
     /* [§T4] 加性合成: V_critic(未塑形) + add·Φ_hand */
     if (additive) { return vNet + (double)leafHandAdd * hand; }
     return (1.0 - w) * vNet + w * hand;
+}
+
+/*
+ * [2026-12-24 P2] **该走子方有没有一步杀** (叶子 mate-1 扩展 / 根层护栏共用的唯一实现)。
+ *
+ * 做法: 枚举 color 的全部合法着法, 逐个试走, 看 `getResult(对手)` 是不是"我胜"。
+ * 一步杀 = **终止态精确判定**, 不是估值近似 —— 这是它与被否掉的 Q1（叶子吃子静态搜索、
+ * 9 配置全 No-Go）的根本区别: Q1 把叶子值换成"取吃子最大值"(放大噪声), 这里只回答
+ * "这一步是不是直接赢了"(是就 +0.95, 不是就照旧走评估)。
+ *
+ * ⚠ `chess` 必须原样还原 (搜索用它做树遍历) —— 每步 `moveForward` 之后一定 `moveBack`,
+ *   并且 `Steps` 对象池要在拷完 Step 之后立刻 `put` (指针会被复用)。
+ */
+bool PPOMCTSAgent::hasMateInOneFor(int color)
+{
+    std::vector<Step *> legal;
+    chess.sample(color, legal);
+    if (legal.empty()) { return false; }
+    std::vector<Step> moves;
+    moves.reserve(legal.size());
+    for (std::size_t i = 0; i < legal.size(); i++) {
+        if (legal[i] != nullptr && legal[i]->valid) { moves.push_back(*legal[i]); }
+    }
+    Steps::instance().put(legal);      /* 拷完再还池: 指针会被复用 */
+    for (std::size_t i = 0; i < moves.size(); i++) {
+        double dummy = 0.0;
+        chess.moveForward(&moves[i], dummy);
+        const int opp = chess.sideToMove;
+        /*
+           [优化 2026-12-24] **只对"给将军"的着法去数对手的合法着法** —— 一手杀必然是将杀
+           (将死的前提是对方被将且无解), 所以先做一次 `isInCheck` 这个便宜的判定,
+           不将军的着法直接跳过 `sample` (原来每一手都算 getResult ⇒ 实测 4.6x 墙钟)。
+           代价: 会漏掉"困毙"(无棋可走但不是被将) —— 中国象棋里那也算赢, 但极罕见,
+           而且它本来就是静态评估能看出来的 (对方无子可动通常伴随子力碾压)。
+           口径上记一句: `mate1LeafHits` 因此是**将杀**的计数, 不是"困毙"的。
+        */
+        bool mate = false;
+        if (chess.isInCheck(opp)) {
+            std::vector<Step *> resp;
+            chess.sample(opp, resp);
+            mate = resp.empty();
+            Steps::instance().put(resp);
+        }
+        chess.moveBack(&moves[i], dummy);
+        if (mate) { return true; }
+    }
+    return false;
 }
 
 double PPOMCTSAgent::evaluateLeaf(RL::Tensor &leafStateScratch)
@@ -4908,6 +4971,62 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
     chess.sideToMove = savedSideToMove;   /* 恢复调用方的棋盘视角 (见本函数开头的说明) */
 
     int chosenID = pickRootChildByVisits(rootID, temp);
+
+    /*
+       ================================================================
+       [2026-12-24 P2] **根层一步杀护栏**（`rootMate1Guard`，默认关）
+
+       动机（§13 的证据 + AlphaXiang 的 `our_root_mate1_blunder_guard`）:
+       我们的搜索看不见"走完这一手，对手下一步就杀" —— 因为那是 2 层之后的事,
+       而叶子是静态评估。这一层护栏是**精确判定**（不是估值）: 对每个根孩子试走一步,
+       再看对手有没有一步杀。
+       规则: 定招若"送一步杀", 就按**访问数从大到小**找第一手不送杀的替换它;
+             全都送杀则**保持原判**（不换, 计数 `guardKept`）。
+       代价: 每次决策 ≤ 根孩子数 × 对手走法数 次试走 —— 只在决策时一次,
+             相对 1600 模拟（~100 ms）可忽略; 与叶子扩展（每个叶子都要做）不是一档。
+       读数: `guardChecks` / `guardSwaps` / `guardKept` —— "它到底触发了几次"。
+       ================================================================
+    */
+    if (rootMate1Guard && chosenID >= 0 && (std::size_t)rootID < nodes.size()) {
+        const AZNode &root = nodes[(std::size_t)rootID];
+        /* 定招走完之后, 对手有没有一步杀 */
+        auto blundersIntoMate = [&](int childID) -> bool {
+            const AZNode &ch = nodes[(std::size_t)childID];
+            Step mv = ch.step;
+            double dummy = 0.0;
+            chess.moveForward(&mv, dummy);
+            const bool bad = hasMateInOneFor(chess.sideToMove);
+            chess.moveBack(&mv, dummy);
+            guardChecks++;
+            return bad;
+        };
+        if (blundersIntoMate(chosenID)) {
+            /* 按访问数从大到小试, 取第一手不送杀的 */
+            std::vector<int> order;
+            order.reserve(root.childIDs.size());
+            for (std::size_t i = 0; i < root.childIDs.size(); i++) {
+                const int cid = root.childIDs[i];
+                if (cid < 0 || (std::size_t)cid >= nodes.size()) { continue; }
+                if (nodes[(std::size_t)cid].parentAction < 0) { continue; }
+                order.push_back(cid);
+            }
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return nodes[(std::size_t)a].visitCount > nodes[(std::size_t)b].visitCount;
+            });
+            int picked = chosenID;
+            for (std::size_t i = 0; i < order.size(); i++) {
+                if (order[i] == chosenID) { continue; }
+                if (nodes[(std::size_t)order[i]].visitCount <= 0) { continue; }
+                if (!blundersIntoMate(order[i])) { picked = order[i]; break; }
+            }
+            if (picked != chosenID) {
+                chosenID = picked;
+                guardSwaps++;
+            } else {
+                guardKept++;
+            }
+        }
+    }
     /*
        ================================================================
         [2026-11 C2] 定招后复核 (propose → verify), **默认关**
