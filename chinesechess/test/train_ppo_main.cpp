@@ -1569,6 +1569,16 @@ int main(int argc, char **argv)
                             ag.ppo.ppoAdvDropped(), ag.ppo.ppoAdvWeightMean(),
                             (double)ag.ppo.ppoAdvBeta, ag.ppo.ppoWeightCount_);
             }
+            /*
+               [2026-12-24 P12] 退火读到哪儿了 —— 这一行是"钩子接没接上"的唯一读数:
+               末行的 β 若还等于起点, 说明退火根本没推进 (第一版就是这样, 见 rl/ppo.h 注释)。
+            */
+            if (ag.ppo.ppoAdvBetaAnnealEpisodes > 0) {
+                std::printf("             β 退火   : 已推进 %d 局 | 当前 β=%.3f (起点 %.3f -> 终点 %.3f, %d 局)\n",
+                            ag.ppo.ppoAdvBetaEpisode(), (double)ag.ppo.ppoAdvBeta,
+                            (double)ag.ppo.ppoAdvBetaStart, (double)ag.ppo.ppoAdvBetaTarget,
+                            ag.ppo.ppoAdvBetaAnnealEpisodes);
+            }
             /* [2026-12-23 N1] 优势基线的口径 + "有多少步其实退回了 critic 的 V" */
             if (ag.ppo.ppoAdvSource == 1) {
                 std::printf("             优势基线: **搜索根 Q** (缺读数退回 critic 的步数 = %lld)\n",

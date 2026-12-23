@@ -3743,6 +3743,20 @@ void RL::PPO::annealAdvBeta(int episode)
     ppoAdvBetaEpisode_ = episode;
 }
 
+/*
+   [2026-12-24 P12-fix] 每打一局推进一格: **先 +1 再定 β** ⇒ 第 g 局用 β(g)。
+   为什么"先 +1": 退火局数 = 总局数时, **最后一局正好落在终点 β** (否则停在
+   β(N−1), 存下来的权重就不是"终点那一配")。见 ppo.h 的同名注释。
+*/
+void RL::PPO::advanceAdvBeta()
+{
+    if (!(ppoAdvBetaStart > 0.0f) || ppoAdvBetaAnnealEpisodes <= 0) {
+        return;
+    }
+    const int ep = ppoAdvBetaEpisode_ + 1;
+    annealAdvBeta(ep);
+}
+
 std::vector<float> RL::PPO::gaeAdvantages(const std::vector<float> &rewards,
                                           const std::vector<float> &valuesAtStep,
                                           float finalOutcome,

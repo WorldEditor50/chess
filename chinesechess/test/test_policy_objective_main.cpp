@@ -436,6 +436,42 @@ void testAdvBetaAnneal()
         check(std::fabs((double)b500 - 1.0) < 1e-6, "越过退火局数 ⇒ 夹在终点");
         check(p.ppoAdvBetaEpisode() == 500, "局号被记下来 (读数用)");
     }
+    {
+        /*
+           [2026-12-24 P12-fix] `advanceAdvBeta()` 是"一局一调 trainSelfPlay"那条路
+           (train_ppo 的实际调用方式) 的入口: 第 1 局 β = 起点, 三局之后走到第 3 格。
+           第一版把 `ep` 传进 annealAdvBeta, 而 train_ppo 每局调用时 ep 恒为 0
+           ⇒ 整臂 β 停在起点 (读数: 权重均值 1.168、末行 β=4.000)。
+        */
+        RL::PPO p;
+        p.ppoAdvBetaStart = 4.0f;
+        p.ppoAdvBetaTarget = 1.0f;
+        p.ppoAdvBetaAnnealEpisodes = 100;
+        p.advanceAdvBeta();
+        const float c1 = p.ppoAdvBeta;          /* 第 1 局 = β(1) */
+        p.advanceAdvBeta();
+        p.advanceAdvBeta();
+        const float c3 = p.ppoAdvBeta;          /* 第 3 局 = β(3) */
+        std::printf("    advanceAdvBeta: 第1局 β=%.4f, 第3局 β=%.4f (局号 %d)\n",
+                    (double)c1, (double)c3, p.ppoAdvBetaEpisode());
+        check(p.ppoAdvBetaEpisode() == 3, "advanceAdvBeta: 3 次调用 ⇒ 局号 3");
+        check(std::fabs((double)c1 - (4.0 - 3.0 * 1.0 / 100.0)) < 1e-6,
+              "advanceAdvBeta: 第 1 局 β = 起点 + (终点−起点)·1/100 (先 +1 再定 β)");
+        check(std::fabs((double)c3 - (4.0 - 3.0 * 3.0 / 100.0)) < 1e-6,
+              "advanceAdvBeta: 第 3 局 β = 起点 + (终点−起点)·3/100");
+        /* 退火局数 = 总局数 ⇒ 最后一局正好落在终点 (这条是加分项, 直接查值) */
+        for (int g = 0; g < 100; g++) { p.advanceAdvBeta(); }
+        check(std::fabs((double)p.ppoAdvBeta - 1.0) < 1e-6,
+              "advanceAdvBeta: 第 100 局 (退火走完) β 正好 == 终点");
+    }
+    {
+        /* 没配退火时 advanceAdvBeta 也必须什么都不改 */
+        RL::PPO p;
+        p.ppoAdvBeta = 1.0f;
+        p.advanceAdvBeta();
+        check(p.ppoAdvBeta == 1.0f && p.ppoAdvBetaEpisode() == 0,
+              "没配退火 ⇒ advanceAdvBeta 一个字节都不改");
+    }
 }
 
 /* ---------- [6] 默认口径必须是监督蒸馏 ---------- */
