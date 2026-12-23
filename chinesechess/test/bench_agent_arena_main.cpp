@@ -206,6 +206,24 @@ struct Cfg {
     */
     int leafMate1A = 0, leafMate1B = 0;
     int rootGuardA = 0, rootGuardB = 0;
+    /*
+       [2026-12-24 S3] 根层 alpha-beta 复核: `--root-ab-verify-ppo-a=K` 取访问数前 K 个
+       候选各跑一次 AB (深度 `--root-ab-depth-ppo-a`, 默认 2), 只有超过定招
+       `--root-ab-margin-ppo-a` 才改选。**必须按等时口径评** (`--budget-a/--budget-b`):
+       它每次决策多花 K 次 AB 搜索 (ab-3 ≈ 11 ms、ab-2 ≈ 4 ms)。
+    */
+    int rootAbVerifyA = 0, rootAbVerifyB = 0;
+    int rootAbDepthA = 2, rootAbDepthB = 2;
+    double rootAbMarginA = 0.0, rootAbMarginB = 0.0;
+    /* [2026-12-24 S4 再扫] 候选带宽的 k 覆盖 (0 = 用生产档常量 kCotBand=4) */
+    int cotBandA = 0, cotBandB = 0;
+    /*
+       [2026-12-24 M4] **长将/长捉判负** (默认关 = 改动前的口径)。
+       `--long-check=1` 打开 —— 那是**改规则**, 会让重复局面从"判和"变成"施害方判负",
+       跑出来的得分率与所有历史读数不可比。它在这里的意义是**量影响面**:
+       同样的权重、同样的开局, 打开前后的胜负分布差多少 (= 这条规则到底多久会触发)。
+    */
+    int longCheck = 0;
     int simsA = 0, simsB = 0;          /* 逐侧模拟预算 (0 = 用 --sims) */
     /* [2026-12 棋力评估] 逐侧**时间**预算 (ms/步; 0 = 用 sims)。给了就从标定的
        ms/模拟 反推"这一步能做多少次模拟" —— 见 calibrateMsPerSim 的说明。 */
@@ -1642,6 +1660,15 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--leaf-mate1-ppo-b")) { g_cfg.leafMate1B = std::atoi(v); }
     else if (const char *v = val("--root-guard-ppo-a")) { g_cfg.rootGuardA = std::atoi(v); }
     else if (const char *v = val("--root-guard-ppo-b")) { g_cfg.rootGuardB = std::atoi(v); }
+    else if (const char *v = val("--root-ab-verify-ppo-a")) { g_cfg.rootAbVerifyA = std::atoi(v); }
+    else if (const char *v = val("--root-ab-verify-ppo-b")) { g_cfg.rootAbVerifyB = std::atoi(v); }
+    else if (const char *v = val("--root-ab-depth-ppo-a")) { g_cfg.rootAbDepthA = std::atoi(v); }
+    else if (const char *v = val("--root-ab-depth-ppo-b")) { g_cfg.rootAbDepthB = std::atoi(v); }
+    else if (const char *v = val("--root-ab-margin-ppo-a")) { g_cfg.rootAbMarginA = std::atof(v); }
+    else if (const char *v = val("--root-ab-margin-ppo-b")) { g_cfg.rootAbMarginB = std::atof(v); }
+    else if (const char *v = val("--cot-band-ppo-a")) { g_cfg.cotBandA = std::atoi(v); }
+    else if (const char *v = val("--cot-band-ppo-b")) { g_cfg.cotBandB = std::atoi(v); }
+    else if (const char *v = val("--long-check")) { g_cfg.longCheck = std::atoi(v); }
     else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB = std::atoi(v); }
     else if (const char *v = val("--budget-a"))    { g_cfg.budgetA = std::atof(v); }
     else if (const char *v = val("--budget-b"))    { g_cfg.budgetB = std::atof(v); }
@@ -1817,6 +1844,15 @@ int main(int argc, char **argv)
     /* [2026-12-19] std::rand() 那一支 (MCTS/AB 的 ties/随机开局) 也要由 --seed 派生,
        否则同一检查点跨进程不可复现 (docs §10.7)。 */
     RL::Random::setLegacySeed(g_cfg.seed);
+    /*
+       [2026-12-24 M4] 长将/长捉判负。默认关 ⇒ 与改动前的口径逐位相同;
+       打开时**必须印出来** (下面那行), 否则"跑的是哪套规则"没有读数。
+    */
+    Chess::setLongCheckLoses(g_cfg.longCheck != 0);
+    if (Chess::longCheckLoses()) {
+        std::printf("[规则] **长将/长捉判负已打开** (M4): 重复局面若某一方全程在将军/追同一个子,\n"
+                    "       则那一方判负 (不再判和)。⚠ 这改变了游戏本身 ⇒ 与历史读数不可比。\n");
+    }
 
     Kind ka = Kind::NONE, kb = Kind::NONE;
     if (!parseKind(g_cfg.aName, ka) || !parseKind(g_cfg.bName, kb)) {
@@ -1860,21 +1896,35 @@ int main(int argc, char **argv)
     */
     constexpr bool kCotVerify = true;    /* = chessboard.cpp 的 COT_VERIFY */
     constexpr int  kCotBand   = 4;       /* = chessboard.cpp 的 COT_CANDIDATE_BAND */
+    /*
+       [2026-12-24 S4 再扫] 候选带宽的 k 可以在命令行覆盖 (`--cot-band-ppo-a=K`) ——
+       上面那个常量是**界面生产档**的口径, 扫 k=2/4/8 时不能为了量它去改界面档。
+       0 / 没给 = 用 kCotBand。
+    */
+    const int bandK = (g_cfg.cotBandA > 0) ? g_cfg.cotBandA : kCotBand;
+    const int bandKB = (g_cfg.cotBandB > 0) ? g_cfg.cotBandB : kCotBand;
     if (A.ppo) {
         A.ppo->verifyPass     = (g_cfg.cotA == 1 || g_cfg.cotA == 2) && kCotVerify;
-        A.ppo->candidateBand  = (g_cfg.cotA == 1 || g_cfg.cotA == 3) ? kCotBand : 0;
+        A.ppo->candidateBand  = (g_cfg.cotA == 1 || g_cfg.cotA == 3) ? bandK : 0;
         A.ppo->bandWarmupSims = 0;       /* = COT_BAND_WARMUP (自动档) */
         /* [2026-12-24 P2] 两个"看不到吃子序列"的护栏 (默认关 ⇒ 逐位不变) */
         A.ppo->leafMate1       = (g_cfg.leafMate1A != 0);
         A.ppo->rootMate1Guard  = (g_cfg.rootGuardA != 0);
+        /* [2026-12-24 S3] 根层 alpha-beta 复核 (默认关 ⇒ 逐位不变) */
+        A.ppo->rootAbVerifyK      = g_cfg.rootAbVerifyA;
+        A.ppo->rootAbVerifyDepth  = g_cfg.rootAbDepthA;
+        A.ppo->rootAbVerifyMargin = (float)g_cfg.rootAbMarginA;
     }
     if (B.ppo) {
         B.ppo->leafMate1       = (g_cfg.leafMate1B != 0);
         B.ppo->rootMate1Guard  = (g_cfg.rootGuardB != 0);
+        B.ppo->rootAbVerifyK      = g_cfg.rootAbVerifyB;
+        B.ppo->rootAbVerifyDepth  = g_cfg.rootAbDepthB;
+        B.ppo->rootAbVerifyMargin = (float)g_cfg.rootAbMarginB;
     }
     if (B.ppo) {
         B.ppo->verifyPass     = (g_cfg.cotB == 1 || g_cfg.cotB == 2) && kCotVerify;
-        B.ppo->candidateBand  = (g_cfg.cotB == 1 || g_cfg.cotB == 3) ? kCotBand : 0;
+        B.ppo->candidateBand  = (g_cfg.cotB == 1 || g_cfg.cotB == 3) ? bandKB : 0;
         B.ppo->bandWarmupSims = 0;
     }
     A.simsOverride = g_cfg.simsA;
@@ -2998,6 +3048,20 @@ int main(int argc, char **argv)
                         A.ppo->mate1Probes, A.ppo->mate1LeafHits,
                         (int)A.ppo->rootMate1Guard,
                         A.ppo->guardChecks, A.ppo->guardSwaps, A.ppo->guardKept);
+        }
+        /*
+           [2026-12-24 S3] 根层 AB 复核的读数 (只在开着时印)。
+           `换手 0` 意味着这条护栏在当前权重下一次都没改过招 —— 那与"没开"是同一回事,
+           没有这行就只能把"没效果"读成"没接上"或反过来。
+           `棋盘还原失败` 必须恒为 0 (复核后哈希变了 = 整局失真)。
+        */
+        if (A.ppo && A.ppo->rootAbVerifyK > 0) {
+            std::printf("  A 根层AB复核: k=%d 深度=%d 余量=%.3f | 检查 %lld 次 / "
+                        "改选 %lld 次 / 保持 %lld 次 | 棋盘还原失败 %lld\n",
+                        A.ppo->rootAbVerifyK, A.ppo->rootAbVerifyDepth,
+                        (double)A.ppo->rootAbVerifyMargin,
+                        A.ppo->rootAbChecks, A.ppo->rootAbSwaps, A.ppo->rootAbKept,
+                        A.ppo->rootAbHashBad);
         }
         std::printf("  损失上报  : A %d 次, B %d 次 (每次 = 一步优化器更新)\n",
                     aReportedTotal, bReportedTotal);

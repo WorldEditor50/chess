@@ -583,6 +583,34 @@ public:
 
     /*
        ================================================================
+        [2026-12-24 M8] **调用方语义标签** —— 头里的第 5 个可选字段
+       ================================================================
+       要解决的洞: 权重文件记了**形状** (层数 / 两个结构指纹 / 元素总数), 但不记
+       **这个网络的输入是怎么编码出来的**。于是"把状态编码改了 (1440 → 1710 那种)
+       而元素总数恰好没变"的两种情况(例如把某个平面换成语义不同、但仍是同样宽度的
+       另一个量), 载入会**静默成功**, 网络照旧前向 —— 输出的全是垃圾, 一句报错都没有。
+       本工程对"交叉载入"的承诺 (README / test_match) 只覆盖结构, 没覆盖**语义**。
+
+       做法: 调用方 (游戏侧, 因为它才知道编码的事 —— 规则 9: rlcore 不许知道
+       状态编码) 在 save/load 前把这个 `semanticTag` 设成一个自由格式的短标签,
+       例如 `xiangqi/planes19/state1710/v1`。它被写进头里, 载入时:
+         * 文件有标签 && 本次期望的标签非空 && 两者不同 ⇒ **拒绝载入** (响亮报错);
+         * 文件没有标签 (改动前的存量权重)             ⇒ **照旧接受** 并计数 ——
+           否则 `weights/` 下所有文件会一次改动集体失效 (C14 那个坑);
+         * 本次期望的标签为空 (没人关心)                ⇒ 忽略文件里的标签。
+       `tagMissingOnLoad_` 是"还有多少存量文件没有标签"的唯一读数。
+       ⚠ 标签里**不许有空格** (它是 `>>` 分隔的字段), 有空格时 save/load 会拒绝。
+       ================================================================
+    */
+    std::string semanticTag;
+    static long long tagMissingOnLoad() { return tagMissingOnLoad_; }
+    static long long tagMismatchRejects() { return tagMismatchRejects_; }
+    /* 读数: 载入到"没有标签的存量文件"多少次 / 因标签不符被拒多少次 */
+    inline static long long tagMissingOnLoad_ = 0;
+    inline static long long tagMismatchRejects_ = 0;
+
+    /*
+       ================================================================
         结构指纹 —— [2026-11 O9a] 保留 v1，**另加**一个带形状的 v2
        ================================================================
        原来只哈希"层类型序列"(`for i: h ^= type`), 维度靠下游的
@@ -650,24 +678,50 @@ public:
        查起来最贵的 bug (同一个网络, 两条路读回来的东西不一样)。所以格式只写在这里,
        `save()` 只负责"把这一串字节送到哪儿去"。
     */
-    void writePayload(std::ostream &os) const
+    void writePayload(std::ostream &os) const { writePayloadWith(os, semanticTag); }
+
+    /*
+       [2026-12-24 M8] 带显式标签的写出: `save()` 是 const 成员函数, 而
+       `RL::PPO::save` 要在**不改成员**的前提下把调用方的标签写进去 ⇒ 需要这个入口。
+       (Net 的拷贝构造是 delete 的 (O9b), 所以不能"拷一份、给它设标签"那条路。)
+    */
+    void writePayloadWith(std::ostream &os, const std::string &tag) const
     {
         /*
            [2026-11 O9a] 头里现在有**两个**指纹:
-             CHWGT2 <层数> <v1 类型序列指纹> <v2 形状指纹>
+             CHWGT2 <层数> <v1 类型序列指纹> <v2 形状指纹> [<语义标签>]
            旧文件只有前三个字段 (没有 v2) —— 读侧按"可选第 4 个字段"处理, 所以
            旧权重照旧能读, 行为与改动前一字不差 (见 structureFingerprintV2 的说明)。
+           [2026-12-24 M8] 第 5 个字段 = 调用方的语义标签 (默认不写 ⇒ 字节与改动前相同)。
         */
         os << kWeightMagic << " " << layers.size() << " "
            << structureFingerprint() << " "
-           << structureFingerprintV2() << "\n";
+           << structureFingerprintV2();
+        if (!tag.empty()) {
+            os << " " << tag;
+        }
+        os << "\n";
         for (std::size_t i = 0; i < layers.size(); i++) {
             layers[i]->write(os);
         }
     }
 
-    int save(const std::string &fileName) const
+    int save(const std::string &fileName) const { return saveWith(fileName, semanticTag); }
+
+    int saveWith(const std::string &fileName, const std::string &tag) const
     {
+        /*
+           [2026-12-24 M8] 标签是 `>>` 分隔的字段 ⇒ 带空格会写进文件却读不回来
+           (读侧只取第一个 token)。宁可在这里**响亮拒绝**, 也不要留下一个
+           "存得下、载不回"的文件。
+        */
+        if (!tag.empty() && tag.find_first_of(" \t\r\n") != std::string::npos) {
+            std::cerr << "[weights] " << fileName
+                      << ": 语义标签里有空白字符 (\"" << tag
+                      << "\") —— 头是空格分隔的, 这样写出去读不回来, 拒绝保存"
+                      << std::endl;
+            return -1;
+        }
         /*
            [2026-10 用户口径 "对弈期间不更新保存模型权重"] 临时权重路径在对弈期间**改走
            内存** (见 weightio.hpp): 写出的字节与磁盘版逐字节相同, 只是不落盘 ——
@@ -679,7 +733,7 @@ public:
             {
                 StringOutBuf buf(payload);
                 std::ostream os(&buf);
-                writePayload(os);
+                writePayloadWith(os, tag);
                 os.flush();
                 if (!os.good()) {
                     return -1;
@@ -694,7 +748,7 @@ public:
             if (!file.is_open()) {
                 return -1;
             }
-            writePayload(file);
+            writePayloadWith(file, tag);
             file.flush();
             if (!file.good()) {
                 /* 磁盘满 / 权限问题: 删掉半截的临时文件, 保留原文件 */
@@ -804,6 +858,28 @@ public:
                                  "(例如两个隐层的宽度互换), 拒绝载入"
                               << std::endl;
                     return -1;
+                }
+            }
+            /*
+               [2026-12-24 M8] 第 5 个可选字段 = 调用方语义标签 (见 semanticTag 的注释)。
+               三条判据: 有标签且期望非空 ⇒ 必须相等; 文件没标签 ⇒ 照旧接受 (存量不失效);
+               期望为空 ⇒ 忽略。**在改动网络之前**判定, 仍守"载入失败时网络不变"。
+            */
+            {
+                std::string fileTag;
+                const bool hasTag = static_cast<bool>(hs >> fileTag);
+                if (!semanticTag.empty()) {
+                    if (!hasTag) {
+                        tagMissingOnLoad_++;
+                    } else if (fileTag != semanticTag) {
+                        tagMismatchRejects_++;
+                        std::cerr << "[weights] " << fileName
+                                  << ": 语义标签不匹配 (文件 \"" << fileTag
+                                  << "\", 当前期望 \"" << semanticTag
+                                  << "\") —— 这份权重是**另一种状态编码**训练出来的,"
+                                     " 载入它会静默算出垃圾, 拒绝载入" << std::endl;
+                        return -1;
+                    }
                 }
             }
             payloadStart = (firstEol == std::string::npos) ? buffer.size() : firstEol + 1;

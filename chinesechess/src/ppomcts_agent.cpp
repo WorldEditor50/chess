@@ -1,6 +1,15 @@
 #include "ppomcts_agent.h"
 
 #include "chessstate.h"   /* 完备 Markov 状态的公共实现 (规则上下文/规范格/动作双射) */
+/*
+   [2026-12-24 S3] 根层 alpha-beta 复核要在搜索这边**独立跑一次 AB**, 所以这个 TU
+   直接 include `abagent.h` (只用 `ABAgent(chess, depth)` / `getBestMove` /
+   `getLastScore` / `getScoreValid`)。
+   链接面: 凡是链 `ppomcts_agent.cpp` 的目标都必须同时链 `abagent.cpp`
+   (train_ppo / bench_agent_arena / CHESS_CORE 都链了; 缺了会在链接期报
+   `ABAgent::getBestMove` 未定义 —— 那是响亮失败, 不是静默退化)。
+*/
+#include "abagent.h"
 #include "rl/layer.h"
 #include "rl/loss.h"
 #include "rl/mixed_opponents.hpp"   /* [2026-10 第六轮] PFSP 重排 (纯头文件, 不引入链接面) */
@@ -146,6 +155,13 @@ PPOMCTSAgent::PPOMCTSAgent(Chess &chess_,
 {
     totalWins[0] = 0;
     totalWins[1] = 0;
+    /*
+       [2026-12-24 M8] 状态编码的语义标签: 在**构造时**就挂到 ppo 上, 于是本 agent
+       的所有权重往返 (saveModel / loadModel / 后台训练的临时文件 / GUI 的存读)
+       都自动带标签、自动核对 —— 不靠"每个调用点记得设", 那种约定迟早会漏。
+       存量权重文件没有这个字段 ⇒ 照旧接受 (计数 Net::tagMissingOnLoad)。
+    */
+    ppo.weightSemanticTag = stateEncodingTag();
     /*
        [2026-10] 无辅助损失偏置均衡: 单一真源是 `RL::PPO` 的 `moeLossFreeBias` /
        `moeLossFreeBiasRate` (成员, 可以在训练中途改), 本 agent 的同名成员只是"转发壳"
@@ -3438,8 +3454,15 @@ void PPOMCTSAgent::commitEpisode(std::vector<RL::Step> &trajectory,
         for (std::size_t t = 0; t < trajectory.size(); t++) {
             stepRewards[t] = trajectory[t].reward;
         }
+        /*
+           [2026-12-24 P11] 标准化口径:
+             * 默认 (ppoAdvNormalizeBatch=false) ⇒ **局内**标准化 (现状, 逐位不变);
+             * ppoAdvNormalizeBatch=true ⇒ 这里只算**原始** A (normalize=false), 标准化
+               推迟到 `learnFromReplay` 的**批**上 (那边才有"批")。
+        */
+        const bool rawAdv = (ppo.ppoAdvNormalize && ppo.ppoAdvNormalizeBatch);
         advantages = ppo.gaeAdvantages(stepRewards, gaeValues, valueTarget, ppo.gamma,
-                                       ppo.ppoGaeLambda, ppo.ppoAdvNormalize);
+                                       ppo.ppoGaeLambda, rawAdv ? false : ppo.ppoAdvNormalize);
         if (advantages.size() != trajectory.size()) { advantages.clear(); }
     }
 
@@ -5025,6 +5048,96 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
             } else {
                 guardKept++;
             }
+        }
+    }
+
+    /*
+       ================================================================
+       [2026-12-24 S3] **根层 alpha-beta 复核**（`rootAbVerifyK > 0`，默认关）
+
+       动机（docs/opt_ledger_2026_12.md §2/§7.5 的"搜索侧最后一个未验证候选"）:
+       同一个权重，把模拟数从 100 加到 6400 只从 1.7% 涨到 59.2%，而把**对手**从 ab-3
+       换到 ab-4 就从 48.3% 掉到 18.3% —— 也就是说这条线的天花板是**搜索深度**，
+       不是网络的先验。MCTS 在这里的短板很具体：叶子是静态评估，看不见"走完这手
+       对手就反击"的两层战术；而 alpha-beta 恰好只在**窄而深**的地方强。
+       两者是互补的（外部建议 C 的三段之一）。
+
+       做法（与 `rootMate1Guard` 同一个位置、同一种风格 —— 定招之后的**事后复核**）：
+         1. 取根孩子里**访问数前 k** 的候选（`rootAbVerifyK`）;
+         2. 每个候选：试走这一手 ⇒ 让 `ABAgent`（深度 `rootAbVerifyDepth`）从**对手**的
+            位置搜一次 ⇒ 读 `getLastScore()`（**黑方视角**，所以要按根走棋方换算符号）;
+         3. 取分值最高的候选；只有它**超过**当前定招超过 `rootAbVerifyMargin` 才改选。
+       代价: 每次决策 k × 一次 AB 搜索。实测 ab-3 ≈ 11 ms/步、ab-2 ≈ 4 ms/步，
+       相对 1600 模拟（~100 ms）是同量级 ⇒ **必须用等时口径评**，不能只看等模拟。
+       读数: `rootAbChecks` / `rootAbSwaps` / `rootAbKept` —— 尤其 `rootAbSwaps`：
+       它是"AB 复核真的改过招吗"的唯一证据（= 0 就说明这条护栏在当前权重下从不动手）。
+       ⚠ 棋盘必须原样还原：每次 moveForward 之后一定 moveBack，并核对增量哈希没变。
+       ================================================================
+    */
+    if (rootAbVerifyK > 0 && chosenID >= 0 && (std::size_t)rootID < nodes.size()) {
+        const AZNode &root = nodes[(std::size_t)rootID];
+        std::vector<int> cand;
+        cand.reserve(root.childIDs.size());
+        for (std::size_t i = 0; i < root.childIDs.size(); i++) {
+            const int cid = root.childIDs[i];
+            if (cid < 0 || (std::size_t)cid >= nodes.size()) { continue; }
+            if (nodes[(std::size_t)cid].parentAction < 0) { continue; }
+            if (nodes[(std::size_t)cid].visitCount <= 0) { continue; }
+            cand.push_back(cid);
+        }
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+            return nodes[(std::size_t)a].visitCount > nodes[(std::size_t)b].visitCount;
+        });
+        if (cand.size() > (std::size_t)rootAbVerifyK) {
+            cand.resize((std::size_t)rootAbVerifyK);
+        }
+        if (!cand.empty()) {
+            const int mover = chess.sideToMove;         /* 根走棋方 (本函数已恢复视角) */
+            int   bestID = -1;
+            double bestScore = -1.0e30;
+            double chosenScore = 0.0;
+            bool   chosenValid = false;
+            int   hashBad = 0;
+            for (std::size_t i = 0; i < cand.size(); i++) {
+                const int cid = cand[i];
+                Step mv = nodes[(std::size_t)cid].step;
+                double dummy = 0.0;
+                const unsigned long long hBefore = chess.hashCached();
+                chess.moveForward(&mv, dummy);
+                double rootView = 0.0;
+                bool ok = false;
+                {
+                    ABAgent ab(chess, rootAbVerifyDepth);
+                    ab.getBestMove(chess.sideToMove);    /* 轮到对手: 他的最顽抗应手 */
+                    ok = ab.getScoreValid();
+                    const double s = ab.getLastScore();  /* AB 口径: **黑方视角** */
+                    rootView = (mover == Stone::COLOR_BLACK) ? s : -s;
+                }
+                chess.moveBack(&mv, dummy);
+                if (chess.hashCached() != hBefore) { hashBad++; }
+                rootAbChecks++;
+                if (cid == chosenID) {
+                    chosenScore = rootView;
+                    chosenValid = ok;
+                }
+                if (ok && rootView > bestScore) {
+                    bestScore = rootView;
+                    bestID = cid;
+                }
+            }
+            /*
+               改选条件: 复核过的两个分数都有效 + 更优 + 超出余量。
+               `!chosenValid` (定招没进候选/那一步没有分数) ⇒ **不改** —— 与护栏一样,
+               "拿不到读数"不该变成一个改招的理由。
+            */
+            if (bestID >= 0 && bestID != chosenID && chosenValid &&
+                bestScore > chosenScore + (double)rootAbVerifyMargin) {
+                chosenID = bestID;
+                rootAbSwaps++;
+            } else {
+                rootAbKept++;
+            }
+            if (hashBad > 0) { rootAbHashBad += hashBad; }
         }
     }
     /*

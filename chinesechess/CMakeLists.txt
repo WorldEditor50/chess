@@ -617,7 +617,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     chess_add_header_deps(test_action_space)
     target_include_directories(test_action_space PRIVATE ${SRC_DIR})
     target_link_libraries(test_action_space PRIVATE
@@ -648,7 +649,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     chess_add_header_deps(test_diag)
     target_include_directories(test_diag PRIVATE ${SRC_DIR})
     target_link_libraries(test_diag PRIVATE
@@ -678,7 +680,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     chess_add_header_deps(bench_value_rank)
     target_include_directories(bench_value_rank PRIVATE ${SRC_DIR})
     target_link_libraries(bench_value_rank PRIVATE
@@ -706,7 +709,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     chess_add_header_deps(bench_draw_stat)
     target_include_directories(bench_draw_stat PRIVATE ${SRC_DIR})
     target_link_libraries(bench_draw_stat PRIVATE
@@ -733,7 +737,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     chess_add_header_deps(probe_online_ab)
     target_include_directories(probe_online_ab PRIVATE ${SRC_DIR})
     target_link_libraries(probe_online_ab PRIVATE
@@ -758,7 +763,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     chess_add_header_deps(bench_diag)
     target_include_directories(bench_diag PRIVATE ${SRC_DIR})
     target_link_libraries(bench_diag PRIVATE
@@ -786,7 +792,8 @@ if(CHESS_BUILD_TESTS)
             set(_extra "")
         elseif(t STREQUAL "test_ppomcts")
             set(_src ${CMAKE_CURRENT_SOURCE_DIR}/test/test_ppomcts_main.cpp)
-            set(_agents ${SRC_DIR}/ppomcts_agent.cpp)
+            set(_agents ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
             set(_extra ${SRC_DIR}/mcts.cpp)
         else()
             set(_src ${CMAKE_CURRENT_SOURCE_DIR}/test/test_dqnmcts_main.cpp)
@@ -1240,7 +1247,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(test_decision_channel PRIVATE ${SRC_DIR})
     target_link_libraries(test_decision_channel PRIVATE
         RL_CORE
@@ -1269,7 +1277,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/mcts.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(test_seed_determinism PRIVATE ${SRC_DIR})
     target_link_libraries(test_seed_determinism PRIVATE
         RL_CORE
@@ -1578,7 +1587,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_ppo_moe_balance PRIVATE ${SRC_DIR})
     target_link_libraries(bench_ppo_moe_balance PRIVATE
         RL_CORE
@@ -1606,7 +1616,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_ppo_backbone_tb PRIVATE ${SRC_DIR})
     target_link_libraries(bench_ppo_backbone_tb PRIVATE
         RL_CORE
@@ -1749,7 +1760,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_ppo_sparse PRIVATE ${SRC_DIR})
     target_link_libraries(bench_ppo_sparse PRIVATE
         RL_CORE
@@ -1922,7 +1934,8 @@ if(CHESS_BUILD_TESTS)
     ${SRC_DIR}/sacazmoetbagent.cpp
     ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazlegacyagent.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(probe_sac_head_grad PRIVATE ${SRC_DIR})
     target_link_libraries(probe_sac_head_grad PRIVATE
         RL_CORE
@@ -1955,12 +1968,12 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/mcts.cpp
-        ${SRC_DIR}/abagent.cpp
         ${SRC_DIR}/sacazagent.cpp
     ${SRC_DIR}/sacazmoetbagent.cpp
     ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazlegacyagent.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_agent_arena PRIVATE ${SRC_DIR})
     target_link_libraries(bench_agent_arena PRIVATE
         RL_CORE
@@ -1997,12 +2010,12 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/mcts.cpp
-        ${SRC_DIR}/abagent.cpp
         ${SRC_DIR}/sacazagent.cpp
         ${SRC_DIR}/sacazmoetbagent.cpp
         ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazlegacyagent.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_compile_definitions(bench_agent_arena_seq PRIVATE
         SACAZ_ALIGNED_REPR=1 SACAZ_MOE_EXPERT_SEQ=1)
     target_include_directories(bench_agent_arena_seq PRIVATE ${SRC_DIR})
@@ -2032,12 +2045,12 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/mcts.cpp
-        ${SRC_DIR}/abagent.cpp
         ${SRC_DIR}/sacazagent.cpp
     ${SRC_DIR}/sacazmoetbagent.cpp
     ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazlegacyagent.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_agent_arena_ab PRIVATE ${SRC_DIR})
     target_link_libraries(bench_agent_arena_ab PRIVATE
         RL_CORE
@@ -2064,7 +2077,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_ppo_mt PRIVATE ${SRC_DIR})
     target_link_libraries(bench_ppo_mt PRIVATE
         RL_CORE
@@ -2091,7 +2105,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(bench_ppo_replay PRIVATE ${SRC_DIR})
     target_link_libraries(bench_ppo_replay PRIVATE
         RL_CORE
@@ -2120,6 +2135,7 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp
         ${SRC_DIR}/pgagent.cpp
         ${SRC_DIR}/dqnagent.cpp
         ${SRC_DIR}/dqnmcts_agent.cpp
@@ -2246,6 +2262,7 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp
         # [2026-10 第四轮] 混合对手池 (--opponents=mixed): 池子的构造在独立 TU 里,
         # 它需要 MCTS 与 ABAgent 两个类 —— 所以这三个文件只为**用到它的目标**而加。
         ${SRC_DIR}/ppo_train_opponents.cpp
@@ -2598,7 +2615,8 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/gamedb.cpp
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_include_directories(test_mdp_integrity PRIVATE ${SRC_DIR})
     target_link_libraries(test_mdp_integrity PRIVATE
         RL_CORE
@@ -3155,7 +3173,8 @@ if(CHESS_BUILD_TESTS)
     ${SRC_DIR}/sacazmoetbagent.cpp
     ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazlegacyagent.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_compile_definitions(test_sacaz_aligned PRIVATE SACAZ_ALIGNED_REPR=1)
     target_include_directories(test_sacaz_aligned PRIVATE ${SRC_DIR})
     target_link_libraries(test_sacaz_aligned PRIVATE
@@ -3186,7 +3205,8 @@ if(CHESS_BUILD_TESTS)
     ${SRC_DIR}/sacazmoetbagent.cpp
     ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazlegacyagent.cpp
-        ${SRC_DIR}/ppomcts_agent.cpp)
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
     target_compile_definitions(test_sacaz_aligned_seq PRIVATE
         SACAZ_ALIGNED_REPR=1 SACAZ_MOE_EXPERT_SEQ=1)
     target_include_directories(test_sacaz_aligned_seq PRIVATE ${SRC_DIR})
@@ -3556,6 +3576,7 @@ if(CHESS_BUILD_TESTS)
         ${SRC_DIR}/pos.cpp
         ${SRC_DIR}/stone.cpp
         ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp
         ${SRC_DIR}/sacazmoetbagent.cpp
         ${SRC_DIR}/sacazmoemlpagent.cpp
         ${SRC_DIR}/sacazagent.cpp

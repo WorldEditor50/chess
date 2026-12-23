@@ -107,6 +107,12 @@ const double Chess::xiangPST[10][9] = {
 
 /* 局面价值项开关 (Phase 5): 定义在这里, 默认开 */
 bool Chess::g_positionalEvalEnabled = true;
+/*
+   [2026-12-24 M4] 长将/长捉判负 —— **默认关** (打开 = 改变游戏本身, 旧读数一律不可比)。
+   读数与影响面见 docs/opt_ledger_2026_12.md §8 (M4); test_rules 有两条对照断言
+   (关: 三次重复判和; 开: 长将/长捉那一方判负)。
+*/
+bool Chess::g_longCheckLoses = false;
 
 /*
    [2026-12-19 §T35] 手工评估的**权重覆盖**（默认关 ⇒ evaluatePositional() 逐位不变）。
@@ -985,6 +991,31 @@ void Chess::moveForward(const Step *s, double &totalReward)
     }
     sideToMove = (mover == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
     /*
+       [2026-12-24 M4] 长将/长捉需要的两条逐手信息 —— **只在开关打开时才算**
+       (默认关 ⇒ 搜索热路径一次都不多跑, 逐位不变)。
+         * 将军: 此刻 `sideToMove` 已经是"该应手的一方", 所以 `isInCheck(sideToMove)`
+           就是"走这一手的人把对方将住了";
+         * 追: 只问**动的这颗子** (`stone`) 能不能吃到某个敌方棋子, 逐个用
+           `isAttackedOne` 做几何判定 (不生成走法), 取价值最高的那个 id。
+           ⚠ 只算动的子 (见 chess.h 的两条简化)。
+    */
+    m_pushChasedId = -1;
+    if (g_longCheckLoses) {
+        if (!isInCheck(sideToMove)) {
+            int bestId = -1;
+            double bestVal = -1.0;
+            for (int i = 0; i < 32; i++) {
+                Stone *e = m_children[i];
+                if (e == nullptr || e->alive == false) { continue; }
+                if (e->color == stone->color) { continue; }
+                if (e->type == Stone::TYPE_BING) { continue; }   /* 追兵不算 "捉" */
+                if (!isAttackedOne(e->pos, stone)) { continue; }
+                if (e->value > bestVal) { bestVal = e->value; bestId = e->id; }
+            }
+            m_pushChasedId = (short)bestId;
+        }
+    }
+    /*
        先在"更新计数之前"记录, HistoryRecord.halfMoveClock 保存的就是走这一步
        **之前**的值, moveBack 才能精确恢复 (否则回退后计数会停在走完后的值上)。
     */
@@ -1367,6 +1398,13 @@ bool Chess::isDraw(DrawReason *reason)
     }
     /* 三次重复局面 */
     if (isRepetition()) {
+        /*
+           [2026-12-24 M4] 长将/长捉: 开关打开且查明是某一方在长将/长捉 ⇒ **不是和棋**
+           (那一方判负, 由 getResult 给出胜负)。默认关 ⇒ 这一段永远不进。
+        */
+        if (g_longCheckLoses && repetitionOffender(nullptr) != Stone::COLOR_NONE) {
+            return false;
+        }
         if (reason != nullptr) {
             *reason = DRAW_REPEAT;
         }
@@ -1390,6 +1428,18 @@ int Chess::getResult(int colorToMove, DrawReason *reason)
     int win = isGameOver();
     if (win != Stone::COLOR_NONE) {
         return (win == Stone::COLOR_RED) ? RESULT_RED_WIN : RESULT_BLACK_WIN;
+    }
+    /*
+       [2026-12-24 M4] 长将/长捉判负 (默认关 ⇒ 这一段的 if 永远不进)。
+       位置必须在 `isDraw` **之前**: 否则 `isDraw` 已经把三次重复判成和棋, 这里读不到。
+       口径: 长将/长捉的那一方**输** —— 与象棋规则一致 ("长将作负 / 长捉作负")。
+    */
+    if (g_longCheckLoses && isRepetition()) {
+        const int offender = repetitionOffender(nullptr);
+        if (offender != Stone::COLOR_NONE) {
+            if (reason != nullptr) { *reason = DRAW_NONE; }
+            return (offender == Stone::COLOR_RED) ? RESULT_BLACK_WIN : RESULT_RED_WIN;
+        }
     }
     if (isDraw(reason)) {
         return RESULT_DRAW;
@@ -1460,5 +1510,71 @@ void Chess::pushHistory()
     r.hash = m_hash;
     /* 记录当前 (即这一步**之前**) 的计数, 供 moveBack 精确恢复 */
     r.halfMoveClock = halfMoveClock;
+    /*
+       [2026-12-24 M4] 长将/长捉的两条逐手信息。`moverGaveCheck` 的口径:
+       本函数在 moveForward 里是**翻完 sideToMove 之后**调的, 所以此刻的 sideToMove
+       就是"该应手的一方" ⇒ `isInCheck(sideToMove)` 等价于"走这一手的人将了对方"。
+       ⚠ 直接调 pushHistory() 的调用方 (test_sacaz 里"只加手数不动子"那种) 拿到的
+         是两个默认值 (不将军 / 没追子) —— 它们不参与重复判定的归因, 没有问题。
+    */
+    r.moverGaveCheck = (g_longCheckLoses && isInCheck(sideToMove)) ? 1 : 0;
+    r.chasedId = g_longCheckLoses ? m_pushChasedId : (short)-1;
     history.push_back(r);
+}
+
+/*
+ * [2026-12-24 M4] 谁在"长将 / 长捉" (返回 Stone::COLOR_* / COLOR_NONE)
+ *
+ * 只在 `isRepetition()` 成立时才有意义。判据 (窗口 = 与 isRepetition 同一窗口):
+ *   1. 窗口内某一方**每一手都在将军** ⇒ 那一方是长将方;
+ *   2. 否则, 窗口内某一方**每一手都在追同一个棋子** ⇒ 那一方是长捉方;
+ *   3. 都不是 ⇒ COLOR_NONE (照旧判和)。
+ * 每方至少要走过 2 手才算"长" (1 手不可能是重复区间里的"一直")。
+ * `outChasedId` 返回被追的那颗棋子的 id (-1 = 不是长捉)。
+ */
+int Chess::repetitionOffender(short *outChasedId) const
+{
+    if (outChasedId != nullptr) { *outChasedId = -1; }
+    const int n = (int)history.size();
+    int window = (halfMoveClock < n) ? halfMoveClock : n;
+    if (window < 4) { return Stone::COLOR_NONE; }   /* 四次以内的重复区间: 无从谈"长" */
+    const int begin = n - window;
+    /*
+       每一手是谁走的: history[i] 记的是"走这一手**之前**"的局面, 所以最后一手
+       (i = n-1) 的走子方是"现在的对手"; 往前每隔一手换一次方。
+    */
+    const int nowSide = sideToMove;
+    const int lastMover = (nowSide == Stone::COLOR_RED) ? Stone::COLOR_BLACK : Stone::COLOR_RED;
+    int movesBy[2] = {0, 0};
+    int checksBy[2] = {0, 0};
+    int chaseSame[2] = {-1, -1};
+    bool chaseOk[2] = {true, true};
+    for (int i = n - 1; i >= begin; i--) {
+        const int mover = (((n - 1 - i) % 2) == 0) ? lastMover
+                                                   : ((lastMover == Stone::COLOR_RED)
+                                                          ? Stone::COLOR_BLACK : Stone::COLOR_RED);
+        const int idx = (mover == Stone::COLOR_RED) ? 0 : 1;
+        movesBy[idx]++;
+        if (history[(std::size_t)i].moverGaveCheck != 0) { checksBy[idx]++; }
+        const int cid = history[(std::size_t)i].chasedId;
+        if (cid < 0) {
+            chaseOk[idx] = false;
+        } else if (chaseSame[idx] < 0) {
+            chaseSame[idx] = cid;
+        } else if (chaseSame[idx] != cid) {
+            chaseOk[idx] = false;      /* 追的不是同一个子 ⇒ 不是"长捉" */
+        }
+    }
+    for (int idx = 0; idx < 2; idx++) {
+        if (movesBy[idx] >= 2 && checksBy[idx] == movesBy[idx]) {
+            return (idx == 0) ? Stone::COLOR_RED : Stone::COLOR_BLACK;   /* 长将 */
+        }
+    }
+    for (int idx = 0; idx < 2; idx++) {
+        if (movesBy[idx] >= 2 && chaseOk[idx] && chaseSame[idx] >= 0) {
+            if (outChasedId != nullptr) { *outChasedId = (short)chaseSame[idx]; }
+            return (idx == 0) ? Stone::COLOR_RED : Stone::COLOR_BLACK;   /* 长捉 */
+        }
+    }
+    return Stone::COLOR_NONE;
 }

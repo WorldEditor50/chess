@@ -530,20 +530,30 @@ public:
         return Net(all);
     }
 
-    int saveActor(const std::string &file)
+    int saveActor(const std::string &file, const std::string &tag = std::string())
     {
         Net v = actorView();
+        v.semanticTag = tag;              /* [2026-12-24 M8] 语义标签随文件走 */
         return v.save(file);
     }
 
-    int loadActor(const std::string &file)
+    int loadActor(const std::string &file, const std::string &tag = std::string())
     {
         Net v = actorView();
+        v.semanticTag = tag;
         return v.load(file);
     }
 
-    int saveValue(const std::string &file) { return valueHead.save(file); }
-    int loadValue(const std::string &file) { return valueHead.load(file); }
+    int saveValue(const std::string &file, const std::string &tag = std::string())
+    {
+        valueHead.semanticTag = tag;
+        return valueHead.save(file);
+    }
+    int loadValue(const std::string &file, const std::string &tag = std::string())
+    {
+        valueHead.semanticTag = tag;
+        return valueHead.load(file);
+    }
 
     /* 权重往返/对局闸门用的"深拷贝" (逐层 copyTo, 不共用层对象) */
     void copyParamsFrom(const SharedTrunkNet &src)

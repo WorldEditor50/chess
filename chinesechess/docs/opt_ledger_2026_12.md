@@ -42,7 +42,7 @@ PPO 侧本轮又关掉三条轴（λ / VECT / β 退火）；真正没被碰过�
 | **P10** | 批量更新 + **批内** ratio（修 `p_old` 老化） | ⬜ 未做 | 现状被裁 14~42% 多为“老样本白花算力”；判据：裁剪份额应 < 15% | — |
 | **P11** | 优势标准化改**批内**（现为局内） | ⬜ 未做 | β 的语义会变成“批内几个标准差” | — |
 | **P12** | β 退火（`--adv-beta-start=B0 --adv-beta-episodes=K`） | ❌ **已验（§7.3）** | 真退火（4→1 over 100 局）**42.9%** vs 恒定 β=1 **45.4%** ⇒ 配对 **−2.5pp，t=−0.59**（中性偏负）；同批的**常数 β=4 = 32.9%（−12.5pp，t=−2.88）** ⇒ β 是**真旋钮**，但"退火"不是解决办法；闸门 78/0 | `--adv-beta=1.0 --adv-beta-start=4.0 --adv-beta-episodes=100`；`test_policy_objective [5c]` |
-| **P13** | 把 searchq + β 设成 `--objective=ppo` 的**默认** | ⬜ 待拍板 | 现在只在 `train_ppo` 里印「推荐配置提示」，默认仍是 critic 基线（**改默认会让本文档的复现命令失效**） | — |
+| **P13** | 把 searchq + β 设成 `--objective=ppo` 的**默认** | ✅ **已做（§8.1，用户拍板）** | 默认 = `--adv-source=searchq --adv-beta=1.0 --adv-drop-below=0`（= 量到的那一配）；库里 `RL::PPO` 的默认**不动**；旧口径复现：`--adv-source=critic --adv-beta=0 --adv-drop-below=-1e30`（会印提示行） | 冒烟：不带旋钮就印 `AWR 权重 β=1.000` + `优势基线: **搜索根 Q**` |
 | **P14** | 更复杂优势估计器 / 辅助头稠密化 | ❌ 不采纳（外部建议也这么说） | — | — |
 
 ## 2. 搜索层（本线的天花板）
@@ -294,4 +294,108 @@ powershell -NoProfile -File chinesechess\tools\ppo_ledger_verify_2026_12_24.ps1
 | **M4 长将/长捉判负** | 规则层（`chess.cpp` 的 `isRepetition` 家族）+ 编码不变 | 1 天 + 规则测试 | **待拍板**（唯一要改"游戏本身"的一项） |
 | **P13 searchq+β 设为默认** | `train_ppo` 的 `--adv-source/--adv-beta` 默认值 | 10 分钟 | **待拍板**（改默认 = §6 之前所有臂不可复现） |
 | **S4 再扫 k（2/4/8）× 等时** | `--cot-ppo-a` 已能设 k，台架换成等时口径 | 3 臂 × 20 分钟 | 无（k=4 等模拟为负，只差 k 与口径） |
+
+---
+
+## 8. 第三批：§7.5 的「待做 + 待拍板」全部实现（2026-12-24 晚，用户拍板"都实现"）
+
+### 8.1 P13 · 把 searchq + β=1.0 设成 `--objective=ppo` 的默认（拍板项）
+
+* `train_ppo` 的默认改成 **`--adv-source=searchq` + `--adv-beta=1.0` + `--adv-drop-below=0`**
+  （= §1 里量到的那一配：4 粒 41.8% vs 控制臂 36.1%，+5.7pp / t=3.97 / df=6 / p<0.01；
+  头对头 56.2% 胜 SFT 起点，t=+2.04）。
+  ⚠ `--adv-drop-below=0` 单独看是**中性**（+0.8pp，t=0.17），带上它只是因为那 4 粒臂
+  全都带着它 ⇒ **默认 = 量到的那一配**，不含"我们改了配置但没量"的成分。
+* **库里的默认值一个没动**（`RL::PPO::ppoAdvSource=0` / `ppoAdvBeta=0` / `ppoAdvDropBelow=−1e30`）
+  ⇒ 直接调库的测试、GUI 路径、SAC/DQN 各支**逐位不变**。
+* 旧口径复现：`--adv-source=critic --adv-beta=0 --adv-drop-below=-1e30`，
+  这时程序会印一行提示（"现在跑的是**旧口径** ⇒ 读数应复现控制臂 36.1%，不是 41.8%"）。
+* 冒烟读数（`--games=0`）：
+  * 不带旋钮：`优化旋钮 : … | A 丢弃门槛 0.000000 (A < 它就不学) | AWR 权重 β=1.000`
+    + `优势基线: **搜索根 Q** (缺读数退回 critic 的步数 = 0)` ⇒ **默认就是有效那一配**；
+  * 显式旧口径：只印那行 ⚠ 提示，旋钮全关。
+
+### 8.2 M8 · 编码语义版本写进权重文件（`Net::semanticTag`）
+
+* 权重文件头从 `CHWGT2 <层数> <fp1> <fp2>` 扩成 `CHWGT2 <层数> <fp1> <fp2> [<语义标签>]`
+  （第 5 个字段**可选**，默认不写 ⇒ 老文件的字节格式一字不变）。
+* 标签由**游戏侧**给（规则 9：rlcore 不许知道状态编码）：
+  `PPOMCTSAgent::stateEncodingTag()` = `xiangqi/planes19/state1710/v1`，
+  在 agent **构造时**挂到 `ppo.weightSemanticTag`（不靠"每个调用点记得设"）；
+  `RL::PPO::save/load` 把它交给两个 `Net`（走 `Net::saveWith(file, tag)` —— `save` 是
+  const 而 `Net` 拷贝构造是 delete 的，所以不能"拷一份再设标签"）。
+* 三条判据：**文件有标签且不同 ⇒ 拒绝载入**（响亮报错、网络一个字节不改）；
+  **文件没标签（存量权重）⇒ 照旧接受**并计数 `Net::tagMissingOnLoad()`；
+  期望为空 ⇒ 忽略。另外标签里带空白 ⇒ **保存时就拒绝**（头是空格分隔的，那种文件读不回来）。
+* 闸门 `test_weights [6]`（**67 断言 / 0 失败**）：同标签往返逐比特相同 / 异标签被拒且
+  网络不变 / 存量文件照旧接受且计数 +1 / 带空格被拒且不写文件。
+* 端到端读数：新存的文件头 =
+  `CHWGT2 3 15317776214313815000 475800667422615850 xiangqi/planes19/state1710/v1`；
+  存量 `build/_ppo_sft_actor` 的头仍是 4 字段、**载入成功**；新文件再载入也成功。
+
+### 8.3 P11 · 优势标准化改「批内」（`--adv-normalize-batch=1`）
+
+* `RL::PPO::ppoAdvNormalizeBatch`（默认 **false** ⇒ 逐位不变）。打开时：
+  `gaeAdvantages` 只算**原始** A（`normalize=false`），标准化搬到 `learnFromReplay`
+  的**批**上（预抽这一批 → 算 mean/sd → 逐条 `(A−mean)/sd`），统计量只算
+  `sampledAction >= 0` 的样本；批数/参与条数/批均值/批 sd 都有读数。
+* ⚠ GPU 批路径没有这一步 ⇒ 开着它时**直接跳过 GPU 路径**（不许让 GPU 静默用未标准化的 A）。
+* 冒烟（24 局 × 16 模拟）：`标准化=**批内** (P11)` +
+  `批内标准化: 48 批, 3072 条参与 | 批均值均值 -0.0333 | 批sd均值 0.1149`
+  ⇒ 钩子接上了（原始 A 的量级只有 0.115 sd ⇒ 标准化会把尺度放大约 8.7 倍）。
+* A/B 在测（`tools/ppo_p10_p11_matrix_2026_12_24.ps1`）。
+
+### 8.4 M4 · 长将 / 长捉判负（`Chess::setLongCheckLoses`，**默认关**）
+
+* 改动前的口径：三次重复**一律**判和（本工程没有长将/长捉判负）⇒ "一直将、一直追同一个子"
+  是白嫖和棋的通道。
+* 打开之后：`isRepetition()` 成立时再查明**是谁在重复** ——
+  重复区间里某一方**每一手都在将军** ⇒ 那一方判负（长将）；否则某一方**每一手都在追
+  同一个棋子** ⇒ 判负（长捉）；都不是 ⇒ 照旧判和。`isDraw()` 同步返回 false
+  （否则外部会把它记成和棋）。
+* 逐手信息：`HistoryRecord` 补两个字段 `moverGaveCheck` / `chasedId`，
+  **只在开关打开时才填**（默认零开销；顺带一条断言把"关着时 `repetitionOffender` 必然
+  返回 NONE"钉住 —— 那是零开销的代价，不是 bug）。
+* 两条**写明的简化**（代价必须留在常数级）：① 追只看**动的那颗子**能不能吃到某个敌方子
+  （不是全场己方子的攻击），且要求同一个被追 id 全程不变；② 追兵/卒不算"捉"；
+  不判兑子/受保护子等细则。
+* 闸门 `test_rules [9]`（**125 断言 / 0 失败**）：
+  * 长将（红车在两列来回、每手都将军，黑将在 (0,4)/(0,3) 之间躲）：关 ⇒ `DRAW` +
+    `DRAW_REPEAT`；开 ⇒ **红方判负**（`RESULT_BLACK_WIN`），换红方视角问也是黑胜，
+    `isDraw()==false`，和棋原因被清成 `DRAW_NONE`；
+  * 长捉（红车追黑马，马 (2,1)↔(0,2)、车 (2,3)↔(0,3)，全程不将军）：关 ⇒ 和；
+    开 ⇒ 红方判负，且 `repetitionOffender` 报出的被追 id 就是那匹马；
+  * 无害重复（两将各自来回）：开着开关**仍然判和**（否则整局都会被误判）。
+  * ⚠ 两次踩到的坑（都留了注释）：① 走法序列写错（"逃将"那一步其实是走进将军）⇒
+    `moveForward` 直接拒绝、循环从未闭合；② 只走 **2 个循环**判不出重复 ——
+    `isRepetition()` 数的是**历史里**（不含当前）同一局面 ≥ 3 次 ⇒ 必须走 3 个循环。
+* 影响面（读 `--long-check=1` 的等时对局差）在测；**默认关** ⇒ 现有读数全部仍然可比。
+
+### 8.5 S3 · 根层 alpha-beta 复核（`rootAbVerifyK`，默认关）—— 代码已落地，A/B 在测
+
+* 位置与 `rootMate1Guard` 同一个（定招之后的**事后复核**）：取根孩子里**访问数前 k** 个候选，
+  每个候选试走 ⇒ 让 `ABAgent(chess, rootAbVerifyDepth)` 从**对手**位置搜一次 ⇒ 读
+  `getLastScore()`（**黑方视角**，按根走棋方换算符号）⇒ 取最高分者；
+  只有它**超过定招 `rootAbVerifyMargin`** 才改选。
+* 读数 `rootAbChecks / rootAbSwaps / rootAbKept` + `rootAbHashBad`（棋盘还原失败必须恒为 0）。
+* 链接面：`ppomcts_agent.cpp` 现在直接 include `abagent.h` ⇒ **凡是链它的目标都要链
+  `abagent.cpp`**。CMake 里 20 个目标原来只列了 `ppomcts_agent.cpp`（35 个里有 15 个早就
+  两者都列），已逐个补齐（无重复）；缺了会在**链接期**报 `ABAgent::getBestMove` 未定义
+  —— 响亮失败，不是静默退化。
+* 台架：`--root-ab-verify-ppo-a=K --root-ab-depth-ppo-a=D --root-ab-margin-ppo-a=M`。
+  ⚠ 代价是每次决策 k 次 AB 搜索（ab-2 ≈ 4 ms、ab-3 ≈ 11 ms，相对 1600 模拟 ~104 ms
+  同量级）⇒ **必须按等时口径评**（`--budget-a/--budget-b`）。
+
+### 8.6 附带修掉的两件「工具/测试自己的坑」
+
+* **`tools/safe_replace.py` 只替换第一处**：`--expect-count N` 却用
+  `text.replace(old, new, 1)` ⇒ `--expect-count 4 --apply` 会报告"OK: 已原子替换"
+  而只改掉 1 处，剩下 3 处静默留在文件里（实测：连跑两次才改掉 2 处，靠事后 grep 才发现）。
+  已改成替换**全部 N 处**（数量本来就由 `--expect-count` 校验过）。
+* **`test_match` 三节靠「显示名」分桶**（2.7c/2.7d：`agent.contains("PPO")`）：PPO 那一支的
+  显示名在"策略目标分家"那轮改成 `监督蒸馏+MCTS (…)` 之后**名字里不再有 "PPO"** ⇒
+  6 条断言一起变红（实测读数 `MATCH_TRAIN A侧 0 次 [] | B侧 60 次 [监督蒸馏+MCTS …, SAC+MCTS+…]`）。
+  已把口径集中成 `ppoAgentKey()`（= `蒸馏`）并注明这条判据本身是脆的；彻底不脆需要让
+  `trainLossSample` 带 agent 身份枚举（GUI 侧签名改动，本轮不做）。
+
 

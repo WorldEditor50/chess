@@ -45,6 +45,25 @@ public:
     struct HistoryRecord {
         unsigned long long hash;
         int halfMoveClock;
+        /*
+           ================================================================
+            [2026-12-24 M4] **长将 / 长捉判负**需要的两条逐手信息 (默认不填 ⇒ 逐位不变)
+
+           背景: 本工程原来**没有**长将/长捉判负 (见下面 DRAW_REPEAT 的注释与
+           docs/opt_ledger_2026_12.md §7.5 的 M4) ⇒ 三次重复一律判和, 于是
+           "一直将 + 一直重复" 是白嫖和棋的通道。
+           要把这条规则做对, 判和那一刻必须知道**这局棋在重复区间里每一手干了什么**,
+           而 `history` 原来只记 hash + 半回合钟。所以在记录里补两个字段:
+             * `moverGaveCheck`: 这一手的**走子方**落子后是否把对方将住了 (将军);
+             * `chasedId`: 这一手落子后, **动的那颗子**攻击到的敌方棋子 id
+               (没有就是 -1)。⚠ 只算**动的子**的攻击 (不是"全场所有己方子") ——
+               那是为了把代价压到常数级; 这个简化在下面的注释与文档里都写明。
+           代价与开关: 两个字段**只在 `longCheckLoses` 打开时才算**
+           (`moveForward` 里 if 一次), 默认关 ⇒ 逐位不变、搜索热路径零开销。
+           ================================================================
+        */
+        short moverGaveCheck;   /* 1 = 这一手落子后对方被将军 (只在开关打开时填) */
+        short chasedId;         /* 这一手 "动的子" 攻击到的敌方棋子 id; -1 = 没有 */
     };
 
     /* 棋盘映射 & 棋子数组 (原 static Stone::map / Stone::children) */
@@ -97,6 +116,13 @@ public:
     static const double xiangPST[10][9];
     /* 局面价值项开关 (Phase 5): 默认开; 关掉用于 A/B 归因, 见 evaluate() 的说明 */
     static bool g_positionalEvalEnabled;
+    /* [2026-12-24 M4] 长将/长捉判负开关: 默认 **关** (打开即改变游戏本身, 见 setter 注释) */
+    static bool g_longCheckLoses;
+    /*
+       [M4] "动的子" 攻击到的敌方棋子 id (在 moveForward 里算好, pushHistory 抄进记录)。
+       -1 = 没有; 只在 g_longCheckLoses 打开时才去算。
+    */
+    short m_pushChasedId = -1;
 public:
     Chess();
     Chess(const Chess &other);
@@ -205,6 +231,35 @@ public:
     /* 长将/循环走法检测 */
     void pushHistory();
     bool isRepetition();
+    /*
+     * ====================================================================
+     *  [2026-12-24 M4] **长将 / 长捉判负** (默认关 ⇒ 与改动前逐位相同)
+     * ====================================================================
+     * 现状 (改动前): 三次重复一律 `RESULT_DRAW` —— 本工程没有长将/长捉判负
+     * (见上面 DRAW_REPEAT 那条注释)。于是"一直将、一直追同一个子"是白嫖和棋的通道。
+     *
+     * 打开之后 (`setLongCheckLoses(true)`):
+     *   `isRepetition()` 成立 (同一局面第 3 次出现) 时, 再判一次**是谁在重复**:
+     *     * 如果在重复区间里, 某一方**每一步都在将军** ⇒ 那一方**判负** (长将);
+     *     * 否则, 如果在重复区间里, 某一方**每一步都在追同一个棋子** ⇒ 那一方**判负** (长捉);
+     *     * 都不是 ⇒ 照旧判和。
+     *   `getResult` 因此可能给出 `RESULT_RED_WIN/BLACK_WIN` 而不是 `RESULT_DRAW`。
+     *
+     * **两条刻意写明的简化** (都与"代价必须留在常数级"有关, 别当它是完整规则):
+     *   1. "追"只看**动的那颗子**能不能吃到某个敌方棋子 (不是全场所有己方子的攻击),
+     *      而且要求**同一个**被追棋子 id 在整个区间里不变;
+     *   2. 追**兵/卒** 不计 (兵只能前进, 逼它走不算"捉"—— 这是象棋规则的通行例外);
+     *      不判"兑子/受保护子"等细则。
+     * ⚠ 这是一个**行为改动**: 打开它 = 改变游戏本身, 训练/评测的旧读数一律不可比。
+     *   所以默认关, 读数与影响面见 docs/opt_ledger_2026_12.md §8 (M4)。
+     */
+    static void setLongCheckLoses(bool on) { g_longCheckLoses = on; }
+    static bool longCheckLoses() { return g_longCheckLoses; }
+    /*
+     * 谁在长将/长捉 (返回 Stone::COLOR_RED / COLOR_BLACK / COLOR_NONE)。
+     * 只在 `isRepetition()` 成立时有意义; `outChasedId` 可拿到"被追的棋子 id" (-1 = 无)。
+     */
+    int repetitionOffender(short *outChasedId = nullptr) const;
     std::vector<HistoryRecord> history;
     unsigned long long computeHash();
     /*

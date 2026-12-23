@@ -319,22 +319,44 @@ struct Cfg {
     */
     int gaeHorizon = 0;
     /*
-       [2026-12-23] 真 PPO 的两个优化旋钮 (默认值 = 不改行为):
-         --critic-every=K     critic 每 K 个优化器步才更一次 (1 = 每步都更 = 现状);
+       [2026-12-23] 真 PPO 的三个优化旋钮:
+         --critic-every=K     critic 每 K 个优化器步才更一次 (1 = 每步都更);
          --adv-drop-below=X   A < X 的样本直接不学 (AWR 式"只学更好的数值");
          --adv-beta=B         AWR 式权重 w = exp(clamp(A/β)) 乘在策略梯度上 (B>0 才开).
+
+       [2026-12-24 **P13**] **默认值已切到测到的那一配**（用户拍板）:
+         --adv-source=searchq  +  --adv-beta=1.0  +  --adv-drop-below=0
+       依据（docs/opt_ledger_2026_12.md §1/§7）:
+         * 优势基线换**搜索根 Q** + AWR 权重: 4 粒 41.8% vs 控制臂 36.1%
+           = +5.7pp（t=3.97, df=6, p<0.01）; 头对头 56.2% 胜 SFT 起点（t=+2.04）。
+         * 这两半必须一起用: 只换基线 36.5%（t=0.17）、只加权 38.2%（t=1.33）。
+         * `--adv-drop-below=0` **单独看是中性的**（+0.8pp, t=0.17），漏在那一配里是
+           因为 4 粒臂全都带着它 ⇒ 默认也带上, 保证"默认 = 量到的那一配"。
+       要复现**默认切换之前**的控制臂（critic 基线、无权重、不丢弃、旧 β=0）:
+         --adv-source=critic --adv-beta=0 --adv-drop-below=-1e30
+       ⚠ 库里的默认值**没动**（`RL::PPO::ppoAdvSource = 0` / `ppoAdvBeta = 0` /
+         `ppoAdvDropBelow = -1e30`）—— 只有 `train_ppo` 这个命令行入口换了默认,
+         所以直接调库的测试与 GUI 路径逐位不变。
     */
     int   criticEvery = 1;
-    float advDropBelow = -1.0e30f;   /* −1e30 = 没设 (否则任何真实门槛都可能与它撞号) */
-    float advBeta = 0.0f;
+    float advDropBelow = 0.0f;       /* [P13] 默认带 AWR 丢弃门槛 (旧口径: --adv-drop-below=-1e30) */
+    float advBeta = 1.0f;            /* [P13] 默认 AWR 权重 β=1.0 (旧口径: --adv-beta=0) */
     /*
        [2026-12-24 P12] β 退火: `--adv-beta-start=B0 --adv-beta-episodes=K`
        ⇒ β 从 B0 线性降到 `--adv-beta` 的值, 用 K 局走完 (K=0 或没给 B0 = 不退火)。
     */
     float advBetaStart = 0.0f;
     int   advBetaEpisodes = 0;
-    /* [2026-12-23 N1] 优势的基线: "critic" (默认, = GAE(V_critic)) | "searchq" (搜索根 Q) */
-    std::string advSource = "critic";
+    /*
+       [2026-12-24 P11] 优势标准化口径: `--adv-normalize-batch=1` = **批内**
+       (默认 0 = 局内, 与改动前逐位相同)。见 rl/ppo.h 的 ppoAdvNormalizeBatch 注释。
+    */
+    int   advNormalizeBatch = -1;      /* <0 = 不改 (保持库默认 false) */
+    /*
+       [2026-12-23 N1] 优势的基线: "searchq" (默认, = GAE(搜索根 Q)) | "critic" (GAE(V_critic))
+       [2026-12-24 P13] 默认从 critic 换成 searchq (读数见上面那段注释)。
+    */
+    std::string advSource = "searchq";
     float overrideHandBlend = -1.0f;
     float overrideCpuct = -1.0f;
     /*
@@ -406,6 +428,7 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--gae-horizon") { g_cfg.gaeHorizon = std::atoi(v.c_str()); }
         else if (k == "--adv-beta-start") { g_cfg.advBetaStart = (float)std::atof(v.c_str()); }
         else if (k == "--adv-beta-episodes") { g_cfg.advBetaEpisodes = std::atoi(v.c_str()); }
+        else if (k == "--adv-normalize-batch") { g_cfg.advNormalizeBatch = std::atoi(v.c_str()); }
         else if (k == "--critic-every") { g_cfg.criticEvery = std::atoi(v.c_str()); }
         else if (k == "--adv-drop-below") { g_cfg.advDropBelow = (float)std::atof(v.c_str()); }
         else if (k == "--adv-beta") { g_cfg.advBeta = (float)std::atof(v.c_str()); }
@@ -776,6 +799,9 @@ int main(int argc, char **argv)
            (读数: train_exit=2, 日志一句 `[错误] --adv-source=searchq 不认识`)。
         */
         if (g_cfg.gaeHorizon > 0) { ag.ppo.ppoGaeHorizon = g_cfg.gaeHorizon; }
+        if (g_cfg.advNormalizeBatch >= 0) {
+            ag.ppo.ppoAdvNormalizeBatch = (g_cfg.advNormalizeBatch != 0);
+        }
         /*
            [2026-12-24 P12] β 退火: 起点 + 退火局数都给了才生效; 终点就是 --adv-beta 的值
            (没给 --adv-beta 时 ppoAdvBeta 是 0 ⇒ 退到 0 = 最后关掉选择 —— 那不是本意,
@@ -807,8 +833,11 @@ int main(int argc, char **argv)
                         ? "  (adv = GAE, 见下面的优势行)"
                         : "  (默认口径 ⇒ 与改动前逐位相同)");
         if (ag.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo) {
-            std::printf("  优势     : GAE lambda=%.2f 局内标准化=%d | 裁剪 eps=%.2f | VECT 截断=%s\n",
-                        (double)ag.ppo.ppoGaeLambda, (int)ag.ppo.ppoAdvNormalize,
+            std::printf("  优势     : GAE lambda=%.2f 标准化=%s | 裁剪 eps=%.2f | VECT 截断=%s\n",
+                        (double)ag.ppo.ppoGaeLambda,
+                        (ag.ppo.ppoAdvNormalizeBatch
+                             ? "**批内** (P11)"
+                             : ((int)ag.ppo.ppoAdvNormalize ? "局内" : "关")),
                         (double)ag.ppo.clipEps,
                         (ag.ppo.ppoGaeHorizon > 0)
                             ? (std::string("L=") + std::to_string(ag.ppo.ppoGaeHorizon)).c_str()
@@ -819,19 +848,16 @@ int main(int argc, char **argv)
                             ag.ppo.ppoAdvBetaAnnealEpisodes);
             }
             /*
-               [2026-12-24] **推荐配置的提示** (不改默认 —— 改默认会让本文档里所有已有臂
-               无法复现). 依据 docs/ppo_vs_distill_split_2026_12.md:
-                 * `--adv-source=searchq` (优势基线用**搜索根 Q**) + `--adv-beta=1.0`
-                   对控制臂 +5.7pp (4+4 粒, t=3.97, p<0.01) / +6.8pp (3 粒, t=3.19);
-                   训练后的权重**头对头 56.2%** 胜出 SFT 起点 (配对 t=+2.04, p=0.04).
-                 * `--adv-drop-below` (丢弃 A<0) **无贡献** (+0.8pp, t=0.17) —— 别开.
-                 * `--critic-every=4` 不显著 (+3.8pp, t=0.89).
-               ⚠ 三个旋钮现在都是**非默认**的; 要跑"已验证的那一配"就显式给前两个开关.
+               [2026-12-24 P13] 默认值已切到测到的那一配（searchq + β=1.0 + 丢弃 A<0）。
+               这一行只在**用户把它改回旧口径**时才提醒, 免得"以为在跑有效配置,
+               其实跑的是 36.1% 那个控制臂"。依据: docs/opt_ledger_2026_12.md §1/§7。
             */
             if (ag.ppo.ppoAdvSource == 0 || ag.ppo.ppoAdvBeta <= 0.0f) {
-                std::printf("  ⚠ 提示   : 本轮测到的**有效配置**是 --adv-source=searchq --adv-beta=1.0\n"
-                            "             (对控制臂 +5.7pp / t=3.97; 头对头 56.2% 胜 SFT 起点).\n"
-                            "             当前用的是默认 critic 基线 / 无权重 ⇒ 读数不会复现那一配.\n");
+                std::printf("  ⚠ 提示   : 你显式关掉了测到的**有效配置**（默认应为\n"
+                            "             --adv-source=searchq --adv-beta=1.0 --adv-drop-below=0,\n"
+                            "             对控制臂 +5.7pp / t=3.97; 头对头 56.2% 胜 SFT 起点）。\n"
+                            "             现在跑的是**旧口径**（critic 基线 / 无 AWR 权重）⇒\n"
+                            "             读数应当复现控制臂 36.1%, 不是 41.8%。\n");
             }
             std::printf("  ⚠ 新口径**不宣称棋力**: critic 与搜索 Q 的秩相关只有 0.18~0.22\n"
                         "     (tjong_style_training_2026_12.md §11.8) ⇒ 优势里的 V 可能是噪声;\n"
@@ -1578,6 +1604,16 @@ int main(int argc, char **argv)
                             ag.ppo.ppoAdvBetaEpisode(), (double)ag.ppo.ppoAdvBeta,
                             (double)ag.ppo.ppoAdvBetaStart, (double)ag.ppo.ppoAdvBetaTarget,
                             ag.ppo.ppoAdvBetaAnnealEpisodes);
+            }
+            /*
+               [2026-12-24 P11] 批内标准化的读数 (只在开着时印): 批数 / 参与样本数 /
+               批均值的均值 / 批标准差的均值。⚠ 没有这行, "批内标准化"与"没生效"
+               在日志里完全一样。
+            */
+            if (ag.ppo.ppoAdvNormalizeBatch) {
+                std::printf("             批内标准化: %lld 批, %lld 条参与 | 批均值均值 %.4f | 批sd均值 %.4f\n",
+                            ag.ppo.ppoAdvBatchBatches(), ag.ppo.ppoAdvBatchSamples_,
+                            ag.ppo.ppoAdvBatchMeanAbs(), ag.ppo.ppoAdvBatchSdMean());
             }
             /* [2026-12-23 N1] 优势基线的口径 + "有多少步其实退回了 critic 的 V" */
             if (ag.ppo.ppoAdvSource == 1) {

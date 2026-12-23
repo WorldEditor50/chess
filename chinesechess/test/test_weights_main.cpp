@@ -522,6 +522,92 @@ static void part5()
     std::remove(p.c_str());
 }
 
+/* ============================================================
+ *  [6] [2026-12-24 M8] 语义标签 (头里的第 5 个可选字段)
+ *
+ *  权重文件记的是**形状**, 不是"输入怎么编码出来的"。语义变了而形状没变时
+ *  载入会静默成功 ⇒ 输出全是垃圾。这四条的判据:
+ *    (a) 标签写进头, 同一个标签读回来 ⇒ 成功;
+ *    (b) **不同的**标签读回来 ⇒ 拒绝, 且**网络保持不变** (仍守"载入失败不改网络");
+ *    (c) 存量文件 (没有标签) 带着期望标签去读 ⇒ 照旧接受, 并计数 tagMissingOnLoad;
+ *    (d) 标签里带空格 ⇒ 保存就**响亮拒绝** (头是空格分隔的, 那种文件读不回来)。
+ * ============================================================ */
+static void part6()
+{
+    std::printf("\n[6] 语义标签 (M8: 状态编码语义变了就必须拒绝载入)\n");
+    const std::string p = "test_weights_tag.wgt";
+    const std::string tagA = "xiangqi/planes19/state1710/v1";
+    const std::string tagB = "xiangqi/planes19/state1710/v2";
+
+    Net a = makeNet();
+    a.semanticTag = tagA;
+    CHECK(a.save(p) == 0, "带标签 save 成功");
+
+    /* (a) 同一标签读回 */
+    {
+        Net b = makeNet();
+        b.semanticTag = tagA;
+        CHECK(b.load(p) == 0, "同一语义标签 ⇒ 载入成功");
+        std::vector<const Tensor *> fa, fb;
+        collectFc(a, fa);
+        collectFc(b, fb);
+        bool same = (fa.size() == fb.size());
+        for (std::size_t i = 0; i < fa.size() && same; i++) { same = sameBits(*fa[i], *fb[i]); }
+        CHECK(same, "同一标签载入后权重逐比特相同");
+    }
+
+    /* (b) 不同标签 ⇒ 拒绝, 网络不变 */
+    {
+        Net b = makeNet();
+        b.clamp(-0.02f, 0.02f);                  /* 随便一个已知状态 */
+        std::vector<const Tensor *> before;
+        collectFc(b, before);
+        std::vector<std::vector<float>> snap;
+        for (std::size_t i = 0; i < before.size(); i++) {
+            snap.emplace_back(before[i]->data(), before[i]->data() + before[i]->numel());
+        }
+        b.semanticTag = tagB;
+        const long long rejectsBefore = Net::tagMismatchRejects();
+        const int rc = b.load(p);
+        CHECK(rc != 0, "语义标签不同 ⇒ 载入被拒绝 (返回非 0)");
+        CHECK(Net::tagMismatchRejects() == rejectsBefore + 1, "拒绝计数 +1");
+        bool unchanged = true;
+        for (std::size_t i = 0; i < before.size() && unchanged; i++) {
+            for (std::size_t k = 0; k < before[i]->numel(); k++) {
+                if (before[i]->data()[k] != snap[i][k]) { unchanged = false; break; }
+            }
+        }
+        CHECK(unchanged, "被拒绝时网络**一个字节都没改**");
+    }
+
+    /* (c) 存量文件 (没有标签) ⇒ 照旧接受 */
+    {
+        const std::string legacy = "test_weights_tag_legacy.wgt";
+        Net l = makeNet();
+        CHECK(l.semanticTag.empty(), "默认 semanticTag 为空");
+        CHECK(l.save(legacy) == 0, "不带标签 save 成功 (头里只有 4 个字段 = 改动前格式)");
+        Net b = makeNet();
+        const long long missingBefore = Net::tagMissingOnLoad();
+        b.semanticTag = tagA;
+        CHECK(b.load(legacy) == 0, "存量文件 (无标签) 带着期望标签去读 ⇒ 照旧接受");
+        CHECK(Net::tagMissingOnLoad() == missingBefore + 1, "缺标签计数 +1 (读数)");
+        std::remove(legacy.c_str());
+    }
+
+    /* (d) 带空格的标签 ⇒ 保存就拒绝 */
+    {
+        const std::string bad = "test_weights_tag_bad.wgt";
+        Net c = makeNet();
+        c.semanticTag = "has space";
+        const int rc = c.save(bad);
+        CHECK(rc != 0, "标签带空格 ⇒ save 直接拒绝 (不写出读不回来的文件)");
+        CHECK(fileSize(bad) < 0, "被拒绝时没有写出文件");
+        std::remove(bad.c_str());
+    }
+
+    std::remove(p.c_str());
+}
+
 int main()
 {
     std::printf("=== 权重文件格式测试 (Net::save / Net::load) ===\n");
@@ -530,6 +616,7 @@ int main()
     part3();
     part4();
     part5();
+    part6();
     std::printf("\n=== %d 项断言, %d 项失败 ===\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

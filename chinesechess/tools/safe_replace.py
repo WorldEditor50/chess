@@ -126,7 +126,14 @@ def main():
                "—— 多半是 --old 里的换行符与文件不一致，用 --old-file 传更可靠。"
                % (where, args.expect_count, crlf, lf))
 
-    out = text.replace(old, new, 1)
+    #
+    # 【2026-12-24 修】原来这里是 `text.replace(old, new, 1)` —— **只替第一处**,
+    # 而上面的 `--expect-count N` 允许 N>1。于是 `--expect-count 4 --apply` 会
+    # 报告"OK: 已原子替换"**并只改掉 1 处**, 剩下 3 处静默留在文件里。
+    # 实测 (2026-12-24 改 test_match_main.cpp 的分桶键): 连跑两次才改掉 2 处,
+    # 靠事后 grep 才发现还剩 2 处 —— 这正是本文件头要防的"静默半成品"。
+    # 现在: 数量已经由 expect_count 校验过 ⇒ 直接替换**全部** N 处。
+    out = text.replace(old, new)
 
     # 【换行对齐】本仓库 CRLF/LF 混用。若目标文件以 CRLF 为主，而新片段里是裸 LF，
     # 把新片段的 LF 转成 CRLF，免得把一个文件搞成三种换行。--newline keep 可关闭。

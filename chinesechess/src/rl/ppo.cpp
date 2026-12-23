@@ -3447,7 +3447,12 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
        ⚠ 设备路径**只在把梯度回读进 g 之后**才可能返回 true，所以"失败即回退"是安全的：
        它失败时不会改动 g 与本批的 loss 统计（见 learnFromReplayGpu 的实现）。 */
     lastLearnUsedGpu_ = false;
-    if (gpuLearn_ && learnFromReplayGpu(batchSize, epochs, lr)) {
+    /*
+       [2026-12-24 P11] 批内标准化只在 CPU 那条逐样本路径里实现 (它要"先预抽一批、
+       算统计量、再累积"), GPU 批路径没有这一步 ⇒ 开着它的时候**直接跳过 GPU 路径**,
+       而不是让 GPU 路径悄悄用未标准化的 A。
+    */
+    if (gpuLearn_ && !ppoAdvNormalizeBatch && learnFromReplayGpu(batchSize, epochs, lr)) {
         lastLearnUsedGpu_ = true;
         return true;
     }
@@ -3497,8 +3502,46 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
            而 clipGrad 会把这个纯倍数归一掉, 于是对更新方向**毫无影响**, 只是白烧算力。
     */
     for (int e = 0; e < epochs; e++) {
+        /*
+           ================================================================
+            [2026-12-24 P11] **批内标准化** (默认关 ⇒ 与改动前逐位相同)
+           ================================================================
+           这一批先进"预抽"一遍 (顺序与原来完全一致: 本循环原本就是每步画一个数),
+           算出**这一批**的 mean/sd, 再按它把每条样本的 A 拉成 (A−mean)/sd。
+           只有 `ppoAdvNormalizeBatch` 打开时才预抽; 关着的时候批量索引就是空向量,
+           下面的循环照旧"抽一条、学一条" —— 默认路径一个字节都不变。
+
+           统计量只算 `sampledAction >= 0` 的样本 (那才是真 PPO 会用到 A 的那些条);
+           参与条数记在 `ppoAdvBatchSamples_` (读它才知道"空批/退化批"有没有发生)。
+           ================================================================
+        */
+        std::vector<std::size_t> batchIdx;
+        double advMean = 0.0, advSd = 1.0;
+        if (ppoAdvNormalizeBatch) {
+            batchIdx.resize(batchSize);
+            double sum = 0.0, sumSq = 0.0;
+            long long cnt = 0;
+            for (std::size_t b = 0; b < batchSize; b++) {
+                batchIdx[b] = pickReplayIndex(pick);
+                const ReplaySample &pre = replay[batchIdx[b]];
+                if (pre.sampledAction < 0) { continue; }   /* 这条不会用到 A */
+                sum += (double)pre.advantage;
+                sumSq += (double)pre.advantage * (double)pre.advantage;
+                cnt++;
+            }
+            if (cnt > 0) {
+                advMean = sum / (double)cnt;
+                const double var = sumSq / (double)cnt - advMean * advMean;
+                advSd = (var > 1e-12) ? std::sqrt(var) : 1.0;
+            }
+            ppoAdvBatchBatches_++;
+            ppoAdvBatchSamples_ += cnt;
+            ppoAdvBatchMeanSum_ += advMean;
+            ppoAdvBatchSdSum_ += advSd;
+        }
         for (std::size_t b = 0; b < batchSize; b++) {
-            const std::size_t drawIdx2 = pickReplayIndex(pick);
+            const std::size_t drawIdx2 = ppoAdvNormalizeBatch ? batchIdx[b]
+                                                             : pickReplayIndex(pick);
         ReplaySample &s = replay[drawIdx2];
         /* [2026-11 D7] 同上: 逐样本抽取次数 (默认口径下两个计数器都不参与决策) */
         s.drawCount = (std::uint16_t)std::min<int>(65535, (int)s.drawCount + 1);
@@ -3516,9 +3559,13 @@ bool RL::PPO::learnFromReplay(std::size_t batchSize, int epochs, float lr)
                softmax)。maskedTrainHead=false 就是"旧学习问题"的对照组。
             */
             if (maskedTrainHead && !s.legalIdx.empty()) {
+                /* [2026-12-24 P11] 批内标准化: A 换成 (A − 批均值)/批标准差 */
+                const float advUsed = ppoAdvNormalizeBatch
+                                          ? (float)(((double)s.advantage - advMean) / advSd)
+                                          : s.advantage;
                 accumulateGradSparse(state, s.legalIdx, s.actionIdx, s.actionProb,
                                      s.valueTarget, s.oldProb,
-                                     s.sampledAction, s.advantage);
+                                     s.sampledAction, advUsed);
                 continue;
             }
             /* 稀疏目标 -> 稠密: 只填非零项, 其余清零 */
@@ -3849,12 +3896,17 @@ bool RL::PPO::save(const std::string &actorPara, const std::string &criticPara)
        两条分支都会**无条件**跑完自己的两次写 (同一条不短路纪律)。
     */
     if (sharedTrunk_) {
-        const int a = sharedTrunk_->saveActor(actorPara);
-        const int c = sharedTrunk_->saveValue(criticPara);
+        const int a = sharedTrunk_->saveActor(actorPara, weightSemanticTag);
+        const int c = sharedTrunk_->saveValue(criticPara, weightSemanticTag);
         return (a == 0) && (c == 0);
     }
-    const int a = actorP.save(actorPara);
-    const int c = critic.save(criticPara);
+    /*
+       [2026-12-24 M8] 语义标签 (默认空 ⇒ 字节与改动前相同) 随两个文件一起写。
+       走 `saveWith(file, tag)` 而不是给成员设标签: `save` 是 const 成员函数,
+       而 `Net` 的拷贝构造是 delete 的 (O9b) ⇒ 不能"拷一份再设标签"。
+    */
+    const int a = actorP.saveWith(actorPara, weightSemanticTag);
+    const int c = critic.saveWith(criticPara, weightSemanticTag);
     return (a == 0) && (c == 0);
 }
 
@@ -3879,8 +3931,8 @@ bool RL::PPO::load(const std::string &actorPara, const std::string &criticPara)
        出现"骨干换了、价值头没换"的混合状态, 调用方必须当失败处理 (与下面同一口径)。
     */
     if (sharedTrunk_) {
-        const int a = sharedTrunk_->loadActor(actorPara);
-        const int c = sharedTrunk_->loadValue(criticPara);
+        const int a = sharedTrunk_->loadActor(actorPara, weightSemanticTag);
+        const int c = sharedTrunk_->loadValue(criticPara, weightSemanticTag);
         if (a != 0 || c != 0) {
             std::cerr << "[weights] PPO::load 失败 (共享 trunk): 骨干+策略头="
                       << (a == 0 ? "ok" : "拒绝") << ", 价值头="
@@ -3890,6 +3942,12 @@ bool RL::PPO::load(const std::string &actorPara, const std::string &criticPara)
         }
         return true;
     }
+    /*
+       [2026-12-24 M8] 期望的语义标签交给两个 Net 去核对 (`Net::load` 里判:
+       文件有标签且不同 ⇒ 拒绝; 文件没标签 ⇒ 照旧接受并计数)。
+    */
+    actorP.semanticTag = weightSemanticTag;
+    critic.semanticTag = weightSemanticTag;
     const int a = actorP.load(actorPara);
     const int c = critic.load(criticPara);
     if (a != 0 || c != 0) {

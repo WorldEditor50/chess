@@ -672,6 +672,181 @@ static void testResultToWinnerColor()
           "陷阱: RESULT_BLACK_WIN(2) 谁都匹配不上");
 }
 
+/* ============================================================
+ *  [9] [2026-12-24 M4] 长将 / 长捉判负 (默认关 ⇒ 与改动前逐位相同)
+ *
+ *  改动前的口径: 三次重复**一律**判和 (本工程没有长将/长捉判负) ⇒ "一直将、
+ *  一直追同一个子"是白嫖和棋的通道。打开 `Chess::setLongCheckLoses(true)` 之后:
+ *  重复区间里每一手都在将军 (或都在追同一个子) 的那一方**判负**。
+ *
+ *  两条对照断言 (缺一不可, 否则"开关没接上"与"规则正确"读起来一样):
+ *     (1) 同一个局面, 开关**关**着 ⇒ 判和、和棋原因 = 三次重复;
+ *     (2) 开关**打开** ⇒ 长将/长捉那一方输, 而"两将各自来回"那种无害重复仍判和。
+ * ============================================================ */
+static void testLongCheckAndChase()
+{
+    std::printf("\n[9] 长将 / 长捉判负 (M4: 默认关; 打开后重复区间里的施害方判负)\n");
+
+    /* ---- (a) 长将: 红车在两个格子来回, 每一步都将; 黑将只在 (0,4)/(0,3) 之间躲 ---- */
+    auto buildPerpetualCheck = [](Chess &c) {
+        clearBoard(c);
+        place(c, Stone::ID_RED_JIANG, 9, 5);
+        place(c, Stone::ID_BLACK_JIANG, 0, 4);
+        place(c, Stone::ID_RED_CHE1, 5, 3);
+        c.refreshHash();
+        /*
+           4 手一个循环 (顺序很关键, 见下面的注释):
+             1. 车 (5,3)->(5,4)  ⇒ 沿 y=4 列将军 (黑将正在 (0,4))
+             2. 将 (0,4)->(0,3)  ⇒ 逃出该列 (此刻 (0,3) 没被攻击, 走法合法)
+             3. 车 (5,4)->(5,3)  ⇒ 沿 y=3 列将军
+             4. 将 (0,3)->(0,4)  ⇒ 逃回去 ⇒ 局面回到起点
+           ⚠ 第一版把"车先在 (5,4)"当作起点, 于是第 2 手"将 (0,4)->(0,3)"是**走进将军**
+             (第 1 手之后车在 (5,3) 正咬着 y=3 列) ⇒ moveForward 直接拒绝, 循环从未闭合,
+             读数表现为 "同一局面出现 3 次" 直接失败 —— 探针自己写错了走法序列。
+        */
+        const int cycle[4][5] = {
+            { Stone::ID_RED_CHE1,   5, 3, 5, 4 },
+            { Stone::ID_BLACK_JIANG, 0, 4, 0, 3 },
+            { Stone::ID_RED_CHE1,   5, 4, 5, 3 },
+            { Stone::ID_BLACK_JIANG, 0, 3, 0, 4 },
+        };
+        double r = 0.0;
+        /*
+           ⚠ **3 个循环** (12 手), 不是 2 个: `isRepetition()` 数的是**历史里**同一局面的
+           次数 (不含当前局面) 且门槛是 `>= 3`。走 2 个循环时当前局面在历史里只出现过 2 次
+           (ply 0 与 ply 4) ⇒ 判不出重复 (第一版就是 2 个循环, 读数 "同一局面出现 3 次" 失败)。
+        */
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < 4; i++) {
+                Step s;
+                s.id = cycle[i][0];
+                s.pos = Pos(cycle[i][1], cycle[i][2]);
+                s.nextPos = Pos(cycle[i][3], cycle[i][4]);
+                s.nextId = Stone::ID_NONE;
+                s.reward = 0;
+                s.valid = true;
+                c.moveForward(&s, r);
+            }
+        }
+    };
+
+    {   /* 开关关着: 三次重复 ⇒ 判和 (改动前的口径, 必须逐字不变) */
+        Chess::setLongCheckLoses(false);
+        Chess c;
+        buildPerpetualCheck(c);
+        CHECK(c.isRepetition(), "长将局面: 同一局面出现 3 次");
+        Chess::DrawReason reason = Chess::DRAW_NONE;
+        CHECK_EQ(c.getResult(Stone::COLOR_RED, &reason), Chess::RESULT_DRAW,
+                 "开关关着 ⇒ 三次重复判和 (改动前口径)");
+        CHECK_EQ((int)reason, (int)Chess::DRAW_REPEAT, "和棋原因 = 三次重复");
+        /*
+           ⚠ 关着的时候 `repetitionOffender()` 必须返回 NONE —— 那**不是** bug:
+           "这一手将没将军 / 追没追子"两个字段只在开关打开时才填 (默认零开销),
+           所以关着的时候归因信息根本不存在。这条断言把它钉住, 免得将来有人
+           "顺手让 offender 也读不到信息却仍返回红方" (那会是一个假的读数)。
+        */
+        CHECK(c.repetitionOffender(nullptr) == Stone::COLOR_NONE,
+              "开关关着 ⇒ 归因字段没被填, offender = NONE (默认零开销的代价)");
+    }
+    {   /* 开关打开: 长将的红方判负 */
+        Chess::setLongCheckLoses(true);
+        Chess c;
+        buildPerpetualCheck(c);
+        short chased = 0;
+        CHECK(c.repetitionOffender(&chased) == Stone::COLOR_RED, "长将: offender = 红方");
+        CHECK_EQ((int)chased, -1, "长将不算长捉 (被追棋子 id = -1)");
+        CHECK_EQ(c.getResult(Stone::COLOR_RED), Chess::RESULT_BLACK_WIN,
+                 "开关打开 ⇒ 长将方(红)判负");
+        Chess::DrawReason reason = Chess::DRAW_REPEAT;
+        CHECK_EQ(c.getResult(Stone::COLOR_BLACK, &reason), Chess::RESULT_BLACK_WIN,
+                 "换个视角问, 结论一致 (黑胜)");
+        CHECK_EQ((int)reason, (int)Chess::DRAW_NONE, "判负不是和棋 ⇒ 和棋原因被清成 NONE");
+        CHECK(!c.isDraw(), "isDraw() 也必须是 false (否则外部会把它记成和棋)");
+    }
+
+    /* ---- (b) 长捉: 红车追黑马 (马 (2,1)<->(0,2), 车 (2,3)<->(0,3)), 全程不将军 ---- */
+    auto buildPerpetualChase = [](Chess &c) {
+        clearBoard(c);
+        place(c, Stone::ID_RED_JIANG, 9, 4);
+        place(c, Stone::ID_BLACK_JIANG, 1, 5);
+        place(c, Stone::ID_RED_CHE1, 0, 3);
+        place(c, Stone::ID_BLACK_MA1, 2, 1);
+        c.refreshHash();
+        const int cycle[4][5] = {
+            { Stone::ID_RED_CHE1,   0, 3, 2, 3 },   /* 车到 (2,3): 咬住 x=2 上的马 (2,1) */
+            { Stone::ID_BLACK_MA1,  2, 1, 0, 2 },   /* 马逃到 (0,2) */
+            { Stone::ID_RED_CHE1,   2, 3, 0, 3 },   /* 车跟到 (0,3): 咬住 x=0 上的马 (0,2) */
+            { Stone::ID_BLACK_MA1,  0, 2, 2, 1 },   /* 马回到 (2,1) */
+        };
+        double r = 0.0;
+        /* 同样要 **3 个循环** (见长将那一段的注释: isRepetition 数的是历史里 >= 3 次) */
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < 4; i++) {
+                Step s;
+                s.id = cycle[i][0];
+                s.pos = Pos(cycle[i][1], cycle[i][2]);
+                s.nextPos = Pos(cycle[i][3], cycle[i][4]);
+                s.nextId = Stone::ID_NONE;
+                s.reward = 0;
+                s.valid = true;
+                c.moveForward(&s, r);
+            }
+        }
+    };
+    {   /* 关着 ⇒ 和 */
+        Chess::setLongCheckLoses(false);
+        Chess c;
+        buildPerpetualChase(c);
+        CHECK(c.isRepetition(), "长捉局面: 同一局面出现 3 次");
+        CHECK_EQ(c.getResult(Stone::COLOR_RED), Chess::RESULT_DRAW, "开关关着 ⇒ 判和");
+    }
+    {   /* 打开 ⇒ 长捉的红方判负, 被追的是那匹马 */
+        Chess::setLongCheckLoses(true);
+        Chess c;
+        buildPerpetualChase(c);
+        short chased = -1;
+        CHECK(c.repetitionOffender(&chased) == Stone::COLOR_RED, "长捉: offender = 红方");
+        CHECK_EQ((int)chased, (int)Stone::ID_BLACK_MA1, "被追的棋子 = 黑马 (同一个 id 全程不变)");
+        CHECK_EQ(c.getResult(Stone::COLOR_RED), Chess::RESULT_BLACK_WIN,
+                 "开关打开 ⇒ 长捉方(红)判负");
+    }
+
+    /* ---- (c) 无害重复 (两将各自来回, 不将军不追子) ⇒ 打开后仍然判和 ---- */
+    {
+        Chess::setLongCheckLoses(true);
+        Chess c;
+        clearBoard(c);
+        place(c, Stone::ID_RED_JIANG, 9, 5);
+        place(c, Stone::ID_BLACK_JIANG, 0, 3);
+        c.refreshHash();
+        const int cycle[4][5] = {
+            { Stone::ID_RED_JIANG,   9, 5, 8, 5 },
+            { Stone::ID_BLACK_JIANG, 0, 3, 1, 3 },
+            { Stone::ID_RED_JIANG,   8, 5, 9, 5 },
+            { Stone::ID_BLACK_JIANG, 1, 3, 0, 3 },
+        };
+        double r = 0.0;
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < 4; i++) {
+                Step s;
+                s.id = cycle[i][0];
+                s.pos = Pos(cycle[i][1], cycle[i][2]);
+                s.nextPos = Pos(cycle[i][3], cycle[i][4]);
+                s.nextId = Stone::ID_NONE;
+                s.reward = 0;
+                s.valid = true;
+                c.moveForward(&s, r);
+            }
+        }
+        CHECK(c.repetitionOffender(nullptr) == Stone::COLOR_NONE,
+              "无害重复: 没有长将/长捉方");
+        CHECK_EQ(c.getResult(Stone::COLOR_RED), Chess::RESULT_DRAW,
+                 "无害重复即使开着开关也判和 (否则整局都会被误判)");
+    }
+
+    Chess::setLongCheckLoses(false);   /* 复位: 后面的断言按默认口径跑 */
+}
+
 int main()
 {
     std::printf("========================================\n");
@@ -690,6 +865,7 @@ int main()
     testStepValueSemantics();
     testHashIncludesSideToMove();
     testResultToWinnerColor();
+    testLongCheckAndChase();
 
     std::printf("\n========================================\n");
     std::printf("  断言 %d 条, 失败 %d 条\n", g_checks, g_failed);

@@ -1080,6 +1080,47 @@ public:
     int ppoAdvSource = 0;
     long long ppoSearchQMiss() const { return ppoSearchQMiss_; }
     long long ppoSearchQMiss_ = 0;
+    /*
+       [2026-12-24 P11] **优势标准化的口径**: 局内 (默认) 还是**批内**。
+         * false (默认) ⇒ `gaeAdvantages(normalize=true)` 在**一局**里做 mean 0 / sd 1
+           (现状, 逐位不变): 一局里所有步共享同一套统计量;
+         * true        ⇒ 入库的是**原始** A (`gaeAdvantages(normalize=false)`),
+           标准化搬到 `learnFromReplay` 的**批**上 —— 每批用**这一批样本**的 mean/sd。
+       为什么可能更好 (外部建议 B 的第 3 条): PPO 的标准做法就是 minibatch 内标准化,
+       而局内标准化会让"同一批里来自不同局的样本"带着各自的尺度 ⇒ 梯度里各局的权重
+       不可比 (一局 sd 大、一局 sd 小, 标准化之后都被拉到 1)。
+       为什么可能更差: 批内统计量随抽样抖动, 而且 AWR 的 β 含义会从"局内几个标准差"
+       变成"批内几个标准差" —— 后者跨批不可比。
+       ⚠ 关着的时候一个字节都不改; 读数 `ppoAdvBatchMean()/ppoAdvBatchSd()` 是每批的统计量
+         (只看最后一批不够, 所以要均值)。
+    */
+    bool ppoAdvNormalizeBatch = false;
+    long long ppoAdvBatchBatches() const { return ppoAdvBatchBatches_; }
+    double ppoAdvBatchSdMean() const
+    {
+        return (ppoAdvBatchBatches_ > 0)
+                   ? (ppoAdvBatchSdSum_ / (double)ppoAdvBatchBatches_) : 0.0;
+    }
+    double ppoAdvBatchMeanAbs() const
+    {
+        return (ppoAdvBatchBatches_ > 0)
+                   ? (ppoAdvBatchMeanSum_ / (double)ppoAdvBatchBatches_) : 0.0;
+    }
+    long long ppoAdvBatchBatches_ = 0;
+    long long ppoAdvBatchSamples_ = 0;
+    double ppoAdvBatchMeanSum_ = 0.0;
+    double ppoAdvBatchSdSum_ = 0.0;
+    /*
+       [2026-12-24 M8] **权重文件的语义标签** (默认空 ⇒ 写出的字节与改动前逐字节相同)。
+       由**游戏侧**设置 —— 只有它知道状态编码的语义 (规则 9: rlcore 不许知道状态编码)。
+       写进两个权重文件的头 (第 5 个可选字段), 载入时:
+         * 文件有标签 && 标签不同 ⇒ **拒绝载入**并响亮报错;
+         * 文件没标签 (存量权重)   ⇒ 照旧接受, 计数 `Net::tagMissingOnLoad()`;
+         * 本字段为空 (老行为)     ⇒ 完全忽略。
+       为什么要它: 权重文件只记形状, 不记"输入是怎么编码出来的"; 语义变了而形状没变时
+       载入会静默成功, 输出全是垃圾。见 net.hpp 的 semanticTag 注释。
+    */
+    std::string weightSemanticTag;
     long long ppoCriticTaken() const { return ppoCriticTaken_; }
     long long ppoCriticSkipped() const { return ppoCriticSkipped_; }
     long long ppoAdvDropped() const { return ppoAdvDropped_; }

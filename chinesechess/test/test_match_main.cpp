@@ -50,6 +50,23 @@ static bool contains(const QString &hay, const QString &needle)
     return hay.contains(needle);
 }
 
+/*
+   [2026-12-24] **靠显示名分桶的唯一一处键** (2.7c / 2.7d 两节靠 `trainLossSample`
+   信号里的显示名区分"这一侧是谁")。
+   PPO 那一支的显示名在"策略目标分家"那一轮改成了 `监督蒸馏+MCTS (…)` ——
+   名字里**不再有 "PPO"**, 于是三个断言一起变红 (训练模式两侧都在学 / 评估模式 B 方冻结 /
+   只对弈双方 0 次)。实测读数:
+       MATCH_TRAIN  A侧 0 次 [] | B侧 60 次 [监督蒸馏+MCTS (…), SAC+MCTS+AlphaZero (…)]
+   —— 两侧都掉进了"其它"桶。
+   ⚠ 这条判据本身是脆的 (依赖显示名), 所以集中在这里: 名字再改只改这一处。
+     想彻底不脆就得让 `trainLossSample` 带上 agent 身份枚举 —— 那是 GUI 侧签名改动,
+     不在本轮范围, 已记进 docs/opt_ledger_2026_12.md §8 的"仍欠"一栏。
+*/
+static QString ppoAgentKey()
+{
+    return QStringLiteral("蒸馏");
+}
+
 /* [2.7f] 读一个文件的字节内容 (用来做"逐字节不变"的比较); 读不到返回空 */
 static std::string readFileBytes(const std::string &path)
 {
@@ -716,7 +733,7 @@ int main(int argc, char *argv[])
                 [&c](double loss, const QString &agent, int step) {
                     (void)loss;
                     (void)step;
-                    if (agent.contains(QStringLiteral("PPO"))) {
+                    if (agent.contains(ppoAgentKey())) {
                         c.ppo++;
                     } else {
                         c.other++;
@@ -942,7 +959,7 @@ int main(int argc, char *argv[])
         {
             const Side s = countSides(ChessBoard::AGENT_PPOMCTS,
                                       ChessBoard::AGENT_SACAZ,
-                                      QStringLiteral("PPO"));
+                                      ppoAgentKey());
             show("MATCH_TRAIN", s);
             CHECK(s.a > 0 && s.b > 0,
                   "训练模式: A/B 双方各自都在更新 (与改动前的默认行为一致)");
@@ -953,7 +970,7 @@ int main(int argc, char *argv[])
         {
             const Side s = countSides(ChessBoard::AGENT_PPOMCTS,
                                       ChessBoard::AGENT_SACAZ,
-                                      QStringLiteral("PPO"));
+                                      ppoAgentKey());
             show("MATCH_EVAL", s);
             CHECK(s.a > 0, "评估模式: A 方 (待评估者) 照常学习");
             CHECK(s.b == 0,
@@ -970,7 +987,7 @@ int main(int argc, char *argv[])
             */
             const Side s2 = countSides(ChessBoard::AGENT_SACAZ,
                                        ChessBoard::AGENT_PPOMCTS,
-                                       QStringLiteral("PPO"));
+                                       ppoAgentKey());
             std::printf("    MATCH_EVAL 反向: SAC(A方) 桶 %d 次 [%s] | PPO(B方) 桶 %d 次 [%s]\n",
                         s2.b, s2.namesB.join(", ").toUtf8().constData(),
                         s2.a, s2.namesA.join(", ").toUtf8().constData());
@@ -986,7 +1003,7 @@ int main(int argc, char *argv[])
         {
             const Side s = countSides(ChessBoard::AGENT_PPOMCTS,
                                       ChessBoard::AGENT_SACAZ,
-                                      QStringLiteral("PPO"));
+                                      ppoAgentKey());
             show("MATCH_NO_LEARN", s);
             CHECK(s.a == 0 && s.b == 0,
                   "只对弈模式: **双方 0 次更新** —— 落子照常, 但两条学习路径都关掉了"
