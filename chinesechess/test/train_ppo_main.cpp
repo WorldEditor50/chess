@@ -314,6 +314,11 @@ struct Cfg {
     std::string objective = "distill";
     float gaeLambda = -1.0f;     /* <0 = 不改 (用 RL::PPO 的默认 0.95) */
     /*
+       [2026-12-24 P9] VECT 截断: --gae-horizon=L (L>0) 把 GAE 求和截断到 L 步;
+       0 = 整条轨迹 (现状)。与 --gae-lambda 正交: λ 改每步折扣, L 改能看多远。
+    */
+    int gaeHorizon = 0;
+    /*
        [2026-12-23] 真 PPO 的两个优化旋钮 (默认值 = 不改行为):
          --critic-every=K     critic 每 K 个优化器步才更一次 (1 = 每步都更 = 现状);
          --adv-drop-below=X   A < X 的样本直接不学 (AWR 式"只学更好的数值");
@@ -322,6 +327,12 @@ struct Cfg {
     int   criticEvery = 1;
     float advDropBelow = -1.0e30f;   /* −1e30 = 没设 (否则任何真实门槛都可能与它撞号) */
     float advBeta = 0.0f;
+    /*
+       [2026-12-24 P12] β 退火: `--adv-beta-start=B0 --adv-beta-episodes=K`
+       ⇒ β 从 B0 线性降到 `--adv-beta` 的值, 用 K 局走完 (K=0 或没给 B0 = 不退火)。
+    */
+    float advBetaStart = 0.0f;
+    int   advBetaEpisodes = 0;
     /* [2026-12-23 N1] 优势的基线: "critic" (默认, = GAE(V_critic)) | "searchq" (搜索根 Q) */
     std::string advSource = "critic";
     float overrideHandBlend = -1.0f;
@@ -392,6 +403,9 @@ bool parseArgs(int argc, char **argv)
         else if (k == "--leaf-protocol") { g_cfg.leafProtocol = v; }
         else if (k == "--objective") { g_cfg.objective = v; }
         else if (k == "--gae-lambda") { g_cfg.gaeLambda = (float)std::atof(v.c_str()); }
+        else if (k == "--gae-horizon") { g_cfg.gaeHorizon = std::atoi(v.c_str()); }
+        else if (k == "--adv-beta-start") { g_cfg.advBetaStart = (float)std::atof(v.c_str()); }
+        else if (k == "--adv-beta-episodes") { g_cfg.advBetaEpisodes = std::atoi(v.c_str()); }
         else if (k == "--critic-every") { g_cfg.criticEvery = std::atoi(v.c_str()); }
         else if (k == "--adv-drop-below") { g_cfg.advDropBelow = (float)std::atof(v.c_str()); }
         else if (k == "--adv-beta") { g_cfg.advBeta = (float)std::atof(v.c_str()); }
@@ -755,6 +769,29 @@ int main(int argc, char **argv)
                         g_cfg.advSource.c_str());
             return 2;
         }
+        /*
+           ⚠ 这一行**必须**跟在 advSource 的 if/else if 之后: 第一版插在 `if` 与
+           `else if` 之间, 于是 else 挂到了本行的 `if (gaeHorizon > 0)` 上 ——
+           `--adv-source=searchq --gae-horizon=0` 直接被判成"不认识 searchq"
+           (读数: train_exit=2, 日志一句 `[错误] --adv-source=searchq 不认识`)。
+        */
+        if (g_cfg.gaeHorizon > 0) { ag.ppo.ppoGaeHorizon = g_cfg.gaeHorizon; }
+        /*
+           [2026-12-24 P12] β 退火: 起点 + 退火局数都给了才生效; 终点就是 --adv-beta 的值
+           (没给 --adv-beta 时 ppoAdvBeta 是 0 ⇒ 退到 0 = 最后关掉选择 —— 那不是本意,
+           所以这里要求 advBeta > 0 才算配上, 否则**响亮拒绝**而不是静默退成 0)。
+        */
+        if (g_cfg.advBetaStart > 0.0f || g_cfg.advBetaEpisodes > 0) {
+            if (!(g_cfg.advBeta > 0.0f) || g_cfg.advBetaEpisodes <= 0 ||
+                !(g_cfg.advBetaStart > 0.0f)) {
+                std::printf("[错误] β 退火要同时给: --adv-beta>0 (终点) / --adv-beta-start>0 (起点)"
+                            " / --adv-beta-episodes=K>0 (退火局数)\n");
+                return 2;
+            }
+            ag.ppo.ppoAdvBetaStart = g_cfg.advBetaStart;
+            ag.ppo.ppoAdvBetaTarget = g_cfg.advBeta;   /* 没有退火时 ppoAdvBeta 就是终点 */
+            ag.ppo.ppoAdvBetaAnnealEpisodes = g_cfg.advBetaEpisodes;
+        }
         if (ag.ppo.ppoCriticEvery > 1 || ag.ppo.ppoAdvBeta > 0.0f ||
             ag.ppo.ppoAdvDropBelow > -1.0e29f) {
             std::printf("  优化旋钮 : critic 每 %d 步更一次 | A 丢弃门槛 %s | AWR 权重 β=%.3f\n",
@@ -770,9 +807,17 @@ int main(int argc, char **argv)
                         ? "  (adv = GAE, 见下面的优势行)"
                         : "  (默认口径 ⇒ 与改动前逐位相同)");
         if (ag.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo) {
-            std::printf("  优势     : GAE lambda=%.2f 局内标准化=%d | 裁剪 eps=%.2f\n",
+            std::printf("  优势     : GAE lambda=%.2f 局内标准化=%d | 裁剪 eps=%.2f | VECT 截断=%s\n",
                         (double)ag.ppo.ppoGaeLambda, (int)ag.ppo.ppoAdvNormalize,
-                        (double)ag.ppo.clipEps);
+                        (double)ag.ppo.clipEps,
+                        (ag.ppo.ppoGaeHorizon > 0)
+                            ? (std::string("L=") + std::to_string(ag.ppo.ppoGaeHorizon)).c_str()
+                            : "关 (整条轨迹)");
+            if (ag.ppo.ppoAdvBetaAnnealEpisodes > 0) {
+                std::printf("  β 退火   : %.3f -> %.3f, 用 %d 局线性走完 (P12)\n",
+                            (double)ag.ppo.ppoAdvBetaStart, (double)ag.ppo.ppoAdvBetaTarget,
+                            ag.ppo.ppoAdvBetaAnnealEpisodes);
+            }
             /*
                [2026-12-24] **推荐配置的提示** (不改默认 —— 改默认会让本文档里所有已有臂
                无法复现). 依据 docs/ppo_vs_distill_split_2026_12.md:

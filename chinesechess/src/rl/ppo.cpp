@@ -3728,6 +3728,21 @@ std::vector<float> RL::PPO::lambdaReturns(const std::vector<Step> &trajectory,
  *    * λ = 0                 ⇒ A_t 就是一步 TD 误差 delta_t;
  *    * V ≡ 0 且 λ = 1        ⇒ A_t 退化成 discountedReturns (= MC 回报)。
  * ------------------------------------------------------------------ */
+/* [2026-12-24 P12] β 退火: 见 ppo.h 的同名注释。未配退火 ⇒ 一个字节都不改。 */
+void RL::PPO::annealAdvBeta(int episode)
+{
+    if (!(ppoAdvBetaStart > 0.0f) || ppoAdvBetaAnnealEpisodes <= 0) {
+        return;
+    }
+    double k = (double)episode / (double)ppoAdvBetaAnnealEpisodes;
+    if (k < 0.0) { k = 0.0; }
+    if (k > 1.0) { k = 1.0; }
+    const double start = (double)ppoAdvBetaStart;
+    const double target = (double)ppoAdvBetaTarget;
+    ppoAdvBeta = (float)(start + (target - start) * k);
+    ppoAdvBetaEpisode_ = episode;
+}
+
 std::vector<float> RL::PPO::gaeAdvantages(const std::vector<float> &rewards,
                                           const std::vector<float> &valuesAtStep,
                                           float finalOutcome,
@@ -3740,7 +3755,12 @@ std::vector<float> RL::PPO::gaeAdvantages(const std::vector<float> &rewards,
         return adv;                     /* 长度不符 ⇒ 全 0 (调用方会数出"无效样本") */
     }
     const float lam = (lambda < 0.0f) ? 0.0f : ((lambda > 1.0f) ? 1.0f : lambda);
-    float nextAdv = 0.0f;
+    /*
+       [2026-12-24 P9] 先把每步 delta 算出来 —— 整条求和 (递推) 与 VECT 截断求和
+       要的是**同一批 delta**, 只有求和方式不同。这样两条分支的差只可能来自求和,
+       不会掺进 delta 的计算差异。
+    */
+    std::vector<float> deltas(n, 0.0f);
     for (int i = (int)n - 1; i >= 0; i--) {
         const float vCur = valuesAtStep[(std::size_t)i];
         float vNext = 0.0f;
@@ -3749,9 +3769,34 @@ std::vector<float> RL::PPO::gaeAdvantages(const std::vector<float> &rewards,
         } else {
             vNext = finalOutcome;                          /* 末步: 终局值 (同一视角) */
         }
-        const float delta = rewards[(std::size_t)i] + gamma * vNext - vCur;
-        nextAdv = delta - gamma * lam * nextAdv;            /* 下一步的优势是"对手视角" */
-        adv[(std::size_t)i] = nextAdv;
+        deltas[(std::size_t)i] = rewards[(std::size_t)i] + gamma * vNext - vCur;
+    }
+    /* L = ppoGaeHorizon; 0 (或 >= n) ⇒ 整条轨迹求和, 与原实现逐位一致 */
+    const std::size_t horizon = (ppoGaeHorizon > 0) ? (std::size_t)ppoGaeHorizon : n;
+    if (horizon >= n) {
+        float nextAdv = 0.0f;
+        for (int i = (int)n - 1; i >= 0; i--) {
+            nextAdv = deltas[(std::size_t)i] - gamma * lam * nextAdv;   /* 下一步的优势是"对手视角" */
+            adv[(std::size_t)i] = nextAdv;
+        }
+    } else {
+        /*
+           递推 A_t = delta_t − γλ·A_{t+1} 展开就是交替级数, 截断到 L 步:
+               A_t = Σ_{l=0}^{L−1} (−1)^l (γλ)^l · delta_{t+l}
+           于是 L=1 ⇒ A_t = delta_t (与 λ=0 那一支同值), L 越大越接近整条求和。
+        */
+        const float decay = gamma * lam;
+        for (std::size_t t = 0; t < n; t++) {
+            float acc = 0.0f;
+            float w = 1.0f;
+            float sign = 1.0f;
+            for (std::size_t l = 0; l < horizon && (t + l) < n; l++) {
+                acc += sign * w * deltas[t + l];
+                sign = -sign;
+                w *= decay;
+            }
+            adv[t] = acc;
+        }
     }
     if (!normalize) {
         return adv;

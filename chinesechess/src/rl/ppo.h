@@ -992,6 +992,22 @@ public:
     float ppoGaeLambda = 0.95f;
     bool  ppoAdvNormalize = true;
     /*
+       [2026-12-24 P9] **VECT（截断价值估计）**：`ppoGaeHorizon = L > 0` 时把 GAE 的求和
+       截断到 L 步（`A_t = Σ_{l=0}^{L−1} (−1)^l (γλ)^l δ_{t+l}`），0 = 现在的整条轨迹求和。
+
+       为什么（外部建议 + 本仓库读数）：本线一局的 horizon 长达 200 手，
+       `(γλ)^l = 0.94^l` 在 l=20 仍有 0.29、l=50 仍有 0.05 ⇒ 远期噪声会沿长链条传回当前动作。
+       §13 的实测也支持"长链有害"：λ 扫描里 λ=1（= 纯 MC，最长链）**38.8%** 最差、
+       λ=0.95 45.4% 最好、λ=0（1 步 TD(Q)）40.4%。
+       本项与 λ 正交：λ 改**每步的折扣**，L 改**能看多远**。
+
+       两条可断言的极限（都进 `test_policy_objective`）：
+         * L = 1        ⇒ A_t = δ_t（与 λ=0 那一支逐位相同）
+         * L ≥ n（轨迹长度）⇒ 与 L = 0 的整条求和逐位相同
+       默认 0 ⇒ 逐位不变。
+    */
+    int ppoGaeHorizon = 0;
+    /*
        ================================================================
        [2026-12-23] **两个真 PPO 的优化旋钮**（默认值 = 不改行为 ⇒ 逐位不变）
 
@@ -1022,6 +1038,25 @@ public:
     int   ppoCriticEvery = 1;          /* 1 = 每步都更 critic (现状) */
     float ppoAdvDropBelow = -1.0e30f;  /* A 低于它就丢弃该样本 (默认关) */
     float ppoAdvBeta = 0.0f;           /* >0 ⇒ AWR 式权重 exp(clamp(A/β)) (默认关) */
+    /*
+       [2026-12-24 P12] **β 退火**（默认关 ⇒ 逐位不变）:
+       `ppoAdvBetaStart > 0 && ppoAdvBetaAnnealEpisodes > 0` 时, β 随自对弈局号
+       从 `ppoAdvBetaStart` **线性降到** `ppoAdvBeta`（终点）：
+           β(ep) = start + (目标 − start) · min(1, ep / 退火局数)
+       为什么: β 强 (小) ⇒ AWR 权重 `exp(A/β)` 的选择性很猛, 而它起作用的前提是
+       "A 的符号可信"。本线的 A 在**早期**最不可信（critic 与搜索 Q 的秩相关只有
+       0.176~0.224, 且 SFT 起点的 critic 是被 AB 根分训过的、与搜索 Q 脱节的那个）——
+       早期用猛的 β 等于把噪声放大。退火 = "先弱选择, 等 A 可信再加力"。
+       ⚠ 这是假设, 不是结论: 判据只能是等时配对胜率（见 docs/opt_ledger_2026_12.md）。
+       调用点: `PPOMCTSAgent::trainSelfPlay` 每局开头一次 `annealAdvBeta(ep)`。
+    */
+    float ppoAdvBetaStart = 0.0f;
+    float ppoAdvBetaTarget = 0.0f;
+    int   ppoAdvBetaAnnealEpisodes = 0;
+    int   ppoAdvBetaEpisode() const { return ppoAdvBetaEpisode_; }
+    int   ppoAdvBetaEpisode_ = 0;
+    /* 按局号推进 β (未配退火时直接返回, 不动 ppoAdvBeta) */
+    void annealAdvBeta(int episode);
     /*
        [2026-12-23 N1] **优势的基线从哪来**:
          0 = `GAE(V_critic)` —— critic 的输出 (现状)。⚠ 它与**搜索 Q** 的秩相关只有

@@ -2582,6 +2582,37 @@ if(CHESS_BUILD_TESTS)
     add_test(NAME test_policy_objective COMMAND test_policy_objective)
     set_tests_properties(test_policy_objective PROPERTIES TIMEOUT 120)
 
+    # ------------------------------------------- MDP 完整性 (M6 / M7)
+    # [2026-12-24] 真 PPO 的 GAE 自举 A_t = delta_t − γλ·A_{t+1} 要求环境是 MDP:
+    # 状态里必须含"影响终局的一切"。三条断言 (docs/opt_ledger_2026_12.md §6.3):
+    #   [1] M6: 叶子终局 ⇔ 引擎终局 —— 走 `evaluateLeafAtNode`(搜索真正的入口),
+    #       终局给精确 ±1/0, 非终局严格落在 (−1,1); "无棋可走"只能落在 sample() 为空处
+    #   [2] M7: PLANE_HALFMOVE/REPEAT/CHECK **逐格逐位** == ChessState 的三个相位,
+    #       且 repetitionCount>=3 ⇔ isRepetition()
+    #   [3] M6-b: 同一个 Zobrist 键可以一个 ONGOING 一个 DRAW ⇒ 历史是承重的
+    # 小网络 (hidden=32, withGrad=false) + 叶子走手工评估 (b=1) ⇒ 断言与随机权重无关,
+    # 秒级进 ctest。⚠ 不含 M8 (编码语义版本写进权重文件): 那要改权重格式, 单列待决策。
+    add_executable(test_mdp_integrity
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/test_mdp_integrity_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp)
+    target_include_directories(test_mdp_integrity PRIVATE ${SRC_DIR})
+    target_link_libraries(test_mdp_integrity PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(test_mdp_integrity PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(test_mdp_integrity PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF)
+    chess_add_header_deps(test_mdp_integrity)
+    add_test(NAME test_mdp_integrity COMMAND test_mdp_integrity)
+    set_tests_properties(test_mdp_integrity PROPERTIES TIMEOUT 300)
+
     add_executable(test_bc
         ${CMAKE_CURRENT_SOURCE_DIR}/test/test_bc_main.cpp)
     target_include_directories(test_bc PRIVATE ${SRC_DIR})

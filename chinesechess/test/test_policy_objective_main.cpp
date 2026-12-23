@@ -300,6 +300,144 @@ void testGae()
     check(allZero, "valuesAtStep 长度不符 ⇒ 全 0 (不猜)");
 }
 
+/* ---------- [5b] VECT 截断 (ppoGaeHorizon): 两条极限 + 单调收敛 ---------- */
+/*
+   [2026-12-24 P9] `ppoGaeHorizon = L` 把 GAE 的求和截断到 L 步:
+       A_t = Σ_{l=0}^{L−1} (−1)^l (γλ)^l · delta_{t+l}
+   三条可查的断言:
+     * L = 0 (默认) 与 L ≥ n 必须**逐位**等于改动前的整条求和;
+     * L = 1 ⇒ A_t = delta_t, 与 λ = 0 那一支逐位相同 (两个不同开关的同一极限);
+     * L 增大时 max|A(L) − A(整条)| 必须**单调下降** 且 L = n−1 时 ≤ 1e-4 (规则 4: 打印最坏点).
+*/
+void testGaeHorizon()
+{
+    std::printf("[5b] VECT 截断 (ppoGaeHorizon): L=0 逐位不变 / L=1 = delta / L↑ 单调收敛\n");
+    RL::PPO p;
+    const float gamma = 0.9f;
+    const float lam = 0.95f;
+    /* 用一条够长的轨迹 (n=12) —— n=3 时"截断到 L"几乎不截任何东西, 量不出收敛 */
+    const std::vector<float> rewards = {1.0f, 0.0f, -1.0f, 0.5f, 0.0f, 0.0f,
+                                        -0.5f, 0.0f, 1.0f, 0.0f, 0.0f, -1.0f};
+    const std::vector<float> values  = {0.2f, -0.3f, 0.5f, 0.1f, -0.2f, 0.3f,
+                                       0.4f, -0.1f, 0.25f, -0.35f, 0.15f, 0.05f};
+    const float finalOutcome = 0.4f;
+    const std::size_t n = rewards.size();
+
+    const std::vector<float> full = p.gaeAdvantages(rewards, values, finalOutcome, gamma, lam, false);
+
+    p.ppoGaeHorizon = (int)n;                       /* L = n ⇒ 整条 (与 L=0 同一分支) */
+    const std::vector<float> atN = p.gaeAdvantages(rewards, values, finalOutcome, gamma, lam, false);
+    bool sameN = (atN.size() == full.size());
+    for (std::size_t i = 0; i < full.size() && sameN; i++) {
+        if (atN[i] != full[i]) { sameN = false; }
+    }
+    check(sameN, "L = n ⇒ 与 L = 0 (默认, 改动前) 逐位相同");
+
+    p.ppoGaeHorizon = 1;                            /* L = 1 ⇒ A_t = delta_t */
+    const std::vector<float> at1 = p.gaeAdvantages(rewards, values, finalOutcome, gamma, lam, false);
+    const std::vector<float> atLam0 = p.gaeAdvantages(rewards, values, finalOutcome, gamma, 0.0f, false);
+    bool sameL1 = (at1.size() == atLam0.size());
+    for (std::size_t i = 0; i < at1.size() && sameL1; i++) {
+        if (at1[i] != atLam0[i]) { sameL1 = false; }
+    }
+    check(sameL1, "L = 1 ⇒ A_t = delta_t, 与 λ=0 那一支逐位相同 (两个开关的同一极限)");
+
+    /* 单调收敛: L = 2, 3, 5, 8, n−1 与"整条"的最大差必须严格递减 */
+    const int ladder[5] = {2, 3, 5, 8, (int)n - 1};
+    double prevDiff = 1e30;
+    bool mono = true;
+    double lastDiff = 0.0;
+    int lastL = 0;
+    int worstIdx = 0;
+    double worstTrunc = 0.0;
+    double worstFull = 0.0;
+    for (int k = 0; k < 5; k++) {
+        p.ppoGaeHorizon = ladder[k];
+        const std::vector<float> h = p.gaeAdvantages(rewards, values, finalOutcome, gamma, lam, false);
+        double diff = 0.0;
+        int idx = 0;
+        for (std::size_t i = 0; i < n; i++) {
+            const double d = std::fabs((double)h[i] - (double)full[i]);
+            if (d > diff) { diff = d; idx = (int)i; }
+        }
+        std::printf("    L=%2d: max|A(L) − A(整条)| = %.3e  (最坏点 t=%d: 截断 %.6f vs 整条 %.6f)\n",
+                    ladder[k], diff, idx, (double)h[(std::size_t)idx],
+                    (double)full[(std::size_t)idx]);
+        if (!(diff < prevDiff)) { mono = false; }
+        prevDiff = diff;
+        lastDiff = diff;
+        lastL = ladder[k];
+        worstIdx = idx;
+        worstTrunc = (double)h[(std::size_t)idx];
+        worstFull = (double)full[(std::size_t)idx];
+    }
+    check(mono, "L↑ ⇒ max|A(L) − A(整条)| 严格单调下降");
+    /*
+       L = n−1 时唯一被丢掉的是 l = n−1 那一项 (只在 t=0 上), 所以误差**应当**
+       等于 (γλ)^{n−1}·|delta_{n−1}| —— 它不是 0 (γλ=0.855, n=12 ⇒ 0.855^11 = 0.18),
+       拿 1e-4 当门槛是**错的**门槛 (第一版就是这么写的, 被自己抓到)。
+       这里按"理论上界"卡: 误差 ≤ (γλ)^{n−1} · max_t|delta_t|。
+       delta 由标量路径独立算一遍 (规则 4: 参考实现不能是待测实现)。
+    */
+    double maxAbsDelta = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        const double vCur = (double)values[i];
+        const double vNext = (i + 1 < n) ? -(double)values[i + 1] : (double)finalOutcome;
+        const double d = (double)rewards[i] + (double)gamma * vNext - vCur;
+        if (std::fabs(d) > maxAbsDelta) { maxAbsDelta = std::fabs(d); }
+    }
+    const double bound = std::pow((double)(gamma * lam), (double)(n - 1)) * maxAbsDelta;
+    check(lastDiff <= bound + 1e-6,
+          "L = n−1 ⇒ 截断误差 ≤ (γλ)^{n−1}·max|delta| (只丢掉最后一项的上界)");
+    std::printf("    最坏点(L=%d, t=%d): 截断 %.6f vs 整条 %.6f, max|Δ| = %.3e (上界 %.3e)\n",
+                lastL, worstIdx, worstTrunc, worstFull, lastDiff, bound);
+    p.ppoGaeHorizon = 0;                            /* 恢复默认, 免得影响后面的断言 */
+}
+
+/* ---------- [5c] β 退火 (P12): 默认不动 / 端点 / 夹紧 ---------- */
+/*
+   [2026-12-24 P12] `annealAdvBeta(ep)` 把 AWR 权重里的 β 按局号线性降下来:
+       β(ep) = start + (target − start)·min(1, ep/退火局数)
+   三条断言:
+     * 没配退火 (start = 0 或局数 ≤ 0) ⇒ ppoAdvBeta **一个字节都不变** (老臂可复现);
+     * 端点: ep=0 ⇒ start, ep=退火局数 ⇒ target;
+     * 越过退火局数 ⇒ 夹在 target (不许继续往下走出 [target, start] 区间)。
+*/
+void testAdvBetaAnneal()
+{
+    std::printf("[5c] β 退火 (annealAdvBeta): 没配不动 / 端点精确 / 越界夹住\n");
+    {
+        RL::PPO p;
+        p.ppoAdvBeta = 1.0f;                     /* = 老臂的 β */
+        p.annealAdvBeta(0);                      /* start=0, episodes=0 ⇒ 不该动 */
+        p.annealAdvBeta(37);
+        check(p.ppoAdvBeta == 1.0f, "没配退火 (start=0/episodes=0) ⇒ ppoAdvBeta 逐位不变");
+        check(p.ppoAdvBetaEpisode() == 0, "没配退火 ⇒ 局号计数也不被写");
+    }
+    {
+        RL::PPO p;
+        p.ppoAdvBetaStart = 4.0f;
+        p.ppoAdvBetaTarget = 1.0f;
+        p.ppoAdvBetaAnnealEpisodes = 100;
+        p.ppoAdvBeta = 0.0f;
+        p.annealAdvBeta(0);
+        const float b0 = p.ppoAdvBeta;
+        p.annealAdvBeta(50);
+        const float b50 = p.ppoAdvBeta;
+        p.annealAdvBeta(100);
+        const float b100 = p.ppoAdvBeta;
+        p.annealAdvBeta(500);
+        const float b500 = p.ppoAdvBeta;
+        std::printf("    β(0)=%.4f β(50)=%.4f β(100)=%.4f β(500)=%.4f  (4 -> 1 over 100 局)\n",
+                    (double)b0, (double)b50, (double)b100, (double)b500);
+        check(std::fabs((double)b0 - 4.0) < 1e-6, "β(0) == 起点");
+        check(std::fabs((double)b50 - 2.5) < 1e-6, "β(一半局数) == 起点与终点的中点");
+        check(std::fabs((double)b100 - 1.0) < 1e-6, "β(退火局数) == 终点");
+        check(std::fabs((double)b500 - 1.0) < 1e-6, "越过退火局数 ⇒ 夹在终点");
+        check(p.ppoAdvBetaEpisode() == 500, "局号被记下来 (读数用)");
+    }
+}
+
 /* ---------- [6] 默认口径必须是监督蒸馏 ---------- */
 void testDefaultIsDistill()
 {
@@ -310,6 +448,7 @@ void testDefaultIsDistill()
     const std::string name = p.policyObjectiveName();
     check(name.find("distill") != std::string::npos, "policyObjectiveName() 含 distill");
     check(p.ppoGaeLambda > 0.0f, "ppoGaeLambda 有默认值 (新口径才会读它)");
+    check(p.ppoGaeHorizon == 0, "ppoGaeHorizon 默认 0 (= 整条轨迹求和, 改动前口径)");
     check(p.ppoObjectiveSteps() == 0 && p.ppoClippedActions() == 0,
           "新口径的读数在默认口径下恒为 0");
 }
@@ -326,6 +465,8 @@ int main(int argc, char **argv)
     testClipping();
     testAdvantageSign();
     testGae();
+    testGaeHorizon();
+    testAdvBetaAnneal();
     testDefaultIsDistill();
     std::printf("\n=== 断言 %d 项, 失败 %d 项 ===\n", g_pass, g_fail);
     if (g_fail == 0) { std::printf("全部通过\n"); }

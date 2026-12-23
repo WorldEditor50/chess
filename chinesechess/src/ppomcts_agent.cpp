@@ -5238,6 +5238,12 @@ void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
 
     for (int ep = 0; ep < episodes; ep++) {
         /*
+           [2026-12-24 P12] β 退火 (默认关 ⇒ 不动 ppoAdvBeta, 逐位不变):
+           β 在 `accumulateGradSparse` 里是**每次优化器批**读的, 所以这里每局开头推进一次
+           就够了 (一局内 β 恒定)。口径与读数见 rl/ppo.h 的 ppoAdvBetaStart 注释。
+        */
+        ppo.annealAdvBeta(ep);
+        /*
            [2026-10 第六轮] 显式的每局 `std::srand`: MCTS 对手 (BudgetMcts) 的 rollout
            用的是 `std::rand()`, 而它由 `time()` 播种 ⇒ 不给播种时"同一 seed 两次跑出不同
            对局", PFSP 的权重跟着不同 (权重来自对局结果)。0 = 不播种 (默认)。
