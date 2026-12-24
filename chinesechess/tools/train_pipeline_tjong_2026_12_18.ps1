@@ -60,7 +60,18 @@ param(
     # Stage 1 (SFT) is unchanged -- this switch only affects stage 2.
     # See chinesechess/docs/ppo_vs_distill_split_2026_12.md.
     [string]$Objective = 'distill',
-    [double]$GaeLambda = 0.95
+    [double]$GaeLambda = 0.95,
+    # [2026-12-25 P13-gap] The three REAL-PPO knobs, forwarded to the arena (stage 2 drives
+    # training through bench_agent_arena --mode=train, whose library defaults are the CONTROL
+    # configuration: critic baseline / no AWR weight / no drop). The only configuration that
+    # measured a gain (4 seeds 41.8% vs 36.1% control = +5.7pp, t=3.97) is
+    #   searchq + beta 1.0 + drop-below 0
+    # and it is the DEFAULT of train_ppo since 2026-12-24 (P13) -- but NOT of the arena, so
+    # before this fix "pipeline -Objective ppo" ran the control config without saying so.
+    # See docs/opt_ledger_2026_12.md 8.1.
+    [string]$AdvSource = 'searchq',
+    [double]$AdvBeta = 1.0,
+    [double]$AdvDropBelow = 0.0
 )
 $ErrorActionPreference = 'Continue'
 $bin = 'E:\home\code\chess\chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release'
@@ -203,6 +214,12 @@ for ($r = 1; $r -le $RlRounds; $r++) {
     # [2026-12-23] --objective-ppo-a/b picks the POLICY OBJECTIVE for this self-play round:
     #   distill (default) = supervised distillation;  ppo = the real PPO (clipped surrogate
     #   + GAE). Both sides get the same value so the self-play round is symmetric.
+    # [2026-12-25 P13-gap] ...and the three REAL-PPO knobs are now forwarded too (-AdvSource /
+    #   -AdvBeta / -AdvDropBelow, defaults = searchq / 1.0 / 0 = the only configuration that
+    #   measured a gain). Before this, the arena's library defaults applied silently, i.e.
+    #   "--Objective ppo" ran the CONTROL configuration (36.1% instead of 41.8%).
+    Say ("rl round {0}: objective={1} gae={2} adv-source={3} beta={4} drop-below={5}" -f `
+        $r, $Objective, $GaeLambda, $AdvSource, $AdvBeta, $AdvDropBelow)
     # The run prints a "real PPO" counter block (steps / clipped share / |A| mean) when ppo
     # is active -- grep the log for it before believing a PPO round did anything.
     $toolOut = & .\bench_agent_arena.exe --mode=train --a=ppo --b=ppo `
@@ -210,6 +227,9 @@ for ($r = 1; $r -le $RlRounds; $r++) {
         '--backbone-ppo-a=mlp' '--backbone-ppo-b=mlp' `
         "--objective-ppo-a=$Objective" "--objective-ppo-b=$Objective" `
         "--gae-lambda-a=$GaeLambda" "--gae-lambda-b=$GaeLambda" `
+        "--adv-source-ppo-a=$AdvSource" "--adv-source-ppo-b=$AdvSource" `
+        "--adv-beta-ppo-a=$AdvBeta" "--adv-beta-ppo-b=$AdvBeta" `
+        "--adv-drop-below-ppo-a=$AdvDropBelow" "--adv-drop-below-ppo-b=$AdvDropBelow" `
         "--load-a=$Out" "--load-b=$Out" "--save-prefix=$sp" 2>&1
     Say ("rl round {0} wall={1:N1}s exit={2}" -f $r, $sw.Elapsed.TotalSeconds, $LASTEXITCODE)
     $toolOut | Out-File -FilePath $log -Append -Encoding utf8

@@ -218,6 +218,20 @@ struct Cfg {
     /* [2026-12-24 S4 再扫] 候选带宽的 k 覆盖 (0 = 用生产档常量 kCotBand=4) */
     int cotBandA = 0, cotBandB = 0;
     /*
+       [2026-12-25 P13-gap] PPO 的三个旋钮 (流水线的 `-Objective ppo` 阶段走的就是本台架的
+       `--mode=train`, 原来它们只存在于 train_ppo ⇒ 流水线拿不到有效那一配)。
+       默认值 = "没设" (源串空 / β<0 / 丢弃 0) ⇒ 保持库默认 ⇒ 老行为逐位不变。
+    */
+    std::string advSourceA, advSourceB;
+    float advBetaA = -1.0f, advBetaB = -1.0f;     /* <0 = 没设 */
+    /*
+       ⚠ "没设"的哨兵必须与有效值分得开: 有效那一配用的正是 `--adv-drop-below=0`
+       (A<0 就不学) ⇒ 一开始拿 0 当"没设", 于是 `--adv-drop-below-ppo-a=0` 被静默忽略
+       (冒烟日志里印出 `A 丢弃门槛 关`, 一眼看出来的)。现在哨兵 = -1e30
+       (= 库默认值本身, 显式设它等于关掉, 无害)。
+    */
+    float advDropA = -1.0e30f, advDropB = -1.0e30f;
+    /*
        [2026-12-24 M4] **长将/长捉判负** (默认关 = 改动前的口径)。
        `--long-check=1` 打开 —— 那是**改规则**, 会让重复局面从"判和"变成"施害方判负",
        跑出来的得分率与所有历史读数不可比。它在这里的意义是**量影响面**:
@@ -1668,6 +1682,13 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--root-ab-margin-ppo-b")) { g_cfg.rootAbMarginB = std::atof(v); }
     else if (const char *v = val("--cot-band-ppo-a")) { g_cfg.cotBandA = std::atoi(v); }
     else if (const char *v = val("--cot-band-ppo-b")) { g_cfg.cotBandB = std::atoi(v); }
+    /* [2026-12-25 P13-gap] PPO 的三个旋钮 (有效那一配 = searchq / 1.0 / 0) */
+    else if (const char *v = val("--adv-source-ppo-a")) { g_cfg.advSourceA = v; }
+    else if (const char *v = val("--adv-source-ppo-b")) { g_cfg.advSourceB = v; }
+    else if (const char *v = val("--adv-beta-ppo-a")) { g_cfg.advBetaA = (float)std::atof(v); }
+    else if (const char *v = val("--adv-beta-ppo-b")) { g_cfg.advBetaB = (float)std::atof(v); }
+    else if (const char *v = val("--adv-drop-below-ppo-a")) { g_cfg.advDropA = (float)std::atof(v); }
+    else if (const char *v = val("--adv-drop-below-ppo-b")) { g_cfg.advDropB = (float)std::atof(v); }
     else if (const char *v = val("--long-check")) { g_cfg.longCheck = std::atoi(v); }
     else if (const char *v = val("--cot-ppo-b"))   { g_cfg.cotB = std::atoi(v); }
     else if (const char *v = val("--budget-a"))    { g_cfg.budgetA = std::atof(v); }
@@ -1903,6 +1924,40 @@ int main(int argc, char **argv)
     */
     const int bandK = (g_cfg.cotBandA > 0) ? g_cfg.cotBandA : kCotBand;
     const int bandKB = (g_cfg.cotBandB > 0) ? g_cfg.cotBandB : kCotBand;
+    /*
+       ================================================================
+        [2026-12-25 P13-gap] **把 PPO 的三个旋钮也接到台架上**
+       ================================================================
+       为什么必须补这一处: 2026-12-24 的 P13 只切了 `train_ppo` 的默认
+       (`--adv-source=searchq --adv-beta=1.0 --adv-drop-below=0` = 唯一有效那一配),
+       而**台架的 `--mode=train` 是流水线 `tools/train_pipeline_tjong_*.ps1` 第 2 阶段的
+       驱动入口** —— 那里原来只暴露了 `--objective-ppo-*` 与 `--gae-lambda-*`,
+       三个旋钮保持在**库默认** (critic 基线 / 无 AWR 权重 / 不丢 A) = 控制臂那一配 (36.1%)。
+       于是"`-Objective ppo` = 跑有效配置"这句话在流水线上是**不成立**的 (差 +5.7pp)。
+       现在三个旋钮逐侧可设; 不给 = 库默认 (老行为逐位不变)。
+       ⚠ 语义先校验再落: 不认识的 --adv-source 直接报错退出 (拒绝 > 静默退化)。
+       ================================================================
+    */
+    for (int side = 0; side < 2; side++) {
+        PPOMCTSAgent *p = (side == 0) ? A.ppo.get() : B.ppo.get();
+        if (p == nullptr) { continue; }
+        const std::string src = (side == 0) ? g_cfg.advSourceA : g_cfg.advSourceB;
+        if (!src.empty()) {
+            if (src == "searchq") { p->ppo.ppoAdvSource = 1; }
+            else if (src == "critic") { p->ppo.ppoAdvSource = 0; }
+            else {
+                std::printf("[错误] --adv-source-ppo-%s=%s 不认识 (可选 critic | searchq)\n",
+                            (side == 0) ? "a" : "b", src.c_str());
+                return 2;
+            }
+        }
+        const float beta = (side == 0) ? g_cfg.advBetaA : g_cfg.advBetaB;
+        if (beta >= 0.0f) { p->ppo.ppoAdvBeta = beta; }
+        const float drop = (side == 0) ? g_cfg.advDropA : g_cfg.advDropB;
+        if (drop != -1.0e30f) {               /* -1e30 = 没设 (保持库默认 = 不丢) */
+            p->ppo.ppoAdvDropBelow = drop;
+        }
+    }
     if (A.ppo) {
         A.ppo->verifyPass     = (g_cfg.cotA == 1 || g_cfg.cotA == 2) && kCotVerify;
         A.ppo->candidateBand  = (g_cfg.cotA == 1 || g_cfg.cotA == 3) ? bandK : 0;
@@ -2415,6 +2470,19 @@ int main(int argc, char **argv)
                                       : (B.ppo ? &B.ppo->ppo : nullptr);
             if (pp == nullptr) { continue; }
             std::printf("  %s 策略目标: %s\n", side == 0 ? "A" : "B", pp->policyObjectiveName());
+            /*
+               [2026-12-25 P13-gap] 三个 PPO 旋钮**必须在日志里看得见** —— 否则
+               "流水线那一轮跑的是有效配置还是控制臂那一配"这个问题, 事后只能靠猜
+               (库默认 = critic 基线 / 无权重 / 不丢 A = 36.1%; 有效配 = 41.8%)。
+            */
+            std::printf("  %s PPO 旋钮: 优势基线=%s | AWR β=%.3f | A 丢弃门槛 %s\n",
+                        side == 0 ? "A" : "B",
+                        (pp->ppoAdvSource == 1) ? "搜索根 Q (searchq)" : "critic 的 V",
+                        (double)pp->ppoAdvBeta,
+                        (pp->ppoAdvDropBelow > -1.0e29f)
+                            ? (std::to_string((double)pp->ppoAdvDropBelow)
+                                   + " (A < 它就不学)").c_str()
+                            : "关");
             if (pp->policyObjective != RL::PPO::PolicyObjective::ClippedPpo) { continue; }
             const long long steps = pp->ppoObjectiveSteps();
             const long long clipped = pp->ppoClippedActions();
