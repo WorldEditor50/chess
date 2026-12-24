@@ -8,6 +8,7 @@
 #include <ctime>
 #include <limits>
 #include <algorithm>
+#include <atomic>          /* [2026-12-25] g_bcTrainingHint (行为克隆 ↔ 策略目标 的界面联动) */
 #include <unordered_map>
 #include "chess.h"
 #include "aiagent.h"
@@ -2053,6 +2054,56 @@ public:
     {
         ppo.tbExpertParamBreakdown(attn, ffn, ln);
     }
+
+    /*
+       ================================================================
+        [2026-12-25] **行为克隆 ↔ 策略目标 的界面联动**
+        （用户口径，原话："**行为克隆走 SFT，行为克隆关闭走 RL**"）
+       ================================================================
+       界面把两件事分开: BC 下拉框 (克隆哪一个 AB) 决定"现在是不是在克隆";
+       而**训练用的策略目标**应当跟着它走:
+         * **行为克隆 开着** (`hint > 0`, = 老师的 AB 深度) ⇒ **SFT**: `policyObjective = Distill`
+           —— 监督蒸馏 (对搜索访问分布的交叉熵), 与 BC 那条路 (模仿 AB 老师) 同一族:
+           两者都是**监督**学习, 不是"用回报改策略"。
+         * **行为克隆 关着** (`hint == 0`) ⇒ **RL**: `policyObjective = ClippedPpo`
+           (真 PPO: 采样动作上的裁剪代理 + GAE), 并同时套上**唯一量到有效的那一配**:
+             `ppoAdvSource = 1` (优势基线 = **搜索根 Q**)
+             `ppoAdvBeta  = 1.0` (AWR 权重 `exp(clamp(A/β))`)
+             `ppoAdvDropBelow = 0.0` (丢弃 A<0 的样本)
+             `ppoGaeLambda = 0.95` (λ 扫描里最优那一档)
+           读数见 docs/opt_ledger_2026_12.md §1/§0.2: 4 粒 41.8% vs 控制臂 36.1%
+           = **+5.7pp (t=3.97)**; 头对头 56.2% 胜 SFT 起点。
+         * **未设置** (`hint < 0`, 默认) ⇒ **什么都不改** ⇒ 命令行 / 台架 / 单测路径
+           (它们直接调 `train_ppo`/`PPOMCTSAgent`) **逐位不变**。
+
+       为什么是**进程级开关**而不是 per-agent 成员 (与 `Chess::setLongCheckLoses` 同一种做法):
+       界面的"主 agent 在线学习"与"后台训练 clone"必须是**同一口径**, 而 clone 是**每轮新建**
+       的对象 —— 逐个 agent 去设, 一定会漏一个 (本工程"旋钮打错边、静默没生效"已经踩过好几次)。
+       读它的是**训练入口** (`trainSelfPlay` / `beginOnline` / `learnFromSearchStep`),
+       不是决策热路径 ⇒ 每次训练入口一次原子读, 零成本。
+       ================================================================
+    */
+    /*
+       -1 = 未设置 (默认, 逐位不变); 0 = 行为克隆关 (⇒ RL); >0 = 行为克隆开 (老师深度, ⇒ SFT)。
+       进程级 (见上面那段说明) —— 唯一写入点是界面的 BC 下拉框 (ChessBoard::setBcTeacherDepth)
+       与 ChessBoard 构造时按初始状态同步一次。
+    */
+    static std::atomic<int> g_bcTrainingHint;
+    static void setBcTrainingHint(int depth)
+    {
+        g_bcTrainingHint.store(depth, std::memory_order_relaxed);
+    }
+    static int bcTrainingHint()
+    {
+        return g_bcTrainingHint.load(std::memory_order_relaxed);
+    }
+    /*
+       把当前 hint 套到 `this` 的 ppo 上, 返回**实际生效**的策略目标 (供日志读)。
+       `hint < 0` ⇒ 原样返回, **一个字段都不动**。
+    */
+    RL::PPO::PolicyObjective applyTrainingObjectiveFromHint();
+    /* "现在是 SFT 还是 RL" 的一行人话 (界面/日志用) */
+    std::string trainingObjectiveLine() const;
 
     /* Online training (human-vs-AI) */
     void beginOnline();

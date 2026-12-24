@@ -634,4 +634,69 @@ AWR 权重均值 2.683 → 2.436（更深的标签让访问分布更尖 ⇒ |A| 
 而"把单位成本降下来"或"把搜索结构换掉"（真 alpha-beta 混合 / 更深的叶子搜索）
 才是唯一能把等时曲线抬起来的路 —— 那正是 §12.2 第 8 条说的"唯一确认的天花板"。
 
+---
+
+## 10. 把这一轮的优化**落到界面程序**（2026-12-25，用户口径："行为克隆走 SFT，行为克隆关闭走 RL"）
+
+### 10.1 行为克隆 ↔ 策略目标：界面现在按 BC 开关切换 SFT / RL
+
+* **行为克隆开着**（BC 下拉框选了老师，`bcTeacherDepth() > 0`）⇒ `policyObjective = Distill`
+  = **SFT**（监督蒸馏：对搜索访问分布的交叉熵），与 BC 那条"模仿 AB 老师"同属监督学习；
+* **行为克隆关着**（默认）⇒ `policyObjective = ClippedPpo` = **RL**（真 PPO：裁剪代理 + GAE），
+  并同时套上**唯一量到有效的那一配**：优势基线 = **搜索根 Q**、AWR `β=1.0`、丢弃 `A<0`、
+  `λ=0.95`（4 粒 41.8% vs 控制臂 36.1% = **+5.7pp / t=3.97**，§1）。
+
+**怎么接的（一处开关 + 四个训练入口读它）**：
+
+| 层 | 落点 | 说明 |
+|---|---|---|
+| 界面状态 | `ChessBoard::setBcTeacherDepth(depth)`（BC 开关的**唯一**写入点）+ `ChessBoard` 构造时同步一次 | 写 `PPOMCTSAgent::setBcTrainingHint(depth>0 ? depth : 0)`；BC 变化时打一行 `[train] 行为克隆 开/关 ⇒ 训练策略目标 = SFT/RL` |
+| agent 层开关 | `PPOMCTSAgent::g_bcTrainingHint`（进程级，`-1` = 未设置） | 与 `Chess::setLongCheckLoses` 同一种做法；**`-1` ⇒ 一个字段都不动** ⇒ 命令行/台架/单测逐位不变 |
+| 应用点 | `applyTrainingObjectiveFromHint()`，在 4 个训练入口各调一次：`trainSelfPlay` / `exploreAndTrain`（界面的"探索+预训练"）/ `learnFromSearchStep`（决策样本）/ `beginOnline`（人机） | 逐个 agent 去设会漏（后台 clone 每轮新建）⇒ 只在**训练入口**读一次 |
+| 读数 | `trainingObjectiveLine()`（agent）+ `ppoTrainingObjectiveLine()`（界面）+ 自检面板新行 `训练口径 (train-objective): …` | 否则"跑的是 RL 还是 SFT"只能靠猜 |
+
+**顺带补的一处静默退化（必须记）**：界面的**决策样本**通道
+（`learnFromSearchStep` → 回放池）原来只带"监督目标"（π_MCTS + 终局值），
+`sampledAction` / `advantage` 是空的 ⇒ 一旦口径切到 RL，`accumulateGradSparse`
+会把这些样本**静默**踢出策略项（只更新 critic）。
+现已补齐：`sampledAction = actionIdx`（这一手真正走出的动作，原来被 `(void)` 掉了）、
+`advantage = valueTarget − V(s)`（**一步 TD 误差**，与 GAE 的 δ_t 同一个式子；
+`notifyGameResult` 回填终局目标时同步重算）。
+
+### 10.2 顺带把「训练侧的叶子口径」也搬进界面（`--leaf-protocol=prod` 的界面等价物）
+
+* 发现：界面**决策实例**用 `makePpomctsVariant` 里那套口径
+  （`b=1.0` 手工评估混入 / `K=2.0` / `c_puct=0.7` / `evaluatePositional()`），
+  而**后台训练的 clone 是另建的实例**，一直停在类默认
+  （`leafHandBlend=0` = critic 叶子 + `c_puct=1.414`）⇒ **自对弈的标签来自"旧口径的搜索"**。
+  那正是 `train_ppo --leaf-protocol=prod` 修掉的那条（5 臂并账 **+8.7pp / t=4.72**）。
+* 修法：把那段口径**逐字抽成 `applyPpoLeafProtocol(PPOMCTSAgent&, bool verbose)`
+  （单一来源）**，决策实例（`verbose=true`，照旧打印）与 12 个后台训练 clone
+  （`verbose=false`，不重复打印）调**同一个函数**；三个环境变量覆盖
+  （`CHESS_PPO_HAND_BLEND` / `_HAND_K` / `_HAND_POS` / `CHESS_PPO_CPUCT`）两边都照旧生效。
+* 12 个 clone 点用 `safe_replace`（一次 `--expect-count 2` + 一次 `--expect-count 10`）
+  在 `applyPpoBalance(...)` 之后各插两行：`applyPpoLeafProtocol(…, false)` +
+  `applyTrainingObjectiveFromHint()`。
+
+### 10.3 验收读数（2026-12-25）
+
+| 项 | 读数 |
+|---|---|
+| 构建 | `chess.exe` + `test_gui_seq_wiring` + `test_match` + `test_gui_decision_channel` 全部 **build OK** |
+| `test_gui_seq_wiring`（新增 `[BC↔策略目标]` 9 条断言） | **121 断言 / 0 失败**：`hint=-1` ⇒ 库默认（Distill + 三个旋钮 0）；BC 关 ⇒ `ClippedPpo` + searchq/β=1/drop0/λ=0.95；BC 开(深度 2) ⇒ `Distill`；还原后"一个字段都不动" |
+| `test_match`（新增 `[5]` 界面联动 2 条） | **400 断言 / 0 失败**（含 2.7c/2.7d 三节：**界面默认 BC 关 ⇒ 后台/在线训练走 RL 之后**，各侧"有没有在学"的断言仍然成立） |
+| `test_gui_decision_channel` | **8 断言 / 0 失败** |
+| 界面启动冒烟（offscreen，cwd=`chinesechess`） | 第 3 行即 `[train] 初始训练口径: RL(真PPO: 优势基线=搜索根Q, β=1, 丢弃A<0, λ=0.95) | 行为克隆=关`；决策实例仍印 `evaluatePositional()` + `b=1.00 K=2.00` |
+
+**已知边界（写清楚，别当成"全做了"）**：
+1. 这条联动是**进程级**开关 —— 同一进程里"行为克隆开"时，**所有** PPO agent 的训练都走 SFT。
+   界面上本来就是"全场一个 BC 下拉框"，所以语义一致；但若以后要同进程混跑两种口径，
+   需要改成 per-agent 并逐个构造点接线。
+2. `harness`（`train_ppo` / 台架 / 单测）**不受影响**：它们不构造 `ChessBoard`，
+   且 hint 默认 `-1` ⇒ 一行一个字段都不动（这也是 `test_weights` / `test_rules` /
+   `test_policy_objective` / `test_mdp_integrity` 那些断言仍然逐位成立的原因）。
+3. 界面默认口径**从"监督蒸馏"变成"真 PPO + 有效那一配"**（因为 BC 默认关）——
+   这是行为改动，所以每次切换/启动都**响亮打印**那一行；
+   想回到旧口径只需把 BC 下拉框选成任一档（或改 `setBcTeacherDepth` 的初值）。
+
 

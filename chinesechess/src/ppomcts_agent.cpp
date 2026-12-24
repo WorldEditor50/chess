@@ -4235,6 +4235,11 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
         return false;
     }
     /*
+       [2026-12-25] 在线学习 (人机/对弈的"真实决策样本") 也是训练入口 ⇒ 这里同样套
+       "界面口径"的策略目标 (hint<0 ⇒ 不动 ⇒ 命令行/台测路径逐位不变)。
+    */
+    applyTrainingObjectiveFromHint();
+    /*
        1) s 的状态编码: 显式用 color —— selectMove 返回前已把 sideToMove 还原成
        调用方的值, 它不一定等于 color (测试里就是这么压的), 不能靠 encodeState。
     */
@@ -4320,6 +4325,21 @@ bool PPOMCTSAgent::learnFromSearchStep(int color, int actionIdx, const Step &ste
         slot.done = done;
         slot.rawReward = rawReward;
         slot.phiBeforeScaled = phiBeforeScaled;
+        /*
+           [2026-12-25] **RL 口径下这条样本也要能进策略梯度**。
+           决策样本原来只带"监督目标" (π_MCTS 分布 + 终局值), `sampledAction` / `advantage`
+           都是空的 ⇒ 界面口径一旦切到 `ClippedPpo` (行为克隆关 ⇒ RL), `accumulateGradSparse`
+           会把这些样本**静默**丢出策略项 (只更 critic) —— 那正是本工程最怕的"静默退化"。
+           所以在这里补齐:
+             sampledAction = 这一手**真正走出**的动作 (`actionIdx`, 原来被 (void) 掉了);
+             advantage     = **一步 TD 误差** `valueTarget − V(s)` (与 GAE 的 δ_t 同一个式子)。
+           ⚠ 监督蒸馏口径 (Distill) 下这两个字段不被读 ⇒ 对旧口径零影响。
+        */
+        slot.sampledAction = actionIdx;
+        {
+            const float vNow = ppo.value(state);
+            slot.advantage = valueTarget - (std::isfinite((double)vNow) ? vNow : 0.0f);
+        }
     }
     if (learn && replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
         ppoTrainTrace("[lfs] step batch 达到 (pool=%zu >= %d), 调 learnFromReplay\n",
@@ -4366,6 +4386,15 @@ bool PPOMCTSAgent::notifyGameResult(int chessResult, int perspective)
                                    : outcomeForMover(chessResult, perspective)
                                          * terminalRewardScale();
         it->valueTarget = it->rawReward + it->phiBeforeScaled + gamma * terminal;
+        /*
+           [2026-12-25] 终局回填之后, RL 口径要的**一步 TD 优势**也得跟着重算
+           (否则它还是"没终局时"那个值: `A = 目标 − V(s)` 与 GAE 的 δ_t 同式)。
+           只对带 sampledAction 的样本做 (监督路径不带 ⇒ 不动)。
+        */
+        if (it->sampledAction >= 0) {
+            const float vNow = ppo.value(it->state);
+            it->advantage = it->valueTarget - (std::isfinite((double)vNow) ? vNow : 0.0f);
+        }
         if (replayBatchSize > 0 && ppo.replaySize() >= (std::size_t)replayBatchSize) {
             if (learnFromReplayDispatch()) {
                 learnSteps++;
@@ -5343,11 +5372,62 @@ void fillGameStat(RL::Diag::GameStat &g, long long index, int plies, int result,
  *  implementation would also store MCTS visit distributions as
  *  policy targets and do multiple epochs of training.
  * ------------------------------------------------------------------ */
+/*
+   [2026-12-25] 行为克隆 ↔ 策略目标 的界面联动 (见 ppomcts_agent.h 的长注释)。
+   进程级开关: **-1 = 未设置 ⇒ 一个字段都不动** (命令行/台架/单测逐位不变)。
+*/
+std::atomic<int> PPOMCTSAgent::g_bcTrainingHint{-1};
+
+RL::PPO::PolicyObjective PPOMCTSAgent::applyTrainingObjectiveFromHint()
+{
+    const int hint = bcTrainingHint();
+    if (hint < 0) {
+        return ppo.policyObjective;      /* 未设置 ⇒ 不动 (默认口径) */
+    }
+    if (hint > 0) {
+        /* **行为克隆开着 ⇒ SFT** (监督蒸馏): 与 BC 那条"模仿 AB 老师"同属监督学习 */
+        ppo.policyObjective = RL::PPO::PolicyObjective::Distill;
+        return ppo.policyObjective;
+    }
+    /* **行为克隆关着 ⇒ RL** (真 PPO) + 唯一量到有效的那一配 */
+    ppo.policyObjective = RL::PPO::PolicyObjective::ClippedPpo;
+    ppo.ppoGaeLambda    = 0.95f;   /* λ 扫描最优 (0.95 45.4% vs λ=1 的 38.8%) */
+    ppo.ppoAdvSource    = 1;       /* 优势基线 = **搜索根 Q** */
+    ppo.ppoAdvBeta      = 1.0f;    /* AWR 权重 exp(clamp(A/β)) */
+    ppo.ppoAdvDropBelow = 0.0f;    /* 丢弃 A<0 的样本 */
+    return ppo.policyObjective;
+}
+
+/* "现在是 SFT 还是 RL" 的一行人话 —— 日志/自检面板读它 (否则"跑的是哪套"只能靠猜) */
+std::string PPOMCTSAgent::trainingObjectiveLine() const
+{
+    const int hint = bcTrainingHint();
+    const char *bc = (hint < 0) ? "未设置(库默认)" : ((hint > 0) ? "开" : "关");
+    std::string s = std::string("策略目标 = ") + ppo.policyObjectiveName();
+    if (ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo) {
+        s += " (RL: 裁剪代理 + GAE";
+        s += (ppo.ppoAdvSource == 1) ? ", 优势基线=搜索根Q" : ", 优势基线=critic";
+        s += ", β=" + std::to_string((double)ppo.ppoAdvBeta);
+        s += ", λ=" + std::to_string((double)ppo.ppoGaeLambda);
+        s += ")";
+    } else {
+        s += " (SFT: 监督蒸馏 = 对搜索访问分布的交叉熵)";
+    }
+    s += " | 行为克隆=" + std::string(bc);
+    if (hint > 0) { s += "(老师 AB 深度 " + std::to_string(hint) + ")"; }
+    return s;
+}
+
 void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,
                                  int maxMoves, bool verbose,
                                  float tempRoot, float tempFinal)
 {
     const int printInterval = std::max(1, episodes / 10);
+    /*
+       [2026-12-25] 训练入口套一次"界面口径"的策略目标 (hint<0 ⇒ 不动)。
+       必须在**任何一局开始之前**: `commitEpisode` 是按 policyObjective 决定要不要算 GAE 的。
+    */
+    applyTrainingObjectiveFromHint();
 
     for (int ep = 0; ep < episodes; ep++) {
         /*
@@ -6352,6 +6432,11 @@ bool PPOMCTSAgent::loadModel(const std::string &filepath)
 void PPOMCTSAgent::beginOnline()
 {
     m_onlineTrajectory.clear();
+    /*
+       [2026-12-25] 人机那条路每局开头套一次"界面口径"的策略目标。
+       与 `trainSelfPlay` / `learnFromSearchStep` 是同一个入口函数 (hint<0 ⇒ 不动)。
+    */
+    applyTrainingObjectiveFromHint();
     /* B-5: 新的一局 (人机) —— 上一局的搜索树作废, 否则同一个初始局面会命中旧树 */
     resetSearchTree();
     /* 势能塑形 (Phase 2): 线上路径同样需要首手之前的势能 */
@@ -6409,6 +6494,11 @@ bool PPOMCTSAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPo
     if (rolloutSteps <= 0) {
         return false;
     }
+    /*
+       [2026-12-25] 界面的"探索+预训练" (每手一次的 rollout 学习) 也是训练入口 ⇒
+       同样套一次"界面口径"的策略目标 (hint<0 ⇒ 不动, 命令行/台测逐位不变)。
+    */
+    applyTrainingObjectiveFromHint();
 
     /*
        探索策略: 从 PPO actor 的策略分布里采样 (对应 snakeAI 的 gumbelMax/采样)。

@@ -2143,7 +2143,22 @@ public:
      * 可能不一致"的状态。
      */
     int bcTeacherDepth() const { return m_bcTeacherDepth.load(); }
-    void setBcTeacherDepth(int depth) { m_bcTeacherDepth.store(depth); }
+    /*
+       [2026-12-25 用户口径] "**行为克隆走 SFT，行为克隆关闭走 RL**"
+       ----------------------------------------------------------------
+       这个 setter 现在**同时**决定"训练用哪套策略目标" (见 PPOMCTSAgent::setBcTrainingHint):
+         深度 > 0 (行为克隆开) ⇒ `policyObjective = Distill` (**SFT**: 监督蒸馏);
+         深度 = 0 (行为克隆关) ⇒ `policyObjective = ClippedPpo` (**RL**: 真 PPO) +
+                                 量到有效的那一配 (搜索根 Q 基线 / β=1 / 丢弃 A<0 / λ=0.95)。
+       为什么写在 setter 里而不是每个训练入口各写一遍: BC 开关是**单一来源**, 而训练入口有
+       十几处 (主 agent 在线学习 + 12 个后台训练 clone) —— 逐个接线必然漏一处, 那就是
+       "旋钮打错边、静默没生效"的老坑。实现上它只是给 PPOMCTSAgent 的进程级 hint 赋值,
+       后者在**训练入口**才被读, 决策热路径不受影响。
+       定义在 chessboard_bc.cpp (行为克隆那个 TU)。
+    */
+    void setBcTeacherDepth(int depth);
+    /* 现在的"策略目标 + BC 状态"一行话 (日志 / 自检面板 / 测试都读它) */
+    QString ppoTrainingObjectiveLine() const;
     /*
      * ---- [2026-10] 软目标开关 (用户问题: "不直接使用 onehot 通过 abagent 计算概率
      *      分布再进行行为克隆是否会更好?") ----

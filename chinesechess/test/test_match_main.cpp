@@ -3181,6 +3181,38 @@ int main(int argc, char *argv[])
     CHECK(board.getMaxPliesPerGame() == 1, "非法值 (0) 被夹到 1, 不会死循环");
     board.setMaxPliesPerGame(300);
 
+    /* ================================================================
+     *  [5] [2026-12-25] **行为克隆 ↔ 策略目标**（界面侧接线；用户口径:
+     *      "行为克隆走 SFT，行为克隆关闭走 RL"）
+     * ================================================================
+     *  这一节只钉**界面那一层的联动**:
+     *    * `setBcTeacherDepth(depth)` 是 BC 开关的**唯一**写入点 ⇒ 它必须同时把
+     *      `PPOMCTSAgent` 的进程级 hint 写对 (否则"用户从没碰过下拉框"那一路上,
+     *      训练口径会停在库默认 —— 也就是"界面以为在跑 RL、其实是 SFT");
+     *    * `ppoTrainingObjectiveLine()` 是面板/日志读的那一句话 (SFT / RL)。
+     *  agent 那一层的断言在 `gui_seq_wiring_main.cpp` 的 `[BC↔策略目标]` 一节。
+     */
+    std::printf("\n[5] 行为克隆 ↔ 策略目标 (BC 开 ⇒ SFT; BC 关 ⇒ RL)\n");
+    {
+        board.setBcTeacherDepth(2);
+        CHECK(PPOMCTSAgent::bcTrainingHint() == 2,
+              "BC 开 (老师深度 2) ⇒ agent 层 hint == 2 (训练走 SFT)");
+        CHECK(board.ppoTrainingObjectiveLine().contains(QStringLiteral("SFT")),
+              "界面口径行写明 SFT");
+        std::printf("    %s\n", board.ppoTrainingObjectiveLine().toUtf8().constData());
+
+        board.setBcTeacherDepth(0);
+        CHECK(PPOMCTSAgent::bcTrainingHint() == 0,
+              "BC 关 ⇒ agent 层 hint == 0 (训练走 RL)");
+        CHECK(board.ppoTrainingObjectiveLine().contains(QStringLiteral("RL")),
+              "界面口径行写明 RL");
+        std::printf("    %s\n", board.ppoTrainingObjectiveLine().toUtf8().constData());
+
+        CHECK(board.bcTeacherDepth() == 0, "BC 深度读回 0 (关)");
+        /* 收尾: 进程级开关停在"BC 关"(= 界面默认), 不影响后面再跑的对局 */
+        PPOMCTSAgent::setBcTrainingHint(0);
+    }
+
     std::printf("\n=== %d 项断言, %d 项失败 ===\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

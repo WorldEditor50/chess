@@ -100,6 +100,57 @@ QString ChessBoard::bcReportText() const
 }
 
 /* ============================================================================
+ *  ---- [2026-12-25] 行为克隆 ↔ 策略目标: "行为克隆走 SFT，行为克隆关闭走 RL" ----
+ * ============================================================================
+ * 用户口径 (原话): **"行为克隆走 SFT，行为克隆关闭走 RL"**。
+ *
+ * 落地方式只有一行: 这里 (BC 开关的**唯一**写入点) 把当前 BC 状态写进
+ * `PPOMCTSAgent::setBcTrainingHint(depth)` 这个**进程级**开关; 由 agent 在**训练入口**
+ * (`trainSelfPlay` / `learnFromSearchStep` / `beginOnline`) 读它并套策略目标:
+ *     BC 开 (depth > 0) ⇒ `Distill`  (**SFT**: 监督蒸馏, 与 BC 那条"模仿老师"同族);
+ *     BC 关 (depth == 0) ⇒ `ClippedPpo` (**RL**: 真 PPO) + 有效那一配
+ *                          (搜索根 Q 基线 / β=1 / 丢弃 A<0 / λ=0.95)。
+ *
+ * 为什么是"一个进程级开关 + 训练入口读"而不是"给每个 agent 设一次":
+ *   界面的训练入口有十几处 (主 agent 的在线学习 + 12 个后台训练 clone, 而且 clone 是
+ *   **每轮新建**的对象)。逐个接线必然漏一处, 而漏的表现是"界面在训 SFT 却以为是 RL"
+ *   —— 本工程"旋钮打错边、静默没生效"已经踩过好几次 (见 opt_ledger_2026_12.md §0.1 第 1 条)。
+ *
+ * ⚠ 这是一条**行为改动**: 界面默认 BC = 关 ⇒ 后台训练/在线学习从"监督蒸馏"切到**真 PPO**。
+ *   为了不静默: 每次切换都打一行 qInfo (`[train] 策略目标: …`), 内容读 `trainingObjectiveLine()`。
+ *   库/命令行那条路不受影响: hint 默认 -1 ⇒ 一个字段都不动 (逐位不变)。
+ * ============================================================================
+ */
+void ChessBoard::setBcTeacherDepth(int depth)
+{
+    const int prev = m_bcTeacherDepth.load();
+    m_bcTeacherDepth.store(depth);
+    /* 界面口径 → agent 层的进程级开关 (BC 开 ⇒ SFT; 关 ⇒ RL) */
+    PPOMCTSAgent::setBcTrainingHint(depth > 0 ? depth : 0);
+    if (prev != depth) {
+        const bool bcOn = (depth > 0);
+        qInfo().noquote()
+            << QStringLiteral("[train] 行为克隆 %1%2 ⇒ 训练策略目标 = %3")
+                   .arg(bcOn ? QStringLiteral("开") : QStringLiteral("关"))
+                   .arg(bcOn ? QStringLiteral("(老师 AB 深度 %1)").arg(depth)
+                             : QStringLiteral(""))
+                   .arg(bcOn ? QStringLiteral("**SFT** (监督蒸馏: 对搜索访问分布的交叉熵)")
+                             : QStringLiteral("**RL** (真 PPO: 裁剪代理+GAE, "
+                                              "优势基线=搜索根Q / β=1 / 丢弃A<0 / λ=0.95)"));
+    }
+}
+
+/* 现在生效的"策略目标 + BC 状态"一行话 (自检面板 / 日志 / 单测读它) */
+QString ChessBoard::ppoTrainingObjectiveLine() const
+{
+    const int depth = bcTeacherDepth();
+    if (depth > 0) {
+        return QStringLiteral("SFT(监督蒸馏) | 行为克隆=开(老师 AB 深度 %1)").arg(depth);
+    }
+    return QStringLiteral("RL(真PPO: 优势基线=搜索根Q, β=1, 丢弃A<0, λ=0.95) | 行为克隆=关");
+}
+
+/* ============================================================================
  *  ---- 行为克隆 (BC): 与 AB 对弈时"顺便"克隆 (2026-10) ----
  * ============================================================================
  * 用户口径: **"在与 abagent 对弈时可另外勾选行为克隆训练, 不另外单独做行为克隆训练"**。
@@ -542,6 +593,12 @@ QString ChessBoard::bcComposeReport() const
                 .arg(m_bcSamples).arg(m_bcUpdates).arg(m_bcMissed)
                 .arg(std::max<long long>(0, m_trainSampleNo.load() - m_bcOnlineBase))
                 .arg(m_bcSoftTarget.load() ? 1 : 0);
+    /*
+       [2026-12-25] **训练口径那一行** (用户口径: "行为克隆走 SFT，行为克隆关闭走 RL")。
+       与上面那些读数同一个纪律: 界面上必须能一眼读出"现在训的是哪套目标" ——
+       否则"跑的是 RL 还是 SFT"只能靠猜 (而两套的棋力含义完全不同)。
+    */
+    text += QStringLiteral("训练口径 (train-objective): %1\n").arg(ppoTrainingObjectiveLine());
     /*
        ---- [2026-10] 软目标那一行: 老师给的分布有多"软" ----
        只在真的攒到软样本时印。`targetH` 是**老师侧**的量 (平均目标熵 H(t)):

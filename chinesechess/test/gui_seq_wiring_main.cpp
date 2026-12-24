@@ -1140,6 +1140,58 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         }
     }
 
+    /* ================================================================
+     *  [2026-12-25] **行为克隆 ↔ 策略目标**（用户口径："行为克隆走 SFT，行为克隆关闭走 RL"）
+     * ================================================================
+     *  三件事必须钉住（少一条就会出现"界面以为在跑 RL、其实是 SFT"这种静默错配）:
+     *    (1) hint 未设置 (-1) ⇒ **一个字段都不动** ⇒ 命令行/台架/单测路径逐位不变;
+     *    (2) BC 关 (0) ⇒ `ClippedPpo` (真 PPO) **并且**带着量到有效的那一配
+     *        (搜索根 Q 基线 / β=1 / 丢弃 A<0 / λ=0.95);
+     *    (3) BC 开 (>0) ⇒ `Distill` (SFT: 监督蒸馏)。
+     */
+    {
+        std::printf("\n[BC↔策略目标] 行为克隆开 ⇒ SFT(监督蒸馏); 关 ⇒ RL(真 PPO + 有效那一配)\n");
+        Chess env30;
+        env30.reset();
+
+        /* (1) 未设置 ⇒ 不动 */
+        PPOMCTSAgent::setBcTrainingHint(-1);
+        PPOMCTSAgent ag30(env30, 32, 0.99f, 0.001f, 0.7f, 32, 0.1f, /*withGrad=*/false);
+        check(ag30.ppo.policyObjective == RL::PPO::PolicyObjective::Distill,
+              "hint=-1 (未设置) ⇒ 新 agent 仍是库默认 Distill (命令行/台测逐位不变)");
+        check(ag30.ppo.ppoAdvSource == 0 && ag30.ppo.ppoAdvBeta == 0.0f,
+              "hint=-1 ⇒ 三个 PPO 旋钮也保持库默认 (没被偷偷改掉)");
+
+        /* (2) BC 关 ⇒ RL + 有效那一配 */
+        PPOMCTSAgent::setBcTrainingHint(0);
+        const RL::PPO::PolicyObjective o0 = ag30.applyTrainingObjectiveFromHint();
+        check(o0 == RL::PPO::PolicyObjective::ClippedPpo,
+              "行为克隆关 ⇒ policyObjective = ClippedPpo (RL/真 PPO)");
+        check(ag30.ppo.ppoAdvSource == 1,
+              "RL: 优势基线 = **搜索根 Q** (ppoAdvSource == 1)");
+        check(ag30.ppo.ppoAdvBeta == 1.0f, "RL: AWR β == 1.0");
+        check(ag30.ppo.ppoAdvDropBelow == 0.0f, "RL: 丢弃 A<0 (ppoAdvDropBelow == 0)");
+        check(std::fabs((double)ag30.ppo.ppoGaeLambda - 0.95) < 1e-6, "RL: GAE λ == 0.95");
+        std::printf("    %s\n", ag30.trainingObjectiveLine().c_str());
+
+        /* (3) BC 开 (老师深度 2) ⇒ SFT */
+        PPOMCTSAgent::setBcTrainingHint(2);
+        const RL::PPO::PolicyObjective o2 = ag30.applyTrainingObjectiveFromHint();
+        check(o2 == RL::PPO::PolicyObjective::Distill,
+              "行为克隆开 (深度 2) ⇒ policyObjective = Distill (SFT/监督蒸馏)");
+        std::printf("    %s\n", ag30.trainingObjectiveLine().c_str());
+
+        /* (4) 还原成未设置 ⇒ 之后的调用不再改任何东西 */
+        PPOMCTSAgent::setBcTrainingHint(-1);
+        ag30.ppo.policyObjective = RL::PPO::PolicyObjective::ClippedPpo;
+        ag30.ppo.ppoAdvBeta = 0.25f;
+        ag30.applyTrainingObjectiveFromHint();
+        check(ag30.ppo.policyObjective == RL::PPO::PolicyObjective::ClippedPpo &&
+                  ag30.ppo.ppoAdvBeta == 0.25f,
+              "hint=-1 ⇒ applyTrainingObjectiveFromHint 一个字段都不动 (逐位不变)");
+        PPOMCTSAgent::setBcTrainingHint(0);   /* 收尾: 把进程级开关还原成界面默认 (BC 关) */
+    }
+
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
     if (g_fail != 0) {
         std::printf("**接线错了**: 界面那一支的专家不是序列 Transformer —— "

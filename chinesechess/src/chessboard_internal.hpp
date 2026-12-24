@@ -473,6 +473,16 @@ PPOMCTSAgent *makePpomctsTokMoeKillAgent(Chess &env);
 PPOMCTSAgent *makePpomctsTokMoeSharedAgent(Chess &env);
 PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type);
 void applyPpomctsPosMode(PPOMCTSAgent &ag);
+/*
+ * [2026-12-25] **界面"叶子/探索口径"的唯一实现** (b=1.0 / K=2.0 / c_puct=0.7 /
+ * evaluatePositional; 三个 CHESS_PPO_HAND_* / CHESS_PPO_CPUCT 环境变量覆盖照旧生效)。
+ * 定义在 chessboard_agentprofile.cpp。`verbose=true` = 决策路径 (照旧打印那两行),
+ * `verbose=false` = 后台训练 clone (不重复打印)。
+ * ⚠ 为什么要有它: 这套口径原来只写在 `makePpomctsVariant` 里 ⇒ 只作用在**决策实例**上,
+ *   而**训练 clone** 是另建的实例 (停在类默认 b=0 critic 叶子 + c_puct=1.414) ⇒
+ *   训练标签来自"旧口径的搜索"。那正是 `train_ppo --leaf-protocol=prod` 修掉的那条。
+ */
+void applyPpoLeafProtocol(PPOMCTSAgent &ag, bool verbose);
 void applyCotProfile(PPOMCTSAgent *ag, ChessBoard::AgentType type);
 void applyGreedyKillProfile(PPOMCTSAgent *ag, ChessBoard::AgentType type);
 void applyPgTruncationReward(PGEagent &ag);

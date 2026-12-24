@@ -575,6 +575,18 @@ ChessBoard::ChessBoard(QWidget *parent) :
     m_mixedMctsShare.store(BG_TRAIN_MCTS_SHARE);
     m_mixedMctsSims.store(BG_TRAIN_OPPONENT_MCTS_SIMS);
     m_mixedAbDepth.store(BG_TRAIN_OPPONENT_AB_DEPTH);
+    /*
+       [2026-12-25 用户口径] "行为克隆走 SFT，行为克隆关闭走 RL" ——
+       **进程级策略目标开关的初值必须与界面初始状态一致**: BC 默认关 (`m_bcTeacherDepth = 0`)
+       ⇒ 初值 = 0 ⇒ RL (真 PPO + 有效那一配)。
+       为什么要在构造时同步一次: 上面那个 setter 只在下拉框**变化**时被调,
+       而"界面开着、用户从没碰过下拉框"是最常见的情况 —— 不同步的话训练会停在库默认
+       (监督蒸馏), 也就是"用户以为在跑 RL、其实是 SFT" (静默错配)。
+       ⚠ 这是**行为改动**: 界面后台训练/在线学习默认从"监督蒸馏"切到真 PPO。
+         命令行与单测不受影响 (它们不构造 ChessBoard; 且 hint 默认 -1 ⇒ 一个字段都不动)。
+    */
+    PPOMCTSAgent::setBcTrainingHint(m_bcTeacherDepth.load() > 0 ? m_bcTeacherDepth.load() : 0);
+    qInfo().noquote() << QStringLiteral("[train] 初始训练口径: %1").arg(ppoTrainingObjectiveLine());
     connect(this, &ChessBoard::sendResult,
             this, &ChessBoard::checkGameOver, Qt::QueuedConnection);
     initThinkVisuals();

@@ -296,6 +296,15 @@ static void bgTrainRound_PPOMCTS(BgRoundCtx &c)
     */
     applyPpoBalance(clone);
     /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(clone, /*verbose=*/false);
+    clone.applyTrainingObjectiveFromHint();
+    /*
        [2026-10 第四轮] **混合对手池** (用户口径): 这一轮训练里每局按均匀分布
        抽一个对手 —— MCTS 50%, AB-L1..L4 各 12.5%。对手的手只推进局面, **不进
        学习方的样本** (见 ppomcts_agent.h 的"训练对手池"一节)。
@@ -366,6 +375,15 @@ static void bgTrainRound_PPOMCTS_MLP(BgRoundCtx &c)
        (`enableMlpGate` 还必须在 loadModel **之前** —— 门控形状不同的话
        权重文件读侧会明确拒绝, 而不是静默错位)。 */
     applyPpoBalance(clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(clone, /*verbose=*/false);
+    clone.applyTrainingObjectiveFromHint();
     BgPoolGuard poolGuard(c.self.bgTrainPool(), clone.ppo, c.self.bgTrainCarryPool(), "mlp");
     if (!clone.loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS-MLP clone 载入种子权重失败, 本轮丢弃"
@@ -407,6 +425,15 @@ static void bgTrainRound_PPOMCTS_MLP_COT(BgRoundCtx &c)
     /* 与上面两支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel
        之前 (偏置是非参数缓冲, 不进权重文件 —— 漏掉在读数上看不出来) */
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "mlp-cot");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (MLP专家+思维链) clone 载入种子权重失败, 本轮丢弃"
@@ -443,6 +470,15 @@ static void bgTrainRound_PPOMCTS_TOKMOE_KILL(BgRoundCtx &c)
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsTokMoeKillAgent(trainChess));
     /* 与上面几支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel 之前 */
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "tokmoe-kill");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (token级MoE+贪婪杀敌) clone 载入种子权重失败,"
@@ -483,6 +519,15 @@ static void bgTrainRound_PPOMCTS_MLP_KILL(BgRoundCtx &c)
     /* 与上面几支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel
        之前 (偏置是非参数缓冲, 不进权重文件 —— 漏掉在读数上看不出来) */
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     BgPoolGuard poolGuard(c.self.bgTrainPool(), clone->ppo, c.self.bgTrainCarryPool(), "mlp-kill");
     if (!clone->loadModel(tmpWeights)) {
         qWarning() << "[train] PPO+MCTS (MLP专家+贪婪杀敌) clone 载入种子权重失败, 本轮丢弃"
@@ -524,6 +569,15 @@ static void bgTrainRound_PPOMCTS_CONV(BgRoundCtx &c)
     /* 与另外两支同一条纪律: 均衡/门控接线必须与主 agent 一致, 且在 loadModel
        之前 (偏置是非参数缓冲, 不进权重文件 —— 漏掉在读数上看不出来) */
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     /* [2026-10 第四轮] 混合对手池 (与 seq 那一支同一条口径, 见那里的注释) */
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
@@ -572,6 +626,15 @@ static void bgTrainRound_PPOMCTS_SEQMLP(BgRoundCtx &c)
     */
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsSeqMlpAgent(trainChess));
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
                                            self.getMixedOpponentMctsSims(),
@@ -618,6 +681,15 @@ static void bgTrainRound_PPOMCTS_TOKMOE(BgRoundCtx &c)
     */
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsTokMoeAgent(trainChess));
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
                                            self.getMixedOpponentMctsSims(),
@@ -666,6 +738,15 @@ static void bgTrainRound_PPOMCTS_TOKMOE_SHARED(BgRoundCtx &c)
     */
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsTokMoeSharedAgent(trainChess));
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
                                            self.getMixedOpponentMctsSims(),
@@ -712,6 +793,15 @@ static void bgTrainRound_PPOMCTS_CONV_MOE_COT(BgRoundCtx &c)
     bool &roundApplied = c.roundApplied;
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsConvMoeCotAgent(trainChess));
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
                                            self.getMixedOpponentMctsSims(),
@@ -751,6 +841,15 @@ static void bgTrainRound_PPOMCTS_SEQLOOP(BgRoundCtx &c)
     bool &roundApplied = c.roundApplied;
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsSeqLoopAgent(trainChess));
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
                                            self.getMixedOpponentMctsSims(),
@@ -796,6 +895,15 @@ static void bgTrainRound_PPOMCTS_SEQPLAIN(BgRoundCtx &c)
     */
     std::unique_ptr<PPOMCTSAgent> clone(makePpomctsSeqPlainAgent(trainChess));
     applyPpoBalance(*clone);
+    /*
+       [2026-12-25] **训练 clone 也必须用与决策实例同一套叶子/探索口径**
+       (b=1.0 / K=2.0 / c_puct=0.7 / evaluatePositional): 它原来停在类默认
+       (b=0 critic 叶子 + c_puct=1.414) ⇒ 自对弈的**标签**来自旧口径的搜索。
+       `train_ppo --leaf-protocol=prod` 修的就是这条 (5 臂并账 +8.7pp / t=4.72)。
+       另外按界面当前的行为克隆开关套策略目标 (BC 开 ⇒ SFT; 关 ⇒ RL; 未设置 ⇒ 不动)。
+    */
+    applyPpoLeafProtocol(*clone, /*verbose=*/false);
+    clone->applyTrainingObjectiveFromHint();
     if (self.isMixedOpponentTrainingEnabled()) {
         clone->enableMixedOpponentTraining(self.getMixedOpponentMctsShare(),
                                            self.getMixedOpponentMctsSims(),

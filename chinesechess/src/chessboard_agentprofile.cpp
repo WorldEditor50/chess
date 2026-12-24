@@ -809,6 +809,120 @@ void applyGreedyKillProfile(PPOMCTSAgent *ag, ChessBoard::AgentType type)
 
 /*
  * ============================================================================
+ *  [2026-12-25] applyPpoLeafProtocol —— **界面"叶子/探索口径"的唯一实现**
+ * ============================================================================
+ *  从 `makePpomctsVariant` 里**逐字抽出来** (一行逻辑都没改), 因为原来它只作用在
+ *  **决策路径**的实例上, 而后台训练的 clone 是另建的实例 —— clone 停在类默认
+ *  (`leafHandBlend=0` = critic 叶子, `c_puct=1.414`) ⇒ **训练标签来自"旧口径的搜索"**。
+ *  那正是 `train_ppo --leaf-protocol=prod` 修掉的那条 (+8.7pp, 5 臂并账 t=4.72),
+ *  界面这几个 clone 一直没跟上。
+ *
+ *  `verbose=true`  = 决策路径: 照旧打印那两行 (静默改棋风是本工程反复栽过的坑);
+ *  `verbose=false` = 训练 clone: 不重复打印 (同一轮日志里已经有一条)。
+ *  三个环境变量覆盖 (`CHESS_PPO_HAND_BLEND` / `_HAND_K` / `_HAND_POS`) 两边都照旧生效。
+ * ============================================================================
+ */
+void applyPpoLeafProtocol(PPOMCTSAgent &ag, bool verbose)
+{
+    /* 叶子估值的手工评估混入 (b=1.0 默认) */
+    float b = 1.0f;      /* [2026-12] 界面默认值：手工评估混入叶子值 */
+    /*
+       ⚠⚠ K 的界面默认 **400 → 2.0（2026-12 修正，量纲 bug）**：`Chess::evaluate()` 的
+       单位是子力值（車 0.5 / 兵 0.1，单方全部非将子力 3.5，加 PST 后量程 ±4.5），
+       **不是 ~10³**。K=400 使 `tanh(v/K) ≤ 9.9e-3` ⇒ 手工评估等于没进搜索。
+       2.0 与 `stone.h` 的 `REWARD_POTENTIAL_SCALE` 同源。等时 150 ms、40 局配对实测：
+       K=2 对 K=400 那一档 = **12 胜 0 负 28 和（65.0%，t=+4.49）、材料差 +2.0**。
+    */
+    float k = 2.0f;
+    const char *hb = std::getenv("CHESS_PPO_HAND_BLEND");
+    if (hb != nullptr && *hb != '\0') {
+        b = (float)std::atof(hb);
+        if (b < 0.0f) { b = 0.0f; }
+        if (b > 1.0f) { b = 1.0f; }
+    }
+    const char *hk = std::getenv("CHESS_PPO_HAND_K");
+    const bool kGiven = (hk != nullptr && *hk != '\0');
+    if (kGiven) {
+        k = (float)std::atof(hk);
+        /* 下限从 1.0 放到 0.01：量纲修正后 0.5 / 1.0 都是**合法**的实验档，
+           原写法会把 1.0 及以下静默换回 400 —— 旋钮打下去没反应的老坑。 */
+        if (!(k > 0.01f)) { k = 2.0f; }
+    }
+    ag.leafHandBlend = b;
+    ag.leafHandK = k;
+    /*
+       ⚠ `leafHandK` 只在 `leafHandKAuto == false` 时才被读（auto 时 K 由
+       `leafHandKBase·sqrt(sims/64)` 算，见 blendHandEval）⇒ 显式给了
+       `CHESS_PPO_HAND_K` 必须同时把 auto 关掉，否则这个环境变量是**哑的**
+       （"旋钮打下去没反应"正是本工程反复记过的一类坑）。
+       与台架 `--hand-k-ppo-*` 同一条纪律。
+    */
+    if (kGiven) { ag.leafHandKAuto = false; }
+    /*
+       [2026-12] 叶子手工评估的来源：**界面默认 = `evaluatePositional()`**
+       （材质+PST **+ 将安全/空间/机动性/士象**，与 `leafHandPositional` 构造默认同值）。
+       依据（等时 150 ms、配对开局、两侧 b=1.0 K=2.0 c=0.7 的头对头）：16 局 87.5%
+       （t=+5.61）+ 24 局 79.2%（t=+7.00）并账 **82.5%**、材料差两批 CI 都整段为正。
+       ⇒ `evaluate()` 那一格现在是**回退用**的：`set CHESS_PPO_HAND_POS=0`（不改代码）。
+       读数见 docs/agent_strength_eval_2026_12.md §12。
+    */
+    const char *hp = std::getenv("CHESS_PPO_HAND_POS");
+    if (hp != nullptr && *hp != '\0') {
+        ag.leafHandPositional = (std::atoi(hp) != 0);
+        if (verbose) {
+            std::fprintf(stderr, "[PPOMCTS] 叶子手工评估 = %s（CHESS_PPO_HAND_POS=%s）\n",
+                         ag.leafHandPositional
+                             ? "evaluatePositional()（材质+PST+将安全/空间/机动性/士象）"
+                             : "evaluate()（材质+PST；局面项关）",
+                         hp);
+        }
+    } else {
+        ag.leafHandPositional = true;
+        if (verbose) {
+            std::fprintf(stderr, "[PPOMCTS] 叶子手工评估 = evaluatePositional()"
+                                 "（界面默认；含将安全/空间/机动性/士象；"
+                                 "CHESS_PPO_HAND_POS=0 可回退）\n");
+        }
+    }
+    if (verbose) {
+        if (b > 0.0f) {
+            std::fprintf(stderr,
+                         "[PPOMCTS] 叶子估值手工混入: b=%.2f K=%.2f%s%s"
+                         "（v=(1-b)·V_nn + b·tanh(v_hand/K)；K 的单位 = evaluate() 的子力单位；"
+                         "见 docs/agent_strength_eval_2026_12.md §9）\n",
+                         (double)b, (double)k,
+                         (hb != nullptr && *hb != '\0') ? " [由 CHESS_PPO_HAND_BLEND 覆盖]"
+                                                        : " [界面默认]",
+                         kGiven ? " [K 由 CHESS_PPO_HAND_K 显式指定]"
+                                : (ag.leafHandKAuto ? " [K 随模拟数自动放大]" : " [K 固定]"));
+        } else {
+            std::fprintf(stderr,
+                         "[PPOMCTS] 叶子估值手工混入**已关闭** (b=0) ⇒ 回到 critic 说话的老路径"
+                         "（CHESS_PPO_HAND_BLEND=0）\n");
+        }
+    }
+    /* 探索常数 c_puct: 界面默认 0.7 (量纲修好之后重扫出来的那一格; 1.414 = 旧默认) */
+    float cp = 0.7f;
+    {
+        const char *c = std::getenv("CHESS_PPO_CPUCT");
+        if (c != nullptr && *c != '\0') {
+            const float v = (float)std::atof(c);
+            if (v > 0.0f) {
+                cp = v;
+                if (verbose) {
+                    std::fprintf(stderr, "[PPOMCTS] c_puct 由 CHESS_PPO_CPUCT 覆盖为 %.4f"
+                                         "（界面默认 0.7；1.414 = 修正前的旧默认）\n", (double)cp);
+                }
+            } else if (verbose) {
+                std::fprintf(stderr, "[PPOMCTS] CHESS_PPO_CPUCT=\"%s\" 无效（须 > 0）⇒ 用默认 0.7\n", c);
+            }
+        }
+    }
+    ag.c_puct = cp;
+}
+
+/*
+ * ============================================================================
  *  [2026-11 结构优化 · 阶段 0.1] PPO 家族的**唯一构造点**
  * ============================================================================
  *  所有 PPO 家族的实例都从这里建: 9 个 `makePpomcts*Agent()` 与原来 6 处**手抄**的
@@ -923,79 +1037,13 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
        ⚠ 默认生效时**响亮报告一行**（stderr）：静默改棋风是本工程反复栽过的坑。
        ================================================================
     */
-    {
-        float b = 1.0f;      /* [2026-12] 界面默认值：手工评估混入叶子值 */
-        /*
-           ⚠⚠ K 的界面默认 **400 → 2.0（2026-12 修正，量纲 bug）**：`Chess::evaluate()` 的
-           单位是子力值（車 0.5 / 兵 0.1，单方全部非将子力 3.5，加 PST 后量程 ±4.5），
-           **不是 ~10³**。K=400 使 `tanh(v/K) ≤ 9.9e-3` ⇒ 手工评估等于没进搜索。
-           2.0 与 `stone.h` 的 `REWARD_POTENTIAL_SCALE` 同源。等时 150 ms、40 局配对实测：
-           K=2 对 K=400 那一档 = **12 胜 0 负 28 和（65.0%，t=+4.49）、材料差 +2.0**。
-        */
-        float k = 2.0f;
-        const char *hb = std::getenv("CHESS_PPO_HAND_BLEND");
-        if (hb != nullptr && *hb != '\0') {
-            b = (float)std::atof(hb);
-            if (b < 0.0f) { b = 0.0f; }
-            if (b > 1.0f) { b = 1.0f; }
-        }
-        const char *hk = std::getenv("CHESS_PPO_HAND_K");
-        const bool kGiven = (hk != nullptr && *hk != '\0');
-        if (kGiven) {
-            k = (float)std::atof(hk);
-            /* 下限从 1.0 放到 0.01：量纲修正后 0.5 / 1.0 都是**合法**的实验档，
-               原写法会把 1.0 及以下静默换回 400 —— 旋钮打下去没反应的老坑。 */
-            if (!(k > 0.01f)) { k = 2.0f; }
-        }
-        ag->leafHandBlend = b;
-        ag->leafHandK = k;
-        /*
-           ⚠ `leafHandK` 只在 `leafHandKAuto == false` 时才被读（auto 时 K 由
-           `leafHandKBase·sqrt(sims/64)` 算，见 blendHandEval）⇒ 显式给了
-           `CHESS_PPO_HAND_K` 必须同时把 auto 关掉，否则这个环境变量是**哑的**
-           （"旋钮打下去没反应"正是本工程反复记过的一类坑）。
-           与台架 `--hand-k-ppo-*` 同一条纪律。
-        */
-        if (kGiven) { ag->leafHandKAuto = false; }
-        /*
-           [2026-12] 叶子手工评估的来源：**界面默认 = `evaluatePositional()`**
-           （材质+PST **+ 将安全/空间/机动性/士象**，与 `leafHandPositional` 构造默认同值）。
-           依据（等时 150 ms、配对开局、两侧 b=1.0 K=2.0 c=0.7 的头对头）：16 局 87.5%
-           （t=+5.61）+ 24 局 79.2%（t=+7.00）并账 **82.5%**、材料差两批 CI 都整段为正。
-           ⇒ `evaluate()` 那一格现在是**回退用**的：`set CHESS_PPO_HAND_POS=0`（不改代码）。
-           读数见 docs/agent_strength_eval_2026_12.md §12。
-        */
-        {
-            const char *hp = std::getenv("CHESS_PPO_HAND_POS");
-            if (hp != nullptr && *hp != '\0') {
-                ag->leafHandPositional = (std::atoi(hp) != 0);
-                std::fprintf(stderr, "[PPOMCTS] 叶子手工评估 = %s（CHESS_PPO_HAND_POS=%s）\n",
-                             ag->leafHandPositional
-                                 ? "evaluatePositional()（材质+PST+将安全/空间/机动性/士象）"
-                                 : "evaluate()（材质+PST；局面项关）",
-                             hp);
-            } else {
-                std::fprintf(stderr, "[PPOMCTS] 叶子手工评估 = evaluatePositional()"
-                                     "（界面默认；含将安全/空间/机动性/士象；"
-                                     "CHESS_PPO_HAND_POS=0 可回退）\n");
-            }
-        }
-        if (b > 0.0f) {
-            std::fprintf(stderr,
-                         "[PPOMCTS] 叶子估值手工混入: b=%.2f K=%.2f%s%s"
-                         "（v=(1-b)·V_nn + b·tanh(v_hand/K)；K 的单位 = evaluate() 的子力单位；"
-                         "见 docs/agent_strength_eval_2026_12.md §9）\n",
-                         (double)b, (double)k,
-                         (hb != nullptr && *hb != '\0') ? " [由 CHESS_PPO_HAND_BLEND 覆盖]"
-                                                        : " [界面默认]",
-                         kGiven ? " [K 由 CHESS_PPO_HAND_K 显式指定]"
-                                : (ag->leafHandKAuto ? " [K 随模拟数自动放大]" : " [K 固定]"));
-        } else {
-            std::fprintf(stderr,
-                         "[PPOMCTS] 叶子估值手工混入**已关闭** (b=0) ⇒ 回到 critic 说话的老路径"
-                         "（CHESS_PPO_HAND_BLEND=0）\n");
-        }
-    }
+    /*
+       [2026-12-25] 叶子/探索口径已抽成 `applyPpoLeafProtocol(ag, verbose)` ——
+       因为**后台训练的 clone** 也是另建的实例, 它原来停在类默认 (b=0 critic 叶子 +
+       c_puct=1.414) ⇒ 训练标签来自"旧口径的搜索" (就是 train_ppo --leaf-protocol=prod
+       修掉的那条, +8.7pp / 5 臂并账 t=4.72)。现在决策实例与 clone 调同一个函数。
+    */
+    applyPpoLeafProtocol(*ag, /*verbose=*/true);
     /* [2026-12-18 §T2/§T3] 训练口径的环境变量旋钮（实现在 ppomcts_agent.cpp；台架也要调） */
     applyTjongTrainingEnv(ag);
     return ag;
