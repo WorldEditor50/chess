@@ -576,6 +576,48 @@ static void testHistoryIsLoadBearing()
           "同键 (棋盘+走棋方相同) 的两个局面: 一个 ONGOING 一个 DRAW ⇒ 历史必须进状态");
 }
 
+/* ------------------------------------------------------------------
+ *  [4] [2026-12-24 S3] 根层 alpha-beta 复核的"钩子有没有接上"
+ *
+ *  S3 的效果只能靠等时对局判 (docs/opt_ledger_2026_12.md §8.5), 但**"它到底跑没跑"
+ *  必须是一条便宜、确定的断言 —— 否则"没效果"与"没接上"在读数上完全一样
+ *  (本轮第一版的 §7.3 就吃过这个: 退火钩子没接上, 整臂仍是常数 β=4)。
+ *  这里钉三件:
+ *    * `rootAbVerifyK > 0` 时 `rootAbChecks > 0` (复核真的被调用过);
+ *    * `rootAbHashBad == 0` (复核之后棋盘**原样还原** —— 还原失败会让整局失真);
+ *    * 关着 (`k = 0`) 时 `rootAbChecks` 恒为 0 (默认路径一次都不跑)。
+ * ------------------------------------------------------------------ */
+static void testRootAbVerifyHook(PPOMCTSAgent &ag)
+{
+    std::printf("\n[4] S3 根层 AB 复核: 钩子接上 / 棋盘还原 / 默认关时零调用\n");
+
+    /* --- 关着: 一次都不该跑 --- */
+    ag.rootAbVerifyK = 0;
+    ag.chess.reset();
+    const long long checksBefore = ag.rootAbChecks;
+    (void)ag.selectMove(Stone::COLOR_RED, 40, 0.0f);
+    CHECK(ag.rootAbChecks == checksBefore, "k=0 ⇒ 复核一次都不跑 (默认路径零开销)");
+
+    /* --- 开着: 至少要跑几次, 且棋盘一个字节都不能变 --- */
+    ag.rootAbVerifyK = 3;
+    ag.rootAbVerifyDepth = 1;       /* 深度 1 只为一件事: 让这一步跑得便宜 */
+    ag.chess.reset();
+    const unsigned long long hashBefore = ag.chess.hashCached();
+    const std::size_t histBefore = ag.chess.history.size();
+    (void)ag.selectMove(Stone::COLOR_RED, 60, 0.0f);
+    std::printf("    复核 %lld 次: 改选 %lld / 保持 %lld | 棋盘还原失败 %lld\n",
+                ag.rootAbChecks - checksBefore, ag.rootAbSwaps, ag.rootAbKept,
+                ag.rootAbHashBad);
+    CHECK(ag.rootAbChecks > checksBefore, "k=3 ⇒ 复核至少跑过一次 (候选 x 一次 AB)");
+    CHECK(ag.rootAbChecks - checksBefore >= 3, "k=3 ⇒ 至少 3 个候选被复核过");
+    CHECK(ag.rootAbHashBad == 0, "复核后棋盘**原样还原** (增量哈希没变)");
+    CHECK(ag.chess.hashCached() == hashBefore,
+          "selectMove 结束后棋盘哈希与调用前一致");
+    CHECK(ag.chess.history.size() == histBefore,
+          "selectMove 结束后 history 长度与调用前一致 (没有多记/少记)");
+    ag.rootAbVerifyK = 0;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -595,6 +637,7 @@ int main(int argc, char **argv)
     testLeafTerminalMatchesEngine(ag);
     testEncoderPlanesMatchPhases(ag);
     testHistoryIsLoadBearing();
+    testRootAbVerifyHook(ag);
 
     std::printf("\n=== 断言 %d 项, 失败 %d 项 ===\n", g_checks, g_failed);
     if (g_failed == 0) { std::printf("全部通过\n"); }
