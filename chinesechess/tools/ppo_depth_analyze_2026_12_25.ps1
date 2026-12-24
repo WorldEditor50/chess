@@ -4,56 +4,73 @@
 #   (2) the ab depth ladder at 1600  (round 1: ab-2/3/4)
 #   (3) the EQUAL-TIME table         (each ab depth vs our sims that cost about the same ms)
 #   (4) the deeper-training-label arm (deep6400) vs the validated base, paired by opening
+#
+# NOTE: every arm has its own CSV pair (games CSV + sum CSV). The first version of this
+# script derived the sum path by string replacement and used the ab-3 ladder CSV for the
+# ab-4 row => two wrong readings (ms printed 0.0, and "equal time vs ab-4" was really the
+# ab-3 arm). Both are fixed here by naming the pair explicitly.
 # ASCII only (PS 5.1 reads BOM-less UTF-8 as ANSI).
 $ErrorActionPreference = 'Continue'
 Set-Location 'E:\home\code\chess\chinesechess'
 
-function Rate([string]$csv) {
-    if (-not (Test-Path $csv)) { return $null }
-    $g = Import-Csv $csv
+function Rate([string]$games, [string]$sum) {
+    if (-not (Test-Path $games)) { return $null }
+    $g = Import-Csv $games
     $w = 0; $d = 0; $l = 0
     foreach ($x in $g) { if ($x.a_score -eq '1') { $w++ } elseif ($x.a_score -eq '-1') { $l++ } else { $d++ } }
     $n = $w + $d + $l
     if ($n -eq 0) { return $null }
-    $s = Import-Csv ($csv -replace '_120\.csv$','_sum.csv')
+    $aMs = 0.0; $bMs = 0.0
+    if (Test-Path $sum) {
+        $s = Import-Csv $sum
+        $aMs = [double]$s[0].a_ms_per_move
+        $bMs = [double]$s[0].b_ms_per_move
+    }
     return [pscustomobject]@{
         n = $n; w = $w; l = $l; d = $d
         rate = 100.0 * ($w + 0.5 * $d) / $n
-        a_ms = if ($s) { [double]$s[0].a_ms_per_move } else { 0 }
-        b_ms = if ($s) { [double]$s[0].b_ms_per_move } else { 0 }
+        a_ms = $aMs; b_ms = $bMs
     }
 }
 
 "=== (1) OUR sims ladder vs ab-3 (60 games, seed 20261220, weights _arm_dose_sq_300x1600) ==="
-foreach ($s in @(100, 400, 1600, 6400)) {
-    $r = Rate "build/_sims${s}_60.csv"
-    if ($r) { "  sims={0,5}  rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms/move  ab-3 {6,5:F1} ms" -f $s, $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms }
+foreach ($pair in @(
+        @('100',   'build/_sims100_60.csv',  'build/_sims100_sum.csv'),
+        @('400',   'build/_sims400_60.csv',  'build/_sims400_sum.csv'),
+        @('1600',  'build/_sims1600_60.csv', 'build/_sims1600_sum.csv'),
+        @('6400',  'build/_sims6400_60.csv', 'build/_sims6400_sum.csv'),
+        @('12800', 'build/_ab3_s12800_60.csv', 'build/_ab3_s12800_sum.csv'))) {
+    $r = Rate $pair[1] $pair[2]
+    if ($r) { "  sims={0,5}  rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms/move  ab-3 {6,5:F1} ms" -f $pair[0], $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms }
+    else { "  sims={0,5}  (not run)" -f $pair[0] }
 }
-$r = Rate 'build/_ab3_s12800_60.csv'
-if ($r) { "  sims=12800  rate={0,6:F1}%  W/L/D={1}/{2}/{3}  our {4,7:F1} ms/move  ab-3 {5,5:F1} ms" -f $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms }
-else { "  sims=12800  (not run yet)" }
 
 "`n=== (2) ab depth ladder at OUR 1600 sims (60 games) ==="
-foreach ($d in @(2, 3, 4)) {
-    $csv = if ($d -eq 3) { 'build/_sims1600_60.csv' } else { "build/_abdepth${d}_60.csv" }
-    $r = Rate $csv
-    if ($r) { "  ab-{0}  rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms  ab {6,7:F1} ms" -f $d, $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms }
+foreach ($pair in @(
+        @('ab-2', 'build/_abdepth2_60.csv', 'build/_abdepth2_sum.csv'),
+        @('ab-3', 'build/_sims1600_60.csv', 'build/_sims1600_sum.csv'),
+        @('ab-4', 'build/_abdepth4_60.csv', 'build/_abdepth4_sum.csv'))) {
+    $r = Rate $pair[1] $pair[2]
+    if ($r) { "  {0}  rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms  ab {6,7:F1} ms  (time ratio {7:F2}x)" -f $pair[0], $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms, ($r.a_ms / [Math]::Max(0.001, $r.b_ms)) }
 }
 
 "`n=== (3) EQUAL-TIME table: our side given the same ms/move as the ab opponent ==="
-foreach ($pair in @(@('ab-2','build/_eq_ab2_s20_60.csv'), @('ab-3','build/_eq_ab3_s160_60.csv'), @('ab-4','build/_sims1600_60.csv'))) {
-    $r = Rate $pair[1]
-    if ($r) { "  vs {0}  rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms  ab {6,7:F1} ms" -f $pair[0], $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms }
-    else { "  vs {0}  (not run yet)" -f $pair[0] }
+foreach ($pair in @(
+        @('ab-2', 'build/_eq_ab2_s20_60.csv',  'build/_eq_ab2_s20_sum.csv'),
+        @('ab-3', 'build/_eq_ab3_s160_60.csv', 'build/_eq_ab3_s160_sum.csv'),
+        @('ab-4', 'build/_abdepth4_60.csv',    'build/_abdepth4_sum.csv'))) {
+    $r = Rate $pair[1] $pair[2]
+    if ($r) { "  vs {0}  rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms  ab {6,7:F1} ms  (time ratio {7:F2}x)" -f $pair[0], $r.rate, $r.w, $r.l, $r.d, $r.a_ms, $r.b_ms, ($r.a_ms / [Math]::Max(0.001, $r.b_ms)) }
+    else { "  vs {0}  (not run)" -f $pair[0] }
 }
 
 "`n=== (4) deeper TRAINING labels: --sims=6400 in self-play vs the validated base ==="
-$base = Rate 'build/_ab3_vect_base_120.csv'      # 45.4%, seed 20261223, --sims=400 labels
-$deep = Rate 'build/_ab3_deep6400_120.csv'       # same seed, --sims=6400 labels
+$base = Rate 'build/_ab3_vect_base_120.csv' 'build/_ab3_vect_base_sum.csv'
+$deep = Rate 'build/_ab3_deep6400_120.csv'  'build/_ab3_deep6400_sum.csv'
 foreach ($pr in @(@('base (labels @400 sims)',$base), @('deep (labels @6400 sims)',$deep))) {
     $r = $pr[1]
-    if ($r) { "  {0,-28} rate={1,6:F1}%  W/L/D={2}/{3}/{4}" -f $pr[0], $r.rate, $r.w, $r.l, $r.d }
-    else { "  {0,-28} (not run yet)" -f $pr[0] }
+    if ($r) { "  {0,-28} rate={1,6:F1}%  W/L/D={2}/{3}/{4}  our {5,7:F1} ms" -f $pr[0], $r.rate, $r.w, $r.l, $r.d, $r.a_ms }
+    else { "  {0,-28} (not run)" -f $pr[0] }
 }
 if ($base -and $deep) {
     foreach ($name in @('base','deep')) {
