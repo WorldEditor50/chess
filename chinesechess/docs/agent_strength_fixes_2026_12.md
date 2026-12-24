@@ -548,6 +548,8 @@ Start-Process chess.exe -WorkingDirectory <build 目录或 chinesechess 目录> 
 | **`bench_agent_arena --cot-band-ppo-a=K`** | 候选带宽 k 覆盖（生产档常量是 4；扫过 2/4/8，全 No-Go） | 0（用生产常量） |
 | **`bench_agent_arena --long-check=1`** | **长将/长捉判负**（M4，规则改动！+5.8pp 规则效应，两边墙钟 +11%/+17%） | 0（关） |
 | **权重文件的第 5 个可选字段**（`xiangqi/planes19/state1710/v1`） | 编码语义标签：语义不符**拒载**（网络不变）、存量无标签文件照旧接受（计数 `Net::tagMissingOnLoad()`）；**改编码语义 ⇒ 必须改 `PPOMCTSAgent::stateEncodingTag()` 的版本号** | 自动（构造时挂上） |
+| **界面：行为克隆下拉框**（`setBcTeacherDepth`） | **策略目标跟着它走**：BC 开 ⇒ **SFT**（监督蒸馏）/ BC 关 ⇒ **RL**（真 PPO + 搜索根 Q 基线 / β=1 / 丢弃 A<0 / λ=0.95）。边界：进程级开关（同进程内所有 PPO agent 同口径）；`train_ppo`/台架/单测不受影响（hint 默认 −1）。读数：启动与切换各打一行 `[train] … 训练策略目标 = SFT/RL`，自检面板有 `训练口径 (train-objective):` 一行 | **BC 默认关 ⇒ 界面训练走 RL**（行为改动；想回旧口径把 BC 选成任一档） |
+| **界面：训练 clone 的叶子口径** | 后台训练 clone 以前停在类默认（`b=0` critic 叶子 + `c_puct=1.414`）⇒ 自对弈标签来自旧口径搜索；现已与决策实例共用 `applyPpoLeafProtocol`（`b=1.0 / K=2.0 / c=0.7 / evaluatePositional`） | 自动（`CHESS_PPO_HAND_*` / `CHESS_PPO_CPUCT` 仍可覆盖） |
 
 ---
 
