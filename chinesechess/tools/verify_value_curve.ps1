@@ -18,9 +18,10 @@
 # Usage (from the repo root):
 #   powershell -ExecutionPolicy Bypass -File tools\verify_value_curve.ps1
 #   powershell ... -File tools\verify_value_curve.ps1 -Games 1 -MatchTimeoutSec 600
-#     -AgentA "PPO+MCTS (AlphaZero,"   :: the only agents with a scalar V head (PPO x2)
-#     -AgentB "PPO+MCTS (AlphaZero,"   :: self-play makes BOTH sides sampled -> more pairs
-#   launch chess.exe -> A = PPO+MCTS (稀疏MoE+MLP专家)  [the only agents with a scalar V head]
+#     -AgentA "ppo + mcts + alphazero + moe + mlp"   :: the only agents with a scalar V head
+#     -AgentB "ppo + mcts + alphazero + moe + mlp"   :: self-play samples BOTH sides -> more pairs
+#   (model names are the "<component> + <component>" form, see docs/opt_ledger_2026_12.md 10.4)
+#   launch chess.exe -> A = ppo + mcts + alphazero + moe + mlp  [has a scalar V head]
 #   -> B = Alpha-Beta L3 (so games are decisive, not all draws) -> match mode = 训练对局
 #   -> 1..2 games -> then read:
 #        * the self-check panel's "[value] ..." lines (EV / calib / pairs / zVar, or the
