@@ -105,7 +105,15 @@ int main(int argc, char **argv)
             &board, &ChessBoard::trainLossSample,
             [&cntA, &cntB](double loss, const QString &agent, int step) {
                 (void)loss; (void)step;
-                if (agent.contains(QStringLiteral("PPO"))) { cntA++; } else { cntB++; }
+                /*
+                   [2026-12-25] 分桶键走单一来源 (agentDisplayNameOf): 模型名统一成
+                   `ppo + mcts + alphazero + …` 小写格式之后, 手抄的 "PPO" 匹配不到。
+                */
+                if (agent.contains(ChessBoard::agentDisplayNameOf(ChessBoard::AGENT_PPOMCTS))) {
+                    cntA++;
+                } else {
+                    cntB++;
+                }
             });
         const int blockedBefore = board.matchLearningBlockedCount();
         board.setMatchMode(m);

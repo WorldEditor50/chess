@@ -717,7 +717,12 @@ Step DQNABAgent::getBestMove(int color)
 
 std::string DQNABAgent::getName() const
 {
-    return std::string("DQN+AB (AB+DuelingDQN, ") + backboneName(backbone) + ")";
+    /*
+       [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的
+       agentDisplayName)。它**不在下拉框里** (2026-10-16 按用户口径从界面移除), 但名字
+       仍走同一套词表, 免得对局日志里冒出两种风格的模型名。
+    */
+    return std::string("dqn + alpha-beta + ") + backboneName(backbone);
 }
 
 /* ============================================================================
@@ -1499,7 +1504,8 @@ bool DQNABAgent::exploreAndTrain(int color, int rolloutSteps, const OpponentPoli
     }
 
     char buf[320];
-    std::snprintf(buf, sizeof(buf), "DQN+AB 探索 %d 步 (池 %zu), %s%s",
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    std::snprintf(buf, sizeof(buf), "dqn + alpha-beta 探索 %d 步 (池 %zu), %s%s",
                   collected, m_replay.size(),
                   trained ? "在线更新 1 次" : "池不足一个批, 未更新",
                   opponentRolloutInfo(opp).c_str());

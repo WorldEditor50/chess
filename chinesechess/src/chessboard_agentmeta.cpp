@@ -31,36 +31,80 @@
 
 
 
-/* agent 的短名字, 显示在"AI 正在思考"提示里 */
+/*
+ * [2026-12-25 用户口径] **模型名统一成"组件清单"格式**：
+ *     `ppo + mcts + alphazero + moe + mlp`（小写 token，` + ` 连接，有哪个组件写哪个）
+ * 用户原话: "重新命名下拉框的模型名，按照类似 ppo + mcts + alphazero + moe + mlp 格式命名"。
+ *
+ * 三条目的 (不只是好看):
+ *   1. **一眼看出这支 agent 由哪几块组成** —— 之前是中文括号注释 ("(seq提特征+摘要适配+MLP专家)"
+ *      这种), 既长又难比; 现在两个名字一比就知道差在哪一块;
+ *   2. **名字里不再写"监督蒸馏"/"真PPO"**: 训练口径从 2026-12-25 起由界面的**行为克隆开关**
+ *      决定 (BC 开 ⇒ SFT / 关 ⇒ RL, 见 opt_ledger_2026_12.md §10), 不再由 agent 类型决定
+ *      ⇒ 把训练口径写进名字会**说谎**;
+ *   3. 读数里的名字 (对弈日志 / 奖励曲线 / 比分表 / 自检面板 / BC 老师下拉框) 与界面的
+ *      **下拉框标签逐字相同** (下拉框那条在 mainwindow.cpp 的 kAgents[]),
+ *      于是"下拉框选的是 A、报告里写的是 B"这类对不上不再可能。
+ *
+ * token 含义 (只在真有的地方写):
+ *   ppo / dqn / sac / evab      —— 算法族
+ *   mcts / alpha-beta           —— 搜索
+ *   alphazero                   —— AlphaZero 式 (PUCT + 访问分布当策略目标)
+ *   maxent                      —— SAC 的最大熵
+ *   moe                         —— 稀疏专家混合 (棋盘级路由)
+ *   tokmoe                      —— token 级路由
+ *   seq / convres / tb / mlp    —— 骨干/专家类型 (序列 Transformer / 卷积残差 / TransformerBlock / MLP)
+ *   plain / loop / shared       —— seq 主干的变体 (无路由 / 循环深度 / 共享 trunk)
+ *   cot / kill                  —— 思维链档位 / 贪婪杀敌奖励口径
+ *   depth N / C=N / 800sims     —— 纯搜索那几档的超参
+ */
 QString agentDisplayName(ChessBoard::AgentType type)
 {
     switch (type) {
-    case ChessBoard::AGENT_ALPHABETA: return QStringLiteral("Alpha-Beta");
+    case ChessBoard::AGENT_ALPHABETA:
+        return QStringLiteral("alpha-beta + depth %1").arg(ChessBoard::abDepthOf(type));
     /*
        Alpha-Beta 的三档弱等级: 名字里**必须**带上深度 —— 对弈日志/奖励曲线/比分表上
-       只用 "Alpha-Beta" 的话, "L1 对 L3" 这种对局两个参赛方同名, 读数就没法读了。
+       只用 "alpha-beta" 的话, 四档同名, 读数就没法读了。
        深度值来自 abDepthOf() (单一来源), 不在这里手抄数字。
     */
     case ChessBoard::AGENT_AB_L1:
-        return QStringLiteral("Alpha-Beta L1(深%1)").arg(ChessBoard::abDepthOf(type));
+        return QStringLiteral("alpha-beta + depth %1").arg(ChessBoard::abDepthOf(type));
     case ChessBoard::AGENT_AB_L2:
-        return QStringLiteral("Alpha-Beta L2(深%1)").arg(ChessBoard::abDepthOf(type));
+        return QStringLiteral("alpha-beta + depth %1").arg(ChessBoard::abDepthOf(type));
     case ChessBoard::AGENT_AB_L3:
-        return QStringLiteral("Alpha-Beta L3(深%1)").arg(ChessBoard::abDepthOf(type));
-    case ChessBoard::AGENT_MCTS:      return QStringLiteral("MCTS");
-    case ChessBoard::AGENT_PG:        return QStringLiteral("Policy Gradient");
-    case ChessBoard::AGENT_DQN:       return QStringLiteral("DQN");
-    case ChessBoard::AGENT_PPOMCTS:   return QStringLiteral("监督蒸馏+MCTS");
-    case ChessBoard::AGENT_DQNMCTS:   return QStringLiteral("DQN+MCTS");
-    case ChessBoard::AGENT_EVAB:      return QStringLiteral("EVAB");
-    case ChessBoard::AGENT_SACAZ:     return QStringLiteral("SAC+AZ");
-    case ChessBoard::AGENT_SACAZ_MOE: return QStringLiteral("SAC+AZ-MoE");
+        return QStringLiteral("alpha-beta + depth %1").arg(ChessBoard::abDepthOf(type));
+    case ChessBoard::AGENT_MCTS:      return QStringLiteral("mcts + 800sims");
+    case ChessBoard::AGENT_PG:        return QStringLiteral("policy-gradient + reinforce");
+    case ChessBoard::AGENT_DQN:       return QStringLiteral("dqn");
+    /*
+       AGENT_PPOMCTS 的骨干是 `PPOMCTS_BACKBONE = SeqExperts`(序列 Transformer 专家, 棋盘级
+       top-k 路由) ⇒ `moe + seq`。它**不是** tb 那一支 (tb 只是枚举里顺序靠前的旧默认),
+       名字必须按实际骨干写。
+    */
+    case ChessBoard::AGENT_PPOMCTS:   return QStringLiteral("ppo + mcts + alphazero + moe + seq");
+    case ChessBoard::AGENT_DQNMCTS:   return QStringLiteral("dqn + mcts + alphazero");
+    case ChessBoard::AGENT_EVAB:      return QStringLiteral("evab + alpha-beta");
+    case ChessBoard::AGENT_SACAZ:     return QStringLiteral("sac + mcts + alphazero + maxent");
+    /*
+       SAC+AZ-MoE 的专家骨干按宏分叉 (界面构建是 seq; 老构建是 tb) —— 与下拉框
+       (mainwindow.cpp kAgents[]) 的宏分叉**同一套**, 两种构建下都不许说谎。
+    */
+#if defined(SACAZ_MOE_EXPERT_SEQ) && SACAZ_MOE_EXPERT_SEQ
+    case ChessBoard::AGENT_SACAZ_MOE:
+        return QStringLiteral("sac + mcts + alphazero + maxent + moe + seq");
+#else
+    case ChessBoard::AGENT_SACAZ_MOE:
+        return QStringLiteral("sac + mcts + alphazero + maxent + moe + tb");
+#endif
     /* [2026-09 独立类] 稀疏 MoE + **MLP 专家**那一支 (SACAZMoEMlpAgent) */
-    case ChessBoard::AGENT_SACAZ_MOE_MLP: return QStringLiteral("SAC+AZ-MoE-MLP");
+    case ChessBoard::AGENT_SACAZ_MOE_MLP:
+        return QStringLiteral("sac + mcts + alphazero + maxent + moe + mlp");
     /* 59e5233 行为还原版 (独立类 SACAZLegacyAgent): MLP 骨干 / 稀疏 MoE+TB 专家骨干 */
-    case ChessBoard::AGENT_SACAZ_OLD: return QStringLiteral("SAC+AZ-59e5233");
-    case ChessBoard::AGENT_SACAZ_OLD_MOE: return QStringLiteral("SAC+AZ-59e5233-MoE");
-    case ChessBoard::AGENT_DQNAB:  return QStringLiteral("DQN+AB");
+    case ChessBoard::AGENT_SACAZ_OLD: return QStringLiteral("sac + mcts + alphazero + legacy");
+    case ChessBoard::AGENT_SACAZ_OLD_MOE:
+        return QStringLiteral("sac + mcts + alphazero + legacy + moe");
+    case ChessBoard::AGENT_DQNAB:  return QStringLiteral("dqn + alpha-beta");
     /*
        [2026-09 dev-dqnmcts-moetb] DQN+MCTS 的**MoE 专家骨干**那一支 (独立类
        DQNMCTSMOETbAgent)。名字里必须带上骨干口径 —— 与 AGENT_DQNMCTS 在同一个
@@ -70,70 +114,70 @@ QString agentDisplayName(ChessBoard::AgentType type)
        不带宏的构建 (test/bench) 仍是 TB —— 两种构建下这里都不许说谎。
     */
 #if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
-    case ChessBoard::AGENT_DQNMCTS_MOE: return QStringLiteral("DQN+MCTS (稀疏MoE+序列专家)");
+    case ChessBoard::AGENT_DQNMCTS_MOE: return QStringLiteral("dqn + mcts + alphazero + moe + seq");
 #else
-    case ChessBoard::AGENT_DQNMCTS_MOE: return QStringLiteral("DQN+MCTS (稀疏MoE+TB专家)");
+    case ChessBoard::AGENT_DQNMCTS_MOE: return QStringLiteral("dqn + mcts + alphazero + moe + tb");
 #endif
-    case ChessBoard::AGENT_PPOMCTS_MLP: return QStringLiteral("监督蒸馏+MCTS-MLP");
+    case ChessBoard::AGENT_PPOMCTS_MLP: return QStringLiteral("ppo + mcts + alphazero + moe + mlp");
     /*
        [2026-10 第三轮] 监督蒸馏+MCTS 的 conv2d+ResNet 专家骨干那一支。名字里必须带上骨干口径
        —— 三支 PPO 在同一个下拉框里, 日志/奖励曲线/比分表上不能同名 (同名 = 读数没法归因)。
     */
-    case ChessBoard::AGENT_PPOMCTS_CONV: return QStringLiteral("监督蒸馏+MCTS (深卷积残差,无MoE)");
+    case ChessBoard::AGENT_PPOMCTS_CONV: return QStringLiteral("ppo + mcts + alphazero + convres");
     /*
        [2026-10 第四轮] **混合对手池** (它不是一支网): 这一方每一局抽一个真 agent
        (MCTS 50% + AB-L1..L4 各 12.5%) 来下这一局。名字里写清它是池子, 否则
        比分表上会让人以为存在第五支 PPO。
     */
-    case ChessBoard::AGENT_MIXED_POOL: return QStringLiteral("混合对手池 (MCTS+AB1-4)");
+    case ChessBoard::AGENT_MIXED_POOL: return QStringLiteral("mixed-pool + mcts + ab1-4");
     /*
        [2026-10 第五轮] 新 agent: 序列Transformer提特征 + 全局摘要适配 -> 稀疏MoE(MLP专家)。
        名字必须写全"seq提特征 + 摘要适配 + MLP 专家"三段 —— 下拉框/日志/比分表上
        另外两支 PPO 已经分别叫 seq / MLP, 少了任何一段都会归因错。
     */
     case ChessBoard::AGENT_PPOMCTS_SEQMLP:
-        return QStringLiteral("监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家)");
+        return QStringLiteral("ppo + mcts + alphazero + seq + moe + mlp");
     /*
        [2026-10 第五轮] token 级 MoE 那一支。名字里必须写明"token级MoE" ——
        它与上面那支的差别正是路由粒度, 两者若同名就没法在比分表上归因。
     */
     case ChessBoard::AGENT_PPOMCTS_TOKMOE:
-        return QStringLiteral("监督蒸馏+MCTS (seq+token级MoE)");
+        return QStringLiteral("ppo + mcts + alphazero + seq + tokmoe");
     /*
        [2026-10 第五轮 · 下一步实验] 无路由对照臂 (单 trunk + 共享 FFN)。
        名字里必须写明"无路由" —— 它与 seq / seqmlp / tok-moe 三支共用同一份 seq trunk,
        比分表上若同名就完全没法归因。
     */
     case ChessBoard::AGENT_PPOMCTS_SEQPLAIN:
-        return QStringLiteral("监督蒸馏+MCTS (seq主干/无路由)");
+        return QStringLiteral("ppo + mcts + alphazero + seq + plain");
     /*
        [2026-12] 循环深度 (seq-loop): 名字必须写明"循环深度" —— 它与 seq / seqplain
        共用同一份 seq token 化, 差别是**每个块应用 loopK 次** (权重共享); 比分表上若同名
        就完全没法归因 (这一支存在的意义正是那个对照)。
     */
     case ChessBoard::AGENT_PPOMCTS_SEQLOOP:
-        return QStringLiteral("监督蒸馏+MCTS (seq主干/循环深度)");
+        return QStringLiteral("ppo + mcts + alphazero + seq + loop");
     /*
        [2026-12-18] **MoE + ConvResNet + 思维链**。名字必须同时写"MoE卷积残差"与"思维链":
        它与 `AGENT_PPOMCTS_CONV`(无 MoE 的深卷积残差, 无档位) 是**同一族的两格**,
        比分表上若同名就完全没法归因。
     */
     case ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT:
-        return QStringLiteral("监督蒸馏+MCTS (MoE卷积残差+思维链)");
+        return QStringLiteral("ppo + mcts + alphazero + moe + convres + cot");
     /*
        [2026-11 O17] actor/critic **共享 trunk** 的 token-MoE (新类 SharedTrunkNet)。
        名字里必须写"共享trunk" —— 它与 "seq+token级MoE" 是**同一个骨干只换头怎么接**,
        两者若同名, 比分表上就完全没法归因 (这也正是它存在的意义)。
     */
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED:
-        return QStringLiteral("监督蒸馏+MCTS (token级MoE/共享trunk)");
+        return QStringLiteral("ppo + mcts + alphazero + seq + tokmoe + shared");
     /*
        [2026-11] 第十支: 骨干与 "监督蒸馏+MCTS (稀疏MoE+MLP专家)" **完全相同**,
        差别只有"默认开着第一档思维链"。名字里必须写明"思维链" —— 两支若同名,
        比分表上就完全没法归因 (这一支存在的意义正是那个对照)。
     */
     case ChessBoard::AGENT_PPOMCTS_MLP_COT:
-        return QStringLiteral("监督蒸馏+MCTS (MLP专家+思维链)");
+        return QStringLiteral("ppo + mcts + alphazero + moe + mlp + cot");
     /*
        [2026-11] 第十一支: 骨干与 "监督蒸馏+MCTS (稀疏MoE+MLP专家)" **完全相同**, 差别只有
        奖励口径 (贪婪杀敌: 材质 x0.2 + 每子 +0.03 / 终局 x0.15 / 纯材质势能)。
@@ -141,14 +185,14 @@ QString agentDisplayName(ChessBoard::AgentType type)
        (这一支存在的意义正是那个对照)。
     */
     case ChessBoard::AGENT_PPOMCTS_MLP_KILL:
-        return QStringLiteral("监督蒸馏+MCTS (MLP专家+贪婪杀敌)");
+        return QStringLiteral("ppo + mcts + alphazero + moe + mlp + kill");
     /*
        [2026-11] 第十二支: 基座是 token-MoE (序列 Transformer + 每格路由), 奖励换成同一套
        稠密口径 (注册表 kDenseRewardRegs 里的一条)。名字必须写明"token级MoE+贪婪杀敌"
        —— 与基座 "seq+token级MoE" 若同名, 比分表上完全没法归因。
     */
     case ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL:
-        return QStringLiteral("监督蒸馏+MCTS (token级MoE+贪婪杀敌)");
+        return QStringLiteral("ppo + mcts + alphazero + seq + tokmoe + kill");
     }
     return QStringLiteral("agent");
 }

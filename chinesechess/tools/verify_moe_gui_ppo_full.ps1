@@ -100,14 +100,20 @@ function PanelText($root, [int]$minLen = 400) {
 function PpoTbSection([string]$text) {
     if ($text -eq "") { return "" }
     $lines = $text -split "`r?`n"
+    # [2026-12-25] Model names are the "component list" form now: lowercase tokens joined
+    # by " + " (see docs/opt_ledger_2026_12.md section 10.4). The old literal "PPO+MCTS"
+    # no longer exists, so the identity pattern accepts EITHER form; the "not MLP" half is
+    # what still separates this agent from the MLP-expert variant (-match is case
+    # insensitive in PowerShell, so "MLP" also matches the new "mlp" token).
+    $ppoPat = "(PPO\+MCTS|ppo \+ mcts \+ alphazero)"
     $startIdx = -1
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match "PPO\+MCTS" -and $lines[$i] -notmatch "MLP") { $startIdx = $i; break }
+        if ($lines[$i] -match $ppoPat -and $lines[$i] -notmatch "MLP") { $startIdx = $i; break }
     }
     if ($startIdx -lt 0) { return "" }
     $out = @()
     for ($i = $startIdx; $i -lt $lines.Count; $i++) {
-        if ($i -gt $startIdx -and $lines[$i] -match "PPO\+MCTS") { break }
+        if ($i -gt $startIdx -and $lines[$i] -match $ppoPat) { break }
         $out += $lines[$i]
     }
     return ($out -join "`n")

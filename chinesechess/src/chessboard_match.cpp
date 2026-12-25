@@ -995,8 +995,13 @@ ChessBoard::MatchStats ChessBoard::matchAgents(AgentType typeA, AgentType typeB,
                 "[BC] 本场没有做行为克隆: %1")
                 .arg(m_matchMode.load() == MATCH_TRAIN
                          ? QStringLiteral("A/B 两边都不是能做 BC 学生的 agent "
-                                          "(只有 PPO+MCTS / PPO+MCTS(MLP专家) / SAC+AZ / "
-                                          "SAC+AZ-MoE / SAC+AZ-MoE-MLP 这五支能做学生)")
+                                          "(只有 %1 / %2 / %3 / %4 / %5 这五支能做学生)")
+                               /* [2026-12-25] 模型名走单一来源 (agentDisplayName), 不手抄 */
+                               .arg(agentDisplayName(AGENT_PPOMCTS),
+                                    agentDisplayName(AGENT_PPOMCTS_MLP),
+                                    agentDisplayName(AGENT_SACAZ),
+                                    agentDisplayName(AGENT_SACAZ_MOE),
+                                    agentDisplayName(AGENT_SACAZ_MOE_MLP))
                          : QStringLiteral("对弈模式不是\"训练对局\" (评估/只对弈模式下"
                                           " 权重必须不变, 而 BC 是学习)")));
         }

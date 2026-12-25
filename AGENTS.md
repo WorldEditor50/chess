@@ -227,7 +227,7 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 | `chinesechess/docs/encoding_safety_for_agents_2026_11.md` | 编码安全（本文件规则 8 的展开） |
 | `chinesechess/docs/llm_asm_borrow_plan_2026_12.md` | 优化台账；Part 17 是唯一权威台账，Part 0 是一句话结论 |
 | `chinesechess/docs/agent_strength_fixes_2026_12.md` | **棋力线一页速查**：问题清单（症状 / 根因 / 优化方法 / 读数 / 提交 / 回退开关）+ 方法学 + 无效方向 + 复跑清单 + 回归闸门；**§12 = 2026-12-23/24 那一轮的优化方法与实验结论** |
-| `chinesechess/docs/opt_ledger_2026_12.md` | **优化建议总台账（2026-12-24/25）**：**27 项**逐条状态（有效 / No-Go / 待拍板）+ 读数 + 复跑；**§0.1 是方法学七条、§0.2 是"方法 → 结论 → 读数"一览**；**§8 = 待做+待拍板那 7 项的实现与读数、§9 = 搜索深度专题（模拟阶梯 / 等时口径 / 训练标签）、§10 = 落到界面程序（行为克隆走 SFT / 关闭走 RL + 训练 clone 叶子口径对齐）**；策略目标分家（监督蒸馏 vs 真 PPO）之后的全部臂都在这里 |
+| `chinesechess/docs/opt_ledger_2026_12.md` | **优化建议总台账（2026-12-24/25）**：**27 项**逐条状态（有效 / No-Go / 待拍板）+ 读数 + 复跑；**§0.1 是方法学七条、§0.2 是"方法 → 结论 → 读数"一览**；**§8 = 待做+待拍板那 7 项的实现与读数、§9 = 搜索深度专题（模拟阶梯 / 等时口径 / 训练标签）、§10 = 落到界面程序（行为克隆走 SFT / 关闭走 RL + 训练 clone 叶子口径对齐 + **§10.4 模型名统一成 `ppo + mcts + alphazero + moe + mlp` 组件清单格式，含旧名→新名对照表**）**；策略目标分家（监督蒸馏 vs 真 PPO）之后的全部臂都在这里 |
 | `chinesechess/docs/agent_strength_eval_2026_12.md` | 棋力线的**原始读数**（§9–§14 是 2026-12 的修复与逐 agent 对局；**§15 = 2026-12-24/25 的搜索深度读数：模拟阶梯 / 等时口径 / 训练标签**；口径 / CI / 配对检验都在这里） |
 | `chinesechess/docs/agent_training_flow_2026_12.md` | **训练流程记录**（SFT→vs mcts-800→vs ab-1..4→混合，rollout 64 手、SFT 软目标）+ **ab-agent 深度阶梯的实测代价**（ab-5..9 哪些能做）+ seq/mlp 的对齐对照 |
 | `chinesechess/docs/tjong_style_training_2026_12.md` | **Tjong 风格训练**：AWR（`awrLearnFromReplay`）+ fan backward + 和棋稠密化 + 辅助任务（计划）+ 统一训练流程（计划）；规则 10 的四段评估、读数与待决策点 |

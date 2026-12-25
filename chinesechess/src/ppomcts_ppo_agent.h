@@ -70,12 +70,16 @@ public:
     }
 
     /*
-       名字里必须写清"裁剪代理 + GAE"：两个 agent 会在同一张比分表/同一条曲线上出现，
-       同名 = 读数没法归因（本仓库在"两支 PPO 同名"上栽过）。
+       [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的
+       agentDisplayName)。这一支是**基准/探针专用**的"真 PPO 目标"配置
+       (`policyObjective = ClippedPpo`, 裁剪代理 + GAE) —— 名字里用 `clipped-gae` 标明它与
+       "监督蒸馏目标的同骨干 agent" 不是同一支 (同名 = 读数没法归因, 本仓库栽过)。
+       ⚠ 界面那条路不再靠这个名字区分口径: 界面由**行为克隆开关**切 SFT/RL
+         (见 docs/opt_ledger_2026_12.md §10)。
     */
     std::string getName() const override
     {
-        return "真PPO(裁剪代理+GAE)+MCTS";
+        return "ppo + mcts + alphazero + clipped-gae";
     }
 };
 

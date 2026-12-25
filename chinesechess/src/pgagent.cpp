@@ -38,7 +38,8 @@ Step PGEagent::getBestMove(int color)
 
 std::string PGEagent::getName() const
 {
-    return "Policy Gradient (REINFORCE)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "policy-gradient + reinforce";
 }
 
 /* ------------------------------------------------------------------ */

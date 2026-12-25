@@ -79,7 +79,8 @@ Step MCTS::getBestMove(int color)
 
 std::string MCTS::getName() const
 {
-    return "MCTS (C=" + std::to_string(C) + ")";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "mcts + c=" + std::to_string(C);
 }
 
 void MCTS::clearTree()

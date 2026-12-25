@@ -1,4 +1,4 @@
-﻿# tools/verify_value_curve.ps1
+# tools/verify_value_curve.ps1
 #
 # End-to-end check of the VALUE-EVALUATION curve (2026-10 user wording:
 # "在奖励窗口增加一个 tab 显示价值评估曲线" / "如何确定 critics 输出的价值评估是有效的").
@@ -37,8 +37,8 @@ param(
     [int]$Games = 2,
     [int]$StartupTimeoutSec = 150,
     [int]$MatchTimeoutSec = 900,
-    [string]$AgentA = "PPO+MCTS (AlphaZero,",     # 稀疏MoE+MLP专家 (student, has V head)
-    [string]$AgentB = "Alpha-Beta L3"             # decisive opponent
+    [string]$AgentA = "ppo + mcts + alphazero + moe + mlp", # MoE+MLP 骨干 (student, has V head)
+    [string]$AgentB = "alpha-beta + depth 3"                # decisive opponent
 )
 
 $ErrorActionPreference = "Stop"

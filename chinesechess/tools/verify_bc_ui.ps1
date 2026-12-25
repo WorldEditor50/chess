@@ -1,4 +1,4 @@
-﻿# tools/verify_bc_ui.ps1
+# tools/verify_bc_ui.ps1
 #
 # Verifies the IN-MATCH behavior-cloning option in the real GUI (2026-10):
 #   pick A = a BC-capable agent, B = a NON-Alpha-Beta opponent (MCTS)  ->  the
@@ -49,15 +49,17 @@ param(
     # pretraining checkbox stays ENABLED and ON while a BC teacher is selected (the direct
     # answer to the user's question) and then asserts BC still accumulates samples/updates.
     [switch]$KeepPreTrain,
-    # ASCII substrings that pick the A/B rows. The trailing comma in the student token is
-    # what makes it unambiguous: the TB variant is "PPO+MCTS (AlphaZero)" and would match
-    # the shorter prefix too. The MLP variant is the cheap one (~25x) -- and it is the one
-    # whose self-check line this script also reads.
-    [string]$StudentMatch = "PPO+MCTS (AlphaZero,",
+    # ASCII substrings that pick the A/B rows.
+    # [2026-12-25] Model names are now the "component list" form (lowercase tokens joined
+    # by " + ", see docs/opt_ledger_2026_12.md section 10.4). The full token string is what
+    # makes this unambiguous now: every other PPO row differs in backbone/cot/kill tokens,
+    # so exactly one row matches. The MLP variant is the cheap one (~25x) -- and it is the
+    # one whose self-check line this script also reads.
+    [string]$StudentMatch = "ppo + mcts + alphazero + moe + mlp",
     # [2026-10] The OPPONENT is deliberately a NON-Alpha-Beta agent (MCTS 800). That is the
     # whole point of the new semantics ("与将要对弈的对方 agent ... 无关"): the teacher comes
     # from the dropdown, so BC must run even when nobody on the board is an AB.
-    [string]$OpponentMatch = "MCTS (800",
+    [string]$OpponentMatch = "mcts + 800sims",
     # Teacher selected in the dropdown (its item text carries the ASCII marker "depth=N").
     # [2026-10] Default is depth=2, and that is deliberate: the soft-target switch is exercised
     # by this run, and with depth=1 the soft target **degenerates to one-hot** (there is only
@@ -67,10 +69,11 @@ param(
     # Negative control: a pair with NO BC-capable student at all (pure search vs pure
     # search) => the dropdown must stay disabled. Note this is NOT "no AB opponent" any
     # more: under the 2026-10 semantics an AB opponent is irrelevant.
-    [string]$NoStudentAMatch = "MCTS (800",
-    [string]$NoStudentBMatch = "Alpha-Beta L1",
+    [string]$NoStudentAMatch = "mcts + 800sims",
+    [string]$NoStudentBMatch = "alpha-beta + depth 1",
     # A pure-search agent for the human-game AI row (see the negative-control comment).
-    [string]$PureSearchMatch = "Alpha-Beta Pruning",
+    # [2026-12-25] was "Alpha-Beta Pruning" (the old label of AGENT_ALPHABETA = depth 4).
+    [string]$PureSearchMatch = "alpha-beta + depth 4",
     # [2026-10] 人机那一段的两个刻度 (都是"脚本怎么打这一局", 与产品口径无关):
     #  - MoveSettleMs: 点完一对 from/to 之后等多久再继续。**故意偏短**: 那一步不合法的
     #    时候不会有任何反应, 而"等得久"只会让整段变慢 —— 真正的判据在下面对面板文本的

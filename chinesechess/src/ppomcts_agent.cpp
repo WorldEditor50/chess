@@ -319,25 +319,32 @@ Step PPOMCTSAgent::getBestMove(int color)
  */
 std::string PPOMCTSAgent::getName() const
 {
+    /*
+       [2026-12-25 用户口径] 模型名统一成"组件清单"格式:
+           `ppo + mcts + alphazero + moe + mlp`
+       规范与 token 表见 chessboard_agentmeta.cpp 的 agentDisplayName() 上面那段注释。
+       这里按**实际骨干**出名字 (backbone 成员), 且与界面的下拉框/显示名同一套词表 ——
+       名字里不写"监督蒸馏"/"真PPO": 训练口径现在由行为克隆开关决定 (BC 开 ⇒ SFT / 关 ⇒ RL)。
+    */
     if (backbone == Backbone::MlpExperts) {
-        return "监督蒸馏+MCTS (AlphaZero, MLP专家)";
+        return "ppo + mcts + alphazero + moe + mlp";
     }
     if (backbone == Backbone::LayerExperts) {
-        return "监督蒸馏+MCTS (AlphaZero, 廉价专家/无MHA)";
+        return "ppo + mcts + alphazero + moe + layer";
     }
     if (backbone == Backbone::SeqExperts) {
-        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer专家)";
+        return "ppo + mcts + alphazero + moe + seq";
     }
     if (backbone == Backbone::SeqThenMlpExperts) {
-        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer提特征+MoE MLP专家)";
+        return "ppo + mcts + alphazero + seq + moe + mlp";
     }
     if (backbone == Backbone::SeqTokenMoe) {
-        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer+token级MoE)";
+        return "ppo + mcts + alphazero + seq + tokmoe";
     }
     if (backbone == Backbone::SeqPlain) {
-        return "监督蒸馏+MCTS (AlphaZero, 序列Transformer主干/无路由)";
+        return "ppo + mcts + alphazero + seq + plain";
     }
-    return "监督蒸馏+MCTS (AlphaZero)";
+    return "ppo + mcts + alphazero";
 }
 
 /* ------------------------------------------------------------------
@@ -2018,8 +2025,8 @@ std::string PPOMCTSAgent::selfCheckReport() const
     out += "\n";
     switch (backbone) {
     case Backbone::MlpExperts:
-        out += "  界面 agent 类型 监督蒸馏+MCTS-MLP (AGENT_PPOMCTS_MLP): MlpExpert "
-               "(2 层 tanh MLP, 隐层 64) 便宜 ~25x, 容量小 ~21x (2.45 M vs 52.4 M 参数)\n";
+        out += "  界面 agent 类型 ppo + mcts + alphazero + moe + mlp (AGENT_PPOMCTS_MLP): "
+               "MlpExpert (2 层 tanh MLP, 隐层 64) 便宜 ~25x, 容量小 ~21x (2.45 M vs 52.4 M 参数)\n";
         break;
     case Backbone::LayerExperts:
         out += "  实验骨干 (未接界面): Layer<Gelu> 专家 —— **无 MHA**, 每个专家 d²+d 参数\n";
@@ -2053,8 +2060,8 @@ std::string PPOMCTSAgent::selfCheckReport() const
         break;
     }
     case Backbone::TbExperts:
-        out += "  界面 agent 类型 监督蒸馏+MCTS (AGENT_PPOMCTS): TransformerBlock 专家"
-               " (E=4 top-1), 现役骨干\n";
+        out += "  TransformerBlock 专家 (E=4 top-1) —— 旧默认骨干; "
+               "界面 AGENT_PPOMCTS 现在走 SeqExperts (序列 Transformer)\n";
         break;
     case Backbone::ConvExperts:
         /*

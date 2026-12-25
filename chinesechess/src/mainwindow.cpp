@@ -35,8 +35,17 @@ struct AgentChoice {
     ChessBoard::AgentType type;
 };
 
+/*
+   [2026-12-25 用户口径] **下拉框的模型名统一成"组件清单"格式** ——
+   用户原话: "重新命名下拉框的模型名，按照类似 ppo + mcts + alphazero + moe + mlp 格式命名"。
+   规范与 token 表写在 `chessboard_agentmeta.cpp` 的 `agentDisplayName()` 上面那段注释里;
+   这里的 `name` 必须与 `agentDisplayName(type)` **逐字相同**（对弈日志/奖励曲线/比分表/
+   BC 老师下拉框都读那一个函数）—— 下拉框写着 A、报告写着 B 是最难查的一类不一致。
+   ⚠ 名字里**不写"监督蒸馏"/"真PPO"**: 训练口径由行为克隆开关决定 (BC 开 ⇒ SFT / 关 ⇒ RL,
+     见 docs/opt_ledger_2026_12.md §10), 不由 agent 类型决定。
+*/
 const AgentChoice kAgents[] = {
-    { "Alpha-Beta Pruning (深度=4)", ChessBoard::AGENT_ALPHABETA },
+    { "alpha-beta + depth 4", ChessBoard::AGENT_ALPHABETA },
     /*
        ---- Alpha-Beta 的三档弱等级 (2026-09, 用户口径: "1 到 3 level 加入下拉框") ----
        同一个搜索 (ABAgent), **只有深度不同**: L1=1 / L2=2 / L3=3。
@@ -48,10 +57,10 @@ const AgentChoice kAgents[] = {
        "轮到它走"时不会训练, 也不上报训练损失 (损失曲线上没有它的点, 这是正确行为);
        在自检面板里会写明这一句, 免得"没有曲线"被读成"训练没跑起来"。
     */
-    { "Alpha-Beta L1 (深度=1, 最弱)", ChessBoard::AGENT_AB_L1 },
-    { "Alpha-Beta L2 (深度=2)",       ChessBoard::AGENT_AB_L2 },
-    { "Alpha-Beta L3 (深度=3)",       ChessBoard::AGENT_AB_L3 },
-    { "MCTS (800次模拟)",            ChessBoard::AGENT_MCTS },
+    { "alpha-beta + depth 1",       ChessBoard::AGENT_AB_L1 },
+    { "alpha-beta + depth 2",       ChessBoard::AGENT_AB_L2 },
+    { "alpha-beta + depth 3",       ChessBoard::AGENT_AB_L3 },
+    { "mcts + 800sims",             ChessBoard::AGENT_MCTS },
     /*
        ================================================================
        [2026-10 第四轮] **混合对手池** (用户口径: "增加 B 方混合 agent")
@@ -66,7 +75,7 @@ const AgentChoice kAgents[] = {
        自检面板里报的是"本场构成 + 抽签口径 + 深度→界面档位映射"(它没有权重可报)。
        池子的权重与采样**唯一定义**在 src/rl/mixed_opponents.hpp, 与训练侧的陪练池同源。
     */
-    { "混合对手池 (MCTS+AB1-4)",     ChessBoard::AGENT_MIXED_POOL },
+    { "mixed-pool + mcts + ab1-4",   ChessBoard::AGENT_MIXED_POOL },
     /*
        ================================================================
        [2026-10 用户口径] 下拉框移除 PG / DQN / SAC 行为还原版(两支)
@@ -104,7 +113,7 @@ const AgentChoice kAgents[] = {
          SAC+MCTS+AZ (稀疏MoE + TB 专家)
        两组各自是"同一份实现 + 不同 Backbone" (见 chessboard.h 的枚举注释与 rl/ppo.h)。
     */
-    { "监督蒸馏+MCTS (AlphaZero)",        ChessBoard::AGENT_PPOMCTS },
+    { "ppo + mcts + alphazero + moe + seq", ChessBoard::AGENT_PPOMCTS },
     /*
        监督蒸馏+MCTS 的另一个骨干: 稀疏 MoE + **MLP 专家** (E=8 top-2) —— 也就是 2026-09
        那次改版之前 PPO 用的配置 (见 rl/ppo.h 顶部那张实测表)。
@@ -112,7 +121,7 @@ const AgentChoice kAgents[] = {
          MlpExpert 便宜 ~25x (前向 0.139 ms vs TB 3.59 ms)、容量小 ~18x
          (2.15 M vs 38.0 M 参数), 所以同一时间预算下它能跑更多模拟 (PPO_MLP_SIMS=1600)。
     */
-    { "监督蒸馏+MCTS (AlphaZero, 稀疏MoE+MLP专家)", ChessBoard::AGENT_PPOMCTS_MLP },
+    { "ppo + mcts + alphazero + moe + mlp", ChessBoard::AGENT_PPOMCTS_MLP },
     /*
        [2026-10-17 用户口径] 监督蒸馏+MCTS 的**第三个骨干**: **无 MoE 的深 ConvResNet**
        (`Backbone::ConvDense`, 独立类 `PPOMCTSConvAgent`)。
@@ -129,7 +138,7 @@ const AgentChoice kAgents[] = {
        ⚠ MoE 版**没有删**: `Backbone::ConvExperts` 仍在, bench/train 工具与
          `chinesechess/docs/conv_resnet_agent_2026_10.md` 的读数仍靠它对照。
     */
-    { "监督蒸馏+MCTS (深卷积残差,无MoE)",  ChessBoard::AGENT_PPOMCTS_CONV },
+    { "ppo + mcts + alphazero + convres",   ChessBoard::AGENT_PPOMCTS_CONV },
     /*
        [2026-12-18 用户口径] **MoE 卷积残差 + 思维链** —— 用户:
        "增加 ppo + mcts + alphazero + moe + convres + cot agent 到 gui 程序"。
@@ -140,7 +149,7 @@ const AgentChoice kAgents[] = {
            actor 1,291,884 参数, 与本支骨干逐位相同）⇒ 装上界面就有真权重;
          * 模拟预算跟档位走（`cotMainSims()`, 与 MLP+思维链 同一口径）。
     */
-    { "监督蒸馏+MCTS (MoE卷积残差+思维链)", ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT },
+    { "ppo + mcts + alphazero + moe + convres + cot", ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT },
     /*
        [2026-10 第五轮 用户口径] 监督蒸馏+MCTS 的**第四个骨干** —— 用户:
        "整理以上方法实现新的 agent, 实现全新的 Transformer 适配方案, MLP 专家也同样适配优化"。
@@ -149,7 +158,7 @@ const AgentChoice kAgents[] = {
        差别只有骨干; 权重前缀独立: weights/ppomcts_seqmlp_agent.dat_actor / _critic。
        代价: 每模拟与 seq 那一支同档 (~3.7-4.0 ms), 所以模拟预算同为 PPO_SIMS = 1600。
     */
-    { "监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家)", ChessBoard::AGENT_PPOMCTS_SEQMLP },
+    { "ppo + mcts + alphazero + seq + moe + mlp", ChessBoard::AGENT_PPOMCTS_SEQMLP },
     /*
        [2026-10 第五轮 用户口径] 监督蒸馏+MCTS 的**第五个骨干 / token 级 MoE** —— 用户:
        "按设计实现新的 agent" (设计文档 chinesechess/docs/token_moe_design.md)。
@@ -159,7 +168,7 @@ const AgentChoice kAgents[] = {
        算法/搜索/训练与其余几支 PPO 是同一份代码; 权重前缀独立:
        weights/ppomcts_tokmoe_agent.dat_actor / _critic (权重里带 #TOKMOE 标记)。
     */
-    { "监督蒸馏+MCTS (seq+token级MoE)",   ChessBoard::AGENT_PPOMCTS_TOKMOE },
+    { "ppo + mcts + alphazero + seq + tokmoe", ChessBoard::AGENT_PPOMCTS_TOKMOE },
     /*
        [2026-10 第五轮 · 下一步实验] 监督蒸馏+MCTS 的**第六个骨干 / 无路由对照臂** ——
        单 trunk 序列 Transformer + **共享 FFN** (没有棋盘级、也没有每格路由)。
@@ -169,7 +178,7 @@ const AgentChoice kAgents[] = {
        FFN 参数)。权重前缀独立: weights/ppomcts_seqplain_agent.dat_actor / _critic。
        代价与 seq 同档 (~2.1 ms/模拟), 所以模拟预算同为 PPO_SIMS = 1600。
     */
-    { "监督蒸馏+MCTS (seq主干/无路由)", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
+    { "ppo + mcts + alphazero + seq + plain", ChessBoard::AGENT_PPOMCTS_SEQPLAIN },
     /*
        [2026-12 用户口径] **循环深度 (1 块 × loopK, 权重共享)**: 与"seq主干/无路由"同一个
        seq token 化, 差别是每个 block 应用 2 次 (权重共享) —— A2 臂。
@@ -179,7 +188,7 @@ const AgentChoice kAgents[] = {
        用户口径的显式要求, 不是"更可能赢"的结论。
        权重前缀独立: weights/ppomcts_seqloop_agent.dat_actor / _critic (带 #LOOP:2 标记)。
     */
-    { "监督蒸馏+MCTS (seq主干/循环深度)",  ChessBoard::AGENT_PPOMCTS_SEQLOOP },
+    { "ppo + mcts + alphazero + seq + loop", ChessBoard::AGENT_PPOMCTS_SEQLOOP },
     /*
        [2026-11 用户口径] **MLP 专家 + 第一档思维链**: 骨干与上面那个 "稀疏MoE+MLP专家"
        完全相同, 差别只有"默认开着 C1 PV / C2 复核 / C3 候选带宽 / C6 决策说明"。
@@ -187,7 +196,7 @@ const AgentChoice kAgents[] = {
        模拟预算按**总模拟数**与其它 PPO 骨干对齐 (1160 -> 总 1595≈1600), 见
        chessboard.cpp 的 PPO_MLP_COT_SIMS。权重前缀独立: weights/ppomcts_mlp_cot_agent.dat_*
      */
-    { "监督蒸馏+MCTS (MLP专家+思维链)",    ChessBoard::AGENT_PPOMCTS_MLP_COT },
+    { "ppo + mcts + alphazero + moe + mlp + cot", ChessBoard::AGENT_PPOMCTS_MLP_COT },
     /*
        [2026-11 用户口径] **MLP 专家 + 贪婪杀敌**: 骨干与上面那个 "稀疏MoE+MLP专家"
        完全相同, 差别只有**奖励口径** —— 材质 x0.2 + 每吃一个子再 +0.03 / 终局 ±1 缩到 ±0.15 /
@@ -204,15 +213,15 @@ const AgentChoice kAgents[] = {
        模拟预算与 mlp 同档 (PPO_SIMS = 1600)。权重前缀独立:
        weights/ppomcts_mlp_kill_agent.dat_actor / _critic
     */
-    { "监督蒸馏+MCTS (MLP专家+贪婪杀敌)",  ChessBoard::AGENT_PPOMCTS_MLP_KILL },
+    { "ppo + mcts + alphazero + moe + mlp + kill", ChessBoard::AGENT_PPOMCTS_MLP_KILL },
     /*
        [2026-11 用户口径] **token级MoE + 贪婪杀敌**: 骨干与上面 "seq+token级MoE" 完全相同,
        差别只有**奖励口径** (同一套稠密口径, 见 ChessBoard 的 kDenseRewardRegs 注册表)。
        它在这里的理由与 MLP 那一对相同: 同一骨干、同一搜索、同一预算, 只换奖励 ⇒ 可归因。
        预算与基座同档 (1400)。权重前缀独立: weights/ppomcts_tokmoe_kill_agent.dat_actor/_critic
     */
-    { "监督蒸馏+MCTS (token级MoE+贪婪杀敌)", ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL },
-    { "DQN+MCTS (AlphaZero)",        ChessBoard::AGENT_DQNMCTS },
+    { "ppo + mcts + alphazero + seq + tokmoe + kill", ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL },
+    { "dqn + mcts + alphazero",      ChessBoard::AGENT_DQNMCTS },
     /*
        [2026-09 dev-dqnmcts-moetb] **同一个算法, 另一个骨干** —— 与上面那一项成对排列
        (房子里的惯例: "同算法不同骨干"挨着放, 才能直接选中互相对弈比较)。
@@ -230,12 +239,12 @@ const AgentChoice kAgents[] = {
        (所以这里两行用宏分叉: 面板上的字不许与真实骨干对不上)。
     */
 #if defined(DQNMCTS_MOE_EXPERT_SEQ) && DQNMCTS_MOE_EXPERT_SEQ
-    { "DQN+MCTS (稀疏MoE+序列专家)", ChessBoard::AGENT_DQNMCTS_MOE },
+    { "dqn + mcts + alphazero + moe + seq", ChessBoard::AGENT_DQNMCTS_MOE },
 #else
-    { "DQN+MCTS (稀疏MoE+TB专家)",   ChessBoard::AGENT_DQNMCTS_MOE },
+    { "dqn + mcts + alphazero + moe + tb",  ChessBoard::AGENT_DQNMCTS_MOE },
 #endif
-    { "EVAB (学会评估的 Alpha-Beta)", ChessBoard::AGENT_EVAB },
-    { "SAC+MCTS+AlphaZero (最大熵搜索)", ChessBoard::AGENT_SACAZ },
+    { "evab + alpha-beta",           ChessBoard::AGENT_EVAB },
+    { "sac + mcts + alphazero + maxent", ChessBoard::AGENT_SACAZ },
     /*
        同一个算法, 骨干换成"稀疏路由 MoE + 专家" (E=4, top-1)。
        与上一项相比: 参数量大 ~4 倍 (4 个专家), 算力只算 1 个专家 —— 实测
@@ -244,9 +253,9 @@ const AgentChoice kAgents[] = {
        隐含对齐表示 1710 = 19×90), 权重前缀随之换成 weights/sacaz_moe_seq_shared_agent。
     */
 #if defined(SACAZ_MOE_EXPERT_SEQ) && SACAZ_MOE_EXPERT_SEQ
-    { "SAC+MCTS+AlphaZero (稀疏MoE+序列专家)", ChessBoard::AGENT_SACAZ_MOE },
+    { "sac + mcts + alphazero + maxent + moe + seq", ChessBoard::AGENT_SACAZ_MOE },
 #else
-    { "SAC+MCTS+AlphaZero (稀疏MoE+TB专家)", ChessBoard::AGENT_SACAZ_MOE },
+    { "sac + mcts + alphazero + maxent + moe + tb",  ChessBoard::AGENT_SACAZ_MOE },
 #endif
     /*
        [2026-09 独立类] 同算法、骨干换成**稀疏 MoE + MLP 专家** (E=8, top-2) 的那一支,
@@ -254,7 +263,7 @@ const AgentChoice kAgents[] = {
        实测比上面那一支便宜 (2.90 M 参数 / ~2.9 ms/模拟 vs 57.6 M / ~5.4 ms),
        所以模拟次数给到 SACAZ_MOE_MLP_SIMS = 40。
     */
-    { "SAC+MCTS+AlphaZero (稀疏MoE+MLP专家)", ChessBoard::AGENT_SACAZ_MOE_MLP },
+    { "sac + mcts + alphazero + maxent + moe + mlp", ChessBoard::AGENT_SACAZ_MOE_MLP },
     /*
        (原来这里还有两支 SAC 的 59e5233 **行为还原版**: MLP 骨干与 MoE+TB 骨干。
         2026-10 按用户口径从下拉框移除 —— 理由与实测省下的时间见本表顶部那段注释。

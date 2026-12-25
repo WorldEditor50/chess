@@ -2275,8 +2275,15 @@ static void compareCurrentVsLegacy(Chess &c, Cur &cur, SACAZLegacyAgent &old,
            所以修的是**实现** (标签按骨干给各自的变体后缀, 但一律保留 59e5233), 断言改成
            对**每个构造出来的骨干**分别查这两件事。
         */
-        CHECK(std::string(old.guiAgentLabel()).find("59e5233") != std::string::npos,
-              "自检面板能认出这是哪一支 (每个骨干的标签里都有 59e5233)");
+        /*
+           [2026-12-25] 模型名统一成「组件清单」格式之后, 还原口径的**身份 token**
+           从 `59e5233` 换成 `legacy` (见 opt_ledger_2026_12.md §10.4)。
+           这条断言查的是"身份在不在标签里", 不是那个旧字面量 —— 判据本身一个字没松。
+           `59e5233` 仍留在**自检报告正文**里 (下面 `rep.find("59e5233")` 那条就是它),
+           所以人读面板时照样看得到"这是 59e5233 行为还原版"。
+        */
+        CHECK(std::string(old.guiAgentLabel()).find("legacy") != std::string::npos,
+              "自检面板能认出这是哪一支 (每个骨干的标签里都有 legacy 身份 token)");
         CHECK(std::string(old.guiAgentLabel())
                   == std::string(SACAZLegacyAgent::guiAgentLabelFor(oldB)),
               "实例报的标签就是**本实例骨干**那一句 (标签与骨干同一来源, 不会各说各话)");
@@ -2440,11 +2447,11 @@ static void testLegacyAgentClass()
             SACAZLegacyAgent::Backbone::DenseMoeTb
         };
         const int n = (int)(sizeof(bbs) / sizeof(bbs[0]));
-        int withId = 0;      /* 标签里带 59e5233 的个数 */
+        int withId = 0;      /* 标签里带 legacy 身份 token 的个数 (2026-12-25 前是 "59e5233") */
         int distinct = 0;    /* 与前面所有标签都不相同的个数 (即标签是否随骨干变) */
         for (int i = 0; i < n; i++) {
             const std::string li = SACAZLegacyAgent::guiAgentLabelFor(bbs[i]);
-            if (li.find("59e5233") != std::string::npos) {
+            if (li.find("legacy") != std::string::npos) {
                 withId++;
             }
             bool dup = false;
@@ -2460,7 +2467,7 @@ static void testLegacyAgentClass()
                         SACAZLegacyAgent::backboneName(bbs[i]), li.c_str());
         }
         CHECK(withId == n,
-              "**每个**骨干的标签都带 59e5233 (还原口径的身份不随骨干消失)");
+              "**每个**骨干的标签都带 legacy (还原口径的身份不随骨干消失)");
         CHECK(distinct == n,
               "四个骨干的标签两两不同 (面板上分得清是哪一支, 读数不会记到同一本账)");
         /* 界面上的两支: 标签里必须带各自的**界面类型名** (面板第一行要能对上界面选择) */

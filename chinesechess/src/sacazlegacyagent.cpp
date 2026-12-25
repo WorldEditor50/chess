@@ -307,32 +307,32 @@ const char *SACAZLegacyAgent::guiAgentLabelFor(Backbone b)
     switch (b) {
     case Backbone::Mlp:
         /* 界面类型 AGENT_SACAZ_OLD (与 AGENT_SACAZ 同骨干) */
-        return "SAC+AZ-59e5233 (AGENT_SACAZ_OLD, 行为还原版)";
+        /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+        return "sac + mcts + alphazero + legacy + mlp (AGENT_SACAZ_OLD, 行为还原版)";
     case Backbone::SparseMoeTb:
         /* 界面类型 AGENT_SACAZ_OLD_MOE (与 AGENT_SACAZ_MOE 同骨干) */
 #if defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ
         /* 口径一字不改, 变的只有专家 —— 标签里必须写出这一点, 否则与 TB 那一支混账 */
-        return "SAC+AZ-59e5233-MoE (AGENT_SACAZ_OLD_MOE, 还原口径 + 稀疏MoE/序列Transformer专家)";
+        return "sac + mcts + alphazero + legacy + moe + seq (AGENT_SACAZ_OLD_MOE, 还原口径)";
 #else
-        return "SAC+AZ-59e5233-MoE (AGENT_SACAZ_OLD_MOE, 还原口径 + 稀疏MoE/TB专家)";
+        return "sac + mcts + alphazero + legacy + moe + tb (AGENT_SACAZ_OLD_MOE, 还原口径)";
 #endif
     case Backbone::SparseMoeMlp:
         /*
            不是界面类型: 这一支只在 test/bench 里构造 (test_sacaz [14] 就是它 ——
            "TanhNorm 顶替那一层"的回归检验发生在这个骨干上)。
         */
-        return "SAC+AZ-59e5233-MoE-MLP (非界面骨干: 稀疏MoE(MLP专家), 只在 test/bench 构造)";
+        return "sac + mcts + alphazero + legacy + moe + mlp (非界面骨干, 只在 test/bench 构造)";
     case Backbone::DenseMoeTb:
         /* 不是界面类型: "等参数不等算力"的对照组, 也只在 test/bench 构造 */
 #if defined(SACAZ_LEGACY_MOE_EXPERT_SEQ) && SACAZ_LEGACY_MOE_EXPERT_SEQ
-        return "SAC+AZ-59e5233-DenseTB (非界面骨干: 稠密MoE(序列Transformer专家)对照,"
-               " 只在 test/bench 构造)";
+        return "sac + mcts + alphazero + legacy + dense-moe + seq (非界面骨干, 只在 test/bench 构造)";
 #else
-        return "SAC+AZ-59e5233-DenseTB (非界面骨干: 稠密MoE(TB专家)对照, 只在 test/bench 构造)";
+        return "sac + mcts + alphazero + legacy + dense-moe + tb (非界面骨干, 只在 test/bench 构造)";
 #endif
     default:
         /* 兜底也保留 59e5233: 以后再加骨干时, "身份丢失"不会以这种方式静默发生 */
-        return "SAC+AZ-59e5233-? (未知骨干; 口径仍是 59e5233 还原版)";
+        return "sac + mcts + alphazero + legacy + ? (未知骨干; 口径仍是 59e5233 还原版)";
     }
 }
 
@@ -510,8 +510,12 @@ SACAZLegacyAgent::SACAZLegacyAgent(Chess &chess_,
 
 std::string SACAZLegacyAgent::getName() const
 {
-    /* 界面的对局日志/结果标签用这个名字; 与 AGENT_SACAZ 的名字明确区分开 */
-    return "SAC+MCTS+AlphaZero (59e5233 行为还原版)";
+    /*
+       [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的
+       agentDisplayName)。`legacy` = 59e5233 行为还原版 —— 与 AGENT_SACAZ 的名字
+       明确区分开 (两者若同名, 对局日志/比分表上就归因不了)。
+    */
+    return "sac + mcts + alphazero + legacy";
 }
 
 /* ============================================================

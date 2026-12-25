@@ -51,20 +51,23 @@ static bool contains(const QString &hay, const QString &needle)
 }
 
 /*
-   [2026-12-24] **靠显示名分桶的唯一一处键** (2.7c / 2.7d 两节靠 `trainLossSample`
-   信号里的显示名区分"这一侧是谁")。
-   PPO 那一支的显示名在"策略目标分家"那一轮改成了 `监督蒸馏+MCTS (…)` ——
-   名字里**不再有 "PPO"**, 于是三个断言一起变红 (训练模式两侧都在学 / 评估模式 B 方冻结 /
-   只对弈双方 0 次)。实测读数:
-       MATCH_TRAIN  A侧 0 次 [] | B侧 60 次 [监督蒸馏+MCTS (…), SAC+MCTS+AlphaZero (…)]
-   —— 两侧都掉进了"其它"桶。
-   ⚠ 这条判据本身是脆的 (依赖显示名), 所以集中在这里: 名字再改只改这一处。
-     想彻底不脆就得让 `trainLossSample` 带上 agent 身份枚举 —— 那是 GUI 侧签名改动,
+   [2026-12-25] **按 agent 名字分桶一律走这里**: 直接用单一来源 `agentDisplayNameOf(type)`,
+   不再手抄名字字面量。
+   两次教训叠起来的 (别退回手抄):
+     * [2026-12-24] PPO 那一支的名字在"策略目标分家"那一轮改成过 `监督蒸馏+MCTS (…)` ——
+       名字里不再有 "PPO", 于是 2.7c/2.7d 的三条断言一起变红
+       (实测 `MATCH_TRAIN A侧 0 次 [] | B侧 60 次 [监督蒸馏+MCTS (…), SAC+MCTS+AlphaZero (…)]`);
+     * [2026-12-25] 用户口径把**所有模型名统一成"组件清单"格式**
+       (`ppo + mcts + alphazero + moe + mlp`) ⇒ 本文件里散着的
+       `contains("EVAB")` / `contains("SAC")` / `startsWith("Policy Gradient")` **全部**失效,
+       表现是"[2.12] EVAB 后台训练上报 0 次损失"这种假失败 (训练其实在跑, 只是过滤器匹配不到)。
+   ⇒ 一律 `agentKeyOf(type)`, 名字再改这里自动跟上。
+   ⚠ 想彻底不脆就得让 `trainLossSample` 带上 agent 身份枚举 —— 那是 GUI 侧签名改动,
      不在本轮范围, 已记进 docs/opt_ledger_2026_12.md §8 的"仍欠"一栏。
 */
-static QString ppoAgentKey()
+static QString agentKeyOf(ChessBoard::AgentType t)
 {
-    return QStringLiteral("蒸馏");
+    return ChessBoard::agentDisplayNameOf(t);
 }
 
 /* [2.7f] 读一个文件的字节内容 (用来做"逐字节不变"的比较); 读不到返回空 */
@@ -272,10 +275,17 @@ int main(int argc, char *argv[])
     CHECK(!st.aborted, "正常跑完不算被中止");
     CHECK(!board.isMatchRunning(), "跑完之后不再处于对弈中");
 
-    /* 第 1 局 A 执红, 第 2 局 B 执红 —— 这一条是方法学的核心 */
-    CHECK(contains(st.log, QStringLiteral("第 1 局: 红=Alpha-Beta 黑=EVAB")),
+    /*
+       第 1 局 A 执红, 第 2 局 B 执红 —— 这一条是方法学的核心。
+       [2026-12-25] 期望串**不再手抄名字**: 用 `agentKeyOf(type)` (单一来源
+       agentDisplayNameOf)。模型名统一改成 `x + y + z` 格式时, 这两条
+       (`红=Alpha-Beta 黑=EVAB`) 曾经一起变红 —— 那是名字对不上, 不是先后手没换。
+    */
+    CHECK(contains(st.log, QStringLiteral("第 1 局: 红=") + agentKeyOf(ChessBoard::AGENT_ALPHABETA)
+                               + QStringLiteral(" 黑=") + agentKeyOf(ChessBoard::AGENT_EVAB)),
           "第 1 局 A(Alpha-Beta) 执红");
-    CHECK(contains(st.log, QStringLiteral("第 2 局: 红=EVAB 黑=Alpha-Beta")),
+    CHECK(contains(st.log, QStringLiteral("第 2 局: 红=") + agentKeyOf(ChessBoard::AGENT_EVAB)
+                               + QStringLiteral(" 黑=") + agentKeyOf(ChessBoard::AGENT_ALPHABETA)),
           "第 2 局 B(EVAB) 执红 (先后手已交换)");
 
     /* ---------------------------------------------------------------- 2. 同一 agent 打两边 */
@@ -575,7 +585,7 @@ int main(int argc, char *argv[])
                 &board, &ChessBoard::trainLossSample,
                 [&pgSamples, &otherSamples](double loss, const QString &agent, int step) {
                     (void)step;
-                    if (agent.startsWith(QStringLiteral("Policy Gradient"))) {
+                    if (agent.startsWith(agentKeyOf(ChessBoard::AGENT_PG))) {
                         pgSamples.append(loss);
                     } else {
                         otherSamples.append(agent);
@@ -733,7 +743,7 @@ int main(int argc, char *argv[])
                 [&c](double loss, const QString &agent, int step) {
                     (void)loss;
                     (void)step;
-                    if (agent.contains(ppoAgentKey())) {
+                    if (agent.contains(agentKeyOf(ChessBoard::AGENT_PPOMCTS))) {
                         c.ppo++;
                     } else {
                         c.other++;
@@ -959,7 +969,7 @@ int main(int argc, char *argv[])
         {
             const Side s = countSides(ChessBoard::AGENT_PPOMCTS,
                                       ChessBoard::AGENT_SACAZ,
-                                      ppoAgentKey());
+                                      agentKeyOf(ChessBoard::AGENT_PPOMCTS));
             show("MATCH_TRAIN", s);
             CHECK(s.a > 0 && s.b > 0,
                   "训练模式: A/B 双方各自都在更新 (与改动前的默认行为一致)");
@@ -970,7 +980,7 @@ int main(int argc, char *argv[])
         {
             const Side s = countSides(ChessBoard::AGENT_PPOMCTS,
                                       ChessBoard::AGENT_SACAZ,
-                                      ppoAgentKey());
+                                      agentKeyOf(ChessBoard::AGENT_PPOMCTS));
             show("MATCH_EVAL", s);
             CHECK(s.a > 0, "评估模式: A 方 (待评估者) 照常学习");
             CHECK(s.b == 0,
@@ -987,7 +997,7 @@ int main(int argc, char *argv[])
             */
             const Side s2 = countSides(ChessBoard::AGENT_SACAZ,
                                        ChessBoard::AGENT_PPOMCTS,
-                                       ppoAgentKey());
+                                       agentKeyOf(ChessBoard::AGENT_PPOMCTS));
             std::printf("    MATCH_EVAL 反向: SAC(A方) 桶 %d 次 [%s] | PPO(B方) 桶 %d 次 [%s]\n",
                         s2.b, s2.namesB.join(", ").toUtf8().constData(),
                         s2.a, s2.namesA.join(", ").toUtf8().constData());
@@ -1003,7 +1013,7 @@ int main(int argc, char *argv[])
         {
             const Side s = countSides(ChessBoard::AGENT_PPOMCTS,
                                       ChessBoard::AGENT_SACAZ,
-                                      ppoAgentKey());
+                                      agentKeyOf(ChessBoard::AGENT_PPOMCTS));
             show("MATCH_NO_LEARN", s);
             CHECK(s.a == 0 && s.b == 0,
                   "只对弈模式: **双方 0 次更新** —— 落子照常, 但两条学习路径都关掉了"
@@ -1473,7 +1483,7 @@ int main(int argc, char *argv[])
             &board, &ChessBoard::trainLossSample,
             [&pgLoss, &sacLoss](double loss, const QString &agent, int step) {
                 (void)loss; (void)step;
-                if (agent.contains(QStringLiteral("SAC"))) {
+                if (agent.contains(agentKeyOf(ChessBoard::AGENT_SACAZ))) {
                     sacLoss++;
                 } else {
                     pgLoss++;
@@ -2153,7 +2163,7 @@ int main(int argc, char *argv[])
             &board, &ChessBoard::trainLossSample,
             [&evabLosses](double loss, const QString &agent, int step) {
                 (void)step;
-                if (agent.contains(QStringLiteral("EVAB"))) {
+                if (agent.contains(agentKeyOf(ChessBoard::AGENT_EVAB))) {
                     evabLosses.append(loss);
                 }
             });
@@ -2265,7 +2275,7 @@ int main(int argc, char *argv[])
                 &board, &ChessBoard::trainLossSample,
                 [&losses, &cs](double loss, const QString &agent, int step) {
                     (void)step;
-                    if (agent.contains(QString::fromUtf8(cs.name))) {
+                    if (agent.contains(agentKeyOf(cs.type))) {
                         losses.append(loss);
                     }
                 });

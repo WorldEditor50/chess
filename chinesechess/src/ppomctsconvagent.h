@@ -105,7 +105,8 @@ public:
     {
         std::string out;
         char buf[512];
-        out += "PPO+MCTS+ConvResNet (独立类, **无 MoE**, 加深主干)\n";
+        /* [2026-12-25] 模型名统一成"组件清单"格式, 与下拉框/agentDisplayName 逐字一致 */
+        out += "ppo + mcts + alphazero + convres (独立类, **无 MoE**, 加深主干)\n";
         std::snprintf(buf, sizeof(buf),
                       "  主干: conv2d(23->%d, 3x3, pad=1) + Tanh -> %d x [conv(%d->%d)+Tanh+残差]"
                       " -> conv 1x1(%d->19) -> 展平回 %d\n",

@@ -699,4 +699,116 @@ AWR 权重均值 2.683 → 2.436（更深的标签让访问分布更尖 ⇒ |A| 
    这是行为改动，所以每次切换/启动都**响亮打印**那一行；
    想回到旧口径只需把 BC 下拉框选成任一档（或改 `setBcTeacherDepth` 的初值）。
 
+### 10.4 模型名统一成「组件清单」格式（2026-12-25，用户口径）
+
+用户原话："**重新命名下拉框的模型名，按照类似 `ppo + mcts + alphazero + moe + mlp` 格式命名**"。
+规范写在 `chessboard_agentmeta.cpp` 的 `agentDisplayName()` 上面那段注释里（token 表在那边）：
+小写 token、` + ` 连接、**有哪个组件写哪个**。
+
+**三条目的（不只是好看）**：① 一眼看出这支由哪几块组成（旧名是中文括号长注释，难比）；
+② 名字里**不再写"监督蒸馏"/"真PPO"** —— 训练口径自 §10.1 起由行为克隆开关决定，
+写进名字就会**说谎**；③ 下拉框标签与报告里的名字**逐字相同**（同一个来源）。
+
+| `AgentType` | 旧名（下拉框） | 新名 |
+|---|---|---|
+| `AGENT_PPOMCTS` | 监督蒸馏+MCTS (AlphaZero) | `ppo + mcts + alphazero + moe + seq` |
+| `AGENT_PPOMCTS_MLP` | 监督蒸馏+MCTS (AlphaZero, 稀疏MoE+MLP专家) | **`ppo + mcts + alphazero + moe + mlp`**（用户举的那一例） |
+| `AGENT_PPOMCTS_CONV` | 监督蒸馏+MCTS (深卷积残差,无MoE) | `ppo + mcts + alphazero + convres` |
+| `AGENT_PPOMCTS_CONV_MOE_COT` | 监督蒸馏+MCTS (MoE卷积残差+思维链) | `ppo + mcts + alphazero + moe + convres + cot` |
+| `AGENT_PPOMCTS_SEQMLP` | 监督蒸馏+MCTS (seq提特征+摘要适配+MLP专家) | `ppo + mcts + alphazero + seq + moe + mlp` |
+| `AGENT_PPOMCTS_TOKMOE` | 监督蒸馏+MCTS (seq+token级MoE) | `ppo + mcts + alphazero + seq + tokmoe` |
+| `AGENT_PPOMCTS_SEQPLAIN` | 监督蒸馏+MCTS (seq主干/无路由) | `ppo + mcts + alphazero + seq + plain` |
+| `AGENT_PPOMCTS_SEQLOOP` | 监督蒸馏+MCTS (seq主干/循环深度) | `ppo + mcts + alphazero + seq + loop` |
+| `AGENT_PPOMCTS_MLP_COT` | 监督蒸馏+MCTS (MLP专家+思维链) | `ppo + mcts + alphazero + moe + mlp + cot` |
+| `AGENT_PPOMCTS_MLP_KILL` | 监督蒸馏+MCTS (MLP专家+贪婪杀敌) | `ppo + mcts + alphazero + moe + mlp + kill` |
+| `AGENT_PPOMCTS_TOKMOE_KILL` | 监督蒸馏+MCTS (token级MoE+贪婪杀敌) | `ppo + mcts + alphazero + seq + tokmoe + kill` |
+| （共享 trunk，不上下拉框） | 监督蒸馏+MCTS (token级MoE/共享trunk) | `ppo + mcts + alphazero + seq + tokmoe + shared` |
+| `AGENT_DQNMCTS` | DQN+MCTS (AlphaZero) | `dqn + mcts + alphazero` |
+| `AGENT_DQNMCTS_MOE` | DQN+MCTS (稀疏MoE+序列专家/TB专家) | `dqn + mcts + alphazero + moe + seq`（或 `+ tb`，按宏分叉） |
+| `AGENT_EVAB` | EVAB (学会评估的 Alpha-Beta) | `evab + alpha-beta` |
+| `AGENT_SACAZ` | SAC+MCTS+AlphaZero (最大熵搜索) | `sac + mcts + alphazero + maxent + mlp` |
+| `AGENT_SACAZ_MOE` | SAC+MCTS+AlphaZero (稀疏MoE+序列专家) | `sac + mcts + alphazero + maxent + moe + seq`（或 `+ tb`） |
+| `AGENT_SACAZ_MOE_MLP` | SAC+MCTS+AlphaZero (稀疏MoE+MLP专家) | `sac + mcts + alphazero + maxent + moe + mlp` |
+| `AGENT_ALPHABETA` / `AB_L1..L3` | Alpha-Beta Pruning (深度=4) / L1..L3 | `alpha-beta + depth 4` / `depth 1..3`（深度取 `abDepthOf`，单一来源） |
+| `AGENT_MCTS` | MCTS (800次模拟) | `mcts + 800sims` |
+| `AGENT_MIXED_POOL` | 混合对手池 (MCTS+AB1-4) | `mixed-pool + mcts + ab1-4` |
+
+**同一套名字改了四处**（必须一起改，否则"下拉框写 A、日志写 B"）：
+`mainwindow.cpp` 的 `kAgents[]`（下拉框）、`chessboard_agentmeta.cpp` 的 `agentDisplayName()`
+（日志 / 奖励曲线 / 比分表 / 自检面板 / BC 老师下拉框）、各 agent 类的 `getName()`
+（`trainLossSample` 信号、对局日志）、以及 `chessboard_lifecycle.cpp` 的
+`正在载入 …` 与 `[weights] …` —— 后两处原来是**手抄的第三张名字表**，
+本轮改成直接调 `agentDisplayName(AGENT_xxx)`（单一来源，不再手抄）。
+
+**踩到的坑（方法学教训，值得记）**：名字一改，**靠名字分桶的过滤器全红**。
+`test_match` 有三节按名字过滤：`contains("EVAB")`、`contains("SAC")`、
+`startsWith("Policy Gradient")`、以及结果标签 `红=Alpha-Beta 黑=EVAB` —— 全部匹配不到新名字，
+表现是"[2.12] EVAB 后台训练上报损失 **0 次**"这种**假失败**（训练其实在跑）。
+修法不是逐个补字符串，而是**把过滤器接到单一来源**：`agentKeyOf(type)` =
+`ChessBoard::agentDisplayNameOf(type)`，`bench_match_modes` 那一处也同样改掉。
+⇒ 名字以后再改，这些断言自动跟上。
+
+#### 10.4.1 第二波：把剩下的「名字表」也收干净（同一轮继续）
+
+第一波只改了下拉框/显示名/`getName()`/载入日志。清点之后还剩 6 处**手抄的模型名**，
+它们同样是"用户看得见的名字"，不改就会立刻漂移（下拉框写 A、面板写 B）：
+
+| 位置 | 旧字面量 | 现在 |
+|---|---|---|
+| `evagent.cpp` `EVABAgent::getName()` | `"EVAB (learned eval, depth=%d)"` | **`"evab + alpha-beta"`** —— 这个名字是**损失曲线的分线键**（`MainWindow::lossSeriesFor`），与下拉框不同名就会在图上多出一条"看起来是另一个 agent"的线；深度仍在 `getExploreInfo()` 与自检报告里 |
+| `ppomctsconvagent.h` 自检标题行 | `"PPO+MCTS+ConvResNet (独立类, **无 MoE**, 加深主干)"` | `"ppo + mcts + alphazero + convres (…)"` |
+| `dqnmctsmoetbagent.cpp` 自检标题行 | `"== DQN+MCTS (%s) =="` | `"== dqn + mcts + alphazero + moe (%s) =="` |
+| `dqnabagent.cpp` 探索说明 | `"DQN+AB 探索 %d 步 …"` | `"dqn + alpha-beta 探索 %d 步 …"` |
+| `chessboard_think.cpp` 兜底载入的 `busyStarted` 文案（5 条 ×2 = 10 处） | `"首次使用 SAC+AZ (稀疏MoE): 读取 3 个 146 MB 权重文件…"` 等 | `QStringLiteral("首次使用 %1: …").arg(agentDisplayName(AGENT_xxx))` |
+| `chessboard_lifecycle.cpp` 的**建网/读权重日志标签** | 还有 4 处手抄（`SAC+AZ-MoE 建网/读权重`、`SAC+AZ-MoE-MLP`、`DQN+AB`、`DQN+MCTS-MoE`） | `loadInto` 的 `buildLabel` 参数由 `const char*` 改成 `QString`（空串 = 不打），一律 `agentDisplayName(type) + " 建网(…)"` ⇒ **这一处再也没有模型名字面量** |
+| `chessboard_match.cpp` BC 拒跑文案 | `"…(只有 PPO+MCTS / PPO+MCTS(MLP专家) / SAC+AZ / SAC+AZ-MoE / SAC+AZ-MoE-MLP 这五支能做学生)"` | `.arg(agentDisplayName(AGENT_PPOMCTS), …(5 个))` |
+| `sacazlegacyagent.cpp` `guiAgentLabelFor()`（7 支，界面已选不到的还原版） | `SAC+AZ-59e5233*` | `sac + mcts + alphazero + legacy …` |
+
+**验证脚本的默认值也必须跟着改**（它们是 UIA 按下拉框标签选行的，标签一改就"选不到"）：
+
+| 脚本 | 参数 | 新默认值 |
+|---|---|---|
+| `tools/verify_bc_ui.ps1` | `-StudentMatch` | `ppo + mcts + alphazero + moe + mlp`（旧 `"PPO+MCTS (AlphaZero,"`，靠结尾逗号消歧；新名字每个 PPO 行的 token 都不同，整串即唯一） |
+| `tools/verify_bc_ui.ps1` | `-PureSearchMatch` | `alpha-beta + depth 4`（旧 `"Alpha-Beta Pruning"`） |
+| `tools/verify_ppo_moe_selfcheck.ps1` | `-AgentMatch` | `ppo + mcts + alphazero + moe + seq` |
+| `tools/verify_moe_gui_ppo_full.ps1` | `PpoTbSection` 的身份正则 | `(PPO\+MCTS\|ppo \+ mcts \+ alphazero)` —— **新旧两种写法都认**；`-notmatch "MLP"` 那半句不动（PowerShell 的 `-match` 不区分大小写，`MLP` 照样匹配 `mlp`） |
+
+> `verify_moe_load_view.ps1` / `verify_eager_load.ps1` / `verify_match_ui.ps1` 不需要改：
+> 前者用 `-match "PPO"/"SAC"/"MoE"`（大小写不敏感），后两者按**枚举名/实际选中项**取值，
+> 不认标签字面量。
+
+#### 10.4.2 读数（2026-12-25，同一轮）
+
+| 检查 | 读数 |
+|---|---|
+| `ninja`（改头文件后） | **704 步通过**，无新警告 |
+| `test_match` | **399 项断言 / 0 失败**（第一波时 1 项假失败 = PG 名字过滤器，已按 §10.4 接到单一来源；`[5]` 节打印 `RL(真PPO… ) \| 行为克隆=关`） |
+| `test_gui_seq_wiring` | **121 / 0** |
+| `test_gui_decision_channel` | **8 / 0** |
+| `bench_match_modes` | 正常跑完（分桶键 = `agentDisplayNameOf(AGENT_PPOMCTS)`） |
+| 离屏启动 `chess.exe` | 12 组 `[weights] ppo + mcts + alphazero + …` **全部载入成功**、`[selfcheck]` 12 行同名、`[train] 初始训练口径: RL(真PPO: 优势基线=搜索根Q, β=1, 丢弃A<0, λ=0.95) \| 行为克隆=关` |
+| 编码闸门 | `check_text_encoding.ps1 -Root .` ⇒ **928 个文本文件全过** |
+| **真界面下拉框**（`tools/verify_agent_combo.ps1`，UIA 展开 3 个下拉框逐条比对） | **23 条期望 = 23 条可见, missing = 0, RESULT: PASS**（`combo #1 current='alpha-beta + depth 4'` / `#3 current='evab + alpha-beta'`） |
+| `test_sacaz` | **476 项断言 / 0 失败** |
+| `ctest`（46 项） | **45 通过 / 1 失败**，唯一失败是 P18 那条**既有**的 `test_value_head [1]` 边界（MSE 0.068600→0.035767，比值 0.521 vs 阈值 0.5），与本轮改名无关（数字与 5 次历史运行逐位相同） |
+
+**顺带修好的两件事（改名逼出来的）**：
+
+1. `tools/verify_agent_combo.ps1` 原本是**一条永远红的闸门**：它从 `mainwindow.cpp` **原文**抽
+   `kAgents`，于是把 (a) 两对 `#if defined(X) && X … #else … #endif` 的 `#else` 分支
+   （`dqn/sac + moe + tb`）与 (b) 注释里"原条目（保留原文备查）"的 2 条 DQNAB 也当成
+   "界面里该有" ⇒ 报 `missing = 4 / RESULT: FAIL`（docs 里那条 2026-09 的 PASS 早已过期）。
+   现在先剥注释、再按 `#if/#else/#endif` 栈只留**第一支**（本构建里那两个宏都是 1），
+   于是 23 条期望与界面上 23 行一一对上。
+2. `test_sacaz` `[14]` 节有 2 条断言钉的是**旧身份字面量**（"每个骨干的标签里都有 `59e5233`"）——
+   模型名改成 `sac + mcts + alphazero + legacy …` 之后它们如实变红（`test_sacaz` 476/3）。
+   断言查的是"身份在不在标签里"，所以判据不变、**身份 token 从 `59e5233` 改成 `legacy`**；
+   `59e5233` 仍留在自检报告正文里（那一条断言没动）⇒ 人读面板照样看得到"这是 59e5233 行为还原版"。
+
+**遗留（诚实记一笔）**：`bench_*` / `train_bc` 这些**工具自己的**打印标签仍是中文描述
+（如 `train_bc_main.cpp` 的 `"PPO+MCTS (TB 专家)"`）—— 它们只在命令行输出里出现，不是界面模型名，
+本轮未改；真要用它们对账时注意与 §10.4 的对照表换算。`DQNABAgent::getName()`
+仍带骨干 token（`dqn + alpha-beta + 稀疏MoE(TB专家)`）—— 该支 2026-10 已不在下拉框，
+骨干那一段是它的身份信息，保留。
+
 

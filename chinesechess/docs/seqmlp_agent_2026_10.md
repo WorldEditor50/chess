@@ -18,7 +18,7 @@
 |---|---|
 | 新增代码 | `src/rl/seq_adapter.hpp`（新层，~330 行）+ `ppo.h/ppo.cpp` 的链式装配；其余全部复用 |
 | 新骨干 | `RL::PPO::Backbone::SeqThenMlpExperts`（key `seq-mlp`）：`PPOSeqExpert` → `SeqSummaryAdapter` → `SparseMoE<MlpExpert, 8, 2>` |
-| 新界面 agent | `ChessBoard::AGENT_PPOMCTS_SEQMLP`（显示名 "PPO+MCTS (seq提特征+摘要适配+MLP专家)"） |
+| 新界面 agent | `ChessBoard::AGENT_PPOMCTS_SEQMLP`（显示名 `ppo + mcts + alphazero + seq + moe + mlp`，2026-12-25 命名统一后；旧名 "PPO+MCTS (seq提特征+摘要适配+MLP专家)"） |
 | 参数量 | actor **2,540,676**（2d 位置编码时 **2,536,132**）；对照：MLP 骨干 2,448,204 / seq 骨干 1,009,772 |
 | 每模拟代价 | **≈3.7–4.0 ms**（估算，与 seq 骨干同档；trunk 占 ~90% 前向 MAC） |
 | 棋力读数 | **尚未测**（本轮只到"跑通 + 断言全绿"）—— §7 给了等模拟/等墙钟两套命令 |
@@ -108,7 +108,7 @@ actor 合计         2,540,676
 | 项 | 位置 / 值 |
 |---|---|
 | 枚举 | `ChessBoard::AGENT_PPOMCTS_SEQMLP`（**追加在枚举末尾**：值经下拉框 userData 传出） |
-| 下拉框 | `mainwindow.cpp` → "PPO+MCTS (seq提特征+摘要适配+MLP专家)" |
+| 下拉框 | `mainwindow.cpp` → `ppo + mcts + alphazero + seq + moe + mlp`（2026-12-25 起的「组件清单」格式；旧名 "PPO+MCTS (seq提特征+摘要适配+MLP专家)"，对照表见 `opt_ledger_2026_12.md` §10.4） |
 | 唯一构造入口 | `chessboard.cpp` 的 `makePpomctsSeqMlpAgent()`（含 2d 位置编码；预加载/工厂/决策兜底/按需建网/后台建网/后台训练 clone 全走它） |
 | 权重前缀 | **`weights/ppomcts_seqmlp_agent.dat`**（写 `_actor` / `_critic` 两个文件） |
 | 临时前缀 | `weights/_temp_train_ppomcts_seqmlp`（必须命中 `weights/_temp` 的那条自检） |

@@ -53,7 +53,8 @@ Step DQNAgent::getBestMove(int color)
 
 std::string DQNAgent::getName() const
 {
-    return "Deep Q-Network (DQN)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "dqn";
 }
 
 /* ------------------------------------------------------------------ */

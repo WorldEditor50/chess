@@ -60,8 +60,33 @@ $src = Get-Content -Raw -Encoding UTF8 $srcFile
 $m = [regex]::Match($src, 'const AgentChoice kAgents\[\]\s*=\s*\{(?<body>.*?)\n\};',
                     [System.Text.RegularExpressions.RegexOptions]::Singleline)
 if (-not $m.Success) { throw "kAgents[] not found in $srcFile" }
+# [2026-12-25] The old parser read the RAW table body, so it also counted entries that are
+# NOT in the GUI build at all: (a) the `#else` halves of the `#if defined(X) && X` pairs
+# (dqn/sac + "moe + tb") and (b) the two DQNAB lines kept inside a /* ... */ comment
+# ("原条目 (保留原文备查)"). That made this script report
+# "missing = 4 / every kAgents entry visible = False / RESULT: FAIL" on a perfectly good
+# GUI -- a gate that is always red is a gate nobody reads (the 2026-09 PASS reading in
+# docs/ is stale for that reason). Now: strip comments, and keep only the FIRST branch of
+# every #if/#else/#endif (this build defines the macros = 1, which is why the first
+# branch is the live one; UIA below is what actually cross-checks that claim).
+$body = $m.Groups['body'].Value
+$body = [regex]::Replace($body, '/\*.*?\*/', '',
+            [System.Text.RegularExpressions.RegexOptions]::Singleline)
+$body = [regex]::Replace($body, '(?m)//.*$', '')
+$keptLines = @()
+$branches = New-Object System.Collections.Stack
+foreach ($ln in ($body -split "`r?`n")) {
+    $tl = $ln.Trim()
+    if ($tl -match '^#if') { $branches.Push($true); continue }
+    if ($tl -match '^#else') { [void]$branches.Pop(); $branches.Push($false); continue }
+    if ($tl -match '^#endif') { [void]$branches.Pop(); continue }
+    $take = $true
+    foreach ($b in $branches) { if (-not $b) { $take = $false } }
+    if ($take) { $keptLines += $ln }
+}
+$body = ($keptLines -join "`n")
 $expected = @()
-foreach ($mm in [regex]::Matches($m.Groups['body'].Value,
+foreach ($mm in [regex]::Matches($body,
                                  '\{\s*"(?<name>[^"]+)"\s*,\s*ChessBoard::(?<type>AGENT_[A-Z0-9_]+)\s*\}')) {
     $expected += [pscustomobject]@{ Name = $mm.Groups['name'].Value; Type = $mm.Groups['type'].Value }
 }
@@ -69,7 +94,7 @@ foreach ($mm in [regex]::Matches($m.Groups['body'].Value,
 # number of entries the source really has. If the regex above ever misses some (say a
 # future enum name uses a character the class does not cover), the two counts differ
 # and this fails right here -- instead of silently testing fewer agents.
-$entryCount = [regex]::Matches($m.Groups['body'].Value, '\{\s*"').Count
+$entryCount = [regex]::Matches($body, '\{\s*"').Count
 Write-Output ("kAgents entries found in source: {0}" -f $expected.Count)
 foreach ($e in $expected) { Write-Output ("  {0,-22} {1}" -f $e.Type, $e.Name) }
 if ($expected.Count -lt 2) { throw "parsed too few kAgents entries" }

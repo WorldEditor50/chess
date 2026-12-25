@@ -2,14 +2,14 @@
 
 > 覆盖 6 个枚举值（都是 PPO 家族，**实现是同一份 `PPOMCTSAgent`**，差别只在构造点套用的**配置档**）：
 >
-> | 枚举 | 名字（下拉框 / 启动预加载表） | 骨干 | 差别项 | 预算 |
+> | 枚举 | 名字（下拉框 / 启动预加载表）[2026-12-25 起为「组件清单」格式] | 骨干 | 差别项 | 预算 |
 > |---|---|---|---|---|
-> | `AGENT_PPOMCTS_TOKMOE` | PPO+MCTS (seq+token级MoE) | `SeqTokenMoe` | **CoT 完整档**（默认开） | 1400 |
-> | `AGENT_PPOMCTS_TOKMOE_SHARED` | PPO+MCTS (token级MoE/共享trunk) —— **仅预加载表里有，GUI 下拉框里没有**（`kAgents` 无此项） | `SeqTokenMoeShared` | **CoT 完整档** + 共享 trunk（见 `agent_tokmoe_shared_design.md`） | 2000 |
-> | `AGENT_PPOMCTS_MLP_COT` | PPO+MCTS (MLP专家+思维链) | `MlpExperts` | **CoT 完整档** | `cotMainSims()` |
-> | `AGENT_PPOMCTS_CONV_MOE_COT` | PPO+MCTS (MoE卷积残差+思维链) | `ConvExperts` | **CoT 完整档** | `cotMainSims()` |
-> | `AGENT_PPOMCTS_MLP_KILL` | PPO+MCTS (MLP专家+贪婪杀敌) | `MlpExperts` | **贪婪杀敌奖励** | 1600 |
-> | `AGENT_PPOMCTS_TOKMOE_KILL` | PPO+MCTS (token级MoE+贪婪杀敌) | `SeqTokenMoe` | **贪婪杀敌奖励** | 1400 |
+> | `AGENT_PPOMCTS_TOKMOE` | `ppo + mcts + alphazero + seq + tokmoe` | `SeqTokenMoe` | **CoT 完整档**（默认开） | 1400 |
+> | `AGENT_PPOMCTS_TOKMOE_SHARED` | `ppo + mcts + alphazero + seq + tokmoe + shared` —— **仅预加载表里有，GUI 下拉框里没有**（`kAgents` 无此项） | `SeqTokenMoeShared` | **CoT 完整档** + 共享 trunk（见 `agent_tokmoe_shared_design.md`） | 2000 |
+> | `AGENT_PPOMCTS_MLP_COT` | `ppo + mcts + alphazero + moe + mlp + cot` | `MlpExperts` | **CoT 完整档** | `cotMainSims()` |
+> | `AGENT_PPOMCTS_CONV_MOE_COT` | `ppo + mcts + alphazero + moe + convres + cot` | `ConvExperts` | **CoT 完整档** | `cotMainSims()` |
+> | `AGENT_PPOMCTS_MLP_KILL` | `ppo + mcts + alphazero + moe + mlp + kill` | `MlpExperts` | **贪婪杀敌奖励** | 1600 |
+> | `AGENT_PPOMCTS_TOKMOE_KILL` | `ppo + mcts + alphazero + seq + tokmoe + kill` | `SeqTokenMoe` | **贪婪杀敌奖励** | 1400 |
 >
 > 索引见 `agents_index.md` §1 第 12/15/16/17/18/10 行。骨干本身的文档见各自那一篇
 > （`token_moe_agent_2026_10.md`、`agents_design.md` §21.6、`conv_resnet_agent_2026_10.md`、

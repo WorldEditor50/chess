@@ -1194,8 +1194,18 @@ Step DQNMCTSMOETbAgent::getBestMove(int color)
 
 std::string DQNMCTSMOETbAgent::getName() const
 {
-    return std::string("DQN+MCTS (") + backboneName() + ", c_puct="
-           + std::to_string(c_puct) + ")";
+    /*
+       [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的
+       agentDisplayName)。`moe` 之后是**实际专家骨干的短 token** (seq / tb), 再跟 c_puct ——
+       ⚠ 这里**不能**用 `backboneName()`: 它是一整句中文说明 ("稀疏MoE(序列Transformer专家,
+       E=4 top-1)"), 拼进去既长又让 "显示名 == getName() 前缀" 这条不变量失效
+       (test_match [2.13] 就是按显示名过滤的)。
+    */
+    /* ⚠ `MOE_EXPERT_SEQ` 是**类内 static constexpr bool**, 不是宏 ⇒ 用 if, 不能用 #if */
+    if (MOE_EXPERT_SEQ) {
+        return std::string("dqn + mcts + alphazero + moe + seq + c=") + std::to_string(c_puct);
+    }
+    return std::string("dqn + mcts + alphazero + moe + tb + c=") + std::to_string(c_puct);
 }
 
 /*
@@ -2639,7 +2649,8 @@ std::string DQNMCTSMOETbAgent::selfCheckReport() const
     char buf[512];
     std::string out;
 
-    std::snprintf(buf, sizeof(buf), "== DQN+MCTS (%s) ==\n", backboneName());
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    std::snprintf(buf, sizeof(buf), "== dqn + mcts + alphazero + moe (%s) ==\n", backboneName());
     out += buf;
 
     /* ---- 1. 骨干指纹 ---- */

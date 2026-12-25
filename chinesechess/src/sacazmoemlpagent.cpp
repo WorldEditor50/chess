@@ -306,7 +306,8 @@ const char *SACAZMoEMlpAgent::hiddenActivationName() const
  */
 const char *SACAZMoEMlpAgent::guiAgentLabel() const
 {
-    return "SAC+AZ-MoE-MLP (AGENT_SACAZ_MOE_MLP)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "sac + mcts + alphazero + maxent + moe + mlp (AGENT_SACAZ_MOE_MLP)";
 }
 
 /*
@@ -508,7 +509,8 @@ SACAZMoEMlpAgent::SACAZMoEMlpAgent(Chess &chess_,
 
 std::string SACAZMoEMlpAgent::getName() const
 {
-    return "SAC+MCTS+AlphaZero (最大熵搜索)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "sac + mcts + alphazero + maxent + moe + mlp";
 }
 
 /* ============================================================

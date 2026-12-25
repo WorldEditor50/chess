@@ -73,7 +73,12 @@ Step ABAgent::getBestMove(int color, int depth)
 
 std::string ABAgent::getName() const
 {
-    return "Alpha-Beta Pruning (depth=" + std::to_string(maxDepth) + ")";
+    /*
+       [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的
+       agentDisplayName): `alpha-beta + depth N` —— 与界面的显示名同一个词表,
+       所以"显示名 == getName()"这条不变量在两个层上都成立 (按名字分桶的过滤器才不会踩空)。
+    */
+    return "alpha-beta + depth " + std::to_string(maxDepth);
 }
 
 Step ABAgent::findBestMove(int color)

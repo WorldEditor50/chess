@@ -52,7 +52,7 @@
 | 项 | 值 / 位置 |
 |---|---|
 | 枚举 | `AGENT_PPOMCTS_CONV`（`chessboard.h`，**追加在末尾**：值经下拉框 `userData` 传出去） |
-| 下拉框名 | `"PPO+MCTS (深卷积残差,无MoE)"`（`mainwindow.cpp` 的 `kAgents`） |
+| 下拉框名 | `"ppo + mcts + alphazero + convres"`（2026-12-25 起的「组件清单」格式；旧名写作 `"PPO+MCTS (深卷积残差,无MoE)"`，见 `opt_ledger_2026_12.md` §10.4。出处：`mainwindow.cpp` 的 `kAgents` + `chessboard_agentmeta.cpp` 的 `agentDisplayName`） |
 | 构造入口 | `makePpomctsVariant(env, AGENT_PPOMCTS_CONV)` → `sp->convClass == true` 分支 →
   `new PPOMCTSConvAgent(env, 64, 0.99f, 0.001f, cpuct, CONV_CHANNELS, CONV_BLOCKS, true, CONV_COORD_PLANES)` |
 | `kPpoVariants` 那一行 | `{ AGENT_PPOMCTS_CONV, Backbone::ConvDense, 0, true, 0, true, 4, 1, true, 0.0f, false, false, /*convClass*/true, false, PpoRewardProfile::None, false, false }` —— **档位/奖励/位置编码全是"关"**（它是对照臂） |

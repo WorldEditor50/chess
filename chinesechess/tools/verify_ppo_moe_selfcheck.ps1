@@ -17,13 +17,16 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File tools/verify_ppo_moe_selfcheck.ps1
-#   powershell -ExecutionPolicy Bypass -File tools/verify_ppo_moe_selfcheck.ps1 -AgentMatch "PPO"
+#   powershell -ExecutionPolicy Bypass -File tools/verify_ppo_moe_selfcheck.ps1 -AgentMatch "ppo"
 
 param(
     [string]$Exe = "",
     [int]$TimeoutSec = 180,
     # Substring used to pick the agent row in the agent combo (ASCII token).
-    [string]$AgentMatch = "PPO+MCTS (AlphaZero,"
+    # [2026-12-25] Model names are the "component list" form: lowercase tokens joined by
+    # " + " (see docs/opt_ledger_2026_12.md section 10.4). This default is the live
+    # AGENT_PPOMCTS row (sparse MoE + sequence-Transformer experts).
+    [string]$AgentMatch = "ppo + mcts + alphazero + moe + seq"
 )
 
 $ErrorActionPreference = "Stop"

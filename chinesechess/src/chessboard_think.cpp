@@ -917,7 +917,8 @@ Step ChessBoard::bgThink_SACAZ_MOE(int color)
                实测 6 秒。这些信号是队列投递到 GUI 线程的, 在工作线程 emit 是安全的。
             */
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 SAC+AZ (稀疏MoE): 读取 3 个 146 MB 权重文件…"));
+                             QStringLiteral("首次使用 %1: 读取 3 个 146 MB 权重文件…")
+                                 .arg(agentDisplayName(AGENT_SACAZ_MOE)));
             std::string prefix = it->second;
             const std::string suffix = "_actor";
             if (prefix.size() > suffix.size()
@@ -957,7 +958,8 @@ Step ChessBoard::bgThink_SACAZ_MOE_MLP(int color)
         auto it = s_weightPaths.find(AGENT_SACAZ_MOE_MLP);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 SAC+AZ (稀疏MoE-MLP): 读取权重文件…"));
+                             QStringLiteral("首次使用 %1: 读取权重文件…")
+                                 .arg(agentDisplayName(AGENT_SACAZ_MOE_MLP)));
             std::string prefix = it->second;
             const std::string suffix = "_actorhead";
             if (prefix.size() > suffix.size()
@@ -1034,8 +1036,8 @@ Step ChessBoard::bgThink_SACAZ_OLD_MOE(int color)
         auto it = s_weightPaths.find(AGENT_SACAZ_OLD_MOE);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 SAC+AZ-59e5233 (稀疏MoE): "
-                                            "读取 3 个 146 MB 权重文件…"));
+                             QStringLiteral("首次使用 %1: 读取 3 个 146 MB 权重文件…")
+                                 .arg(agentDisplayName(AGENT_SACAZ_OLD_MOE)));
             std::string prefix = it->second;
             const std::string suffix = "_actor";
             if (prefix.size() > suffix.size()
@@ -1078,7 +1080,8 @@ Step ChessBoard::bgThink_DQNAB(int color)
         auto it = s_weightPaths.find(AGENT_DQNAB);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 DQN+AB: 读取主干 + 两个头的权重…"));
+                             QStringLiteral("首次使用 %1: 读取主干 + 两个头的权重…")
+                                 .arg(agentDisplayName(AGENT_DQNAB)));
             std::string prefix = it->second;
             const std::string suffix = "_trunk";
             if (prefix.size() > suffix.size()
@@ -1122,8 +1125,8 @@ Step ChessBoard::bgThink_DQNMCTS_MOE(int color)
         auto it = s_weightPaths.find(AGENT_DQNMCTS_MOE);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 DQN+MCTS (稀疏MoE+TB专家): "
-                                            "读取主干 + Q 头的权重…"));
+                             QStringLiteral("首次使用 %1: 读取主干 + Q 头的权重…")
+                                 .arg(agentDisplayName(AGENT_DQNMCTS_MOE)));
             std::string prefix = it->second;
             const std::string suffix = "_trunk";
             if (prefix.size() > suffix.size()
@@ -1441,7 +1444,8 @@ Step ChessBoard::bgDecide_SACAZ_MOE(int color, AgentType agentType)
         auto it = s_weightPaths.find(AGENT_SACAZ_MOE);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 SAC+AZ (稀疏MoE): 读取 3 个 146 MB 权重文件…"));
+                             QStringLiteral("首次使用 %1: 读取 3 个 146 MB 权重文件…")
+                                 .arg(agentDisplayName(AGENT_SACAZ_MOE)));
             std::string prefix = it->second;
             const std::string suffix = "_actor";
             if (prefix.size() > suffix.size()
@@ -1478,7 +1482,8 @@ Step ChessBoard::bgDecide_SACAZ_MOE_MLP(int color, AgentType agentType)
         auto it = s_weightPaths.find(AGENT_SACAZ_MOE_MLP);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 SAC+AZ (稀疏MoE-MLP): 读取权重文件…"));
+                             QStringLiteral("首次使用 %1: 读取权重文件…")
+                                 .arg(agentDisplayName(AGENT_SACAZ_MOE_MLP)));
             std::string prefix = it->second;
             const std::string suffix = "_actorhead";
             if (prefix.size() > suffix.size()
@@ -1553,8 +1558,8 @@ Step ChessBoard::bgDecide_SACAZ_OLD_MOE(int color, AgentType agentType)
         auto it = s_weightPaths.find(AGENT_SACAZ_OLD_MOE);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 SAC+AZ-59e5233 (稀疏MoE): "
-                                            "读取 3 个 146 MB 权重文件…"));
+                             QStringLiteral("首次使用 %1: 读取 3 个 146 MB 权重文件…")
+                                 .arg(agentDisplayName(AGENT_SACAZ_OLD_MOE)));
             std::string prefix = it->second;
             const std::string suffix = "_actor";
             if (prefix.size() > suffix.size()
@@ -1589,7 +1594,8 @@ Step ChessBoard::bgDecide_DQNAB(int color, AgentType agentType)
         auto it = s_weightPaths.find(AGENT_DQNAB);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 DQN+AB: 读取主干 + 两个头的权重…"));
+                             QStringLiteral("首次使用 %1: 读取主干 + 两个头的权重…")
+                                 .arg(agentDisplayName(AGENT_DQNAB)));
             std::string prefix = it->second;
             const std::string suffix = "_trunk";
             if (prefix.size() > suffix.size()
@@ -1630,8 +1636,8 @@ Step ChessBoard::bgDecide_DQNMCTS_MOE(int color, AgentType agentType)
         auto it = s_weightPaths.find(AGENT_DQNMCTS_MOE);
         if (it != s_weightPaths.end()) {
             emit busyStarted(QStringLiteral("正在载入"),
-                             QStringLiteral("首次使用 DQN+MCTS (稀疏MoE+TB专家): "
-                                            "读取主干 + Q 头的权重…"));
+                             QStringLiteral("首次使用 %1: 读取主干 + Q 头的权重…")
+                                 .arg(agentDisplayName(AGENT_DQNMCTS_MOE)));
             std::string prefix = it->second;
             const std::string suffix = "_trunk";
             if (prefix.size() > suffix.size()

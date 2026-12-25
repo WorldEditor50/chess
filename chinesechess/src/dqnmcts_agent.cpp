@@ -151,7 +151,8 @@ Step DQNMCTSAgent::getBestMove(int color)
 
 std::string DQNMCTSAgent::getName() const
 {
-    return "DQN+MCTS (C=" + std::to_string(C) + ")";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "dqn + mcts + alphazero + c=" + std::to_string(C);
 }
 
 /* ------------------------------------------------------------------

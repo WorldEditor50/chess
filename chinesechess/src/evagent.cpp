@@ -115,8 +115,13 @@ std::string EVABAgent::getName() const
        名字建曲线), 而 blend 在训练过程中是会变的 —— 一开始写成 "..., blend=%.2f" 的
        结果是 EVAB 每变一次 blend 就多出一条曲线 (实测一局下来 6 条同名曲线)。
        当前 blend 值照样看得到: 它在 getExploreInfo() 里 ("... blend 0.00->0.05")。
+       [2026-12-25] 名字统一成"组件清单"格式, 且与 `agentDisplayName(AGENT_EVAB)`
+       **逐字相同** —— 这个名字就是损失曲线的分线键, 与下拉框/报告不同名的话,
+       曲线会多出一条"看起来是另一个 agent"的线 (同 reason 见
+       chessboard_agentmeta.cpp 的 agentDisplayName 上面那段)。搜索深度仍在
+       getExploreInfo() 与自检报告里, 名字里不放它。
     */
-    std::snprintf(buf, sizeof(buf), "EVAB (learned eval, depth=%d)", maxDepth);
+    std::snprintf(buf, sizeof(buf), "evab + alpha-beta");
     return buf;
 }
 

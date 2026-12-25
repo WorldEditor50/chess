@@ -387,8 +387,15 @@ const char *SACAZMoETbAgent::hiddenActivationName() const
  */
 const char *SACAZMoETbAgent::guiAgentLabel() const
 {
-    return moeDense ? "SAC+AZ-MoE-稠密TB (bench 构造, 界面不为它建实例)"
-                    : "SAC+AZ-MoE (AGENT_SACAZ_MOE)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    if (moeDense) {
+        return "sac + mcts + alphazero + maxent + moe(dense) + tb (bench 构造, 界面不为它建实例)";
+    }
+#if defined(SACAZ_MOE_EXPERT_SEQ) && SACAZ_MOE_EXPERT_SEQ
+    return "sac + mcts + alphazero + maxent + moe + seq (AGENT_SACAZ_MOE)";
+#else
+    return "sac + mcts + alphazero + maxent + moe + tb (AGENT_SACAZ_MOE)";
+#endif
 }
 
 /*
@@ -623,7 +630,12 @@ SACAZMoETbAgent::SACAZMoETbAgent(Chess &chess_,
 
 std::string SACAZMoETbAgent::getName() const
 {
-    return "SAC+MCTS+AlphaZero (最大熵搜索)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+#if defined(SACAZ_MOE_EXPERT_SEQ) && SACAZ_MOE_EXPERT_SEQ
+    return "sac + mcts + alphazero + maxent + moe + seq";
+#else
+    return "sac + mcts + alphazero + maxent + moe + tb";
+#endif
 }
 
 /* ============================================================

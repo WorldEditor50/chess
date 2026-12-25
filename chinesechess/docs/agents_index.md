@@ -20,6 +20,13 @@
 PG / DQN / SAC 行为还原版两支 / DQN+AB，**类与权重前缀都还在**）；`预算` 取自 `agentbudget.h`；
 `权重前缀` 取自 `weightFilesOf`；`检查点` = 该前缀在本机盘上**有没有文件**。
 
+> **[2026-12-25] 界面模型名已统一成「组件清单」格式**：小写 token、` + ` 连接，
+> 例如 `ppo + mcts + alphazero + moe + mlp`（用户口径）。单一来源是
+> `src/chessboard_agentmeta.cpp` 的 `agentDisplayName()`（enum → 名字），下拉框
+> `kAgents[]` 与它**逐字相同**；**旧名 → 新名的完整对照表在
+> `opt_ledger_2026_12.md` §10.4**。本文与其它设计文档里出现的旧名（"PPO+MCTS (…)"、
+> "SAC+AZ-MoE"…）是**当时那一轮的历史读数**，不再逐个回改 —— 要查"现在叫什么"以 §10.4 为准。
+
 | # | `AgentType` | 界面 | 实现（类 · 文件） | 骨干 / 口径 | 预算 | 权重前缀（`weights/` 下） | 检查点 | **设计文档** |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `AGENT_ALPHABETA` | ✔ | `ABAgent`（`src/abagent.h/.cpp`） | α-β + 静态搜索（`quiescenceSearch`），深度 4 | `kAbDepth=4`（≈90 ms/手） | 无（纯搜索） | — | `agents_design.md` **§1** |
@@ -64,7 +71,8 @@ SACAZ 3 支；`#if` 分档里 `AGENT_SACAZ_MOE` / `AGENT_DQNAB` 各写了两行�
 `mainwindow.cpp` 的 `kAll`「全部模型自检」里 ⇒ **GUI 两条路都够不到它**；目前只能走
 bench / 训练工具：`--backbone-ppo-a=tok-moe-shared`、`train_bc --agent=ppo-tokmoe-shared`）。
 ⚠ 但它**在启动预加载清单里**（`chessboard_agentfactory.cpp` 的 `kWeightAgents`；启动扫描按这份
-清单探测文件并预加载，`chessboard_lifecycle.cpp` 里给它挂的名字是「PPO+MCTS (token级MoE/共享trunk)」）
+清单探测文件并预加载，`chessboard_lifecycle.cpp` 里给它挂的名字是
+`ppo + mcts + alphazero + seq + tokmoe + shared`（2026-12-25 前写作「PPO+MCTS (token级MoE/共享trunk)」））
 ⇒ 这正是 `mainwindow.cpp` 注释反复警告的"**预热了但选不到**"形状：启动要花时间读它，界面上却没有对应项。
 想让它可选，按 §4 第 2 条把一行加进 `kAgents` 即可（它是 29 个枚举里**唯一**这种状态的）。
 

@@ -306,7 +306,8 @@ const char *SACAZAgent::hiddenActivationName() const
  */
 const char *SACAZAgent::guiAgentLabel() const
 {
-    return "SAC+AZ (AGENT_SACAZ, 当前口径)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "sac + mcts + alphazero + maxent + mlp (AGENT_SACAZ, 当前口径)";
 }
 
 /* 当前 SAC 的权重前缀。其余三支各有独立前缀 (见两个 MoE 独立类与自己那一支的说明):
@@ -445,7 +446,8 @@ SACAZAgent::SACAZAgent(Chess &chess_,
 
 std::string SACAZAgent::getName() const
 {
-    return "SAC+MCTS+AlphaZero (最大熵搜索)";
+    /* [2026-12-25] 模型名统一成"组件清单"格式 (规范见 chessboard_agentmeta.cpp 的 agentDisplayName) */
+    return "sac + mcts + alphazero + maxent + mlp";
 }
 
 /* ============================================================

@@ -215,7 +215,7 @@ Wilson 下界 > 50%"的新骨干**（另三支 seq 的同预算读数都还 inco
 | 项 | 值 / 位置 |
 |---|---|
 | 枚举值 | **`AGENT_PPOMCTS_CONV = 18`**（**追加在末尾** —— 这些值经下拉框 `userData` 传出去，插在中间会静默改掉既有 agent 的编号） |
-| 下拉框 | `mainwindow.cpp`：`"PPO+MCTS (卷积残差)"` |
+| 下拉框 | `mainwindow.cpp`（**本文这一支 MoE 版**现在的界面项是 `AGENT_PPOMCTS_CONV_MOE_COT`）→ `"ppo + mcts + alphazero + moe + convres + cot"`；`AGENT_PPOMCTS_CONV` 现在对应 `"ppo + mcts + alphazero + convres"`（ConvDense）。⚠ 2026-12-25 起模型名统一成「组件清单」格式，本文里的 "PPO+MCTS (卷积残差)" / "PPO+MCTS (MoE卷积残差+思维链)" 是旧名，对照表见 `opt_ledger_2026_12.md` §10.4 |
 | 唯一构造入口 | `chessboard.cpp` 的 `makePpomctsConvAgent()`（7 个构造点全走它：预加载 / 工厂 / 决策兜底 / 按需建网 / 后台兜底建网 / 后台训练 clone / 退出保存）。⚠ 它**刻意不调** `setExpertPosMode` —— conv 骨干没有位置编码旋钮，调了会当场 `qFatal` |
 | 权重前缀 | **`weights/ppomcts_conv_agent.dat`**（`defaultWeightPath` 单一来源 ⇒ 启动扫描 / 自检 / 退出保存跟着走） |
 | 临时前缀 | `weights/_temp_train_ppomcts_conv`（后台训练那一轮的往返；已进"所有临时路径必须命中 `weights/_temp`"那条自检） |
