@@ -236,4 +236,4 @@ python chinesechess/tools/safe_replace.py --file chinesechess/src/rl/foo.hpp --o
 | `chinesechess/docs/tjong_style_training_2026_12.md` | **Tjong 风格训练**：AWR（`awrLearnFromReplay`）+ fan backward + 和棋稠密化 + 辅助任务（计划）+ 统一训练流程（计划）；规则 10 的四段评估、读数与待决策点 |
 | `rlcore/docs/architecture.md` | rlcore 分层与类契约（本文件规则 9 的展开，参考 MetaNN 组织） |
 | `rlcore/docs/migration_from_srcrl_2026_12.md` | `chinesechess/src/rl` → rlcore 的迁移路线与可行性评估（规则 10 的样板） |
-| `CLAUDE.md` / `README.md` | 构建方式与总体结构 |
+| `CLAUDE.md` / `README.md` | 构建方式与总体结构；**README 的「Agent 战绩（实测阶梯）」= 权威读数摘要**（含 ab 阶梯 / 模拟阶梯 / 等时口径 / 27 项台账），**「Agent 算法瓶颈（实测定位）」= 瓶颈清单与下一步排序**（单位成本 ≈55–70 µs/模拟 + 价值/先验质量 + 训练信号与吞吐） |
