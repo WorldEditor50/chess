@@ -59,6 +59,14 @@ PG / DQN / SAC 行为还原版两支 / DQN+AB，**类与权重前缀都还在**�
 | 28 | `AGENT_PG` | ✘（2026-10 摘掉） | `PGEagent`（`src/pgagent.*`） | REINFORCE（教科书基线） | — | `pg_agent*`（`weights/pg_agent.dat`） | **无** | `agents_design.md` **§3** |
 | 29 | `AGENT_DQN` | ✘（2026-10 摘掉） | `DQNAgent`（`src/dqnagent.*`） | DQN（教科书基线） | — | `dqn_agent*`（`weights/dqn_agent.dat`） | **无** | `agents_design.md` **§4** |
 
+> **思维链（CoT）四支的棋力记账（2026-12-26 更新）**：表里第 10 / 12 / 15 / 18 行拿的"完整 CoT 档"
+> = 只开 **C2 复核**（实测档 `verifyPass=true, candidateBand=0`），每步多吃 `2×(S/8)` 次模拟。
+> **等总模拟口径下（同检查点 120 局/臂对 ab-3）生产档是 −1.7pp（总 1600）/ +5.4pp（总 2000，
+> 不显著），"加深"两轴（每候选 ×1.5/×2/×4、候选 2→4）四臂全 ≤ 对照、最深一臂 −10.4pp（t=−2.52）
+> ⇒ No-Go**（`opt_ledger_2026_12.md` **§11**、`agent_cot_kill_profiles.md` §4）。
+> ⇒ 这四支**默认仍开着档位**（既有读数与界面口径不动），但**不要再把它当成棋力来源**；
+> 要纯对照就用同骨干的非 CoT 那一支（`AGENT_PPOMCTS_MLP` / `_TOKMOE`）。
+
 **界面下拉框当前是 23 项**（2026-12-21 实测：数 `mainwindow.cpp` 的 `kAgents`，
 跳过块注释后**去重**得 23 —— AB 四档 + MCTS + 混合池 + 11 支 PPO + DQNMCTS 2 支 + EVAB +
 SACAZ 3 支；`#if` 分档里 `AGENT_SACAZ_MOE` / `AGENT_DQNAB` 各写了两行，只算生效的那一行，

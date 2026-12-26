@@ -1309,7 +1309,7 @@ bench_agent_arena.exe --mode=match --a=ppo --b=mcts --games=8 \
 | 骨干 | `Backbone::ConvExperts` = `SparseMoE<ConvResNetExpert, 4, 1>`（4 个残差块，23 通道含坐标/区域通道） |
 | 可训练参数 | **1,291,884**（actor；critic 1,980,795 字节级不同，见权重文件） |
 | 权重前缀 | **沿用 `weights/ppomcts_conv_agent.dat`** —— 那份 6.9 MB 的检查点就是 MoE 版 conv 的，与本支骨干**逐位相同** ⇒ 界面一装上就有真权重（不是空网） |
-| 思维链 | `PpoRewardProfile::Cot` ⇒ **实测档**：`verifyPass=true`、`candidateBand=0`（依据：2026-12-18 的 80 局并账 34 胜 12 负 = 63.75%，见 `agent_training_flow_2026_12.md` §7bis） |
+| 思维链 | `PpoRewardProfile::Cot` ⇒ **实测档**：`verifyPass=true`、`candidateBand=0`（依据：2026-12-18 的 80 局并账 34 胜 12 负 = 63.75%，见 `agent_training_flow_2026_12.md` §7bis —— ⚠ **那是等输入模拟口径**；**2026-12-26 等总模拟重测见本文件 §16 / `opt_ledger_2026_12.md` §11：生产档 −1.7pp / +5.4pp 都在噪声里，加深四臂全 No-Go**） |
 | 位置编码 | 无（conv 骨干没有旋钮；`posMode2d=false`，全仓唯一构造点刻意不调 `applyPpomctsPosMode`） |
 | 模拟预算 | `agentSimsOf()` = **`cotMainSims()` = 1280**（实测档；跟档位走，与 MLP+思维链 同值） |
 | 临时权重前缀 | `weights/_temp_train_ppomcts_conv_moe_cot`（与 conv-dense 那一支分开，防"读到另一支的残留"） |
