@@ -1810,10 +1810,12 @@ std::string PPOMCTSAgent::decisionNarrative() const
        带宽来自 lastCandidateBand() (搜完 m_band 就清空, 快照是唯一还读得到的地方)。
     */
     std::snprintf(buf, sizeof(buf),
-                  "  * 思维链档位: 复核=%s (跑 %lld 次 / 改判 %lld 次, margin=%g); "
+                  "  * 思维链档位: 复核=%s (跑 %lld 次 / 改判 %lld 次, margin=%g; "
+                  "最近一次: %d 个候选 x %d 模拟/候选); "
                   "候选带宽=%d (最近一次带内 %d 个); PV=%d 手\n",
                   verifyPass ? "开" : "关",
                   verifyRuns, verifySwaps, (double)verifyMargin,
+                  verifyCandsUsed, verifySimsUsed,
                   candidateBand, (int)lastCandidateBand().size(),
                   (int)bestLine.size());
     out += buf;
@@ -4635,8 +4637,11 @@ int PPOMCTSAgent::runOneSimulation(int rootID, SimScratch &sc)
  *  返回**复核之后的定招** (通常就是传进来的 chosenID)。
  *
  *  口径 (三条, 都是为了让这条路径可归因):
- *   1. 候选只取两个: 定招 + 根上 Q 最高的另一个已访问孩子。取更多会摊薄预算,
+ *   1. 候选 = 定招 + 根上 Q 最高的 (verifyCands−1) 个其它已访问孩子。
+ *      **默认 verifyCands=2** ⇒ 只取两个 (老口径, 逐位不变): 取更多会摊薄预算,
  *      而复核要回答的是"这一手是不是明显比别的差", 不是重排整棵树;
+ *      [2026-12-26] verifyCands 可设 3..8 = **"更深的复核"**, 用于量
+ *      "加深思维链值不值" (代价: 候选数×verifySims 从主搜索预算里挪走);
  *   2. **加深用的是同一个原语** (runOneSimulation): 把候选孩子当临时根再跑几轮,
  *      于是展开顺序/先验/叶子估值/备份口径与主搜索**完全一致** —— 复核不是另一套搜索;
  *   3. 换手需要**超出 margin 的优势** (Q 是 O(N) 个样本的估计, 平手时不换):
@@ -4653,17 +4658,33 @@ int PPOMCTSAgent::verifyDecision(int rootID, int chosenID, int simulations)
     if (root.childIDs.size() < 2) {
         return chosenID;                     /* 只有一个孩子: 没有可复核的对手 */
     }
-    /* ---- 1) 候选: 定招 + Q 最高的另一个 ---- */
-    int bestOther = -1;
-    double bestOtherQ = -std::numeric_limits<double>::max();
-    for (int cid : root.childIDs) {
-        if (cid < 0 || (std::size_t)cid >= nodes.size()) { continue; }
-        if (cid == chosenID) { continue; }
-        if (nodes[(std::size_t)cid].visitCount <= 0) { continue; }   /* 没访问过就没有 Q 可比 */
-        const double qRoot = -nodes[(std::size_t)cid].getQ();        /* 换到根走棋方视角 */
-        if (qRoot > bestOtherQ) { bestOtherQ = qRoot; bestOther = cid; }
+    /* ---- 1) 候选: 定招 + 根上 Q 最高的 (k−1) 个其它已访问孩子 ----
+       [2026-12-26] k = verifyCands (默认 2 = 老口径, **逐位不变**)。
+       ⚠ 候选必须在**任何 runOneSimulation 之前**挑完: 模拟会 push_back 到 nodes,
+         而上面那个 `root` 是节点向量里的引用 —— 模拟之后再读它就是悬垂引用。
+       ⚠ 决策路径**零分配**: 候选放在定长数组里 (上界 8), 不 new vector。 */
+    int kCand = verifyCands;
+    if (kCand < 2) { kCand = 2; }
+    if (kCand > 8) { kCand = 8; }
+    int cand[8];
+    int nCand = 0;
+    cand[nCand++] = chosenID;
+    for (int slot = 1; slot < kCand; slot++) {
+        int bestOther = -1;
+        double bestOtherQ = -std::numeric_limits<double>::max();
+        for (int cid : root.childIDs) {
+            if (cid < 0 || (std::size_t)cid >= nodes.size()) { continue; }
+            if (nodes[(std::size_t)cid].visitCount <= 0) { continue; }   /* 没访问过就没有 Q 可比 */
+            bool used = false;
+            for (int j = 0; j < nCand; j++) { if (cand[j] == cid) { used = true; break; } }
+            if (used) { continue; }
+            const double qRoot = -nodes[(std::size_t)cid].getQ();        /* 换到根走棋方视角 */
+            if (qRoot > bestOtherQ) { bestOtherQ = qRoot; bestOther = cid; }
+        }
+        if (bestOther < 0) { break; }          /* 没有更多已访问候选: 就复核已挑到的这些 */
+        cand[nCand++] = bestOther;
     }
-    if (bestOther < 0) {
+    if (nCand < 2) {
         return chosenID;
     }
     /* ---- 2) 预算: 默认 simulations/8, 夹在 [8, 256] ---- */
@@ -4673,13 +4694,13 @@ int PPOMCTSAgent::verifyDecision(int rootID, int chosenID, int simulations)
         if (sims < 8) { sims = 8; }
         if (sims > 256) { sims = 256; }
     }
-    /* ---- 3) 对两个候选各自加深, 再按 Q 比较 ---- */
-    int cand[2] = { chosenID, bestOther };
-    double qAfter[2] = { 0.0, 0.0 };
+    /* ---- 3) 对每个候选各自加深, 再按 Q 比较 (定招那一格恒为 cand[0]) ---- */
+    double qAfter[8];
+    for (int i = 0; i < nCand; i++) { qAfter[i] = 0.0; }
     const int savedRoot = m_rootID;
-    SimScratch sc;    /* 两个候选复用一个缓冲 (与 O21 同一条纪律: 决策路径零分配) */
-    for (int k = 0; k < 2; k++) {
-        const int cid = cand[k];
+    SimScratch sc;    /* 所有候选复用一个缓冲 (与 O21 同一条纪律: 决策路径零分配) */
+    for (int i = 0; i < nCand; i++) {
+        const int cid = cand[i];
         double dummy = 0.0;
         /* 棋盘要真的停在这个候选的局面上, 否则"以它为根"的模拟是错的 */
         chess.moveForward(&nodes[(std::size_t)cid].step, dummy);
@@ -4688,15 +4709,26 @@ int PPOMCTSAgent::verifyDecision(int rootID, int chosenID, int simulations)
             runOneSimulation(cid, sc);
         }
         chess.moveBack(&nodes[(std::size_t)cid].step, dummy);
-        qAfter[k] = -nodes[(std::size_t)cid].getQ();
+        qAfter[i] = -nodes[(std::size_t)cid].getQ();
     }
     m_rootID = savedRoot;
+    /* 读数: 「加深到底跑了没有」只能靠数 (候选数/每候选模拟数) */
+    verifyCandsUsed = nCand;
+    verifySimsUsed = sims;
     /* ---- 4) 只有明显更好才换 (margin 是"平手不换"的那条线) ---- */
-    if (!std::isfinite(qAfter[0]) || !std::isfinite(qAfter[1])) {
+    if (!std::isfinite(qAfter[0])) {
+        return chosenID;                 /* 定招那一格拿不到读数 ⇒ 不改 (与护栏同一口径) */
+    }
+    int bestIdx = -1;
+    for (int i = 1; i < nCand; i++) {
+        if (!std::isfinite(qAfter[i])) { continue; }
+        if (bestIdx < 0 || qAfter[i] > qAfter[bestIdx]) { bestIdx = i; }
+    }
+    if (bestIdx < 0) {
         return chosenID;
     }
-    if (qAfter[1] > qAfter[0] + (double)verifyMargin) {
-        return bestOther;
+    if (qAfter[bestIdx] > qAfter[0] + (double)verifyMargin) {
+        return cand[bestIdx];
     }
     return chosenID;
 }
@@ -5183,12 +5215,13 @@ Step PPOMCTSAgent::selectMove(int color, int simulations, float temp)
        动机: 本工程量过两个"敢不敢做正确事"的病灶 —— 一步杀命中率 0/20、
        白吃子命中率 10%。它们都不是"评估差一点", 而是**没有一道专门检查
        "这手会不会挨打"**。复核是最接近"多想一步"的确定形式:
-         1. 取候选: 定招 + 根上 Q 最高的另一个孩子 (最多两个);
+         1. 取候选: 定招 + 根上 Q 最高的 (verifyCands−1) 个其它孩子 (默认 1 个 ⇒ 最多两个);
          2. 对每个候选**单独加深**: 把它当临时根再跑 `verifySims` 次模拟
             (用唯一的模拟原语 runOneSimulation ⇒ 口径与主搜索完全一致);
          3. 只有某个候选的 Q 比定招高出 `verifyMargin` 才换手 —— 复核只负责
             "发现明显更差的那一手", 不负责重排整棵树。
-       代价: ≤ 2 × verifySims 次模拟 (verifySims=0 时自动取 simulations/8, 上限 256)。
+       代价: ≤ verifyCands × verifySims 次模拟 (verifySims=0 时自动取 simulations/8, 上限 256;
+       显式给 >0 时不夹 ⇒ 2026-12-26 的"更深的复核"可以 >256)。
        默认 `verifyPass=false` ⇒ 一行都不执行, 与改动前**逐位相同**。
        打开后 `verifyRuns / verifySwaps` 是它唯一的读数 (自检面板会印)。
        ================================================================

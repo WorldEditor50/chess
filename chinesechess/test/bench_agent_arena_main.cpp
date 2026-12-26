@@ -218,6 +218,16 @@ struct Cfg {
     /* [2026-12-24 S4 再扫] 候选带宽的 k 覆盖 (0 = 用生产档常量 kCotBand=4) */
     int cotBandA = 0, cotBandB = 0;
     /*
+       [2026-12-26] **"更深的复核" (C2 加深)**: `--cot-verify-cands-ppo-a=K` (0 = 库默认 2)
+       与 `--cot-verify-sims-ppo-a=S` (-1 = 库默认 = 自动 simulations/8 夹 ≤256)。
+       ⚠ 预算账: **主搜索 + 候选数×每候选模拟 = 总模拟** ⇒ 加深只能从主搜索里挪;
+         要比"值不值"就必须把两侧的**总模拟**对齐 (日志里印这笔账)。
+       ⚠ 只在复核对那一档开着时才有意义 (`--cot-ppo-a=1|2`), 给了却没开复核 ⇒ 报错退出
+         (拒绝 > 静默退化, 见 opt_ledger §0.1 方法学第 7 条)。
+    */
+    int cotVerifyCandsA = 0, cotVerifyCandsB = 0;
+    int cotVerifySimsA = -1, cotVerifySimsB = -1;
+    /*
        [2026-12-25 P13-gap] PPO 的三个旋钮 (流水线的 `-Objective ppo` 阶段走的就是本台架的
        `--mode=train`, 原来它们只存在于 train_ppo ⇒ 流水线拿不到有效那一配)。
        默认值 = "没设" (源串空 / β<0 / 丢弃 0) ⇒ 保持库默认 ⇒ 老行为逐位不变。
@@ -1682,6 +1692,10 @@ static void parseArgs(int argc, char **argv)
     else if (const char *v = val("--root-ab-margin-ppo-b")) { g_cfg.rootAbMarginB = std::atof(v); }
     else if (const char *v = val("--cot-band-ppo-a")) { g_cfg.cotBandA = std::atoi(v); }
     else if (const char *v = val("--cot-band-ppo-b")) { g_cfg.cotBandB = std::atoi(v); }
+    else if (const char *v = val("--cot-verify-cands-ppo-a")) { g_cfg.cotVerifyCandsA = std::atoi(v); }
+    else if (const char *v = val("--cot-verify-cands-ppo-b")) { g_cfg.cotVerifyCandsB = std::atoi(v); }
+    else if (const char *v = val("--cot-verify-sims-ppo-a")) { g_cfg.cotVerifySimsA = std::atoi(v); }
+    else if (const char *v = val("--cot-verify-sims-ppo-b")) { g_cfg.cotVerifySimsB = std::atoi(v); }
     /* [2026-12-25 P13-gap] PPO 的三个旋钮 (有效那一配 = searchq / 1.0 / 0) */
     else if (const char *v = val("--adv-source-ppo-a")) { g_cfg.advSourceA = v; }
     else if (const char *v = val("--adv-source-ppo-b")) { g_cfg.advSourceB = v; }
@@ -1962,6 +1976,9 @@ int main(int argc, char **argv)
         A.ppo->verifyPass     = (g_cfg.cotA == 1 || g_cfg.cotA == 2) && kCotVerify;
         A.ppo->candidateBand  = (g_cfg.cotA == 1 || g_cfg.cotA == 3) ? bandK : 0;
         A.ppo->bandWarmupSims = 0;       /* = COT_BAND_WARMUP (自动档) */
+        /* [2026-12-26] "更深的复核": 候选数与每候选模拟数 (不给 = 库默认, 逐位不变) */
+        if (g_cfg.cotVerifyCandsA > 0) { A.ppo->verifyCands = g_cfg.cotVerifyCandsA; }
+        if (g_cfg.cotVerifySimsA >= 0) { A.ppo->verifySims  = g_cfg.cotVerifySimsA; }
         /* [2026-12-24 P2] 两个"看不到吃子序列"的护栏 (默认关 ⇒ 逐位不变) */
         A.ppo->leafMate1       = (g_cfg.leafMate1A != 0);
         A.ppo->rootMate1Guard  = (g_cfg.rootGuardA != 0);
@@ -1981,6 +1998,25 @@ int main(int argc, char **argv)
         B.ppo->verifyPass     = (g_cfg.cotB == 1 || g_cfg.cotB == 2) && kCotVerify;
         B.ppo->candidateBand  = (g_cfg.cotB == 1 || g_cfg.cotB == 3) ? bandKB : 0;
         B.ppo->bandWarmupSims = 0;
+        if (g_cfg.cotVerifyCandsB > 0) { B.ppo->verifyCands = g_cfg.cotVerifyCandsB; }
+        if (g_cfg.cotVerifySimsB >= 0) { B.ppo->verifySims  = g_cfg.cotVerifySimsB; }
+    }
+    /*
+       [2026-12-26] 给了"更深的复核"旋钮却没开复核档 ⇒ **响亮失败**。
+       不这样做的后果就是台账 §0.1 方法学第 7 条记的那类事故: 臂名写着"加深",
+       实际跑的是关档, 两侧逐局相同, 结论变成"加深没用"。
+    */
+    if ((g_cfg.cotVerifyCandsA > 0 || g_cfg.cotVerifySimsA >= 0) &&
+        !(g_cfg.cotA == 1 || g_cfg.cotA == 2)) {
+        std::printf("[错误] 给了 --cot-verify-* 但 A 侧没开复核对 (--cot-ppo-a=%d 需为 1 或 2)\n",
+                    g_cfg.cotA);
+        return 2;
+    }
+    if ((g_cfg.cotVerifyCandsB > 0 || g_cfg.cotVerifySimsB >= 0) &&
+        !(g_cfg.cotB == 1 || g_cfg.cotB == 2)) {
+        std::printf("[错误] 给了 --cot-verify-* 但 B 侧没开复核对 (--cot-ppo-b=%d 需为 1 或 2)\n",
+                    g_cfg.cotB);
+        return 2;
     }
     A.simsOverride = g_cfg.simsA;
     B.simsOverride = g_cfg.simsB;
@@ -2268,6 +2304,29 @@ int main(int argc, char **argv)
     if (g_cfg.cotA || g_cfg.cotB || g_cfg.simsA > 0 || g_cfg.simsB > 0) {
         std::printf("  [CoT] A: cot=%d sims=%d | B: cot=%d sims=%d  (逐侧覆盖; 0 = 用 --sims)\n",
                     g_cfg.cotA, g_cfg.simsA, g_cfg.cotB, g_cfg.simsB);
+        /*
+           [2026-12-26] **等总模拟的账**必须印出来: 复核对会把 候选数×每候选模拟 的
+           模拟**额外**花在定招附近 ⇒ 两侧"输入 sims 相同"不等于"总模拟相同"。
+           不印这笔账, 一次"只复核 vs 关"的对比实际比的是 1920 vs 1600 次模拟。
+        */
+        {
+            auto verifySums = [&](const char *side, int cot, int simsIn, int candsIn, int vSimsIn) {
+                const int mainSims = (simsIn > 0) ? simsIn : g_cfg.sims;
+                int vSims = vSimsIn;
+                if (vSims < 0) {                  /* 库默认 = 自动: sims/8, 夹 [8,256] */
+                    vSims = mainSims / 8;
+                    if (vSims < 8) { vSims = 8; }
+                    if (vSims > 256) { vSims = 256; }
+                }
+                const int cands = (candsIn > 0) ? candsIn : 2;
+                const bool on = (cot == 1 || cot == 2);
+                std::printf("  [CoT 预算] %s: 主搜索 %d + 复核%s %d 候选 x %d = 总 %.0f (模拟/步的上界)\n",
+                            side, mainSims, on ? "" : "(关)", on ? cands : 0, on ? vSims : 0,
+                            (double)(mainSims + (on ? cands * vSims : 0)));
+            };
+            verifySums("A", g_cfg.cotA, g_cfg.simsA, g_cfg.cotVerifyCandsA, g_cfg.cotVerifySimsA);
+            verifySums("B", g_cfg.cotB, g_cfg.simsB, g_cfg.cotVerifyCandsB, g_cfg.cotVerifySimsB);
+        }
         /*
            [2026-11-23] **预算漏传的响亮警告**。
            事故现场: 重跑"只复核"那一臂时只写了 `--sims-a=1280` 而漏了 `--sims-b=800`,
@@ -3057,6 +3116,26 @@ int main(int argc, char **argv)
         std::printf("  思考时间  : A %.1f ms/步, B %.1f ms/步  -> B 是 A 的 %.2fx\n",
                     aMs, bMs, (aMs > 0.0) ? bMs / aMs : 0.0);
         std::printf("  搜索节点  : A %lld, B %lld\n", aNodesTotal, bNodesTotal);
+        /*
+           [2026-12-26] **复核算不起作用的唯一证据就是这几个数**:
+           `跑了几次 / 改判了几次 / 最近一次用几个候选 x 每候选几次模拟`。
+           改判率 0 ⇒ 复核是纯开销; 改判率 100% ⇒ 复核在随机换手 (两者都不是"有用")。
+           只报棋力不报这三个数, 就没法区分"加深没跑起来"和"加深跑了但没用"。
+        */
+        if (A.ppo) {
+            std::printf("  复核读数 A: 跑 %lld 次 / 改判 %lld 次 (%.1f%%) | 最近一次 %d 候选 x %d 模拟/候选  [verify-A]\n",
+                        A.ppo->verifyRuns, A.ppo->verifySwaps,
+                        (A.ppo->verifyRuns > 0)
+                            ? 100.0 * (double)A.ppo->verifySwaps / (double)A.ppo->verifyRuns : 0.0,
+                        A.ppo->verifyCandsUsed, A.ppo->verifySimsUsed);
+        }
+        if (B.ppo) {
+            std::printf("  复核读数 B: 跑 %lld 次 / 改判 %lld 次 (%.1f%%) | 最近一次 %d 候选 x %d 模拟/候选  [verify-B]\n",
+                        B.ppo->verifyRuns, B.ppo->verifySwaps,
+                        (B.ppo->verifyRuns > 0)
+                            ? 100.0 * (double)B.ppo->verifySwaps / (double)B.ppo->verifyRuns : 0.0,
+                        B.ppo->verifyCandsUsed, B.ppo->verifySimsUsed);
+        }
         std::printf("  终局材料差: A 平均 %+.1f (A-B, 单位=子力值; 和棋多时它比得分率分辨力高)\n",
                     st.n() > 0 ? aMatDiffAcc / (double)st.n() : 0.0);
         /*

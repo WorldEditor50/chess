@@ -2306,6 +2306,62 @@ static bool testBestLine()
         printf("  [f2] margin=-1e9 (必然换手): 根孩子 %d 个, 累计改判=%lld, 换到另一手=%s\n",
                (int)visited, ag.verifySwaps, swapped ? "yes" : "**NO**");
         ok = ok && swapped && (ag.verifyRuns == 2);
+
+        /* ================================================================
+           [f3] [2026-12-26] **"更深的复核"** (`verifyCands` / `verifySims`)
+           ================================================================
+           用户口径: "验证加深思维链能否提升胜率" —— 加深的两个旋钮就是这两个。
+           断言三件 (都是"加深到底跑起来了没有"):
+             (a) verifyCands=3 ⇒ 真的复核了 min(3, 已访问根孩子数) 个候选
+                 (`verifyCandsUsed` 读得出来), 且"永不换手"时仍与关着**同一手**,
+                 棋盘哈希逐位还原;
+             (b) verifyCands=1 ⇒ **夹回下界 2** (语义边界, 不是静默退化);
+             (c) `verifySims` 显式 >0 时**绕过** [8,256] 的自动夹取 ⇒ 加深能 >256,
+                 读数 `verifySimsUsed` 如实 (这里用 8, 断言与 simulations 无关)。
+           ⚠ 没有这条, "加深没跑起来" 与 "加深跑了但没用" 在棋力读数上分不开。
+           ================================================================ */
+        ag.verifyMargin = 1.0e9f;          /* 永不换手 ⇒ 与关着同一手 */
+        ag.verifyCands = 3;
+        ag.verifySims = 8;                 /* 固定 8 ⇒ 断言与 simulations 无关 */
+        const unsigned long long hDeep = e1.hashCached();
+        const Step m3 = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        int visited3 = 0;
+        {
+            const int rid = ag.currentRoot();
+            if (rid >= 0 && (std::size_t)rid < ag.nodes.size()) {
+                for (int cid : ag.nodes[(std::size_t)rid].childIDs) {
+                    if (cid >= 0 && (std::size_t)cid < ag.nodes.size() &&
+                        ag.nodes[(std::size_t)cid].visitCount > 0) { visited3++; }
+                }
+            }
+        }
+        const int wantCands = (visited3 >= 3) ? 3 : visited3;
+        const bool sameDeep = mOff.valid && m3.valid
+                              && mOff.id == m3.id && mOff.nextId == m3.nextId
+                              && mOff.pos.x == m3.pos.x && mOff.pos.y == m3.pos.y
+                              && mOff.nextPos.x == m3.nextPos.x
+                              && mOff.nextPos.y == m3.nextPos.y;
+        const bool hashOk = (e1.hashCached() == hDeep);
+        printf("  [f3a] verifyCands=3: 复核候选 %d 个 (已访问根孩子 %d), 每候选 %d 模拟, "
+               "同一手=%s, 棋盘还原=%s\n",
+               ag.verifyCandsUsed, visited3, ag.verifySimsUsed,
+               sameDeep ? "yes" : "**NO**", hashOk ? "yes" : "**NO**");
+        ok = ok && (wantCands >= 2) && (ag.verifyCandsUsed == wantCands)
+                && (ag.verifySimsUsed == 8) && sameDeep && hashOk;
+
+        ag.verifyCands = 1;                /* 下界: 夹回 2 */
+        const Step m1 = ag.selectMove(Stone::COLOR_RED, 96, 0.0f);
+        const bool same1 = mOff.valid && m1.valid
+                           && mOff.id == m1.id && mOff.nextId == m1.nextId
+                           && mOff.pos.x == m1.pos.x && mOff.pos.y == m1.pos.y
+                           && mOff.nextPos.x == m1.nextPos.x
+                           && mOff.nextPos.y == m1.nextPos.y;
+        printf("  [f3b] verifyCands=1 ⇒ 夹到 %d 个候选 (不是 1), 同一手=%s\n",
+               ag.verifyCandsUsed, same1 ? "yes" : "**NO**");
+        ok = ok && (ag.verifyCandsUsed == 2) && same1;
+
+        ag.verifyCands = 2;
+        ag.verifySims = 0;                 /* 复原成默认口径 (后面的节读它) */
     }
 
     /* ================================================================

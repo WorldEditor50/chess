@@ -57,6 +57,11 @@
   `1280 = 1280 + 2×160`（只复核）。**当前四个 GUI 变体拿的就是这一档**。
 * **旧档**：`1160 = 1160 + 145 + 290`（含候选带）。**C3 候选带被实测否掉**
   （`agent_optimization_plan_2026_11.md` §12：C3 单独开 52.5%（27/22/51），"14 个和棋换 14 个输局"）。
+* [2026-12-26] **两个"加深"旋钮**（默认值 ⇒ 与改动前逐位相同）：`verifyCands`（复核候选数，
+  含定招，默认 2、夹 [2,8]）与 `verifySims`（每候选模拟数，0 = 自动 `simulations/8` 夹 ≤256，
+  显式给 >0 时**不夹**）。台架侧 `--cot-verify-cands-ppo-a/-b`、`--cot-verify-sims-ppo-a/-b`，
+  并印等总模拟账 `[CoT 预算]`、`[verify-A]/[verify-B]` 读数；**给了旋钮却没开复核对 ⇒ 报错退出**。
+  读数见 §4 那一行（**两轴都 No-Go**，`opt_ledger_2026_12.md` §11）。
 
 **谁拿 CoT**（`cotProfileAppliesTo`，默认 `s_cotEnabled = true`）：
 `TOKMOE` / `TOKMOE_SHARED` / `MLP_COT` / `CONV_MOE_COT` —— **四支**。
@@ -101,7 +106,8 @@
 | 权重 | 六支**都有检查点**（`ppomcts_tokmoe_agent.dat` / `ppomcts_tokmoe_shared_agent.dat` / `ppomcts_mlp_cot_agent.dat` / `ppomcts_conv_agent.dat` / `ppomcts_mlp_kill_agent.dat` / `ppomcts_tokmoe_kill_agent.dat`） |
 | 界面口径一致性 | `test_gui_seq_wiring [12]`：**10 个 PPO 变体**逐个断言 `b=1.0 & K=2.0 & 局面项 & c_puct=0.7`；另有断言钉住"档位只给四支、**不给 `AGENT_PPOMCTS_CONV` 对照臂**"、"`CONV_MOE_COT` 的预算是 `cotMainSims()` 且随档位走（`dyn`，不是静态常量）" |
 | 对 mcts-800（等时 1056 ms，8 局/支） | `mlp-cot` **100%**（+1.5 材料、Elo +800）、`mlp-kill` **100%**（+2.5）、`tok-moe` **87.5%**（+2.65）、`tok-moe-kill` **87.5%**（+2.5）、`CONV_MOE_COT` **100%**（8-0-0、+2.1） |
-| 完整思维链**值不值** | 记录在 `agent_training_flow_2026_12.md` §7-bis：80 局并账（同一权重两侧、只差 `--cot-ppo-a=2`）**34 胜 12 负 34 和 = 63.75%** —— 方向为正但只 80 局；**C3 候选带已被否决** |
+| 完整思维链**值不值** | 记录在 `agent_training_flow_2026_12.md` §7-bis：80 局并账（同一权重两侧、只差 `--cot-ppo-a=2`）**34 胜 12 负 34 和 = 63.75%** —— ⚠ **那是等输入模拟口径**（A 侧每步多吃 `2×(S/8)` 次模拟）；**2026-12-26 等总模拟重测（`opt_ledger_2026_12.md` §11）**：同检查点 120 局/臂、对 ab-3，**生产档 −1.7pp（总预算 1600, t=−0.42）/ +5.4pp（总预算 2000, t=+1.25，不显著）** ⇒ 收益基本来自模拟数；**C3 候选带已被否决** |
+| 思维链**加深**值不值 | **No-Go（两轴都否）**：等总模拟 1600 下，每候选加深 ×1.5/×2/×4 = 39.6 / **32.9** / **30.4%**（对照 `off` 40.8%；×4 对对照 **−10.4pp, t=−2.52**），候选 2→4 = 38.8% —— `opt_ledger_2026_12.md` §11 |
 | 贪婪杀敌的棋力 | 见 `kill_reward_densification_2026_11.md` 的读数（判定标准是"与基座对打 + 材料/吃子分布"，不是单看胜率） |
 
 ---
