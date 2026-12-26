@@ -967,7 +967,7 @@ plies=120；这边是 `_arm_dose_sq_300x1600` 对 ab-3、plies=200）—— 不�
 | 台架新旋钮冒烟 | 预算账印出 `960 + 4 候选 × 320 = 2240`（如实报）；`--cot-ppo-a=0` + `--cot-verify-sims-ppo-a=320` ⇒ **exit 2 + 一行错误** |
 | 复现性 | `prod_in`（本轮）与 `prod_ref`（2026-12-24）**120/120 局 `a_score` 逐字相同** |
 | 编码闸门 | `check_text_encoding.ps1 -Root .` ⇒ **920 个文本文件全过**（`OK: every text file is valid UTF-8 with no U+FFFD and no mojibake signature`）|
-| 全量 `ctest` | 见 `build/_ctest_cotdeep.txt`（本轮提交后补跑；已知既有失败 = `test_value_head` P18，与本次改动无关）|
+| 全量 `ctest`（46 项） | **45 通过 / 1 失败**（`build/_ctest_cotdeep.txt`，总 3959.6 s）。唯一失败 = **既有**的 `test_value_head [1]` 边界：训练集 MSE **0.068600 → 0.035767**（比值 0.521 vs 阈值 0.5），与 §10.4 记的那次**数字逐位相同** ⇒ 与本轮改动无关 |
 
 ### 11.9 复跑入口
 
