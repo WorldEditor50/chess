@@ -214,6 +214,19 @@ int main()
     std::printf("[E] ppo.actionMasked (策略前向)  %9.2f us/次   返回=%d, 合法列=%zu\n",
                 tMasked * 1000.0, (int)okMasked, probs.size());
     std::printf("    ppo.action (全量策略, 对照)  %9.2f us/次\n", tFull * 1000.0);
+    /*
+       [E2] **critic 前向的单价** —— 这是回答"critic 现在值多少"的关键数：
+       生产默认 `b=1.0` ⇒ 叶子不进 critic（`leafHandOnly()` 分支），所以一次模拟里
+       critic 前向 **0 次**；但只要有人把 `b` 调到 <1（或改走 `adv-source=critic` 的
+       优势基线、或 `--lambda` / `--value-mix-search` 那条路），就会按次收这个钱。
+       判据不是"读代码"，而是算术：把这里的 us/次 × 次数加回去看能不能装进实测的
+       us/模拟（装不进 ⇒ 那个前向确实没发生）。
+    */
+    ag->encodeStateFor(turn, state);
+    const double vCrit = ag->ppo.value(state);
+    const double tCrit = bench_ms([&] { (void)ag->ppo.value(state); }, 200);
+    std::printf("[E2] ppo.value (critic 前向)    %9.2f us/次   (v=%+.4f)  <- b<1 时每模拟一次\n",
+                tCrit * 1000.0, vCrit);
 
     /* ===================== [F] moveForward + moveBack 一对 ===================== */
     Step mv;
@@ -295,6 +308,17 @@ int main()
         std::printf("    (若按 evaluateLeaf 的 %.2f us 归账, 叶子那一行会变成 %.1f%% —— 高估, 因为\n",
                     tLeaf * 1000.0, 100.0 * tLeaf * 1000.0 / total);
         std::printf("     那里面有生产路径不做的 hasLegalMoves)\n");
+        /*
+           [J2] "critic 在决策时到底用没用"的**算术判据**: 一次 critic 前向的实测单价
+           与实测的 us/模拟 一比就知道。b=1.0 ⇒ 叶子的 `leafHandOnly()` 分支不进 critic。
+        */
+        std::printf("\n[J2] critic 决策时用没用（算术判据，不是读代码）\n");
+        std::printf("    实测 %.1f us/模拟；critic 前向 %.1f us/次 ⇒ 每模拟 1 次就会把成本\n",
+                    total, tCrit * 1000.0);
+        std::printf("    抬到 %.1f us（现在的 %.1f 倍）—— 实测装不下 ⇒ b=1.0 这一档**0 次** critic 前向\n",
+                    total + tCrit * 1000.0, (total + tCrit * 1000.0) / total);
+        std::printf("    (若有人把 b 调到 <1: 每模拟多 %.1f us/次 ≈ +%.0f%%)\n",
+                    tCrit * 1000.0, 100.0 * tCrit * 1000.0 / total);
     }
 
     /* ===================== [K] CoT 档位 2 的口径校对（总模拟 vs 输入模拟）===== */
