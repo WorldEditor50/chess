@@ -3390,6 +3390,39 @@ if(CHESS_BUILD_TESTS)
         AUTORCC OFF)
     chess_add_header_deps(probe_sim_cost)
 
+    # ------------------- **生产口径**下的一次模拟成本分解 ([2026-12-26] 单位成本落点)
+    # 为什么再写一个：上面那个 `probe_sim_cost` 量的是 **默认骨干（TB 专家, 49.4 MB/前向）
+    # + b=0（叶子算 critic）** —— 那是 2026-12 之前的路径，结论"84.5% 是一次前向"只在
+    # 带宽受累的 TB 前向上成立。现在所有对外读数（阶梯 / 训练 / 界面）走的都是
+    # **MLP-E8 + leafHandBlend=1.0（叶子用 evaluatePositional()，不算 critic）+ c_puct=0.7
+    # + CoT 档位 2**，每模拟 ~55 µs（比 TB 档便宜 ~100x）⇒ 各段占比必然完全不同
+    # （44 µs/次的走法生成就能吃掉大半）。
+    # 它按生产的字段值装配 agent，量 encode / 走法生成 / 叶子估值 / 策略前向 / moveForward
+    # 的单价，数 azPriorCache 的 miss 率得到"每模拟几次前向"，再给出每模拟的归账表；
+    # 最后校正一个口径：`--sims-a=1600` 在 CoT-2 下的**总**模拟是 2000。
+    # **不进 ctest**（同 probe_sim_cost：依赖随机前缀与真实搜索，读数随机器状态变）。
+    # 运行: cmake --build <build> --target probe_sim_cost_prod && <build>\probe_sim_cost_prod.exe
+    add_executable(probe_sim_cost_prod
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/probe_sim_cost_prod_main.cpp
+        ${SRC_DIR}/chess.cpp
+        ${SRC_DIR}/gamedb.cpp
+        ${SRC_DIR}/pos.cpp
+        ${SRC_DIR}/stone.cpp
+        ${SRC_DIR}/ppomcts_agent.cpp
+        ${SRC_DIR}/abagent.cpp)
+    target_include_directories(probe_sim_cost_prod PRIVATE ${SRC_DIR})
+    target_link_libraries(probe_sim_cost_prod PRIVATE
+        RL_CORE
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Sql)
+    target_compile_options(probe_sim_cost_prod PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    set_target_properties(probe_sim_cost_prod PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF)
+    chess_add_header_deps(probe_sim_cost_prod)
+
     # ------------------- TB 骨干前向/反向的真实耗时 ([2026-11] P1/P2 验证)
     # 为什么：suggestions §3.2 的 GPU 估计用了 "bwd≈2×fwd" 的粗因子；这个探针在
     # **真实 PPO(TbExperts)** 上量 actor/critic 的前向与反向，并与同进程的
