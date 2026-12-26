@@ -859,6 +859,39 @@ AWR 权重均值 2.683 → 2.436（更深的标签让访问分布更尖 ⇒ |A| 
 
 ---
 
+### 10.5 界面落地（2026-12-26）：把 **critic 的账** 变成看得见的读数 + 两个可跑的界面旋钮
+
+**上一轮查清的事实**（§12.6 / eval §17.5）：默认口径（`b=1.0` + 优势基线=搜索根 Q）下
+**critic 在决策路径 0 次前向**、**优势基线也不用它**，只剩"**截断局末步自举**"一个用途 ——
+可这三件事以前**只有文档里有**，面板上只看得到"有这么个 critic 头"。按本仓库"旋钮与读数必须
+从同一来源出"的纪律，这一轮把它铺到界面：
+
+| 落点 | 内容 |
+|---|---|
+| **自检面板**（`PPOMCTSAgent::selfCheckReport()` 紧挨 `策略目标:` 那行） | 新行 `critic 用途: 决策=…(b=…) \| 优势基线=…(退回critic步数=N) \| 截断自举=… \| value目标=…(mix=…)`。**三段事实 + 一个计数器**都在里面 —— "critic 在不在干活"以后不用读代码问 |
+| **`criticUsageLine()`**（`ppomcts_agent.h/.cpp`，新 public 方法） | 面板/日志/单测的**同一个来源**；它读的是 `leafHandOnly()` / `ppoAdvSource` / `ppoSearchQMiss()` / `truncationBootstrap` / `valueMixSearch` —— 全是 **agent 自己身上的字段**，不手抄 |
+| **训练口径行**（`ppoTrainingObjectiveLine()`，面板 + 启动日志） | 追加 `\| critic 只剩截断自举, 见自检面板的 critic 用途行`（原有 `RL(真PPO: …)` 前缀**一字未改**，`test_match [5]` 的 `contains("RL")` 仍成立） |
+| **两个界面旋钮**（`CHESS_PPO_BOOTSTRAP=0\|1` / `CHESS_PPO_VALUE_MIX=F`，在 `applyTrainingObjectiveFromHint()` 里读） | 就是 §12.6 列的两个"待跑 A/B"：`=0` ⇒ 截断局 `finalOutcome=0`（critic 在训练里彻底不出场）；`VALUE_MIX` ⇒ value 目标掺搜索根 Q（让 critic 从搜索 Q 学）。**不设 ⇒ 一个字段都不动**（默认 = 现在跑的）；值越界被夹回 `[0,1]`（不静默接受） |
+| **为什么只接在 `applyTrainingObjectiveFromHint()` 里** | 它是**界面这条路的唯一入口**（`hint<0` 就是命令行/台架/单测 ⇒ 一行都不改，逐位不变），而且 12 个后台训练 clone 与主 agent 的 4 个训练入口都调它 ⇒ 不会漏接线（这个坑本仓库踩过多次） |
+
+**验收读数（同一轮）**
+
+* `test_gui_seq_wiring` 新增 **[critic 账]** 一节 **10 条断言**（总 **131 / 0**）：
+  面板行含"0 次前向 / 优势基线=搜索根Q / 退回critic步数=0 / 截断自举=**用它的 ±V**"；
+  不设环境变量时 `truncationBootstrap==true`、`valueMixSearch==0`（逐位不变）；
+  `CHESS_PPO_BOOTSTRAP=0` ⇒ 自举关、`CHESS_PPO_VALUE_MIX=7.5` ⇒ 夹回 1.0 且面板行跟着变；
+  `selfCheckReport()` 里真的能搜到 `critic 用途:`。
+* 实测那一行（默认口径）：
+  `critic 用途: 决策=**0 次前向** (叶子=手工评估) (b=1.00) | 优势基线=**搜索根Q** (退回critic步数=0) | 截断自举=**用它的 ±V** | value目标=纯塑形回报 (mix=0.00)`
+* 离屏启动 `chess.exe` 的启动日志：`[train] 初始训练口径: RL(真PPO: 优势基线=搜索根Q, β=1, 丢弃A<0, λ=0.95) | 行为克隆=关 | critic 只剩截断自举, 见自检面板的 critic 用途行`。
+* 全量 `ninja` 通过；编码闸门全过。
+
+**这两条 A/B 现在可以只在界面里跑了**（不用命令行）：
+`set CHESS_PPO_BOOTSTRAP=0` 或在 `CHESS_PPO_VALUE_MIX=1` 下开一局后台训练，跑完照常对局评估。
+⚠ 别把它们当"结论"：`--no-bootstrap` 与 `--value-mix-search` 的**棋力**都还没量（§12.6 的待做项）。
+
+---
+
 ## 11. 思维链（CoT）**加深**实验（2026-12-26，用户口径："验证加深思维链能否提升胜率"）
 
 ### 11.1 结论（一句话）
@@ -1075,5 +1108,24 @@ cmake --build chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release --targe
 chinesechess\build\Desktop_Qt_6_9_2_MSVC2022_64bit-Release\probe_sim_cost_prod.exe
 ```
 读数写回 `chinesechess/docs/agent_strength_eval_2026_12.md` §17（原始读数）。
+
+### 12.6 **critic 现在值多少**（2026-12-26，用户问"当前 critic 对 ppo 有用吗 / 用什么代替 critic"）
+
+| 位置 | 用不用 critic | 读数 |
+|---|---|---|
+| 决策 / 搜索（叶子价值） | **❌ 不用** | `b=1.0` ⇒ `leafHandOnly()`。**算术判据**：实测 57.6 µs/模拟 vs 一次 critic 前向 **216.1 µs** ⇒ 每模拟 1 次会变成 273.7 µs（4.8×），实测装不下 ⇒ **0 次/模拟**（探针 `[E2]`/`[J2]`） |
+| 优势基线 `V(s_t)` | **❌ 不用** | `--adv-source=searchq`：GAE 的 `valuesAtStep` = 每一步**搜索根 Q**（`rootNode.getQ() = totalValue/visitCount`，走子方视角）；`train_ppo` 打印 `优势基线: 搜索根 Q (缺读数退回 critic 的步数 = 0)` —— 两次 3 局 smoke（旧叶口径 / `--leaf-protocol=prod`）都是 **0** |
+| GAE 末步自举 | **✅ 用（仅截断局）** | `truncationBootstrap=on` ⇒ `bootstrapOutcome() = −V_critic`；`--moves=60` 下截断局占 **67%–100%** ⇒ 大多数局的终局值就是它 |
+| value 目标 / value loss | **✅ 它自己在学** | `--value-mix-search=0` ⇒ 目标 = 塑形后回报；smoke：MSE 0.22–0.31、`|target|` 0.486 vs `|V|` 0.424（还欠拟合） |
+
+⇒ **代替 critic 的东西 = 搜索根 Q**（自己搜出来的根节点 Q，与对手强弱无关）；critic 对棋力的
+直接贡献是 **0**，对 PPO 只剩"截断局自举"一条，代价却照付（每批两次网络前向里有一次是它的）。
+"想让它有用"的尝试全部有读数且都不是正结果：优势基线 36.1% vs 搜索根 Q **41.8%**（+5.7pp, t=3.97）；
+叶子 `b=0` **22.5%** vs 手工 `b=1.0` **50.0%**（且贵 4.47×）；SFT 狠训 MSE↓5× 但 ρ **0.518→0.009**；
+critic 周期 ×4 +3.8pp(t=0.89) No-Go。
+
+**待做（两条都没量过棋力）**：`--no-bootstrap`（截断局 target=0 ⇒ critic 彻底不出场）、
+`--value-mix-search=1`（value 目标换搜索根 Q ⇒ 从搜索 Q 蒸馏 critic）。
+界面已给这两个旋钮：**§10.5** 的 `CHESS_PPO_BOOTSTRAP` / `CHESS_PPO_VALUE_MIX`。
 
 

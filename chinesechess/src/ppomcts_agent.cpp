@@ -2025,6 +2025,15 @@ std::string PPOMCTSAgent::selfCheckReport() const
     out += "  策略目标: ";
     out += ppo.policyObjectiveName();
     out += "\n";
+    /*
+       [2026-12-26] critic 的用途 (面板必须能回答"critic 现在在不在干活"):
+       默认口径下它在决策路径上是 **0 次前向**、优势基线也不用它(搜索根 Q), 只剩
+       "截断局末步自举" 一个用途 —— 这个事实以前只能从文档读, 面板上看不出来。
+       读数与判据见 agent_strength_eval_2026_12.md §17.5。
+    */
+    out += "  ";
+    out += criticUsageLine();
+    out += "\n";
     switch (backbone) {
     case Backbone::MlpExperts:
         out += "  界面 agent 类型 ppo + mcts + alphazero + moe + mlp (AGENT_PPOMCTS_MLP): "
@@ -5435,6 +5444,25 @@ RL::PPO::PolicyObjective PPOMCTSAgent::applyTrainingObjectiveFromHint()
     ppo.ppoAdvSource    = 1;       /* 优势基线 = **搜索根 Q** */
     ppo.ppoAdvBeta      = 1.0f;    /* AWR 权重 exp(clamp(A/β)) */
     ppo.ppoAdvDropBelow = 0.0f;    /* 丢弃 A<0 的样本 */
+    /*
+       [2026-12-26] **critic 剩下的两个旋钮**: 这一轮查清了"critic 在默认口径下只剩
+       `truncationBootstrap`(截断局末步自举) 一个用途"(决策时 0 次前向 / 优势基线用搜索根 Q)。
+       于是给界面两个**环境变量**, 好把 FAQ 里那两条 A/B 直接在界面里跑 (不用命令行):
+         CHESS_PPO_BOOTSTRAP=0|1   0 ⇒ 截断局 finalOutcome=0 (critic 在训练里就彻底不出场了)
+         CHESS_PPO_VALUE_MIX=F     value 目标掺多少"搜索根 Q" (0=不掺; 1=全用搜索 Q)
+       不设 ⇒ **一个字段都不动** (默认 = 现在跑的: 自举开、不掺)。
+       ⚠ 只在界面这条 (hint>=0) 生效 ⇒ 命令行/台架/单测逐位不变。
+    */
+    if (const char *v = std::getenv("CHESS_PPO_BOOTSTRAP")) {
+        if (*v != '\0') { truncationBootstrap = (std::atoi(v) != 0); }
+    }
+    if (const char *v = std::getenv("CHESS_PPO_VALUE_MIX")) {
+        if (*v != '\0') {
+            valueMixSearch = (float)std::atof(v);
+            if (!(valueMixSearch >= 0.0f)) { valueMixSearch = 0.0f; }
+            if (valueMixSearch > 1.0f) { valueMixSearch = 1.0f; }
+        }
+    }
     return ppo.policyObjective;
 }
 
@@ -5449,6 +5477,7 @@ std::string PPOMCTSAgent::trainingObjectiveLine() const
         s += (ppo.ppoAdvSource == 1) ? ", 优势基线=搜索根Q" : ", 优势基线=critic";
         s += ", β=" + std::to_string((double)ppo.ppoAdvBeta);
         s += ", λ=" + std::to_string((double)ppo.ppoGaeLambda);
+        s += ", 截断自举=" + std::string(truncationBootstrap ? "开" : "关");
         s += ")";
     } else {
         s += " (SFT: 监督蒸馏 = 对搜索访问分布的交叉熵)";
@@ -5456,6 +5485,33 @@ std::string PPOMCTSAgent::trainingObjectiveLine() const
     s += " | 行为克隆=" + std::string(bc);
     if (hint > 0) { s += "(老师 AB 深度 " + std::to_string(hint) + ")"; }
     return s;
+}
+
+/*
+   [2026-12-26] critic 的用途一行话 (自检面板 / 日志 / 单测)。
+   口径与读数: chinesechess/docs/agent_strength_eval_2026_12.md §17.5 与
+   `opt_ledger_2026_12.md` §12.6 —— 默认 (b=1.0 + 搜索根 Q 基线) 下
+     * 决策: **0 次** critic 前向 (叶子 `leafHandOnly()`; 实测一次 critic 前向
+       216 us, 而整次模拟只有 57.6 us ⇒ 装不下, 所以真的是 0 次);
+     * 优势基线: **搜索根 Q** (退回 critic 的步数有计数器 `ppoSearchQMiss_`);
+     * 截断自举: 用 (±V) —— 这是它**唯一**还在用的地方;
+     * value 目标: 纯塑形回报 或 掺 `valueMixSearch` 的搜索根 Q。
+*/
+std::string PPOMCTSAgent::criticUsageLine() const
+{
+    char buf[512];
+    const bool leafUsesCritic = !leafHandOnly();
+    std::snprintf(buf, sizeof(buf),
+                  "critic 用途: 决策=%s (b=%.2f) | 优势基线=%s (退回critic步数=%lld) | "
+                  "截断自举=%s | value目标=%s (mix=%.2f)",
+                  leafUsesCritic ? "每模拟1次前向" : "**0 次前向** (叶子=手工评估)",
+                  (double)leafHandBlend,
+                  (ppo.ppoAdvSource == 1) ? "**搜索根Q**" : "critic 的 V",
+                  ppo.ppoSearchQMiss(),
+                  truncationBootstrap ? "**用它的 ±V**" : "关 (截断局 target=0)",
+                  (valueMixSearch > 0.0f) ? "混搜索根Q" : "纯塑形回报",
+                  (double)valueMixSearch);
+    return buf;
 }
 
 void PPOMCTSAgent::trainSelfPlay(int episodes, int simulations,

@@ -532,6 +532,8 @@ Start-Process chess.exe -WorkingDirectory <build 目录或 chinesechess 目录> 
 | `CHESS_PPO_HAND_K=400` | 回到**错量纲**那一档（只用于复现历史读数） | 2.0（K 固定） |
 | `CHESS_PPO_CPUCT=1.414` | 回到旧探索常数 | 0.7 |
 | `CHESS_PPO_HAND_POS=0` | 叶子评估退回 `evaluate()`（去掉局面项） | 开（`evaluatePositional()`） |
+| **`CHESS_PPO_BOOTSTRAP=0`** | **界面**的训练口径：截断局末步自举关掉（截断局 `finalOutcome=0`）⇒ **critic 在训练里彻底不出场**（决策路径本来就 0 次前向、优势基线用搜索根 Q）。界面那两个待跑的 A/B 之一 | 1（开 = 用 critic 的 ±V 自举） |
+| **`CHESS_PPO_VALUE_MIX=F`** | **界面**的训练口径：value 目标掺多少"搜索根 Q"（0 = 纯塑形回报，1 = 全用搜索 Q）⇒ 等于让 critic 从搜索 Q 学 | 0（不掺） |
 | `CHESS_PPO_AWR_BETA=f` | 训练更新换成 **AWR**（加权回归，β 是温度；不设 = 老 PPO 路径） | 0（关） |
 | `CHESS_PPO_AWR_CLIP=f` | AWR 权重的 exp 指数端点裁剪 | 5.0 |
 | `CHESS_PPO_DRAW_DENSE=f` | **和棋稠密化**系数（和棋终局值 += f×`scoreLastMover`） | 0（关） |

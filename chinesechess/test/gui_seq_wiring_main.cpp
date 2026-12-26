@@ -1192,6 +1192,64 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         PPOMCTSAgent::setBcTrainingHint(0);   /* 收尾: 把进程级开关还原成界面默认 (BC 关) */
     }
 
+    /*
+       ================================================================= [critic 账]
+       [2026-12-26] 这一轮把"critic 现在值多少"查清了: 默认口径 (b=1.0 + 优势基线=搜索根 Q) 下
+       它在**决策路径上是 0 次前向**、**优势基线也不用它**, 只剩"截断局末步自举"一个用途
+       (读数与判据见 agent_strength_eval_2026_12.md §17.5)。这一节钉三件事:
+         (1) 面板那行 `critic 用途` 必须把这三段事实印出来 (否则界面看不出它在不在干活);
+         (2) 两个界面旋钮 (`CHESS_PPO_BOOTSTRAP` / `CHESS_PPO_VALUE_MIX`) 默认**一个字段都不动**
+             —— 不设环境变量时 truncationBootstrap 保持 true、valueMixSearch 保持 0;
+         (3) 设了环境变量才生效 (拒绝 > 静默退化: 值越界会被夹回 [0,1])。
+    */
+    std::printf("\n[critic 账] 面板要能看出 critic 在不在干活 + 两个界面旋钮 (env)\n");
+    {
+        Chess env31;
+        env31.reset();
+        PPOMCTSAgent::setBcTrainingHint(0);        /* 界面默认: 行为克隆关 ⇒ RL */
+        PPOMCTSAgent ag31(env31, 32, 0.99f, 0.001f, 0.7f, 32, 0.1f, /*withGrad=*/false);
+        ag31.leafHandBlend = 1.0f;                 /* 界面叶子口径 (applyPpoLeafProtocol 的值) */
+        ag31.applyTrainingObjectiveFromHint();
+
+        const std::string cu = ag31.criticUsageLine();
+        std::printf("    %s\n", cu.c_str());
+        check(cu.find("0 次前向") != std::string::npos,
+              "面板行写明: 决策路径 **0 次** critic 前向 (b=1.0 ⇒ 叶子走 leafHandOnly)");
+        check(cu.find("搜索根Q") != std::string::npos,
+              "面板行写明: 优势基线 = **搜索根 Q** (不是 critic 的 V)");
+        check(cu.find("退回critic步数=0") != std::string::npos,
+              "面板行带**退回 critic 的步数**计数器 (证明基线真的没用 critic)");
+        check(cu.find("截断自举=**用它的 ±V**") != std::string::npos,
+              "面板行写明: critic 唯一还在用的地方 = 截断局末步自举");
+
+        /* (2) 不设环境变量 ⇒ 两个字段保持类默认 (逐位不变) */
+        check(ag31.truncationBootstrap == true,
+              "不设 CHESS_PPO_BOOTSTRAP ⇒ truncationBootstrap 仍是 true (逐位不变)");
+        check(ag31.valueMixSearch == 0.0f,
+              "不设 CHESS_PPO_VALUE_MIX ⇒ valueMixSearch 仍是 0 (逐位不变)");
+
+        /* (3) 设了就生效 —— 并且值越界会被夹回 [0,1] (不许静默变成别的口径) */
+        _putenv_s("CHESS_PPO_BOOTSTRAP", "0");
+        _putenv_s("CHESS_PPO_VALUE_MIX", "7.5");
+        ag31.applyTrainingObjectiveFromHint();
+        check(ag31.truncationBootstrap == false,
+              "CHESS_PPO_BOOTSTRAP=0 ⇒ 截断自举关 (截断局 target=0, critic 彻底不出场)");
+        check(ag31.valueMixSearch == 1.0f,
+              "CHESS_PPO_VALUE_MIX=7.5 ⇒ 夹回 1.0 (不静默接受越界值)");
+        const std::string cu2 = ag31.criticUsageLine();
+        std::printf("    %s\n", cu2.c_str());
+        check(cu2.find("截断自举=关") != std::string::npos &&
+                  cu2.find("混搜索根Q") != std::string::npos,
+              "面板行跟着变 (自举关 + value 目标混搜索 Q) ⇒ 旋钮与读数同一来源");
+        _putenv_s("CHESS_PPO_BOOTSTRAP", "");
+        _putenv_s("CHESS_PPO_VALUE_MIX", "");
+
+        /* (4) 面板真的带这一行 (selfCheckReport 里能搜到) */
+        const std::string rep = ag31.selfCheckReport();
+        check(rep.find("critic 用途:") != std::string::npos,
+              "自检面板 (selfCheckReport) 里真的有 `critic 用途:` 这一行");
+    }
+
     std::printf("\n=== 断言 %d 条, 失败 %d 条 ===\n", g_total, g_fail);
     if (g_fail != 0) {
         std::printf("**接线错了**: 界面那一支的专家不是序列 Transformer —— "

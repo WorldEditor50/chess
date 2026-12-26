@@ -147,7 +147,8 @@ QString ChessBoard::ppoTrainingObjectiveLine() const
     if (depth > 0) {
         return QStringLiteral("SFT(监督蒸馏) | 行为克隆=开(老师 AB 深度 %1)").arg(depth);
     }
-    return QStringLiteral("RL(真PPO: 优势基线=搜索根Q, β=1, 丢弃A<0, λ=0.95) | 行为克隆=关");
+    return QStringLiteral("RL(真PPO: 优势基线=搜索根Q, β=1, 丢弃A<0, λ=0.95) | 行为克隆=关"
+                          " | critic 只剩截断自举, 见自检面板的 critic 用途行");
 }
 
 /* ============================================================================

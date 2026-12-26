@@ -2129,6 +2129,16 @@ public:
     RL::PPO::PolicyObjective applyTrainingObjectiveFromHint();
     /* "现在是 SFT 还是 RL" 的一行人话 (界面/日志用) */
     std::string trainingObjectiveLine() const;
+    /*
+       [2026-12-26] **critic 现在到底在哪被用到** 的一行人话 (自检面板 / 日志 / 单测读它)。
+
+       为什么必须印: 2026-12-26 把这件事查清了 —— 在默认口径 (`b=1.0` + `--adv-source=searchq`)
+       下 **critic 在决策时 0 次前向**(叶子走 `leafHandOnly()`)、**优势基线也不用它**(用搜索根 Q,
+       实测退回步数 = 0), 它**只剩"截断局末步自举"一个用途**(`truncationBootstrap`)。
+       这么重要的一个事实如果只写在文档里, 面板上就只能看到"有 critic 这个头" ——
+       而"它在不在干活"必须由 agent 自己报出来 (本工程对"旋钮没接上/静默失效"的纪律)。
+    */
+    std::string criticUsageLine() const;
 
     /* Online training (human-vs-AI) */
     void beginOnline();
