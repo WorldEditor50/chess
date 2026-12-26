@@ -959,13 +959,15 @@ plies=120；这边是 `_arm_dose_sq_300x1600` 对 ab-3、plies=200）—— 不�
 
 | 检查 | 读数 |
 |---|---|
-| 编译 | 改动后 `ppomcts_agent.cpp` / `test_ppomcts_main.cpp` / `bench_agent_arena_main.cpp` 全部 `rc=0`。⚠ **本会话的沙箱里 `ninja` 不能起子进程**（3 行 manifest 即可复现：ninja 读子进程管道会挂住），所以本轮是**按 `build.ninja` 里 CMake 写下的原命令行**手工 `cl` + `link`（脚本 `build/_manual_build.py`），**没有**跑整仓 `ninja`/全量 `ctest` ⇒ 下一次在正常终端里 `ninja` 会重建其余 33 个同样编译 `ppomcts_agent.cpp` 的目标 |
+| 编译 | **整仓 `ninja` 821 步 / exit 0**（无新警告）。⚠ 途中踩到一条工具坑：**`workspace-write` 沙箱下 `ninja` 读不到子进程的管道，会在第一条边就挂住**（3 行 manifest 即可复现：`cmd /c echo hi` 的 `out.txt` 都生成了、ninja 仍在等）⇒ 本轮是**放开沙箱**跑完整 `cmake --build`（821 步里 33 个目标各自重编 `ppomcts_agent.cpp`）；沙箱不允许时可用 `build/_manual_build.py`（按 `build.ninja` 里 CMake 写下的原命令行手工 `cl`/`link`，本轮前两阶段就是这么编的） |
 | 逐位对拍（旧二进制 vs 新二进制） | 同一条命令 4 局：**`_parity_old.csv` 与 `_parity_new.csv` 逐字相同**（默认 `verifyCands=2` ⇒ 决策路径不变）|
 | `test_ppomcts` §16（C2/C3 护栏） | `[f1]` 同一手 / `[f2]` 必换手 / **`[f3a]` 复核候选 3 个、每候选 8 模拟、同一手=yes、棋盘还原=yes** / **`[f3b]` 夹回 2** ⇒ **exit 0** |
-| `test_ppomcts` §22 + §24（思维链@tokenMoE / @MLP） | **PASS / PASS**（`PPOMCTS_SECTIONS=22,24`，exit 0）—— 自检面板那行文案改动没打破既有断言 |
+| `test_ppomcts`（**全量 24 节**） | **exit 0 / 737 s**，24 节全 PASS（含 §22 思维链@tokenMoE、§23 共享 trunk、§24 思维链@MLP）—— 自检面板那行文案改动没打破既有断言 |
+| 其它受影响的套件 | `test_gui_seq_wiring` **exit 0**（4 s）、`test_mdp_integrity` **exit 0**（4 s）|
 | 台架新旋钮冒烟 | 预算账印出 `960 + 4 候选 × 320 = 2240`（如实报）；`--cot-ppo-a=0` + `--cot-verify-sims-ppo-a=320` ⇒ **exit 2 + 一行错误** |
 | 复现性 | `prod_in`（本轮）与 `prod_ref`（2026-12-24）**120/120 局 `a_score` 逐字相同** |
-| 编码闸门 | `check_text_encoding.ps1 -Root .` ⇒ 见 §11.9 |
+| 编码闸门 | `check_text_encoding.ps1 -Root .` ⇒ **920 个文本文件全过**（`OK: every text file is valid UTF-8 with no U+FFFD and no mojibake signature`）|
+| 全量 `ctest` | 见 `build/_ctest_cotdeep.txt`（本轮提交后补跑；已知既有失败 = `test_value_head` P18，与本次改动无关）|
 
 ### 11.9 复跑入口
 
