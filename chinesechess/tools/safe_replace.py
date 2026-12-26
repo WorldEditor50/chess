@@ -36,6 +36,15 @@ safe_replace.py —— 脚本化改文件时唯一允许的写法
 
   额外自检：--expect-count 1（默认） --must-contain "gemvQ8" --must-contain "geluF"
 
+  写回 UTF-8 BOM（默认 keep = 跟着原文件）：
+    python tools/safe_replace.py --file README.md --old "X" --new "X" --bom on --apply
+    [2026-12-26] 为什么加这个开关：规则 8 要求"改之前先读字节、保持原样"，但 `edit`
+    工具读进来会把 BOM 剥掉再写回 —— 实测 README.md（带 BOM）改完之后文件头就变成了
+    `#`，BOM 丢了而内容看着没问题（编码闸门也不查 BOM，查不出来）。原来本脚本只会
+    **跟着原文件**决定写不写 BOM（`expect_bom = raw.startswith(BOM)`），所以文件一旦
+    被剥掉就再也补不回来。`--bom on` 就是那条补回的路（仍是本脚本的三条硬约束：
+    dry-run 默认、.tmp 自检、os.replace 原子替换）。
+
 退出码
 ------
   0 成功（dry-run 或已替换）；2 锚点数量不符；3 自检失败；4 IO/编码错误
@@ -100,6 +109,8 @@ def main():
     ap.add_argument("--apply", action="store_true", help="真的落盘（默认 dry-run）")
     ap.add_argument("--newline", choices=("auto", "keep"), default="auto",
                     help="auto=按目标文件主换行符对齐新片段（默认）; keep=原样")
+    ap.add_argument("--bom", choices=("keep", "on", "off"), default="keep",
+                    help="UTF-8 BOM: keep=跟着原文件（默认）; on=写回时补上; off=剥掉")
     args = ap.parse_args()
 
     if (args.old is None) == (args.old_file is None):
@@ -112,6 +123,10 @@ def main():
         new = read_text(args.new_file) if args.new_file else args.new
         raw = open(args.file, "rb").read()
         expect_bom = raw.startswith(b"\xef\xbb\xbf")
+        if args.bom == "on":
+            expect_bom = True
+        elif args.bom == "off":
+            expect_bom = False
         text = read_text(args.file)
     except (IOError, OSError, UnicodeDecodeError) as e:
         die(4, "读取失败: %s" % e)
@@ -165,7 +180,16 @@ def main():
 
     write_atomic(args.file, out, expect_bom)
     # 落盘后再核一次（防止别的东西同时改了它）
-    if read_text(args.file) != out:
+    # [2026-12-26 修] BOM 要在**两侧**都剥掉再比: 原来只比 `read_text(file) != out`,
+    # 而 read_text 会把文件头的 BOM 读成首字符 U+FEFF —— 于是"--bom on 给一个原本没 BOM
+    # 的文件补 BOM"这一路一定假失败 (文件其实已经写对了: 实测 README.md 补 BOM 时
+    # 就报了 "落盘后回读与预期不符", 而字节里 BOM 确实回来了)。写盘逻辑没动, 只是把
+    # 这条自检改成比对"去掉 BOM 之后的正文"。
+    back = read_text(args.file)
+    if expect_bom:
+        back = back.lstrip("\ufeff")
+    want = out[1:] if out.startswith("\ufeff") else out
+    if back != want:
         die(3, "落盘后回读与预期不符")
     print("OK: 已原子替换 %s" % args.file)
     return 0
