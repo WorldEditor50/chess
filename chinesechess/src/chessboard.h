@@ -2580,6 +2580,12 @@ public:
     /* 当前档位下, 思维链那一支每步的主搜索模拟数 (Legacy 1160 / Measured 1280) */
     static int  cotMainSims();
     /*
+       [2026-12-26] **token-MoE 家族**的每步主搜索预算 (它们现在拿 CoT 完整档, 见
+       `cotProfileCompute` 的 legacyForType): 总模拟仍 ≈1750 ⇒ 主搜索 1273。
+       与 `cotMainSims()` 同一条纪律: 预算跟着档位走, 不在表里写死一个数。
+    */
+    static int  cotMainSimsTokMoe();
+    /*
        档位落到这一支身上**具体是什么值** (只读, 不需要实例 ⇒ 测试可直接断言)。
        返回值与 `applyCotProfile` 写进 agent 的两个字段**同源** (同一份算法),
        所以"面板/测试看到的口径"与"真的生效的口径"不可能对不上。

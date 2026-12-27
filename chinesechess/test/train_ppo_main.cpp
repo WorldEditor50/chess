@@ -218,6 +218,11 @@ struct Cfg {
          不做成一个可切换的口径, "关掉裁剪"的对照就只能靠改源码重编。
     */
     std::string backbone = "tb";
+    /*
+       [2026-12-26] CoT 档位 (0=关 1=全开 2=只复核 3=只候选带); **-1 = 没给 ⇒ 按骨干取**
+       (tok-moe / tok-moe-shared ⇒ 2, 其余 ⇒ 0) —— 与界面/台架同一套默认。
+    */
+    int cot = -1;
     std::string gradClip = "legacy";
     float gradClipNorm = 1.0f;
     /*
@@ -477,6 +482,7 @@ bool parseArgs(int argc, char **argv)
            就是专家类型 (同一个工厂 makeMoeLayer), 所以直接可做受控对照。
         */
         else if (k == "--backbone") { g_cfg.backbone = v; }
+        else if (k == "--cot") { g_cfg.cot = std::atoi(v.c_str()); }
         else if (k == "--pos") { g_cfg.posKey = v; }
         else if (k == "--dropout") { g_cfg.dropoutP = (float)std::atof(v.c_str()); }
         else if (k == "--seq-tok") { g_cfg.seqTok = std::atoi(v.c_str()); }
@@ -535,6 +541,8 @@ bool parseArgs(int argc, char **argv)
                 "                 [--no-shaping] [--shaping-alpha=F] [--no-material-reward]\n"
                 "                 [--no-bootstrap] [--no-root-noise] [--quiet]\n"
                 "                 [--no-az-cache] [--mixed-material-delta]\n"
+                "                 [--cot=0|1|2|3]         思维链档位 (0=关 1=全开 2=只复核 3=只候选带);\n"
+                "                                          不给则按骨干取: tok-moe/tok-moe-shared => 2, 其余 0\n"
                 "                 [--learn-per-episode=K] 每局几次批学习 (默认 1; 见头文件)\n"
                 "                 [--replay-capacity=N]   回放池容量 (0=默认 20000; D4 的 A/B 用)\n"
                 "                 [--reuse-target=K]      每新增一条样本学几次 (默认 1 = 改动前; D2)\n"
@@ -763,6 +771,37 @@ int main(int argc, char **argv)
         if (g_cfg.leafProtocol == "legacy") {
             std::printf("  ⚠ 训练标签来自**旧口径**的搜索 (b=0 用 critic 当叶子) ⇒ 不是生产/评测口径；"
                         "要生产口径请加 --leaf-protocol=prod\n");
+        }
+    }
+    /*
+       [2026-12-26 用户口径] **训练工具的 CoT 档位** —— 与界面口径对齐。
+       界面里 token-MoE 那一支带思维链 (2026-12-26 起是完整档), 而本工具原来**根本没有**
+       档位旋钮 ⇒ 拿 `--backbone=tok-moe` 训出来的标签永远是不带 CoT 的, 与界面那支不同口径。
+       现在加 `--cot=0|1|2|3` (含义与 `bench_agent_arena --cot-ppo-a` 相同: 0=关 1=全开
+       2=只复核 3=只候选带), **不给则按骨干取**: tok-moe / tok-moe-shared ⇒ 2 (只复核)。
+       ⚠ 台架/训练侧默认给"实测档 (2)"而不是界面的完整档 (1): 带宽轴已量成 No-Go (§11.5);
+         要完整档显式 `--cot=1`。
+       ⚠ `--cot=0` 仍是"关" ⇒ 与改动前逐位相同 (既有读数可复现)。
+    */
+    {
+        const int cotDefault = (g_cfg.backbone == "tok-moe" || g_cfg.backbone == "tok-moe-shared")
+                                   ? 2 : 0;
+        const int cot = (g_cfg.cot >= 0) ? g_cfg.cot : cotDefault;
+        if (cot < 0 || cot > 3) {
+            std::printf("[错误] --cot=%d 不认识 (0=关 1=全开 2=只复核 3=只候选带)\n", cot);
+            return 2;
+        }
+        const bool kCotVerify = true;   /* = chessboard_agentprofile.cpp 的 COT_VERIFY */
+        const int  kCotBand   = 4;      /* = 那里的 COT_CANDIDATE_BAND_LEGACY */
+        ag.verifyPass   = (cot == 1 || cot == 2) && kCotVerify;
+        ag.candidateBand = (cot == 1 || cot == 3) ? kCotBand : 0;
+        std::printf("CoT 档位: %d (%s) | 复核=%d | 候选带宽=%d%s\n", cot,
+                    (g_cfg.cot >= 0) ? "命令行显式" : "按骨干取默认",
+                    (int)ag.verifyPass, ag.candidateBand,
+                    (cot == 0) ? " —— 不带档位 (与界面那支不同口径, 注意别混读数)" : "");
+        if (cot > 0) {
+            std::printf("  ⇒ 训练标签的搜索会按档位**多花**模拟 (复核 2xS/8; 候选带再加 2xS/8);"
+                        " 想等总模拟对照请自己把 --sims 降下来\n");
         }
     }
     /*

@@ -545,7 +545,12 @@ static const AgentSimsEntry kAgentSimsTable[] = {
        所以挂 `dyn` 而不是写常数)。
     */
     { ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT, 0, &ChessBoard::cotMainSims },
-    { ChessBoard::AGENT_PPOMCTS_TOKMOE, PPO_TOKMOE_SIMS },
+    /*
+       [2026-12-26 用户口径] token-MoE 的两支拿 CoT **完整档** ⇒ 预算也跟着档位走
+       (按总模拟 ≈1750 反算: 1273 + 159 复核 + 318 候选带)。挂 `dyn` 而不是写常数,
+       与 MLP+思维链 那两行同一条纪律 —— 档位与预算必须同一处决定。
+    */
+    { ChessBoard::AGENT_PPOMCTS_TOKMOE, 0, &ChessBoard::cotMainSimsTokMoe },
     /* [2026-11 O17] 共享 trunk: 每模拟只跑**一次**骨干 ⇒ 同墙钟能给更多模拟 (见常量) */
     { ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED, PPO_TOKMOE_SHARED_SIMS },
     /*
@@ -564,7 +569,8 @@ static const AgentSimsEntry kAgentSimsTable[] = {
     */
     { ChessBoard::AGENT_PPOMCTS_MLP_KILL, PPO_MLP_KILL_SIMS },
     /* [2026-11] token-MoE + greedy-kill: same tier as its base (1400) */
-    { ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL, PPO_TOKMOE_KILL_SIMS },
+    /* [2026-12-26] 它现在也拿 CoT 完整档 ⇒ 预算同样跟档位走 (与基座同一行口径) */
+    { ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL, 0, &ChessBoard::cotMainSimsTokMoe },
     { ChessBoard::AGENT_DQNMCTS, DQNMCTS_ITERATIONS },
     { ChessBoard::AGENT_DQNMCTS_MOE, DQNMCTS_MOE_SIMS },
     { ChessBoard::AGENT_SACAZ, SACAZ_SIMS },

@@ -196,7 +196,12 @@ struct Cfg {
        ⚠ 三个数值必须与 chessboard.cpp 的 COT_VERIFY / COT_CANDIDATE_BAND /
          COT_BAND_WARMUP 保持一致 —— 改一处要改两处 (这里刻意不做成运行时读。)
     */
-    int cotA = 0, cotB = 0;            /* 0=关 1=全开 2=只复核 3=只候选带 */
+    /*
+       [2026-12-26] `cotA/cotB` 的默认从 `0` 改成 **-1 = "命令行没给"**:
+       没给时按骨干取默认 (tok-moe / tok-moe-shared ⇒ 2 只复核, 其余 ⇒ 0), 见 parseArgs 末尾
+       那段。显式给 `=0` 仍然是"关" (A/B 要关两侧时照旧 --cot-ppo-a=0 --cot-ppo-b=0)。
+    */
+    int cotA = -1, cotB = -1;          /* -1=按骨干默认 0=关 1=全开 2=只复核 3=只候选带 */
     /*
        [2026-12-24 P2] **"搜索看不到吃子序列" 的两个护栏** (逐侧独立, 默认全关):
          leafMate1      : 叶子处判定"这一步有杀"(一步杀扩展)
@@ -1835,6 +1840,33 @@ static void parseArgs(int argc, char **argv)
     if (g_cfg.abDepth < 1)   { g_cfg.abDepth = 1; }
     if (g_cfg.games < 1)     { g_cfg.games = 1; }
     if (g_cfg.probeSamples < 1) { g_cfg.probeSamples = 1; }
+    /*
+       [2026-12-26 用户口径] **按骨干取 CoT 档位默认** —— 与界面口径对齐。
+       界面里 token-MoE 那一支带思维链 (2026-12-26 起是**完整档** = 复核 + 候选带;
+       见 chessboard_agentprofile.cpp 的 `cotProfileCompute`), 而台架原来 `--cot-ppo-a/-b`
+       一律默认 0 ⇒ 同一支 agent 在台架上被当成"不带 CoT"测, 两边读数不可比。
+       现在: **不给** `--cot-ppo-a/-b` 时按骨干取 (tok-moe / tok-moe-shared ⇒ 2 = 只复核),
+       给了就照给的 (显式 `=0` 仍可关掉)。`-1` 是"没给"的哨兵。
+       ⚠ 台架给 token-MoE 的默认是**实测档 (2)** 而不是界面的完整档 (1): 台架是"等预算
+         比棋力"的地方, 而带宽轴已被量成 No-Go (ledger §11.5) ⇒ 不当默认;
+         要完整档请显式 `--cot-ppo-a=1`。
+    */
+    {
+        auto cotDefaultFor = [](const std::string &bb) -> int {
+            return (bb == "tok-moe" || bb == "tok-moe-shared") ? 2 : 0;
+        };
+        if (g_cfg.cotA < 0) {
+            g_cfg.cotA = cotDefaultFor(g_cfg.backbonePpoA);
+            std::printf("  [CoT 默认] A 侧未给 --cot-ppo-a ⇒ 按骨干 %s 取 %d"
+                        " (与界面口径对齐; 0=该骨干不带档位)\n",
+                        g_cfg.backbonePpoA.c_str(), g_cfg.cotA);
+        }
+        if (g_cfg.cotB < 0) {
+            g_cfg.cotB = cotDefaultFor(g_cfg.backbonePpoB);
+            std::printf("  [CoT 默认] B 侧未给 --cot-ppo-b ⇒ 按骨干 %s 取 %d\n",
+                        g_cfg.backbonePpoB.c_str(), g_cfg.cotB);
+        }
+    }
     if (g_cfg.mode == "match") {
         /* 交换先后手要求偶数局 */
         if (g_cfg.games % 2 != 0) { g_cfg.games++; }

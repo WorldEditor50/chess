@@ -565,7 +565,17 @@ bool ChessBoard::cotProfileAppliesTo(AgentType type)
               34 胜 12 负 34 和 = 63.75%; 见
               `chinesechess/docs/agent_training_flow_2026_12.md` §7bis。
            */
-           (type == ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT);
+           (type == ChessBoard::AGENT_PPOMCTS_CONV_MOE_COT) ||
+           /*
+              [2026-12-26 用户口径] **给 `+ seq + tokmoe + kill` 也开 CoT**
+              ("token moe agent 加入 cot")。
+              ⚠ 这一支原来是**故意不拿档位**的 (与 MLP+贪婪杀敌同一理由: "只换奖励一个
+              变量"), 现在按用户口径叠上档位 ⇒ **它不再是"只差奖励"的单变量对照**:
+              要比奖励请拿 `bench_agent_arena --cot-ppo-a=0` 把两侧都关档, 或与
+              `AGENT_PPOMCTS_MLP_KILL`(无档) 对照时记住这一点。
+              读数 (本支的档位值不值) 见 opt_ledger_2026_12.md §13。
+           */
+           (type == ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL);
     /*
        ⚠ `AGENT_PPOMCTS_MLP_KILL` (MLP 专家 + 贪婪杀敌) **故意不在这张名单里**:
        那一支换的是**奖励口径** (`applyGreedyKillProfile`), 它要回答的问题是
@@ -576,13 +586,35 @@ bool ChessBoard::cotProfileAppliesTo(AgentType type)
 }
 
 /*
+   [2026-12-26] **token-MoE 家族** (决定"用哪一档"与"预算跟着档位走"两处都读它——
+   写两份必然漂移)。名单只有三支: 基座 / 共享 trunk / 贪婪杀敌。
+*/
+static bool tokenMoeFamily(ChessBoard::AgentType type)
+{
+    return (type == ChessBoard::AGENT_PPOMCTS_TOKMOE) ||
+           (type == ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED) ||
+           (type == ChessBoard::AGENT_PPOMCTS_TOKMOE_KILL);
+}
+
+/*
    档位的**唯一算法**。`applyCotProfile` 与对外的只读入口 `cotProfileValuesOf`
    都走这里 —— 写成两份必然漂移 ("改一处必须改两处"是本工程记过很多次的老账)。
 */
 static void cotProfileCompute(ChessBoard::AgentType type, bool &verify, int &band)
 {
     const bool on = ChessBoard::cotProfileAppliesTo(type);
-    const bool legacy = (s_cotTier == CotTier::Legacy);
+    /*
+       [2026-12-26 用户口径] **token-MoE 这一支用「完整档」**（再加 C3 候选带宽 4）:
+       "token moe agent 加入 cot"。
+       原来是**全局**一个档位 (`s_cotTier`，默认 Measured = 只复核 / 候选带关) ⇒ 这里改成
+       "全局档位 **或** 这一支自己的档位"：`setCotTier(0)` 仍然能把所有支切回旧档
+       (那条历史复跑开关一字不动)，但默认下 token-MoE 的两支拿完整档，其余拿实测档。
+       ⚠ 按 §11.5 的读数，**带宽轴是 No-Go**（k=2 −13.3pp / k=8 中性）⇒ 这一格是
+       **用户口径要求打开**，不是"量到它有用"。它与 MLP+贪婪杀敌那两支的对照关系
+       因此不再成立（同骨干非 CoT 那一支才是对照）。
+    */
+    const bool legacyForType = tokenMoeFamily(type);
+    const bool legacy = (s_cotTier == CotTier::Legacy) || legacyForType;
     verify = on && COT_VERIFY;
     band   = (on && legacy) ? COT_CANDIDATE_BAND_LEGACY : 0;
 }
@@ -1006,9 +1038,19 @@ PPOMCTSAgent *makePpomctsVariant(Chess &env, ChessBoard::AgentType type)
         }
         switch (sp->reward) {
         case PpoRewardProfile::None: break;
-        case PpoRewardProfile::Cot:  applyCotProfile(ag, type);       break;
+        case PpoRewardProfile::Cot:  break;      /* CoT 档位改由下面那段按名单统一落地 */
         case PpoRewardProfile::Kill: applyGreedyKillProfile(ag, type); break;
         }
+        /*
+           [2026-12-26 用户口径] **给 `+ seq + tokmoe + kill` 也开 CoT**:
+           CoT 档位从 `reward == Cot` 那一格**独立出来**, 判据统一走
+           `cotProfileAppliesTo(type)` (名单只有一处可读) —— 否则"既换奖励又要档位"
+           那一支在枚举里表达不出来 (reward 只有一格, 而 Kill 与 Cot 是两件事)。
+           ⇒ `reward` 列现在只表达"换的是什么**奖励**", "拿不拿**档位**"由名单决定。
+           行为等价性: 原本拿档位的四支 (TOKMOE / TOKMOE_SHARED / MLP_COT /
+           CONV_MOE_COT) 仍在名单里 ⇒ 结果与改动前逐字相同; 新增的是 TOKMOE_KILL。
+        */
+        if (ChessBoard::cotProfileAppliesTo(type)) { applyCotProfile(ag, type); }
         if (sp->thinkControl) { ag->thinkControl = true; }
         if (sp->fuseLeafEval) { ag->fuseLeafEval = true; }
     }
@@ -1098,6 +1140,25 @@ int ChessBoard::cotMainSims()
 {
     return (s_cotTier == CotTier::Legacy) ? PPO_MLP_COT_SIMS_LEGACY
                                           : PPO_MLP_COT_SIMS_MEASURED;
+}
+
+/*
+   [2026-12-26] **token-MoE 家族**的主搜索预算也跟档位走 (按总模拟 ≈1750 反算,
+   与 `PPO_TOKMOE_SIMS = 1400` 同口径 —— 那是"实测档"的那一格):
+       实测档 (只复核):        1400 => 1400 + 2x175  = 1750   (= PPO_TOKMOE_SIMS)
+       完整档 (复核 + 候选带): 1273 => 1273 + 159 + 318 = 1750  (1273 * 1.375 ≈ 1750)
+   ⚠ 只改"入参", 总数对齐不动: 拿它跟别的支比棋力时仍要**显式给同一个 `--sims`**
+     (bench 那边按骨干取档位默认, 见 `--cot-ppo-a` 的自动档)。
+*/
+int ChessBoard::cotMainSimsTokMoe()
+{
+    /*
+       token-MoE 家族的档位**恒为完整档** (见 `cotProfileCompute` 的 legacyForType) ⇒
+       预算也只有一个值。写成函数而不是在表里写常数, 是为了让"档位 ⇄ 预算"的对应
+       只有一处 (同一个文件里改档位的人顺手就能看见这个数)。
+       `PPO_TOKMOE_SIMS`(1400) 仍是"实测档"那一格, 留作回退/对照时的口径。
+    */
+    return PPO_TOKMOE_FULL_TIER_SIMS;            /* 1273 => 1273*1.375 ≈ 1750 */
 }
 
 

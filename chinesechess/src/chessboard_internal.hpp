@@ -406,6 +406,8 @@ static const char *TMP_WEIGHTS_DQNMCTS_MOE = "weights/_temp_train_dqnmcts_moe";
 static constexpr int PPO_SIMS = AgentBudget::kPpoSims;         /* PPO+MCTS 每次决策的模拟次数 */
 static constexpr int PPO_MLP_SIMS = PPO_SIMS; /* = PPO_SIMS (两支刻意对齐) */
 static constexpr int PPO_TOKMOE_SIMS = AgentBudget::kPpoTokMoeSims;
+/* [2026-12-26] token-MoE 家族 CoT 完整档 (复核 + 候选带) 的主搜索预算: 总模拟仍 ≈1750 */
+static constexpr int PPO_TOKMOE_FULL_TIER_SIMS = AgentBudget::kPpoTokMoeFullTierSims;
 static constexpr int PPO_TOKMOE_SHARED_SIMS = AgentBudget::kPpoTokMoeSharedSims;
 static constexpr int PPO_MLP_KILL_SIMS = PPO_MLP_SIMS;
 static constexpr int PPO_TOKMOE_KILL_SIMS = PPO_TOKMOE_SIMS;

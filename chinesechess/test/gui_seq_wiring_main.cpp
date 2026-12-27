@@ -566,14 +566,41 @@ ChessBoard::AGENT_PPOMCTS_TOKMOE_SHARED,
         const int simsMeasured = CB::agentSimsOf(CB::AGENT_PPOMCTS_MLP_COT);
         check(simsMeasured == 1280 && CB::cotMainSims() == 1280,
               "(a) Measured: 主搜索预算 = 1280 (1280 + 2*160 = 1600)");
-        /* 同一口径下: 拿档位的三支应该**同值**, 不拿档位的四支应该 verify=0/band=0 */
+        /*
+           [2026-12-26 用户口径] **token-MoE 这一支用「完整档」**（"token moe agent 加入 cot"）:
+           它原来是实测档 (复核开 / 候选带关), 现在**固定拿完整档** ⇒ 与 MLP+思维链
+           (仍实测档) **不再同值**。这一条断言就是那次改动的判据 —— 改回去它会红。
+           ⚠ 按 §11.5 的读数**带宽轴是 No-Go** (k=2 −13.3pp / k=8 中性) ⇒ 这一格是
+           用户口径要求打开的, 不是"量到它有用"。
+        */
         bool v2 = true;
         int b2 = -1;
         CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_TOKMOE, &v2, &b2);
-        check(v2 == verify && b2 == band,
-              "(a) token-MoE 与 MLP+思维链 拿到**同一份**口径");
+        std::printf("     token-MoE (2026-12-26 起) : 复核=%d | 候选带宽=%d | 主搜索=%d\n",
+                    (int)v2, b2, CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE));
+        check(v2 && b2 == 4,
+              "(a) token-MoE 拿**完整档** (复核开 + 候选带 k=4), 而 MLP+思维链 仍实测档");
+        const int simsTok = CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE);
+        std::printf("     token-MoE 总模拟 = %d + %d(复核) + %d(候选带) = %.0f (目标 1750)\n",
+                    simsTok, simsTok / 8, 2 * (simsTok / 8), simsTok * 1.375);
+        check(simsTok == 1273 && CB::cotMainSimsTokMoe() == 1273,
+              "(a) token-MoE 主搜索预算 = 1273 (1273*1.375 = 1750, 换档不动总模拟)");
+        check(simsTok * 1375 / 1000 >= 1749 && simsTok * 1375 / 1000 <= 1751,
+              "(a) 总模拟对齐 1750 (与 1400 那一格同一个总数)");
+        /* 同一批: token-MoE + 贪婪杀敌 也拿完整档 (它与基座同一份预算口径) */
+        bool v3 = false;
+        int b3 = -1;
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_TOKMOE_KILL, &v3, &b3);
+        std::printf("     token-MoE+贪婪杀敌       : 复核=%d | 候选带宽=%d | 主搜索=%d\n",
+                    (int)v3, b3, CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE_KILL));
+        check(v3 && b3 == 4 && CB::agentSimsOf(CB::AGENT_PPOMCTS_TOKMOE_KILL) == 1273,
+              "(a) `+ seq + tokmoe + kill` 现在**也**拿完整档 (用户口径) 且预算同档");
         CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP, &v2, &b2);
         check(!v2 && b2 == 0, "(a) 对照臂 AGENT_PPOMCTS_MLP 一项都不拿");
+        /* MLP+贪婪杀敌 仍**不**拿档位 (那一对要保住"只差奖励"的单变量对照) */
+        CB::cotProfileValuesOf(CB::AGENT_PPOMCTS_MLP_KILL, &v2, &b2);
+        check(!v2 && b2 == 0,
+              "(a) MLP+贪婪杀敌 仍不拿档位 (它那一对还留着'只动奖励一个变量'的对照)");
 
         /* ---- (b)(c) 旧档: 只为复跑历史读数 ---- */
         CB::setCotTier(0);

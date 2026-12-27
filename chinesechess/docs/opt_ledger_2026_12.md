@@ -977,7 +977,7 @@ S3 根层 AB 复核不同，那是每步多花 k 次 AB 搜索）。
 | `agent_training_flow_2026_12.md` §7bis.4/§7bis.5 | "80 局并账 34 胜 12 负 = **63.75%** ⇒ **值得加**" | 那批是**等输入模拟**（A 侧多吃 37.5% 模拟）+ `--plies=120` + b=1.0 自对弈。本轮同检查点等总模拟 120 局 × 两档预算：**−1.7pp / +5.4pp（都不显著）** ⇒ 收益基本来自模拟数，**不是思维链**（原处已加 ⚠ 注）|
 | `agent_cot_kill_profiles.md` §4「完整思维链**值不值**」| 只引 63.75% | 补上本节的等总模拟读数 + 新增一行「思维链**加深**值不值 = No-Go」；§2 补两个新旋钮 |
 | `agent_strength_eval_2026_12.md` §14（`CONV_MOE_COT` 那一行把 63.75% 写成档位依据）| 同上 | 原处加 ⚠ 并指向本文件 §16（本轮原始读数表）|
-| `agent_optimization_plan_2026_11.md` §4 抬头 + C2 状态 + §8 的"欠读数第 1 条" | "棋力没测"、"状态：待做" | 三处都补上等总模拟读数与 No-Go；并写明**两支新旋钮**（`verifyCands`/`verifySims`）与"token-MoE 那一格仍空" |
+| `agent_optimization_plan_2026_11.md` §4 抬头 + C2 状态 + §8 的"欠读数第 1 条" | "棋力没测"、"状态：待做" | 三处都补上等总模拟读数与 No-Go；并写明**两支新旋钮**（`verifyCands`/`verifySims`）与"token-MoE 那一格仍空"（**2026-12-26 已补：见 §13.1**，token-MoE 上等总模拟 1750：off 25.4% / c2 31.7%，配对 **+6.3pp, t=+1.79** 方向正、不显著） |
 | `agent_strength_fixes_2026_12.md`（一页速查）§0 第 **32** 行 + 一句话 ⑤ + §8.1 无效方向 + §11 回退开关 + §12.4 | 一页速查里没有这一格 | 新增第 32 行（症状/根因/改法/读数/提交/开关）与 §12.4 三条方法 |
 | `agents_index.md`（表下注） | 四支 CoT 组只写"拿完整 CoT 档" | 补一条记账：档位≠棋力来源，纯对照用同骨干非 CoT 那一支 |
 | `agent_tokmoe_shared_design.md` 的"思维链"那一行 | 只写"默认开完整档" | 加一句"别把档位当这一支更强的理由（本文件 §11）" |
@@ -1127,5 +1127,83 @@ critic 周期 ×4 +3.8pp(t=0.89) No-Go。
 **待做（两条都没量过棋力）**：`--no-bootstrap`（截断局 target=0 ⇒ critic 彻底不出场）、
 `--value-mix-search=1`（value 目标换搜索根 Q ⇒ 从搜索 Q 蒸馏 critic）。
 界面已给这两个旋钮：**§10.5** 的 `CHESS_PPO_BOOTSTRAP` / `CHESS_PPO_VALUE_MIX`。
+
+---
+
+## 13. **token-MoE 的 CoT 落地**（2026-12-26，用户口径："token moe agent 加入cot"）
+
+### 13.0 先盘点：界面里它**已经**有 CoT，缺的是另外四格
+
+查代码后先摆事实（免得"加一个已经有的东西"）：
+`AGENT_PPOMCTS_TOKMOE` 的 `kPpoVariants[]` 行 `reward = PpoRewardProfile::Cot`、
+`cotProfileAppliesTo()` 名单里有它、`s_cotEnabled` 默认 true ⇒ 界面里那一支**一直带 CoT**
+（实测档 = C2 复核开 / C3 候选带关，`test_gui_seq_wiring [9]` 早就钉着）。
+真正缺的四格是（用户把四项**全选**了）：
+
+| # | 缺口 | 现状 |
+|---|---|---|
+| ① | **token-MoE 上的 CoT 值不值没量过** | §11 那条 CoT 结论的读数**全部**在 MLP 检查点 `build/_arm_dose_sq_300x1600` 上；台账 §11.6 自己写着"token-MoE 那一格仍空" |
+| ② | **台架/训练工具的默认与界面不一致** | `bench_agent_arena --cot-ppo-a/-b` 默认 **0**、`train_ppo` **没有**档位旋钮 ⇒ 同一支 agent 在台架上被当成"不带 CoT"测 |
+| ③ | **`+ seq + tokmoe + kill` 没有 CoT** | 当初为了"只换奖励一个变量"**故意**关的（`applyCotProfile` 名单里没有它） |
+| ④ | **档位只是实测档** | 不是"完整档"（复核 + 候选带宽 4） |
+
+### 13.1 ① **token-MoE 上的 CoT A/B**（等**总**模拟 1750，120 局，60 配对开局，seed 20261220，对手 ab-3）
+
+```
+A: ppo vs ab | depth=3 | backbone-ppo-a=tok-moe --pos-ppo-a=2d
+   --load-a=weights/ppomcts_tokmoe_agent.dat | --hand-blend-ppo-a=1.0 | 120 局 / 200 手 / 4 手开局
+   off : --cot-ppo-a=0 --sims-a=1750          (1750 主搜索)
+   c2  : --cot-ppo-a=2 --sims-a=1400          (1400 主搜索 + 2x175 复核 = 1750)
+```
+
+| 臂 | 得分率 | 局分 W/L/D | Wilson 95% | Elo | 我们 ms/步 | ab-3 ms/步 | 墙钟 |
+|---|---|---|---|---|---|---|---|
+| `off`（1750 主搜索） | **25.4%** | 7/66/47 | [18.5, 33.9] | −187 | 394.8 | 9.6 | 2538 s |
+| `c2`（1400 + 2×175 复核） | **31.7%** | 13/57/50 | [24.0, 40.4] | −134 | 392.3 | 9.9 | 2602 s |
+
+**按开局配对（c2 − off，60 开局）：+6.3pp，SE 3.5pp，t = +1.79** ⇒ **方向为正、未过 0.05（|t|>2.04）**。
+机制读数（拒绝"没接上"）：`复核读数 A: 跑 6045 次 / 改判 886 次 (14.7%) | 最近一次 2 候选 x 175 模拟`
+（`[verify-A]`）；两侧 ms/步 394.8 vs 392.3 ⇒ **等总模拟 ≡ 等时**（与 §11.4 同一结论）。
+
+**判读**（三条，别读歪）：
+1. **CoT 复核在 token-MoE 上不吃亏**（方向上还赚 6.3pp，与 §11 里 MLP 上"−1.7pp / +5.4pp 都不显著"
+   一致）⇒ 它在这条骨干上**既不是加分项也不是减分项**；按 ±3pp 的分辨力，坐实要走 ≥400 局/臂。
+2. **这支 agent 对 ab-3 只有 25–32%**（同一协议下 MLP 最佳臂是 **48.3%**）⇒ token-MoE 检查点
+   `weights/ppomcts_tokmoe_agent.dat` 明显弱于训练后的 MLP 臂。**"token-MoE 更能打"从来没有证据**
+   （§6.5 的 200 局头对头 52.8%、材料差 CI 跨 0 也说的是这件事）。
+3. 改判率 14.7% 落在 §11.3 那条"改判率越高越差"的区间（5.2% → 13.2% 对应 47.9% → 30.4%）
+   的低端附近 —— 复核在起作用，但别指望它救 25% 的底子。
+
+### 13.2 ②③④ 的代码落地（三条都改，均有读数/断言）
+
+| 落点 | 改动 | 读数（同一轮） |
+|---|---|---|
+| **② 台架默认**（`bench_agent_arena_main.cpp`） | `cotA/cotB` 默认 `0` → **`-1` = "命令行没给"**；没给时按骨干取：`tok-moe` / `tok-moe-shared` ⇒ **2**（只复核），其余 ⇒ 0；显式 `=0` 仍可关。并打一行 `[CoT 默认] … 按骨干 … 取 N` | `--backbone-ppo-a=tok-moe` 不给 flag ⇒ `[CoT] A: cot=2 sims=64`、`[CoT 预算] 主搜索 64 + 复核 2 候选 x 8 = 总 80`；显式 `--cot-ppo-a=0` ⇒ `cot=0`；`mlp` ⇒ `0` |
+| **② 训练默认**（`train_ppo_main.cpp`） | 新增 **`--cot=0\|1\|2\|3`**（含义与台架档位号相同），不给则按骨干取（tok-moe ⇒ 2）；打印 `CoT 档位: N (按骨干取默认/命令行显式) \| 复核=… \| 候选带宽=…` | `--backbone=mlp` ⇒ `CoT 档位: 0`；`--backbone=tok-moe --pos=2d` ⇒ **`CoT 档位: 2 … 复核=1`**；`--cot=0` ⇒ 0 |
+| **③ TOKMOE_KILL 开 CoT**（`chessboard_agentprofile.cpp`） | `cotProfileAppliesTo()` 名单加 `AGENT_PPOMCTS_TOKMOE_KILL`；并把 **CoT 的应用从 `reward == Cot` 那一格独立出来** —— `makePpomctsVariant()` 里改成按名单落地（原来 reward 枚举一格表达不了"既换奖励又拿档位"） | `token-MoE+贪婪杀敌: 复核=1 \| 候选带宽=4 \| 主搜索=1273`；`MLP+贪婪杀敌` 仍 `0`（那一对保留"只动奖励"的对照） |
+| **④ token-MoE 用完整档**（同上 + `agentbudget.h`） | `cotProfileCompute()` 的"是否旧档"改成 **全局档位 或 token-MoE 家族**（家族 = TOKMOE / TOKMOE_SHARED / TOKMOE_KILL）；新增 `cotMainSimsTokMoe()` = **1273**（1273×1.375 ≈ 1750，**换档不动总模拟**），预算表两行挂 `dyn` | `token-MoE (2026-12-26 起): 复核=1 \| 候选带宽=4 \| 主搜索=1273`；`1273 + 159(复核) + 318(候选带) = 1750`；`setCotTier(0)` 那条全局旧档开关一字未动 |
+
+⚠ **诚实记一笔**：④ 是**用户口径要求打开**的，不是量到它有用 —— 带宽轴在 §11.5 已被量成 No-Go
+（`S4`：k=2 **−13.3pp** t=−2.73、k=8 中性）。台架/训练侧给 token-MoE 的默认**只给"实测档 (2)"**，
+完整档要显式 `--cot-ppo-a=1` / `--cot=1`（理由同上：台架是"等预算比棋力"的地方）。
+
+### 13.3 回归
+
+* `test_gui_seq_wiring` **135 / 0**（原来 131；`[9b]` 把"token-MoE 与 MLP+思维链 同口径"那条
+  改成"token-MoE 完整档 / MLP+思维链 实测档"，并新增 4 条：完整档值、预算 1273 与总模拟 1750、
+  TOKMOE_KILL 也拿完整档、MLP+贪婪杀敌仍不拿）。
+* `test_match` **399 / 0**；`test_gui_decision_channel` **8 / 0**；全量 `ninja` 通过。
+* 编码闸门 `check_text_encoding.ps1 -Root .` 全过。
+
+### 13.4 复跑
+
+```powershell
+powershell -NoProfile -File chinesechess\tools\ppo_tokmoe_cot_2026_12_26.ps1      # 两臂 + 配对 t（约 90 分钟）
+powershell -NoProfile -File chinesechess\tools\ppo_tokmoe_cot_2026_12_26.ps1 -AnalyzeOnly
+```
+产物：`build/_tokcot_{off,c2}_120.csv`、`build/_tokcot_{off,c2}_sum.csv`、`build/tokcot_*.txt`。
+⚠ 第一版脚本有个**参数下标错位**（`$a[9]` 本来是 `--sims-a`，被当成 `--cot-ppo-a` 覆盖掉）⇒
+`off` 臂静默跑成 `sims=64`、120 局 40 秒就跑完 —— 靠首行 `[CoT 预算] A: 主搜索 64` 发现。
+现在脚本会把**实际传给台架的整串参数**落到 `build/tokcot_<tag>_args.txt`（读数留痕，别靠记忆）。
 
 

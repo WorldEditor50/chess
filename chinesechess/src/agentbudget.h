@@ -41,6 +41,14 @@ constexpr int kMctsSims = 800;      /* MCTS 每次决策的模拟次数 */
 /* ---- PPO+MCTS (四条骨干各有一个预算: 每模拟代价差一个量级) ---- */
 constexpr int kPpoSims = 1600;      /* seq 骨干 (现役主力) */
 constexpr int kPpoTokMoeSims = 1400;
+/*
+   [2026-12-26] token-MoE 家族的 CoT **完整档** (复核 + 候选带宽 4) 主搜索预算:
+   按"总模拟 ≈1750"反算 (与 1400 那一格同一口径 —— 1400 + 2×175 = 1750):
+       1273 (主搜索) + 159 (复核 S/8) + 318 (候选带 2×S/8) = 1750   (1273 × 1.375 ≈ 1750)
+   为什么保持总模拟不变: 档位只是**怎么花**同样多的模拟, 不是"多送模拟" ——
+   换档位时总数对齐, 两档之间才可比 (与 MLP+思维链 1160/1280 那对数是同一套算术)。
+*/
+constexpr int kPpoTokMoeFullTierSims = 1273;
 constexpr int kPpoSeqMlpSims = 1600;
 constexpr int kPpoSeqPlainSims = 1600;
 constexpr int kPpoConvSims = 1600;
